@@ -633,6 +633,7 @@ def test_cross_entropy_inplace_no_gmem_target_logit_load():
             None,
             fake_tensor(Float32, (batch_sym, N), div),
             None,
+            None,
             Int32(0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi --keep-ptx",

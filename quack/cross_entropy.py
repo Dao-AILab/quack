@@ -98,7 +98,8 @@ class CrossEntropy(ReductionBase, KernelSpec):
         mLoss: cute.Tensor,  # (M,)
         mLSE: Optional[cute.Tensor],  # (M,)
         mdX: Optional[cute.Tensor],  # (M, N) - if provided, compute gradient
-        mWeight: Optional[cute.Tensor],
+        mWeight: Optional[cute.Tensor],  # (N,) or (K,) per-class weight
+        mLossWeight: Optional[cute.Tensor],  # (M,) per-row loss weight
         ignore_index: Int32 | Int64,  # Index to ignore in loss computation
         stream: cuda.CUstream,
     ):
@@ -125,6 +126,7 @@ class CrossEntropy(ReductionBase, KernelSpec):
             mLSE,
             mdX,
             mWeight,
+            mLossWeight,
             ignore_index,
             tiler_mn,
             tiled_copy,
@@ -146,7 +148,8 @@ class CrossEntropy(ReductionBase, KernelSpec):
         mLoss: cute.Tensor,  # (M,)
         mLSE: Optional[cute.Tensor],  # (M,)
         mdX: Optional[cute.Tensor],  # (M, N) - if provided, compute gradient
-        mWeight: Optional[cute.Tensor],
+        mWeight: Optional[cute.Tensor],  # (N,) or (K,) per-class weight
+        mLossWeight: Optional[cute.Tensor],  # (M,) per-row loss weight
         ignore_index: Int32 | Int64,  # Index to ignore in loss computation
         tiler_mn: cute.Shape,
         tiled_copy: cute.TiledCopy,
@@ -214,11 +217,15 @@ class CrossEntropy(ReductionBase, KernelSpec):
         target_weight = Float32.zero
         if row < shape[0]:
             target = _encode_target(target_raw, mTarget.element_type, ignore_index, target_limit)
+            # Per-class weight (indexed by target class) and per-row loss weight (indexed by row).
             if const_expr(mWeight is not None):
                 if target >= Int32(0):
                     target_weight = Float32(mWeight[target])
             else:
                 target_weight = 1.0
+            if const_expr(mLossWeight is not None):
+                if target >= Int32(0):
+                    target_weight *= Float32(mLossWeight[row])
 
         target_logit = Float32.zero
         should_ignore = Boolean(target == Int32(-1))
@@ -333,7 +340,7 @@ class CrossEntropy(ReductionBase, KernelSpec):
             if target >= Int32(0):
                 for i in cutlass.range(cute.size(tXrX), unroll_full=True):
                     tXrdX_f32[i] = tXrdX_f32[i] if tXcFull[i][1] != target else tXrdX_f32[i] - 1.0
-            if const_expr(mWeight is not None):
+            if const_expr(mWeight is not None or mLossWeight is not None):
                 tXrdX_f32.store(tXrdX_f32.load() * target_weight)
             tXrdX = tXrdX_f32.to(tXgdX.element_type)
             if row < shape[0]:
@@ -350,8 +357,9 @@ class CrossEntropy(ReductionBase, KernelSpec):
         weight_dtype,
         target_logit_ndim,
         vecsize,
+        loss_weight_dtype=None,
     ):
-        """(x, target, target_logit, loss, lse, dx, weight, ignore_index)."""
+        """(x, target, target_logit, loss, lse, dx, weight, loss_weight, ignore_index)."""
         row = Layout(div=vecsize)  # x and dx: rows of N, ``vecsize`` elements at a time
         each = Layout(leading_dim=None)  # read an element at a time: any strides, broadcasts
         out = Layout()  # loss and lse: one value a row, written along the dim
@@ -365,6 +373,7 @@ class CrossEntropy(ReductionBase, KernelSpec):
             # Indexed by class, which may span target_logit's width K != N (partial LSE):
             # its length is its own.
             each.of(weight_dtype, ("W",)),
+            each.of(loss_weight_dtype, ("M",)),
             Int64(0),  # ignore_index
         )
 
@@ -380,6 +389,7 @@ class CrossEntropy(ReductionBase, KernelSpec):
         weight_dtype,
         target_logit_ndim,
         vecsize,
+        loss_weight_dtype=None,
     ):
         params = CrossEntropy.signature(
             dtype,
@@ -391,6 +401,7 @@ class CrossEntropy(ReductionBase, KernelSpec):
             weight_dtype,
             target_logit_ndim,
             vecsize,
+            loss_weight_dtype,
         )
         # If there's dx, it's faster to not use online softmax since we want the exp(x - max)
         kernel = CrossEntropy(dtype, N, online_softmax=not has_dx, vecsize=vecsize)
@@ -405,6 +416,7 @@ def _cross_entropy_fwd_resolve(k):
     """Kernel choice for ``cross_entropy_fwd_out`` from the call's key alone (batch FREE).
     A call that is not one the kernel computes takes the Python body, which says why."""
     x, target, tl, dx, weight = k.x, k.target, k.target_logit, k.dx, k.weight
+    loss_weight = k.loss_weight
     if x.ndim != 2 or target.ndim != 1 or x.dtype not in _CE_FLOAT or target.dtype not in _CE_INT:
         return BODY
     N = x.size(1)
@@ -433,6 +445,10 @@ def _cross_entropy_fwd_resolve(k):
             return BODY
         if num_classes is not None and weight.size(0) != num_classes:
             return BODY
+    if loss_weight is not None and not (
+        loss_weight.ndim == 1 and loss_weight.dtype in _CE_FLOAT and loss_weight.same_size(0, x, 0)
+    ):
+        return BODY
 
     cute_dt = lambda t: torch2cute_dtype_map[t.dtype] if t is not None else None
     kernel = CrossEntropy.handle(
@@ -445,6 +461,7 @@ def _cross_entropy_fwd_resolve(k):
         cute_dt(weight),
         tl.ndim if tl is not None else None,
         key_vecsize(N, x, dx),
+        cute_dt(loss_weight),
     )
     return Launch(
         kernel,
@@ -456,6 +473,7 @@ def _cross_entropy_fwd_resolve(k):
             op_arg("lse"),
             op_arg("dx"),
             op_arg("weight"),
+            op_arg("loss_weight"),
             op_scalar("ignore_index"),
         ),
     )
@@ -469,7 +487,10 @@ _CE_BATCH = {0: FREE}
     mutates_args={"loss", "lse", "dx"},
     dispatch=Dispatch(
         _cross_entropy_fwd_resolve,
-        dims={n: _CE_BATCH for n in ("x", "target", "target_logit", "loss", "lse", "dx")},
+        dims={
+            n: _CE_BATCH
+            for n in ("x", "target", "target_logit", "loss", "lse", "dx", "loss_weight")
+        },
         pass_scalars=("ignore_index",),
     ),
 )
@@ -482,6 +503,7 @@ def cross_entropy_fwd_out(
     dx: Optional[Tensor],
     weight: Optional[Tensor],
     ignore_index: int = -100,
+    loss_weight: Optional[Tensor] = None,
 ) -> None:
     """Cross entropy forward pass.
 
@@ -495,6 +517,7 @@ def cross_entropy_fwd_out(
         dx: Optional output gradient tensor of shape (M, N)
         weight: Optional weight vector of shape (N,)
         ignore_index: Index to ignore in loss computation
+        loss_weight: Optional nondifferentiated per-row loss weight of shape (M,).
 
     Warning:
         Aliasing / overlap with ``dx`` is only supported in the following cases:
@@ -519,6 +542,10 @@ def cross_entropy_fwd_out(
         target_logit = None
     if target_logit is not None:
         assert target_logit.dtype in [torch.float16, torch.bfloat16, torch.float32]
+    if loss_weight is not None:
+        assert loss_weight.shape == target.shape
+        assert loss_weight.device == x.device
+        assert loss_weight.dtype in [torch.float16, torch.bfloat16, torch.float32]
     if x.size(0) == 0:
         return
     N = x.size(1)
@@ -532,7 +559,9 @@ def cross_entropy_fwd_out(
                 f"weight length {weight.size(0)} must match "
                 f"target_logit.size(1)={target_logit.size(1)}"
             )
-    cross_entropy_fwd_out.launch(x, target, target_logit, loss, lse, dx, weight, ignore_index)
+    cross_entropy_fwd_out.launch(
+        x, target, target_logit, loss, lse, dx, weight, ignore_index, loss_weight
+    )
 
 
 def cross_entropy_fwd(
