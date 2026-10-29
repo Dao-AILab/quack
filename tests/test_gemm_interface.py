@@ -24,8 +24,15 @@ from quack.cute_dsl_utils import get_device_capacity
 from quack.epilogue import ColVec, RowVec, Scalar, Tile, gemm_epilogue
 from quack.epilogue.frontend import epilogue_from_class
 from quack.epilogue.head_rmsnorm import HeadRstd
-from quack.epilogue.library import linear_d_mod
-from quack.epilogue.ops import ColVecReduce, OnlineLSEReduce, RowVecReduce, TileStore
+from quack.epilogue.library import linear_d_mod, lse_target_epi
+from quack.epilogue.ops import (
+    ColVecLoad,
+    ColVecReduce,
+    ColVecSelect,
+    OnlineLSEReduce,
+    RowVecReduce,
+    TileStore,
+)
 from quack.epilogue.scaled_exp import scaled_exp_target_epi
 from quack.gemm_config import (
     DEFAULT_M_BINS,
@@ -1164,6 +1171,101 @@ def test_epi_n_folding_sinks_cta_m64():
     ref_e = torch.exp2(ref_tiles * log2e - max_log2_out.unsqueeze(-1)).view(256, 512)
     torch.testing.assert_close(res_se["D"].float(), ref_e, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(res_se["sum_exp"], ref_e.sum(-1), rtol=2e-2, atol=2e-2)
+
+
+_select_only_idx = ColVecLoad("target")
+
+
+@gemm_epilogue(
+    outs={"target_logit": ColVecSelect("target_logit", idx_op=_select_only_idx)},
+    extra_ops=(_select_only_idx,),
+)
+def _select_with_c(acc, c):
+    v = acc + c
+    return {"D": v, "target_logit": v}
+
+
+def test_colvec_select_sm100_2cta_tile_m128():
+    """ColVecSelect on SM100 2-CTA tile_m=128 (cta_tile_M=64, cluster_m=2):
+    each N subtile is split across 2 N-warps so a thread's columns advance by
+    step_n = etN // 2, not etN. Covers D-less (aligned & ragged N), with D
+    (bf16 row/col, fp32 row), ignore_index preservation, and epi_m_major=True
+    with C."""
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap not in (10, 11):
+        pytest.skip("SM100/SM110 2-CTA TMEM epilogue")
+    torch.manual_seed(0)
+    m, n, k = 512, 1024, 256
+    A = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) / math.sqrt(k) * 4
+    weight = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) / math.sqrt(k) * 4
+    target = torch.randint(0, n, (m,), device="cuda", dtype=torch.int32)
+    for i, col in enumerate(
+        [0, 31, 32, 63, 64, 95, 96, 127, 128, 159, 160, 191, 192, 223, 255, n - 1]
+    ):
+        target[i] = col
+    target[20:32] = -100
+    valid = target >= 0
+    ref = (A.float() @ weight.float().T).gather(1, target.clamp(min=0).long()[:, None])[:, 0]
+    sentinel = -12345.0
+
+    # D-less across tile_n=128, 192 (ragged N=1024), 256
+    for tile_n in (128, 192, 256):
+        tl = torch.full((m,), sentinel, device="cuda", dtype=torch.float32)
+        lse = torch.empty((m, (n + tile_n - 1) // tile_n), device="cuda", dtype=torch.float32)
+        lse_target_epi.gemm(
+            A,
+            weight,
+            None,
+            epi_args=dict(target=target, lse=lse, target_logit=tl),
+            tile_M=128,
+            tile_N=tile_n,
+            cluster_M=2,
+            cluster_N=1,
+        )
+        torch.testing.assert_close(tl[valid], ref[valid], rtol=1e-3, atol=1e-2)
+        assert (tl[~valid] == sentinel).all()
+
+    # With D (row-major bf16, col-major bf16, row-major fp32)
+    for D in (
+        torch.empty((m, n), device="cuda", dtype=torch.bfloat16),
+        torch.empty((n, m), device="cuda", dtype=torch.bfloat16).T,
+        torch.empty((m, n), device="cuda", dtype=torch.float32),
+    ):
+        tl = torch.full((m,), sentinel, device="cuda", dtype=torch.float32)
+        lse = torch.empty((m, n // 256), device="cuda", dtype=torch.float32)
+        lse_target_epi.gemm(
+            A,
+            weight,
+            D,
+            epi_args=dict(target=target, lse=lse, target_logit=tl),
+            tile_M=128,
+            tile_N=256,
+            cluster_M=2,
+            cluster_N=1,
+        )
+        torch.testing.assert_close(tl[valid], ref[valid], rtol=1e-3, atol=1e-2)
+        assert (tl[~valid] == sentinel).all()
+
+    # Standalone ColVecSelect (epi_m_major=True) with C (shrinks epi_tile_n / step_n)
+    C = torch.randn((m, n), device="cuda", dtype=torch.bfloat16)
+    ref_c = (A.float() @ weight.float().T + C.float()).gather(
+        1, target.clamp(min=0).long()[:, None]
+    )[:, 0]
+    D_c = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    tl_c = torch.full((m,), sentinel, device="cuda", dtype=torch.float32)
+    _select_with_c.gemm(
+        A,
+        weight,
+        D_c,
+        C=C,
+        epi_args=dict(target=target, target_logit=tl_c),
+        tile_M=128,
+        tile_N=256,
+        cluster_M=2,
+        cluster_N=1,
+    )
+    torch.testing.assert_close(tl_c[valid], ref_c[valid], rtol=1e-3, atol=1e-2)
+    assert (tl_c[~valid] == sentinel).all()
 
 
 @pytest.mark.parametrize(
