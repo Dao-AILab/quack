@@ -1093,3 +1093,73 @@ def test_config_valid_blockscaled_swap_ab(monkeypatch):
         operands={},
         caller="test",
     )
+
+
+@pytest.mark.parametrize(
+    "m,n,l,blockscaled,expected",
+    [
+        # The narrowest token tile covering M; 64 uses the 2-CTA MMA.
+        (1, 28672, 1, False, (128, 16, 1)),
+        (16, 28672, 1, False, (128, 16, 1)),
+        (32, 8192, 1, False, (128, 32, 1)),
+        (64, 8192, 1, False, (256, 64, 2)),
+        (64, 14336, 1, False, (256, 64, 2)),
+        # Few weight tiles (at most a quarter of 148 SMs): split tokens up to one wave.
+        (32, 4096, 1, False, (128, 16, 1)),
+        (32, 4096, 2, False, (128, 32, 1)),  # batch=2 pushes weight tiles past 148/4: no split
+        (64, 4096, 1, False, (128, 16, 1)),
+        (64, 6144, 1, False, (256, 64, 2)),  # 48 weight tiles > 148 / 4: no split
+        # Blockscaled token tiles are 64-N granular.
+        (1, 4096, 1, True, (256, 64, 2)),
+        (64, 28672, 1, True, (256, 64, 2)),
+        # M > 64 keeps the un-swapped defaults.
+        (65, 4096, 1, False, None),
+        (128, 4096, 1, True, None),
+    ],
+)
+def test_small_m_swap_selection(m, n, l, blockscaled, expected):
+    """Host-only decode-M swap selector check (also runs on H100 CI)."""
+    from quack.gemm_config import blockscaled_config_ok, small_m_swap_config
+
+    c = small_m_swap_config(m, n, 148, 10, blockscaled=blockscaled, l=l)
+    if expected is None:
+        assert c is None
+        return
+    assert c.swap_ab and (c.tile_m, c.tile_n, c.cluster_m) == expected
+    assert small_m_swap_config(m, n, 148, 11, blockscaled=blockscaled, l=l) == c
+    if blockscaled:
+        assert blockscaled_config_ok(c)
+    for other_cap in (8, 9, 12):
+        assert small_m_swap_config(m, n, 148, other_cap, blockscaled=blockscaled, l=l) is None
+    # Explicit split_k counts toward one-wave occupancy (32 weight tiles * 2 splits > 148/4).
+    if (m, n, l, blockscaled) == (64, 4096, 1, False):
+        c_sk = small_m_swap_config(m, n, 148, 10, blockscaled=False, l=1, split_k=2)
+        assert c_sk.swap_ab and (c_sk.tile_m, c_sk.tile_n, c_sk.cluster_m) == (256, 64, 2)
+
+
+def test_default_cpp_config_small_m_fp8_swap(monkeypatch):
+    """Compiled C++ fallback uses the SM100 small-M fp8 swap default (incl. bias, batch, meta)."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    import quack.gemm_interface as gi
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(gi, "get_device_multiprocessor_count", lambda _dev: 148)
+    with FakeTensorMode():
+        A = torch.empty((64, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
+        B = torch.empty((1024, 4096), device="cuda:0", dtype=torch.float8_e4m3fn)
+        bias = torch.empty((4096,), device="cuda:0", dtype=torch.bfloat16)
+        cfg = gi._DEFAULT_GEMM_MOD._default_cpp_config(A, B, None, {"bias": bias}, False, 10)
+        assert cfg.swap_ab and (cfg.tile_m, cfg.tile_n, cfg.cluster_m) == (128, 16, 1)
+        A3 = torch.empty((2, 64, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
+        B3 = torch.empty((2, 1024, 4096), device="cuda:0", dtype=torch.float8_e4m3fn)
+        cfg3 = gi._DEFAULT_GEMM_MOD._default_cpp_config(A3, B3, None, {}, False, 10)
+        assert cfg3.swap_ab and (cfg3.tile_m, cfg3.tile_n, cfg3.cluster_m) == (256, 64, 2)
+    # Meta tensors degrade cleanly to non-split tile without a CUDA query.
+    Am = torch.empty((64, 1024), device="meta", dtype=torch.float8_e4m3fn)
+    Bm = torch.empty((1024, 4096), device="meta", dtype=torch.float8_e4m3fn)
+    cfg_meta = gi._DEFAULT_GEMM_MOD._default_cpp_config(Am, Bm, None, {}, False, 10)
+    assert cfg_meta.swap_ab and (cfg_meta.tile_m, cfg_meta.tile_n, cfg_meta.cluster_m) == (
+        256,
+        64,
+        2,
+    )

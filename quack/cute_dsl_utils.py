@@ -71,9 +71,21 @@ torch2cute_dtype_map = {
 }
 
 
-@lru_cache
-def get_device_multiprocessor_count(device_id: int = 0) -> int:
-    return cutlass.utils.HardwareInfo(device_id).get_device_multiprocessor_count()
+def _get_device_multiprocessor_count(device: int | torch.device | None) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+_get_device_multiprocessor_count_cached = lru_cache(_get_device_multiprocessor_count)
+
+
+def get_device_multiprocessor_count(
+    device_id: int | torch.device | torch.Tensor | None = 0,
+) -> int:
+    if isinstance(device_id, torch.Tensor):
+        device_id = device_id.device
+    if torch.compiler.is_compiling():
+        return _get_device_multiprocessor_count(device_id)
+    return _get_device_multiprocessor_count_cached(device_id)
 
 
 @lru_cache

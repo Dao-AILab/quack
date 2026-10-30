@@ -944,6 +944,20 @@ def test_blockscaled_swap_ab_torch_compile_and_edge_cases():
         gemm(Ao, Bo_bad, config=cfg, tuned=False)
 
 
+@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4", "mxfp6_e2m3_packed"])
+@pytest.mark.parametrize(
+    "m,n,k", [(1, 4096, 512), (16, 1024, 1024), (48, 448, 384), (64, 2048, 512)]
+)
+def test_blockscaled_gemm_small_m_default(fmt, m, n, k):
+    """tuned=False at decode-size M takes the swap_ab default, with and without a bias."""
+    _skip_if_not_sm100()
+    A, B = _quantized_operands(fmt, m, n, k, batched=False)
+    ref = gemm_blockscaled_ref(A, B, out_dtype=torch.float32)
+    assert _rel_err(gemm(A, B, tuned=False), ref) < 5e-3
+    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+    assert _rel_err(gemm(A, B, bias=bias, tuned=False), ref + bias.float()) < 5e-3
+
+
 @pytest.mark.long_running
 @pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "nvfp4"])
 def test_blockscaled_gemm_tuned_small_m(fmt):

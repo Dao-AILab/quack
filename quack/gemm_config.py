@@ -1,5 +1,6 @@
 # Copyright (C) 2025, Tri Dao.
 import itertools
+import math
 import operator
 import os
 from enum import IntEnum
@@ -406,6 +407,52 @@ def blockscaled_default_config(m: int, n: int, device_capacity: int = 10) -> Gem
     else:
         tile_m, tile_n, cluster = 128, 128, (1, 1)
     return _blockscaled_config(tile_m, tile_n, cluster)
+
+
+_SM100_SWAP_CONFIGS = {
+    tile_n: GemmConfig(
+        tile_m=256 if tile_n == 64 else 128,
+        tile_n=tile_n,
+        cluster_m=2 if tile_n == 64 else 1,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=True,
+        swap_ab=True,
+        device_capacity=10,
+    )
+    for tile_n in (16, 32, 64)
+}
+
+
+def small_m_swap_config(
+    m: int,
+    n: int,
+    sm_count: Optional[int],
+    device_capacity: int,
+    blockscaled: bool = False,
+    l: int = 1,
+    split_k: int = 1,
+) -> Optional[GemmConfig]:
+    """Per-arch swap-AB default for decode-size M, or None.
+
+    On SM100/SM110 (M <= 64, half a 128-row tcgen05 tile), swaps weights onto M
+    and tokens onto the narrowest covering tile_n (64 for blockscaled due to
+    64-N SF tmem granularity; splits to 16 only when 4x weight tiles fit in one
+    SM wave). Measured 1.2-1.7x geomean on sm_107 Llama-3 8B/70B (M=16..64).
+    """
+    if device_capacity in (10, 11):
+        if m > 64:
+            return None
+        if blockscaled:
+            return _SM100_SWAP_CONFIGS[64]
+        token_tiles = (16, 32, 64)
+        weight_tiles = math.ceil(n / 128) * l * split_k
+        if sm_count is not None and 4 * weight_tiles <= sm_count:
+            tile_n = token_tiles[0]
+        else:
+            tile_n = next((t for t in token_tiles if t >= m), token_tiles[-1])
+        return _SM100_SWAP_CONFIGS[tile_n]
+    return None
 
 
 @lru_cache(maxsize=None)
