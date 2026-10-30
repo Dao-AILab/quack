@@ -1523,6 +1523,7 @@ class EpiMod(GemmMod):
             b_kn=True,
             sfd=False,
             sfd_col=False,
+            outputs=(D_syn, *(epi_args.get(k) for k in self.outputs)),
             active_sinks=active_sinks,
             caller_sinks={},
             operands=epi_args,
@@ -2160,6 +2161,7 @@ class EpiMod(GemmMod):
                     sfd=sfd_active,
                     sfd_col=sfd_col_active,
                     sfd_min_tile_n=sfd_min_tile_n,
+                    outputs=out.values(),
                     active_sinks=active_sinks,
                     caller_sinks=caller_sinks,
                     operands=operands,
@@ -2237,13 +2239,14 @@ class EpiMod(GemmMod):
         sfd,
         sfd_col,
         sfd_min_tile_n=32,
+        outputs=(),
         active_sinks,
         caller_sinks,
         operands,
         caller,
         cu_seqlens_k=None,
     ):
-        from quack.gemm_runtime.autotune import config_valid
+        from quack.gemm_runtime.autotune import config_valid, has_packed_fp4_out
 
         cap = get_device_capacity(A.device)[0]
         if config_valid(
@@ -2260,6 +2263,7 @@ class EpiMod(GemmMod):
             varlen_m=cu_seqlens_m is not None,
             varlen_k=cu_seqlens_k is not None,
             blockscaled=SFA is not None,
+            packed_out=has_packed_fp4_out(outputs),
             b_kn=b_kn,
             sfd=sfd,
             sfd_col=sfd_col,
@@ -2381,6 +2385,7 @@ class EpiMod(GemmMod):
                 sfd=sfd_plan,
                 sfd_col=sfd_col_plan,
                 sfd_min_tile_n=sfd_min_tile_n_plan,
+                outputs=out.values(),
                 active_sinks=active_sinks,
                 caller_sinks=caller_sinks_plan,
                 operands=operands,

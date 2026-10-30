@@ -33,8 +33,11 @@ from quack.blockscaled.utils import (
     create_blockscaled_varlen_k_operands,
     create_blockscaled_varlen_m_operands,
 )
-from quack.gemm_config import SplitKMode
+from quack.cute_dsl_utils import get_device_capacity
+from quack.gemm_config import GemmConfig, SplitKMode
 from quack.gemm_interface import (
+    _prep_blockscaled,
+    _unpack_operand,
     act_to_pytorch_fn_map,
     gated_to_pytorch_fn_map,
     gemm,
@@ -47,6 +50,8 @@ from quack.gemm_interface import (
     gemm_norm_act,
     gemm_rms,
     gemm_symmetric,
+    gemm_tuned,
+    prune_invalid_gemm_configs,
 )
 
 
@@ -619,6 +624,164 @@ def test_blockscaled_gemm_add_tuned():
     ref = 0.5 * gemm_blockscaled_ref(A, B, out_dtype=torch.float32) + 2.0 * C.float()
     rel = (out.float() - ref).abs().max().item() / ref.abs().max().item()
     assert rel < 5e-3, f"tuned gemm_add: rel_err={rel}"
+
+
+def _skip_if_not_sm100():
+    if get_device_capacity(torch.device("cuda"))[0] not in (10, 11):
+        pytest.skip("SM100/SM110 required")
+
+
+_SWAP_TILES = [(128, 64, 1), (256, 64, 2), (128, 128, 1)]
+
+
+@pytest.mark.parametrize("tile_m,tile_n,cluster_m", _SWAP_TILES)
+@pytest.mark.parametrize(
+    "fmt,k",
+    [("mxfp8_e4m3", 512), ("mxfp8_e4m3", 288), ("mxfp4", 384), ("nvfp4", 512), ("nvfp4", 384)],
+)
+@pytest.mark.parametrize(
+    "m,n",
+    [
+        (1, 320),
+        (16, 512),
+        (40, 448),  # ragged tokens and weight rows
+        (64, 384),
+        (100, 200),  # tokens span two 64-wide token tiles
+    ],
+)
+def test_blockscaled_gemm_swap_ab(m, n, fmt, k, tile_m, tile_n, cluster_m):
+    """swap_ab computes D^T = B^T A^T: SFA/SFB must swap with their operands."""
+    _skip_if_not_sm100()
+    A, B = _quantized_operands(fmt, m, n, k, batched=False)
+    config = GemmConfig(
+        tile_m=tile_m,
+        tile_n=tile_n,
+        cluster_m=cluster_m,
+        cluster_n=1,
+        pingpong=False,
+        swap_ab=True,
+        device_capacity=10,
+    )
+    out = gemm(A, B, config=config, tuned=False)
+    assert _rel_err(out, gemm_blockscaled_ref(A, B)) < 5e-3
+
+
+@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4"])
+@pytest.mark.parametrize("m,n,k", [(16, 512, 512), (40, 448, 384), (128, 256, 512)])
+def test_blockscaled_gemm_swap_ab_matches_unswapped(fmt, m, n, k):
+    """The swapped and un-swapped GEMMs sum the same scaled products per output element."""
+    _skip_if_not_sm100()
+    A, B = _quantized_operands(fmt, m, n, k, batched=False)
+    base = dict(tile_m=128, cluster_m=1, cluster_n=1, pingpong=False, device_capacity=10)
+    out = gemm(A, B, config=GemmConfig(tile_n=128, swap_ab=False, **base), tuned=False)
+    out_swap = gemm(A, B, config=GemmConfig(tile_n=64, swap_ab=True, **base), tuned=False)
+    torch.testing.assert_close(
+        out_swap, out, atol=out.float().abs().max().item() * 2**-7, rtol=2**-7
+    )
+
+
+@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "nvfp4"])
+def test_blockscaled_gemm_swap_ab_call_cache_replay(fmt):
+    """Warm _DefaultGemmMod._call_cache replay must keep SFA/SFB swapped with A/B."""
+    _skip_if_not_sm100()
+    config = GemmConfig(
+        tile_m=128,
+        tile_n=64,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        swap_ab=True,
+        device_capacity=10,
+    )
+    # Two distinct operand pairs with identical metadata: the second hits _call_cache.
+    for seed in (0, 1):
+        A, B = _quantized_operands(fmt, 16, 384, 512, batched=False, seed=seed)
+        out = gemm(A, B, config=config, tuned=False)
+        assert _rel_err(out, gemm_blockscaled_ref(A, B)) < 5e-3
+
+
+@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "nvfp4"])
+def test_blockscaled_gemm_swap_ab_bias_and_c(fmt):
+    """Under swap_ab the row bias and C still land on the right axes."""
+    _skip_if_not_sm100()
+    m, n, k = 24, 320, 512
+    A, B = _quantized_operands(fmt, m, n, k, batched=False)
+    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+    C = torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
+    config = GemmConfig(
+        tile_m=128,
+        tile_n=64,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        swap_ab=True,
+        device_capacity=10,
+    )
+    ref = gemm_blockscaled_ref(A, B).float()
+    out = gemm(A, B, bias=bias, config=config, tuned=False)
+    assert _rel_err(out, ref + bias.float()) < 5e-3
+    out = gemm_add(A, B, C, config=config, tuned=False)
+    assert _rel_err(out, ref + C.float()) < 5e-3
+
+
+@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "nvfp4"])
+def test_blockscaled_gemm_swap_ab_batched(fmt):
+    _skip_if_not_sm100()
+    A, B = _quantized_operands(fmt, 24, 320, 512, batched=True)
+    config = GemmConfig(
+        tile_m=128,
+        tile_n=64,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        swap_ab=True,
+        device_capacity=10,
+    )
+    out = gemm(A, B, config=config, tuned=False)
+    assert _rel_err(out, gemm_blockscaled_ref(A, B)) < 5e-3
+
+
+def test_nvfp4_swap_ab_per_tensor_scale():
+    """Per-tensor scales fold into alpha identically under swap_ab."""
+    _skip_if_not_sm100()
+    torch.manual_seed(0)
+    m, n, k = 16, 512, 512
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 30.0
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 30.0
+    xq = BlockScaledOperand.quantize(
+        x, "nvfp4", per_tensor_scale=nvfp4_per_tensor_scale(x.float().abs().amax())
+    )
+    wq = BlockScaledOperand.quantize(
+        w, "nvfp4", per_tensor_scale=nvfp4_per_tensor_scale(w.float().abs().amax())
+    )
+    config = GemmConfig(
+        tile_m=128,
+        tile_n=64,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        swap_ab=True,
+        device_capacity=10,
+    )
+    out = gemm(xq, wq.mT, config=config, tuned=False)
+    assert _rel_err(out, gemm_blockscaled_ref(xq, wq.mT)) < 5e-3
+
+
+@pytest.mark.long_running
+@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "nvfp4"])
+def test_blockscaled_gemm_tuned_small_m(fmt):
+    """The autotuned space keeps blockscaled swap_ab configs, except for mixed formats."""
+    _skip_if_not_sm100()
+    A, B = _quantized_operands(fmt, 16, 512, 512, batched=False)
+    opA, opB = _unpack_operand(A), _unpack_operand(B)
+    SFA, SFB, fmt_a, fmt_b = _prep_blockscaled(opA, opB)
+    named = dict(A=opA.data, B=opB.data, SFA=SFA, SFB=SFB, bs_format_a=fmt_a, bs_format_b=fmt_b)
+    kept = prune_invalid_gemm_configs(gemm_tuned.configs, named)
+    assert any(c.kwargs["config"].swap_ab for c in kept)
+    mixed = prune_invalid_gemm_configs(gemm_tuned.configs, {**named, "bs_format_b": "mxfp4"})
+    assert not any(c.kwargs["config"].swap_ab for c in mixed)
+    out = gemm(A, B, tuned=True)
+    assert _rel_err(out, gemm_blockscaled_ref(A, B)) < 5e-3
 
 
 def test_blockscaled_gemm_training_orientations():

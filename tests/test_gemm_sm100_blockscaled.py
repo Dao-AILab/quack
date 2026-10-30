@@ -938,3 +938,69 @@ def test_make_tiled_mma_rejects_mxfp4_vec32_non_e8m0():
             sf_dtype=cutlass.Float8E4M3FN,
             sf_vec_size=32,
         )
+
+
+def test_config_valid_blockscaled_swap_ab(monkeypatch):
+    """Host-only legality gate for blockscaled swap_ab (also runs on H100 CI)."""
+    from types import SimpleNamespace
+    from quack.gemm_config import GemmConfig
+    from quack.gemm_runtime.autotune import config_valid
+
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=64,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        swap_ab=True,
+        device_capacity=10,
+    )
+    assert config_valid(cfg, device_capacity=10, blockscaled=True)
+    assert config_valid(cfg, device_capacity=11, blockscaled=True)
+    # SM120 accepts (128, 128) 1x1 blockscaled without swap_ab, but rejects swap_ab.
+    sm120_base = dict(
+        tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, pingpong=True, device_capacity=12
+    )
+    assert config_valid(
+        GemmConfig(swap_ab=False, **sm120_base), device_capacity=12, blockscaled=True
+    )
+    assert not config_valid(
+        GemmConfig(swap_ab=True, **sm120_base), device_capacity=12, blockscaled=True
+    )
+    # Exclusions: mixed formats, varlen_m/varlen_k, packed FP4 output, SFD, epilogue mods.
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, same_bs_formats=False)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, varlen_m=True)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, varlen_k=True)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, packed_out=True)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=False, packed_out=True)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, sfd=True)
+    fake_mod = SimpleNamespace(swap_at_trace=True, mode="element")
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, mod=fake_mod)
+    # _prune_for_mod must drop swap_ab when an aux output (with D=None) is packed FP4.
+    import quack.gemm_runtime.autotune as rt_autotune
+    from quack.autotuner import AutotuneConfig
+
+    monkeypatch.setattr(rt_autotune, "get_device_capacity", lambda _dev: (10, 0))
+    aux_mod = SimpleNamespace(
+        swap_at_trace=True,
+        mode="element",
+        ops={},
+        extra_ops=(),
+        sinks={},
+        outputs={"mAuxOut": None},
+    )
+    a = torch.empty((16, 128), device="meta", dtype=torch.bfloat16)
+    b = torch.empty((128, 128), device="meta", dtype=torch.bfloat16)
+    aux_fp4 = torch.empty((16, 64), device="meta", dtype=torch.float4_e2m1fn_x2)
+    cands = [
+        AutotuneConfig(
+            config=GemmConfig(
+                tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, swap_ab=s, device_capacity=10
+            )
+        )
+        for s in (False, True)
+    ]
+    kept = rt_autotune._prune_for_mod(
+        aux_mod, None, cands, {"A": a, "B": b, "D": None, "mAuxOut": aux_fp4, "b_kn": True}
+    )
+    assert [c.kwargs["config"].swap_ab for c in kept] == [False]

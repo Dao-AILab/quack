@@ -40,6 +40,7 @@ from quack.gemm import gemm as gemm_dispatch
 from quack.gemm_runtime.autotune import (
     config_valid,
     expand_split_k_configs,
+    has_packed_fp4_out,
     select_valid_config,
     symmetric_config_valid,
 )
@@ -418,6 +419,8 @@ def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
     varlen_m = kwargs.get("cu_seqlens_m") is not None
     varlen_k = kwargs.get("cu_seqlens_k") is not None
     blockscaled = kwargs.get("SFA") is not None
+    same_bs_formats = kwargs.get("bs_format_a") == kwargs.get("bs_format_b")
+    packed_out = has_packed_fp4_out((kwargs.get("out"),))
     sfd = kwargs.get("SFD") is not None
     sfd_col = kwargs.get("SFDCol") is not None
     rounding = int(kwargs.get("rounding_mode", RoundingMode.RN))
@@ -432,6 +435,8 @@ def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             blockscaled=blockscaled,
+            same_bs_formats=same_bs_formats,
+            packed_out=packed_out,
             sfd=sfd,
             sfd_col=sfd_col,
             allow_tma_gather=True,
@@ -502,6 +507,7 @@ def gemm_tuned(
     cap = get_device_capacity(A.device)[0]
     blockscaled = SFA is not None
     quant_out = SFD is not None or SFDCol is not None
+    packed_out = has_packed_fp4_out((out,))
     varlen_m = cu_seqlens_m is not None
     varlen_k = cu_seqlens_k is not None
     gather_A = A_idx is not None
@@ -510,8 +516,8 @@ def gemm_tuned(
             config = blockscaled_default_config(A.shape[-2], B.shape[-1], device_capacity=cap)
         else:
             # Use nvMMH heuristic for pure GEMM (no varlen, no gather, no epilogue).
-            # Quantized output bypasses it: nvMMH may pick swap_ab / tile_n / 2-CTA
-            # shapes the SFD epilogue cannot run (see sfd_config_valid).
+            # Quantized / packed-FP4 output bypasses it: nvMMH may pick swap_ab /
+            # tile_n / 2-CTA shapes the SFD or packed-output path cannot run.
             is_pure_gemm = (
                 not varlen_m
                 and not varlen_k
@@ -520,6 +526,7 @@ def gemm_tuned(
                 and bias is None
                 and not add_to_output
                 and not quant_out
+                and not packed_out
             )
             if is_pure_gemm:
                 config = nvmmh_config(A, B, cap)
@@ -546,6 +553,8 @@ def gemm_tuned(
         varlen_m=varlen_m,
         varlen_k=varlen_k,
         blockscaled=blockscaled,
+        same_bs_formats=bs_format_a == bs_format_b,
+        packed_out=packed_out,
         sfd=SFD is not None,
         sfd_col=SFDCol is not None,
         allow_tma_gather=True,
@@ -689,11 +698,16 @@ def _gemm_execute(
     # Map public "bias" concat key to the kernel's broadcast port (strip when bias is None).
     concat_layout = _resolve_bias_concat_key(bias, concat_layout)
     # When swap_ab, A↔B (out/C stay, but .mT flips their strides so the kernel
-    # auto-detects the correct non-contiguous dim).
+    # auto-detects the correct non-contiguous dim). Blocked scale factors are
+    # per-operand (SFA over M rows, SFB over N rows), so they and the formats
+    # swap with their operands.
     swap = config.swap_ab
     host_swap = swap and not swap_at_trace
     A_d = A if not swap else B
     B_d = B if not swap else A
+    if swap:
+        SFA, SFB = SFB, SFA
+        bs_format_a, bs_format_b = bs_format_b, bs_format_a
     out_d = out if not host_swap else out.mT
     C_d = (C if not host_swap else C.mT) if C is not None else None
     rowvec_d = bias if not swap else None
@@ -1231,8 +1245,8 @@ class _DefaultGemmMod(GemmMod):
                     cu_seqlens_k=cu_seqlens_k,
                     A_idx=A_idx,
                     batch_idx_permute=batch_idx_permute,
-                    SFA=SFA_w,
-                    SFB=SFB_w,
+                    SFA=SFB_w if swap_c else SFA_w,
+                    SFB=SFA_w if swap_c else SFB_w,
                 )
                 return {"D": D}
 
