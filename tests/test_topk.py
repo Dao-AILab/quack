@@ -56,8 +56,18 @@ def test_topk(M, N, k, input_dtype, values_dtype, softmax, use_compile):
     function = torch.compile(topk, fullgraph=True) if use_compile else topk
 
     torch.random.manual_seed(0)
-    # Create input tensors
-    x = torch.randn(M, N, device=device, dtype=input_dtype, requires_grad=True)
+    # Create input tensors; for M > 1, include all-positive, mixed-sign, and all-negative
+    # top-k rows so index sign decoding is exercised across all threads_per_row lanes.
+    x_data = torch.randn(M, N, device=device, dtype=torch.float32)
+    if M > 1:
+        mid, end = M // 3, 2 * M // 3
+        if k >= 2:
+            # Shift middle rows by their (k // 2)-th largest value so ~half of top-k is >= 0
+            # and ~half is < 0, regardless of N and k.
+            pivot = x_data[mid:end].kthvalue(N - k // 2 + 1, dim=-1, keepdim=True).values
+            x_data[mid:end] -= pivot
+        x_data[end:] -= 5.0
+    x = x_data.to(input_dtype).requires_grad_(True)
     out_val, out_idx = function(x, k, softmax=softmax, values_dtype=values_dtype)
     out_val_ref, _ = torch.topk(x.detach().float(), k, dim=-1, largest=True, sorted=True)
     if softmax:
@@ -72,6 +82,7 @@ def test_topk(M, N, k, input_dtype, values_dtype, softmax, use_compile):
     assert out_val.dtype == eff_values_dtype
     assert out_idx.dtype == torch.int32
     assert x.grad.dtype == input_dtype
+    assert (out_idx.sort(dim=-1).values.diff(dim=-1) != 0).all(), "duplicate indices in a row"
     # Check accuracy - values should match the reference
     torch.testing.assert_close(out_val, out_val_ref, atol=val_atol, rtol=val_rtol)
 
@@ -87,6 +98,10 @@ def test_topk(M, N, k, input_dtype, values_dtype, softmax, use_compile):
         dx_ref.scatter_(1, out_idx.long(), dvalues.to(input_dtype))
         torch.testing.assert_close(x.grad, dx_ref, atol=1e-3, rtol=1e-3)
     else:
+        indexed_vals = torch.softmax(
+            torch.gather(x.detach().float(), 1, out_idx.long()), dim=-1
+        ).to(eff_values_dtype)
+        torch.testing.assert_close(indexed_vals, out_val, atol=val_atol, rtol=val_rtol)
         # For softmax case, check that probabilities sum to 1
         torch.testing.assert_close(
             out_val.float().sum(dim=-1),
