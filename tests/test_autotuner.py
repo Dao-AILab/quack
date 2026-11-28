@@ -17,6 +17,27 @@ def test_autotune_config_supports_multi_kwarg_hash_and_equality():
     assert len({config_a, config_b, config_c}) == 2
 
 
+def test_tuning_results_go_to_their_own_cache_dir(monkeypatch, tmp_path):
+    """Tuning results land under QUACK_AUTOTUNE_CACHE_DIR when it is set,
+    else under QUACK_CACHE_DIR. CI shares the kernel cache (QUACK_CACHE_DIR)
+    between machines but keeps tuning results per run: they are written
+    without the kernel cache's per-key locks, by renaming over existing files,
+    which concurrent readers on shared storage can see as missing."""
+    from pathlib import Path
+
+    from quack.autotuner import FileCacheManager
+
+    kernels, tuning = tmp_path / "kernels", tmp_path / "tuning"
+    monkeypatch.setenv("QUACK_CACHE_DIR", str(kernels))
+    monkeypatch.delenv("QUACK_AUTOTUNE_CACHE_DIR", raising=False)
+    assert Path(FileCacheManager("K1").put("{}", "t.autotune.json")).parent == kernels / "K1"
+
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tuning))
+    path = Path(FileCacheManager("K2").put("{}", "t.autotune.json"))
+    assert path.parent == tuning / "K2" and path.read_text() == "{}"
+    assert not (kernels / "K2").exists()
+
+
 # ---------------------------------------------------------------------------
 # Bench loop: defer-and-retry over configs via the async compile pool
 # ---------------------------------------------------------------------------

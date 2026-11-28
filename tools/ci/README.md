@@ -51,11 +51,27 @@ pod restarting kills the listener; restart it on the login node with
 `bash ~/actions-runner-quack/start.sh`. The action also supports an Apptainer
 SIF on runners without Slurm or a configured Docker backend.
 
+A second listener, `acth100-2` in `~/actions-runner-quack-2`, lets both legs
+(or two runs) go at once; its `.env` sets `CI_WORK_DIR=~/quack-ci-2`, so it has
+its own image copy and `container-home` (tuning results, Inductor/Triton
+caches). Restart both listeners after a login pod restart. The kernel `.o` cache
+is not per runner: all Slurm runners of the account share
+`~/quack-ci-kernel-cache` (set `CI_KERNEL_CACHE_DIR` in a runner's `.env` to
+move it), so a leg is warm on whichever runner takes it. Concurrent runs, of the
+same or different code, are safe there: entries live under a fingerprint of the
+quack sources and are written atomically under a per-key `flock`, which is
+coherent across nodes on the cluster's shared storage. Only the `.o` files are
+shared: tuning results are written without those locks, by renaming over
+existing files. Every H100 runner must run the same image and GPU type, since
+the cache key does not include the physical GPU.
+
 The listener runs as a cluster user on the login node, and a job's checkout
 (including this action) executes there before any container starts. The test
-container gets only the checkout and `$CI_WORK_DIR/container-home`, not that
-user's home, but this is not a sandbox for untrusted code: keep PR runs behind
-the `gpu-ci` environment approval and read a fork's diff before approving.
+container gets only the checkout, `$CI_WORK_DIR/container-home` and the kernel
+cache, not that user's home, but this is not a sandbox for untrusted code: keep
+PR runs behind the `gpu-ci` environment approval and read a fork's diff before
+approving. An approved PR can also write kernel objects into the shared cache
+that later runs of `main` load, on either runner.
 
 **TODO: Enable distributed GEMM coverage in CI.** The slim image stubs NCCL,
 and each xdist worker sees only one GPU. Replace the stub with NCCL and run
@@ -100,9 +116,12 @@ Per `gpu-test/action.yml`: a single pass with async kernel compilation —
   fails the leg if the pool did not compile a kernel it should have (the
   summary names the kernels, tests and cause). The
   persistent kernel cache (`QUACK_CACHE_DIR`) carries `.o` files across runs
-  on the same runner. CI prunes QuACK source-fingerprint cache directories
-  older than 7 days before each test run, plus interrupted `.o.tmp.*` exports
-  older than 1 day.
+  (and across runners, on Slurm; see Runners). CI prunes QuACK
+  source-fingerprint cache directories unused for 7 days before each test run
+  (every process that uses a fingerprint bumps its mtime), plus interrupted
+  `.o.tmp.*` exports older than 1 day. It prunes only when no other run is
+  using the cache: each run holds a shared `flock` on its `.lease` file, and a
+  run prunes only if it can take that lock exclusively.
 
 ## Image caching on runners
 

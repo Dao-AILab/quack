@@ -206,6 +206,47 @@ def test_jit_cache_lock_serializes_redundant_compiles(tmp_path):
     )
 
 
+def test_warm_load_marks_fingerprint_dir_in_use(tmp_path, monkeypatch):
+    """A process that only reads a warm cache still bumps the fingerprint
+    directory's mtime. A load adds no directory entries, so without the bump
+    the directory keeps the mtime of its last compile, and CI's mtime-based
+    prune (shared across runners) can delete a directory another run is
+    reading."""
+    from pathlib import Path
+
+    import cutlass.cute as cute
+
+    import quack.cache as cache_state
+    from quack.cache import async_compile, jit
+
+    monkeypatch.setattr(cache_state, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(cache_state, "CACHE_ENABLED", True)
+    monkeypatch.setattr(async_compile, "_active_pool", None)  # compile right here
+    # The .o written below is a placeholder; loading it returns a stub.
+    monkeypatch.setattr(cute.runtime, "load_module", lambda path, enable_tvm_ffi=True: {"func": 1})
+
+    class _Compiled:
+        def export_to_c(self, object_file_path, function_name):
+            Path(object_file_path).write_bytes(b"placeholder-o")
+
+    @jit.jit_cache
+    def _compile_stub(key):
+        return _Compiled()
+
+    _compile_stub("k")  # cold: compile + export
+    fingerprint_dir = tmp_path / jit._compute_source_fingerprint()
+    assert any(fingerprint_dir.glob("*.o"))
+
+    # A later process: nothing in memory, directory last modified a week ago.
+    _compile_stub.cache_clear()
+    jit._mark_in_use.cache_clear()
+    week_ago = fingerprint_dir.stat().st_mtime - 8 * 86400
+    os.utime(fingerprint_dir, (week_ago, week_ago))
+
+    assert _compile_stub("k") == 1  # warm load, no new directory entries
+    assert fingerprint_dir.stat().st_mtime > week_ago + 7 * 86400
+
+
 # ---------------------------------------------------------------------------
 # R4: register_fake schema-split is auto-derived from the eager signature
 # ---------------------------------------------------------------------------

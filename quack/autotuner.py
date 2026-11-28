@@ -40,12 +40,23 @@ def default_cache_dir():
     return os.path.join(get_home_dir(), f".{PACKAGE_NAME}", "cache")
 
 
+def autotune_cache_dir():
+    """Root of the persisted tuning results: ``QUACK_AUTOTUNE_CACHE_DIR``, else
+    ``QUACK_CACHE_DIR``, else ``~/.quack/cache``. Separate from the kernel
+    cache so a kernel cache shared between machines need not share these
+    files, which are written without the kernel cache's per-key locks (CI
+    keeps them per run)."""
+    for var in ("AUTOTUNE_CACHE_DIR", "CACHE_DIR"):
+        cache_dir = os.getenv(f"{PACKAGE_NAME.upper()}_{var}", "").strip()
+        if cache_dir:
+            return cache_dir
+    return default_cache_dir()
+
+
 class FileCacheManager(triton.runtime.cache.FileCacheManager):
     def __init__(self, key):
         super().__init__(key)
-        self.cache_dir = (
-            os.getenv(f"{PACKAGE_NAME.upper()}_CACHE_DIR", "").strip() or default_cache_dir()
-        )
+        self.cache_dir = autotune_cache_dir()
         if self.cache_dir:
             self.cache_dir = os.path.join(self.cache_dir, self.key)
             self.lock_path = os.path.join(self.cache_dir, "lock")

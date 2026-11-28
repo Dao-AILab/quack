@@ -82,6 +82,22 @@ def _compute_source_fingerprint() -> str:
     return h.hexdigest()
 
 
+@functools.lru_cache(maxsize=None)
+def _mark_in_use(fingerprint_dir: Path) -> None:
+    """Bump the fingerprint directory's mtime, once per process.
+
+    A directory's mtime changes only when entries are added or removed, so a
+    fully warm cache that is only read would keep the mtime of its last
+    compile. CI prunes fingerprint directories by mtime and shares them
+    between runners: without this, a directory still in use by one run could
+    look a week old and be deleted under it by another run's prune.
+    """
+    try:
+        os.utime(fingerprint_dir)
+    except OSError:
+        pass  # e.g. a read-only cache: pruning is not our concern there
+
+
 def _disk_key(obj):
     """An argument as it enters the disk key. An object that defines
     ``__quack_cache_key__()`` (an epilogue or transform mod, passed to the
@@ -195,6 +211,7 @@ def jit_cache(fn):
         sha = _key_to_hash((fn.__qualname__,) + cache_key)
         cache_path = get_cache_path() / _compute_source_fingerprint()
         cache_path.mkdir(parents=True, exist_ok=True)
+        _mark_in_use(cache_path)
         o_path = cache_path / f"{sha}.o"
         lock_path = cache_path / f"{sha}.lock"
 

@@ -4,7 +4,8 @@
 ``tuned_mod_gemm(mod, A, B, D, C, epi_args=...)`` sweeps the arch's GemmConfig
 space directly through ``mod.gemm()`` with the existing Autotuner machinery
 (CUDA-graph L2-cold bench, async-compile pool overlap, disk cache under
-``$QUACK_CACHE_DIR``) — no per-variant torch interface layer involved. Any mod
+``$QUACK_AUTOTUNE_CACHE_DIR``, default ``$QUACK_CACHE_DIR``) — no per-variant
+torch interface layer involved. Any mod
 gets tuning for free; ``mod.gemm_tuned(...)`` is the method form.
 
 Mechanics that make the generic path work with the Autotuner:

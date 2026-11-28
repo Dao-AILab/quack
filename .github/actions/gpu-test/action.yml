@@ -129,6 +129,15 @@ runs:
         echo "QUACK_IMAGE_FILE=$ACTIVE_FILE" >> "$GITHUB_ENV"
         echo "QUACK_CI_MODE=$MODE" >> "$GITHUB_ENV"
         echo "QUACK_CI_HOME=$WORK_DIR/container-home" >> "$GITHUB_ENV"
+        # Slurm runners of one account share the kernel (.o) cache, whatever
+        # their CI_WORK_DIR, so a leg is warm whichever runner takes it.
+        # Concurrent runs are safe, of the same or different code: entries
+        # live under a fingerprint of the quack sources and are written
+        # atomically under a per-key flock (coherent across nodes on shared
+        # storage). Inductor/Triton caches stay per runner, in QUACK_CI_HOME.
+        if [ "$MODE" = slurm ]; then
+          echo "QUACK_CI_KERNEL_CACHE=${CI_KERNEL_CACHE_DIR:-$HOME/quack-ci-kernel-cache}" >> "$GITHUB_ENV"
+        fi
 
     - name: Compile and run tests
       shell: bash
@@ -161,28 +170,46 @@ runs:
           # loads it. Suffixing with the cuda variant (and sm-arch when set)
           # gives each leg its own pair of caches so cross-toolchain
           # collisions cannot happen; cache-warmup speedups within a leg are
-          # preserved.
+          # preserved. The kernel cache sits under QUACK_CI_KERNEL_CACHE when
+          # the launcher shares one across runners, else under HOME. Tuning
+          # results stay under HOME: unlike the .o files they are written
+          # without per-key locks, by renaming over existing files.
+          KERNEL_CACHE=\${QUACK_CI_KERNEL_CACHE:-\$HOME} &&
           if [ -n '$ARCH' ]; then
             export QUACK_ARCH='$ARCH' &&
-            export QUACK_CACHE_DIR=\$HOME/.quack_cache_${CUDA}_sm$ARCH &&
+            export QUACK_CACHE_DIR=\$KERNEL_CACHE/.quack_cache_${CUDA}_sm$ARCH &&
+            export QUACK_AUTOTUNE_CACHE_DIR=\$HOME/.quack_autotune_cache_${CUDA}_sm$ARCH &&
             export TORCHINDUCTOR_CACHE_DIR=\$HOME/.torchinductor_cache_${CUDA}_sm$ARCH &&
             export TRITON_CACHE_DIR=\$HOME/.triton_cache_${CUDA}_sm$ARCH &&
             echo \"Using QUACK_ARCH=\$QUACK_ARCH, QUACK_CACHE_DIR=\$QUACK_CACHE_DIR, TORCHINDUCTOR_CACHE_DIR=\$TORCHINDUCTOR_CACHE_DIR, TRITON_CACHE_DIR=\$TRITON_CACHE_DIR\"
           else
-            export QUACK_CACHE_DIR=\$HOME/.quack_cache_${CUDA} &&
+            export QUACK_CACHE_DIR=\$KERNEL_CACHE/.quack_cache_${CUDA} &&
+            export QUACK_AUTOTUNE_CACHE_DIR=\$HOME/.quack_autotune_cache_${CUDA} &&
             export TORCHINDUCTOR_CACHE_DIR=\$HOME/.torchinductor_cache_${CUDA} &&
             export TRITON_CACHE_DIR=\$HOME/.triton_cache_${CUDA}
           fi &&
-          mkdir -p \$QUACK_CACHE_DIR \$TORCHINDUCTOR_CACHE_DIR \$TRITON_CACHE_DIR &&
+          mkdir -p \"\$QUACK_CACHE_DIR\" \"\$QUACK_AUTOTUNE_CACHE_DIR\" \"\$TORCHINDUCTOR_CACHE_DIR\" \"\$TRITON_CACHE_DIR\" &&
           # Keep the persistent QuACK .o cache bounded on self-hosted
           # runners. Cache entries live under source-fingerprint directories;
-          # once a fingerprint is older than a week it is unlikely to be reused
-          # by active PRs, and stale .o.tmp.* files are interrupted exports.
-          (
-            if command -v flock >/dev/null 2>&1; then flock 9 || exit 0; fi
+          # once a fingerprint has gone unused for a week (every process that
+          # uses one bumps its mtime, see quack/cache/jit.py) it is unlikely
+          # to be reused by active PRs, and stale .o.tmp.* files are
+          # interrupted exports.
+          #
+          # Runners can share this directory, so a prune must never overlap a
+          # run that uses it: a fingerprint picked for deletion stays picked
+          # even if a run starts using it a moment later. Each run holds a
+          # shared flock on .lease for its whole life (fd 9 stays open in this
+          # shell until pytest exits), and prunes only if it gets the lock
+          # exclusively at once, i.e. no other run is active, then converts
+          # it to shared. flock is coherent across nodes on the cluster's
+          # shared storage. Without flock, never prune.
+          exec 9>>\"\$QUACK_CACHE_DIR/.lease\" &&
+          if command -v flock >/dev/null 2>&1 && flock -n -x 9; then
             find \"\$QUACK_CACHE_DIR\" -mindepth 1 -maxdepth 1 -type d -mtime +7 -prune -exec rm -rf {} + || true
             find \"\$QUACK_CACHE_DIR\" -type f -name '*.tmp.*' -mtime +1 -delete || true
-          ) 9>\"\$QUACK_CACHE_DIR/.prune.lock\" &&
+          fi &&
+          { ! command -v flock >/dev/null 2>&1 || flock -s 9; } &&
           # --max-worker-restart N spawns a replacement worker after a worker
           # death so the rest of the suite still runs. The test that was in
           # flight when the worker died is reported as a failure (no retry, so
@@ -217,17 +244,21 @@ runs:
           #
           # The runner account's real home is NOT mounted: the tests run code
           # from the checkout, and that home holds the runner's credentials. The
-          # container sees only the checkout and a dedicated directory that
-          # serves as its HOME (kernel/Inductor/Triton caches persist there).
-          mkdir -p "$QUACK_CI_HOME"
+          # container sees only the checkout, a dedicated directory that serves
+          # as its HOME (this runner's tuning results and Inductor/Triton
+          # caches persist there), and the kernel cache shared by the account's
+          # Slurm runners. Both paths reach the container in the job's
+          # environment (srun exports it), not spliced into shell source.
+          mkdir -p "$QUACK_CI_HOME" "$QUACK_CI_KERNEL_CACHE"
           NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility \
           srun --job-name="quack-ci-$CUDA${ARCH:+-sm$ARCH}" --nodes=1 \
             --gres="gpu:$SLURM_GPUS" --cpus-per-task=$(( 8 * SLURM_GPUS )) --time=30 \
             --container-image="$QUACK_IMAGE_FILE" --container-writable \
             --no-container-mount-home \
-            --container-mounts="$PWD:$PWD,$QUACK_CI_HOME:$QUACK_CI_HOME" \
+            --container-mounts="$PWD:$PWD,$QUACK_CI_HOME:$QUACK_CI_HOME,$QUACK_CI_KERNEL_CACHE:$QUACK_CI_KERNEL_CACHE" \
             --container-workdir="$PWD" bash -c "
-            export HOME='$QUACK_CI_HOME' PYTHONNOUSERSITE=1 FREE_GPUS=\$CUDA_VISIBLE_DEVICES
+            export HOME=\"\$QUACK_CI_HOME\"
+            export PYTHONNOUSERSITE=1 FREE_GPUS=\$CUDA_VISIBLE_DEVICES
             export NUM_GPUS=\$(tr ',' '\n' <<< \"\$FREE_GPUS\" | wc -l)
             $INNER"
         elif [ "$QUACK_CI_MODE" = docker ]; then

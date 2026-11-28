@@ -180,6 +180,7 @@ JSON key includes package version, tuning key (tensor metadata), and config stri
 | Variable | Default | Description |
 |---|---|---|
 | `QUACK_CACHE_AUTOTUNING` | unset | Set to `1` to enable disk caching of tuning results |
+| `QUACK_AUTOTUNE_CACHE_DIR` | `$QUACK_CACHE_DIR` | Where tuning results are stored, if not with the kernels |
 | `QUACK_FORCE_CACHE_UPDATE` | unset | Set to `1` to ignore cached tuning results |
 
 ### Compile/Bench Overlap
@@ -267,8 +268,10 @@ gap prints the missing tests and flips the exit status to failure.
 ### CI (`.github/actions/gpu-test/action.yml`)
 
 Single pass: `pytest tests/ -n $NUM_GPUS --dist worksteal --async-compile=24`. The
-per-runner `QUACK_CACHE_DIR` carries `.o` files across runs; cross-arch legs set
-`QUACK_ARCH` (honored by the pool's arch pinning).
+persistent `QUACK_CACHE_DIR` carries `.o` files across runs: one directory shared by
+the Slurm (H100) runners, a per-runner one under Docker or Apptainer. Tuning results
+(`QUACK_AUTOTUNE_CACHE_DIR`) and Inductor/Triton caches stay per runner. Cross-arch
+legs set `QUACK_ARCH` (honored by the pool's arch pinning).
 
 ## `custom_op` Fakes Are Pure No-ops
 
