@@ -45,7 +45,7 @@ import importlib
 import os
 import pickle
 from concurrent.futures import Future, ProcessPoolExecutor
-from multiprocessing import get_context
+from multiprocessing import forkserver, get_context
 from typing import NamedTuple, Optional
 
 import cloudpickle
@@ -299,7 +299,11 @@ def _pool_worker(mod_name: str, qualname: str, key_b64: str, o_path: str) -> Opt
         return f"{type(e).__name__}: {e} [worker: {tail[-600:]}]"
 
 
-def _make_executor(jobs: int) -> ProcessPoolExecutor:
+def _start_method() -> str:
+    return os.environ.get("QUACK_ASYNC_COMPILE_START", "forkserver")
+
+
+def _make_executor(jobs: int, start_method: Optional[str] = None) -> ProcessPoolExecutor:
     """Build a compile-worker executor (Inductor-style forkserver sidecar).
 
     Forkserver + preload: one sidecar process pays the ~13 s torch/cutlass
@@ -308,7 +312,7 @@ def _make_executor(jobs: int) -> ProcessPoolExecutor:
     test pool, the autotuner's) fork from the same warm sidecar. Opt out
     with QUACK_ASYNC_COMPILE_START=spawn.
     """
-    start_method = os.environ.get("QUACK_ASYNC_COMPILE_START", "forkserver")
+    start_method = start_method or _start_method()
     ctx = get_context(start_method)
     if start_method == "forkserver":
         ctx.set_forkserver_preload(["quack.cache._pool_preload"])
@@ -387,7 +391,12 @@ class CompilePool:
 
     def __init__(self, jobs: Optional[int] = None, executor: Optional[ProcessPoolExecutor] = None):
         self._own_executor = executor is None
-        self._executor = executor if executor is not None else _make_executor(jobs)
+        # How our own executor starts workers (None: a shared executor, built
+        # elsewhere); prewarm() branches on it, not on the live env.
+        self._start_method = _start_method() if executor is None else None
+        if executor is None:
+            executor = _make_executor(jobs, self._start_method)
+        self._executor = executor
         self._futures: dict[str, Future] = {}
         # Keys being compiled by *another process* (e.g. a different xdist
         # worker's pool), detected via the per-key flock. We defer on them
@@ -408,16 +417,23 @@ class CompilePool:
             self._external[sha] = (str(o_path), str(lock_path))
 
     def prewarm(self) -> None:
-        """Start the sidecar + first worker now, off the critical path.
+        """Start the sidecar now, off the critical path.
 
-        Same idea as Inductor's ``warm_pool()``: the forkserver's ~13 s
-        torch/cutlass preload import starts at the first ``Process`` spawn,
-        which is lazy (first submit). Submitting a no-op at session setup
-        overlaps that import with pytest collection and the leading warm
-        tests instead of the first cold compile.
+        Same idea as Inductor's ``warm_pool()``: the forkserver's torch/cutlass
+        preload import otherwise starts at the first ``Process`` spawn, which
+        is lazy (first submit). Starting the server returns at once and its
+        import overlaps pytest collection and the leading warm tests instead
+        of the first cold compile. Forking a worker here instead (a no-op
+        submit) would block this call until the preload finishes (3-4 s, in
+        every process that activates a pool). Under ``spawn``, or for a
+        shared executor built elsewhere, a no-op submit starts the first
+        worker instead.
         """
         with _neutral_main():
-            self._executor.submit(os.getpid)
+            if self._start_method == "forkserver":
+                forkserver.ensure_running()
+            else:
+                self._executor.submit(os.getpid)
 
     def submit_raw(self, sha: str, mod: str, qualname: str, key_b64: str, o_path: str) -> None:
         if sha in self._futures:

@@ -149,10 +149,13 @@ process pays the heavy import once, workers fork from it copy-on-write.
   worker at spawn. Since executor workers spawn synchronously inside `submit`, masking
   `sys.modules["__main__"]` with an empty stub during the submit is sufficient.
   (Inductor solves the same problem with a dedicated worker entrypoint.)
-- **`prewarm()`** (Inductor's `warm_pool()` analog): the pytest plugin submits a no-op
-  at `pytest_configure` so the sidecar's ~13 s import overlaps collection instead of
-  the first cold compile. Measured: in-session cold time 38 s → 29 s on the benchmark
-  set.
+- **`prewarm()`** (Inductor's `warm_pool()` analog): at `pytest_configure` the plugin
+  starts the forkserver (`multiprocessing.forkserver.ensure_running()`, which returns at
+  once) so the sidecar's import overlaps collection instead of the first cold compile.
+  Measured: in-session cold time 38 s → 29 s on the benchmark set. It used to submit a
+  no-op instead, but forking that first worker waits for the preload, so `prewarm()`
+  blocked 3-4 s in every process that activates a pool (each xdist worker, each nested
+  session in `tests/test_async_compile.py`).
 
 ### Pool API surface
 

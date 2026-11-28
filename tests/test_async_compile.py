@@ -602,6 +602,76 @@ def test_failed_request_nobody_retried_is_reported(tmp_path, variants, xdist):
     assert "test_never_built_skipped.py::" not in out, out
 
 
+_PREWARM_PRELOAD_SRC = textwrap.dedent(
+    """
+    import os, time
+    from pathlib import Path
+
+    d = Path(os.environ["PREWARM_PROBE_DIR"])
+    (d / "started").touch()
+    deadline = time.monotonic() + 30
+    while not (d / "release").exists():
+        if time.monotonic() > deadline:  # nobody released it: prewarm() waited for us
+            (d / "gave_up").touch()
+            break
+        time.sleep(0.01)
+    (d / "done").touch()
+    """
+)
+
+_PREWARM_PROBE_SRC = textwrap.dedent(
+    """
+    import os, time
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import forkserver, get_context
+    from pathlib import Path
+
+    from quack.cache import async_compile as ac
+
+    d = Path(os.environ["PREWARM_PROBE_DIR"])
+    pool = ac.CompilePool(2)
+    forkserver.set_forkserver_preload(["slow_preload"])
+    pool.prewarm()
+    # Back before anyone released the preload: prewarm() did not wait for it.
+    assert not (d / "gave_up").exists(), "prewarm() blocked until the preload gave up"
+    deadline = time.monotonic() + 60
+    while not (d / "started").exists():  # and, with nothing submitted, it started it
+        assert time.monotonic() < deadline, "prewarm() did not start the sidecar"
+        time.sleep(0.01)
+    (d / "release").touch()
+    with ProcessPoolExecutor(1, mp_context=get_context("forkserver")) as ex:
+        assert ex.submit(os.getpid).result(timeout=60) != os.getpid()
+    assert (d / "done").exists() and not (d / "gave_up").exists()
+    print("ok")
+    """
+)
+
+
+def test_prewarm_starts_the_sidecar_without_waiting_for_its_preload(tmp_path):
+    """prewarm() must start the forkserver sidecar and return, so its
+    torch/cutlass import overlaps collection. It used to submit a no-op,
+    which forks a worker, and a fork waits for the preload: prewarm blocked
+    3-4 s in every process that activates a pool (each xdist worker, each
+    nested session in this file). The fake preload signals that it started,
+    then waits to be released: prewarm() must return before the release, the
+    preload must start without any submit, and a worker forked afterwards
+    must come from it. Ordering only, no timing thresholds; the preload gives
+    up after 30 s, so a prewarm() that waits for it fails instead of hanging."""
+    (tmp_path / "slow_preload.py").write_text(_PREWARM_PRELOAD_SRC)
+    env = dict(os.environ, PREWARM_PROBE_DIR=str(tmp_path))
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(tmp_path), env.get("PYTHONPATH")]))
+    env.pop("QUACK_ASYNC_COMPILE_START", None)
+    result = subprocess.run(
+        [sys.executable, "-c", _PREWARM_PROBE_SRC],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    out = result.stdout + result.stderr
+    assert result.returncode == 0 and "ok" in result.stdout, out
+
+
 def test_strict_refuses_a_disabled_cache(tmp_path):
     """The pool hands kernels over as .o files in the disk cache. With the
     cache off every kernel compiles in-process and none of it is recorded,
