@@ -498,7 +498,7 @@ _NEVER_BUILT_TEST_SRC = textwrap.dedent(
     """
     from quack.cache.async_compile import CompilePending, get_active_pool
 
-    SHA = "a" * 64
+    SHA = "{SHA}"
     attempts = []
 
     def test_served_another_way():
@@ -523,22 +523,36 @@ _NEVER_BUILT_CONFTEST_SRC = textwrap.dedent(
 
 
     def pytest_configure(config):
-        # The request for sha "aaa..." fails in its worker and leaves no .o.
+        # Each module's request (sha "aaa...", "bbb...", "ccc...") fails in its
+        # worker and leaves no .o.
         from quack.cache import async_compile as ac
 
         poll = ac.CompilePool.poll
         failed = ("failed", "compile succeeded but .o was not exported")
-        ac.CompilePool.poll = lambda self, s: failed if s == "a" * 64 else poll(self, s)
+        shas = {{c * 64 for c in "abc"}}
+        ac.CompilePool.poll = lambda self, s: failed if s in shas else poll(self, s)
     """
 )
 
 
+# module name -> (how the retry behaves, the sha its failed request is for)
+_NEVER_BUILT_VARIANTS = {
+    "silent": ("passes", "a"),
+    "seen": ("noticed", "b"),
+    "skipped": ("skips", "c"),
+}
+
+
 @pytest.mark.parametrize(
-    "retry,xdist",
-    [("passes", False), ("passes", True), ("noticed", False), ("skips", False)],
-    ids=["silent", "xdist", "seen", "skipped"],
+    "variants,xdist",
+    [
+        (("silent", "seen", "skipped"), False),
+        (("silent", "seen", "skipped"), True),
+        (("seen", "skipped"), False),
+    ],
+    ids=["single", "xdist", "clean"],
 )
-def test_failed_request_nobody_retried_is_reported(tmp_path, retry, xdist):
+def test_failed_request_nobody_retried_is_reported(tmp_path, variants, xdist):
     """A pool request that fails, for a kernel the waiting test then passes
     without, must not go unseen: the request and the retry disagree about
     which kernel is needed. This is how one kernel under two disk keys looked
@@ -547,13 +561,21 @@ def test_failed_request_nobody_retried_is_reported(tmp_path, retry, xdist):
     test's retry was served from the in-memory cache under the first key. Only
     a per-worker "failed" counter showed it.
 
-    silent/xdist: reported as ``never_built`` and fails ``--async-compile-strict``,
-    also when the test ran in an xdist worker. seen: a retry that does come
-    back to jit_cache handles the failure itself (compiles in-process, or
-    surfaces the expected error), so nothing is reported here. skipped: a
-    retry that does not pass says nothing about the kernel either."""
-    (tmp_path / "conftest.py").write_text(_NEVER_BUILT_CONFTEST_SRC)
-    (tmp_path / "test_never_built.py").write_text(_NEVER_BUILT_TEST_SRC.format(RETRY=retry))
+    Each module has its own failed request. silent: reported as
+    ``never_built`` and fails ``--async-compile-strict``. seen: a retry that
+    does come back to jit_cache handles the failure itself (compiles
+    in-process, or surfaces the expected error), so nothing is reported for
+    it. skipped: a retry that does not pass says nothing about the kernel
+    either. One session (single process, or one xdist worker) runs all three;
+    since silent fails strict there, a clean session of seen and skipped
+    alone must exit 0, or a strict failure they caused without reporting it
+    would hide behind silent's. (Three sessions instead of one per variant
+    and mode: each nested session costs ~5 s of interpreter startup.)"""
+    (tmp_path / "conftest.py").write_text(_NEVER_BUILT_CONFTEST_SRC.format())
+    for name in variants:
+        retry, sha = _NEVER_BUILT_VARIANTS[name]
+        src = _NEVER_BUILT_TEST_SRC.format(RETRY=retry, SHA=sha * 64)
+        (tmp_path / f"test_never_built_{name}.py").write_text(src)
     env = dict(os.environ)
     env.pop("PYTEST_XDIST_WORKER", None)
     cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--async-compile=2"]
@@ -566,14 +588,18 @@ def test_failed_request_nobody_retried_is_reported(tmp_path, retry, xdist):
         timeout=300,
     )
     out = result.stdout + result.stderr
-    assert ("1 skipped" if retry == "skips" else "1 passed") in out, out
-    if retry != "passes":
-        assert result.returncode == 0 and "never_built" not in out, out
-    else:
+    if "silent" in variants:
+        assert "2 passed, 1 skipped" in out, out
         assert result.returncode == 1, out
-        assert "1 kernels not compiled by the pool" in out, out
+        # Exactly one kernel, in exactly one test: silent's.
+        assert "1 kernels not compiled by the pool" in out and "in 1 tests" in out, out
         assert "never_built: compile succeeded but .o was not exported" in out, out
-        assert "test_never_built.py::test_served_another_way" in out, out
+        assert "test_never_built_silent.py::test_served_another_way" in out, out
+    else:
+        assert "1 passed, 1 skipped" in out, out
+        assert result.returncode == 0 and "not compiled by the pool" not in out, out
+    assert "test_never_built_seen.py::" not in out, out
+    assert "test_never_built_skipped.py::" not in out, out
 
 
 def test_strict_refuses_a_disabled_cache(tmp_path):
