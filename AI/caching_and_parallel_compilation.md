@@ -270,8 +270,8 @@ gap prints the missing tests and flips the exit status to failure.
 Single pass: `pytest tests/ -n $NUM_GPUS --dist worksteal --async-compile=24`. The
 persistent `QUACK_CACHE_DIR` carries `.o` files across runs: one directory shared by
 the Slurm (H100) runners, a per-runner one under Docker or Apptainer. Tuning results
-(`QUACK_AUTOTUNE_CACHE_DIR`) and Inductor/Triton caches stay per runner. Cross-arch
-legs set `QUACK_ARCH` (honored by the pool's arch pinning).
+(`QUACK_AUTOTUNE_CACHE_DIR`) and Inductor/Triton caches are per run. Cross-arch legs
+set `QUACK_ARCH` (honored by the pool's arch pinning).
 
 ## `custom_op` Fakes Are Pure No-ops
 

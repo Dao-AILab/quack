@@ -53,17 +53,16 @@ SIF on runners without Slurm or a configured Docker backend.
 
 A second listener, `acth100-2` in `~/actions-runner-quack-2`, lets both legs
 (or two runs) go at once; its `.env` sets `CI_WORK_DIR=~/quack-ci-2`, so it has
-its own image copy and `container-home` (tuning results, Inductor/Triton
-caches). Restart both listeners after a login pod restart. The kernel `.o` cache
-is not per runner: all Slurm runners of the account share
-`~/quack-ci-kernel-cache` (set `CI_KERNEL_CACHE_DIR` in a runner's `.env` to
-move it), so a leg is warm on whichever runner takes it. Concurrent runs, of the
-same or different code, are safe there: entries live under a fingerprint of the
-quack sources and are written atomically under a per-key `flock`, which is
-coherent across nodes on the cluster's shared storage. Only the `.o` files are
-shared: tuning results are written without those locks, by renaming over
-existing files. Every H100 runner must run the same image and GPU type, since
-the cache key does not include the physical GPU.
+its own image copy and `container-home`. Restart both listeners after a login
+pod restart. The kernel `.o` cache is not per runner: all Slurm runners of the
+account share `~/quack-ci-kernel-cache` (set `CI_KERNEL_CACHE_DIR` in a runner's
+`.env` to move it), so a leg is warm on whichever runner takes it. Concurrent
+runs, of the same or different code, are safe there: entries live under a
+fingerprint of the quack sources and are written atomically under a per-key
+`flock`, which is coherent across nodes on the cluster's shared storage. Only
+the `.o` files are shared: tuning results are written without those locks, by
+renaming over existing files. Every H100 runner must run the same image and GPU
+type, since the cache key does not include the physical GPU.
 
 The listener runs as a cluster user on the login node, and a job's checkout
 (including this action) executes there before any container starts. The test
@@ -121,7 +120,11 @@ Per `gpu-test/action.yml`: a single pass with async kernel compilation —
   (every process that uses a fingerprint bumps its mtime), plus interrupted
   `.o.tmp.*` exports older than 1 day. It prunes only when no other run is
   using the cache: each run holds a shared `flock` on its `.lease` file, and a
-  run prunes only if it can take that lock exclusively.
+  run prunes only if it can take that lock exclusively. Tuning results and
+  Inductor/Triton caches are not persisted: each run builds them in a fresh
+  directory on the container's local `/tmp`, with Inductor compiling in the
+  test process (`TORCHINDUCTOR_COMPILE_THREADS=1`); the comment at the cache
+  exports in `gpu-test/action.yml` says why.
 
 ## Image caching on runners
 
