@@ -225,11 +225,17 @@ runs:
           # flight when the worker died is reported as a failure (no retry, so
           # crashes are never masked).
           #
-          # --async-compile=24: single-pass workflow. Cold kernel-compile
-          # misses are shipped to a pool of CPU workers (24 total, split
+          # --async-compile: single-pass workflow. Cold kernel-compile
+          # misses are shipped to a pool of CPU workers (the total is split
           # across the xdist workers) while the tests defer and retry; warm
           # runs pay nothing. Replaces the old two-pass
           # \"--compile-only then real run\" strategy.
+          # 12 compile processes per xdist worker, on its 8 CPUs: each worker
+          # has a pool of its own, and the pools are busy at different times
+          # (they take turns with long queues, and one finishes the leg
+          # alone), so with 6 per worker a cold H100 leg left CPUs idle while
+          # some pool had a queue. Idle compile processes cost no CPU.
+          # Measured on cold H100 legs (Nov 2026).
           #
           # --async-compile-strict: fail the leg if the pool did not compile a
           # kernel it should have. Either the kernel compiled in-process (the
@@ -239,7 +245,7 @@ runs:
           # kernels, the tests and the cause.
           # Pin the Triton 3.9 FP fusion behavior for torch.compile reference paths.
           export TRITON_DEFAULT_FP_FUSION=1 &&
-          CUDA_VISIBLE_DEVICES=\$FREE_GPUS pytest tests/ -n \$NUM_GPUS --dist worksteal --max-worker-restart \$NUM_GPUS --async-compile=24 --async-compile-strict
+          CUDA_VISIBLE_DEVICES=\$FREE_GPUS pytest tests/ -n \$NUM_GPUS --dist worksteal --max-worker-restart \$NUM_GPUS --async-compile=\$((12 * NUM_GPUS)) --async-compile-strict
         "
 
         if [ "$QUACK_CI_MODE" = slurm ]; then

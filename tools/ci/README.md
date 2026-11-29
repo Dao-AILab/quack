@@ -107,12 +107,12 @@ then force-kills after a 60-second grace period, even if the listener exits.
 
 Per `gpu-test/action.yml`: a single pass with async kernel compilation —
 
-- `CUDA_VISIBLE_DEVICES=$FREE_GPUS pytest tests/ -n $NUM_GPUS --dist worksteal --async-compile=24 --async-compile-strict`
+- `CUDA_VISIBLE_DEVICES=$FREE_GPUS pytest tests/ -n $NUM_GPUS --dist worksteal --async-compile=$((12 * NUM_GPUS)) --async-compile-strict`
   On Slurm runners the GPUs are the ones Slurm allocates. On Docker and Apptainer
   runners the action picks visible GPUs with at least 50 GB free, waiting up to 5 minutes and
   polling every 15 seconds when runner assignment races with transient GPU
-  contention. Cold kernel-compile misses are shipped to a pool of 24 CPU
-  workers (forkserver sidecar, GPU-blind) while the affected tests defer and
+  contention. Cold kernel-compile misses are shipped to a pool of 12 CPU
+  workers per xdist worker (forkserver sidecar, GPU-blind) while the affected tests defer and
   retry once their `.o` lands; warm runs pay nothing. `--async-compile-strict`
   fails the leg if the pool did not compile a kernel it should have (the
   summary names the kernels, tests and cause). The
