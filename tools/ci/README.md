@@ -69,8 +69,10 @@ The listener runs as a cluster user on the login node, and a job's checkout
 container gets only the checkout, `$CI_WORK_DIR/container-home` and the kernel
 cache, not that user's home, but this is not a sandbox for untrusted code: keep
 PR runs behind the `gpu-ci` environment approval and read a fork's diff before
-approving. An approved PR can also write kernel objects into the shared cache
-that later runs of `main` load, on either runner.
+approving. The only exception is a same-repo PR whose author and original CI
+trigger are both on the maintainer allowlist (`tridao`, `drisspg`). An approved
+PR can also write kernel objects into the shared cache that later runs of `main`
+load, on either runner.
 
 **TODO: Enable distributed GEMM coverage in CI.** The slim image stubs NCCL,
 and each xdist worker sees only one GPU. Replace the stub with NCCL and run

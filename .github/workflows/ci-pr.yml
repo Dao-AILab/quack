@@ -17,4 +17,9 @@ jobs:
     uses: ./.github/workflows/_test.yml
     with:
       ref: ${{ github.event.pull_request.head.sha }}
-      environment: gpu-ci
+      # Require review for forks and for updates that were not triggered by a maintainer.
+      # github.actor is the original trigger, so a maintainer rerunning CI cannot waive review.
+      environment: >-
+        ${{ (github.event.pull_request.head.repo.full_name != github.repository ||
+             !contains(fromJSON('["tridao", "drisspg"]'), github.event.pull_request.user.login) ||
+             !contains(fromJSON('["tridao", "drisspg"]'), github.actor)) && 'gpu-ci' || '' }}
