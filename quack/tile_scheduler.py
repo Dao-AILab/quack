@@ -323,8 +323,8 @@ class TileScheduler:
                 else problem_shape_ncluster_mn_swz[0]
             )
             group_size = min(args.group_size, ncluster_fast)
-            group_size_tail = ncluster_fast % group_size
             num_groups_regular = ncluster_fast // group_size
+            group_size_tail = ncluster_fast - num_groups_regular * group_size
             num_clusters_in_group = group_size * ncluster_slow
             if const_expr(args.persistence_mode == PersistenceMode.DYNAMIC):
                 assert args.tile_count_semaphore is not None
@@ -501,7 +501,7 @@ class TileScheduler:
             cid_slow, cid_fast_in_group = divmod(id_in_group, params.group_size_fdd)
         else:  # tail part
             cid_slow, cid_fast_in_group = divmod(id_in_group, params.group_size_tail_fdd)
-        if group_id % 2 == 1:  # serpentine order
+        if (group_id & 1) == 1:  # serpentine order
             ncluster_slow = (
                 params.problem_shape_ncluster_mnl[1]
                 if params.raster_order == RasterOrder.AlongM
@@ -1403,7 +1403,7 @@ class VarlenMTileScheduler(TileScheduler):
             )
             cid_slow = id_in_group // group_size_actual
             cid_fast_in_group = id_in_group - cid_slow * group_size_actual
-        if group_id % 2 == 1:  # serpentine order
+        if (group_id & 1) == 1:  # serpentine order
             ncluster_slow = (
                 params.problem_shape_ncluster_mnl[1]
                 if params.raster_order == RasterOrder.AlongM

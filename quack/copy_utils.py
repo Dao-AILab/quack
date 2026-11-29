@@ -7,7 +7,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils
 
-from cutlass import Int32, Int16, Boolean, const_expr
+from cutlass import Int32, Int16, Uint32, Boolean, const_expr
 from cutlass.base_dsl.enums import Arch
 from cutlass.block import block_copy
 from cutlass.cute.nvgpu import cpasync, tcgen05, warp
@@ -1599,7 +1599,7 @@ def gather_k_get_copy_fn(
     tidx = thr_copy_A.thr_idx
     tAmA = cute.logical_divide(
         cute.flat_divide(mA, (elems_per_load,)), (elems_per_load, threads_per_col)
-    )[None, (tidx % threads_per_col, None), None]  # ((8, 1), 2, K)
+    )[None, (Int32(Uint32(tidx) % threads_per_col), None), None]  # ((8, 1), 2, K)
 
     def prefetch_from_gmem_fn(src_idx, pred: bool = False) -> Tuple[cute.Tensor, cute.Tensor]:
         # Prefetch mAIdx early, even before smem is free

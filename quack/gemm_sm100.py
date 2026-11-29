@@ -20,7 +20,7 @@ from cutlass.cute.nvgpu.warp import (
     StMatrix8x8x16bOp,
     StMatrix16x8x8bOp,
 )
-from cutlass import Int32, Float32, Boolean, const_expr
+from cutlass import Int32, Uint32, Float32, Boolean, const_expr
 from cutlass.tensor_utils import LayoutEnum
 from cutlass.cute.experimental import iket
 
@@ -1764,7 +1764,7 @@ class GemmSm100(GemmTmaBase):
                     # N+64 is element offset 8 = 2 tmem columns).
                     tCtSFB_mma = cute.make_tensor(
                         cute.recast_ptr(
-                            sfb_tmem_base_ptr + Int32((tile_coord_mnkl[1] % 2) * 2),
+                            sfb_tmem_base_ptr + Int32((tile_coord_mnkl[1] & 1) * 2),
                             dtype=self.sf_dtype,
                         ),
                         tCtSFB.layout,
@@ -1778,7 +1778,10 @@ class GemmSm100(GemmTmaBase):
                     # all-pad rest (see self.mma). % maps a full tile to 0 (nothing to skip).
                     num_insts = self.mma_tiler[2] // self.mma_inst_shape_mnk[2]
                     sf_valid_insts = Int32(
-                        cute.ceil_div(k_len % self.mma_tiler[2], self.mma_inst_shape_mnk[2])
+                        cute.ceil_div(
+                            Int32(Uint32(k_len) % self.mma_tiler[2]),
+                            self.mma_inst_shape_mnk[2],
+                        )
                         % num_insts
                     )
                     # Only the split holding the global last k-tile is ragged.

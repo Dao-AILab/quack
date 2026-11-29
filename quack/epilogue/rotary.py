@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Boolean, const_expr
+from cutlass import Boolean, Int32, Uint32, const_expr
 
 import quack.copy_utils as copy_utils
 from quack.epilogue.ops import ColVecLoad, EpiOp, RowVecLoad, TileLoad
@@ -75,7 +75,7 @@ class RotaryCosSinLoad(EpiOp):
             gCS = cute.local_tile(
                 mCS,
                 (tile_M, tile_N),
-                (m_tile, ctx.tile_coord_mnkl[1] % (head_dim // tile_N)),
+                (m_tile, Int32(Uint32(ctx.tile_coord_mnkl[1]) % (head_dim // tile_N))),
             )
         tDgCS = ctx.partition_for_epilogue_fn(gCS)
         tDcCS = ctx.partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, tile_N)))
@@ -286,7 +286,7 @@ class RotaryCosSinTMALoad(TileLoad):
             (tile_M, tile_N),
             epi_tile,
             smem_tensor,
-            (tile_coord_mnkl[0], tile_coord_mnkl[1] % (head_dim // tile_N)),
+            (tile_coord_mnkl[0], Int32(Uint32(tile_coord_mnkl[1]) % (head_dim // tile_N))),
         )
         return copy_utils.tma_producer_copy_fn(copy_tile_fn, epi_pipeline)
 
