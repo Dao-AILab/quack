@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 from collections import Counter
 from pathlib import Path
@@ -19,8 +20,32 @@ import pytest
 from quack.cache import jit_cache
 from quack.cache.async_compile import CompilePending, CompilePool, _flock_held_exclusively
 
-# Most tests here run nested pytest sessions, 4-17 s each on a warm run.
+# Most tests here run nested pytest sessions, seconds each.
 pytestmark = pytest.mark.long_running
+
+
+def _run(cmd, **kwargs):
+    """``subprocess.run(cmd, capture_output=True, text=True, **kwargs)``, with
+    the output going through files. Through pipes, ``run`` waits until every
+    process holding them exits, and a nested session's compile-pool sidecar
+    inherits them: it outlives the session by ~2.5 s, finishing its torch and
+    cutlass import before it sees its parent gone (~50 s of this file's ~205 s
+    on a warm CI leg). Left alone, it exits on its own.
+
+    The files are read with ``pread``: seeking them would also move the offset
+    the sidecar, still alive, writes at."""
+
+    def snapshot(f):
+        return os.pread(f.fileno(), os.fstat(f.fileno()).st_size, 0).decode(errors="replace")
+
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        try:
+            result = subprocess.run(cmd, stdout=out, stderr=err, **kwargs)
+        except subprocess.TimeoutExpired as e:
+            e.output, e.stderr = snapshot(out), snapshot(err)
+            raise
+        result.stdout, result.stderr = snapshot(out), snapshot(err)
+    return result
 
 
 def _inner_pytest(cwd, *args, timeout=300):
@@ -29,10 +54,35 @@ def _inner_pytest(cwd, *args, timeout=300):
     env = dict(os.environ)
     env.pop("PYTEST_XDIST_WORKER", None)  # the inner session is not an xdist worker
     cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--async-compile=2"]
-    result = subprocess.run(
-        cmd + list(args), cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout
-    )
+    result = _run(cmd + list(args), cwd=cwd, env=env, timeout=timeout)
     return result.returncode, result.stdout + result.stderr
+
+
+def test_run_returns_when_its_process_does(tmp_path):
+    """_run must not wait for processes that inherited the output of the one
+    it ran, as a nested session's compile-pool sidecar does. Here that process
+    holds it for 60 s, past _run's timeout: through pipes, TimeoutExpired."""
+    import signal
+
+    pid_file = tmp_path / "holder.pid"
+    code = textwrap.dedent(
+        f"""
+        import subprocess, sys
+        holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        open({str(pid_file)!r}, "w").write(str(holder.pid))
+        print("exiting")
+        """
+    )
+    try:
+        result = _run([sys.executable, "-c", code], timeout=20)
+        assert result.returncode == 0 and "exiting" in result.stdout, result.stderr
+        os.kill(int(pid_file.read_text()), 0)  # still running, still holding the output
+    finally:
+        if pid_file.exists():
+            try:
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -166,12 +216,10 @@ def test_deferral_releases_test_locals_without_gc(tmp_path):
 
     env = dict(os.environ)
     env.pop("PYTEST_XDIST_WORKER", None)
-    result = subprocess.run(
+    result = _run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--async-compile=2"],
         cwd=tmp_path,
         env=env,
-        capture_output=True,
-        text=True,
         timeout=300,
     )
     out = result.stdout + result.stderr
@@ -582,12 +630,10 @@ def test_failed_request_nobody_retried_is_reported(tmp_path, variants, xdist):
     env = dict(os.environ)
     env.pop("PYTEST_XDIST_WORKER", None)
     cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--async-compile=2"]
-    result = subprocess.run(
+    result = _run(
         cmd + ["--async-compile-strict"] + (["-n", "1"] if xdist else []),
         cwd=tmp_path,
         env=env,
-        capture_output=True,
-        text=True,
         timeout=300,
     )
     out = result.stdout + result.stderr
@@ -664,11 +710,9 @@ def test_prewarm_starts_the_sidecar_without_waiting_for_its_preload(tmp_path):
     env = dict(os.environ, PREWARM_PROBE_DIR=str(tmp_path))
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(tmp_path), env.get("PYTHONPATH")]))
     env.pop("QUACK_ASYNC_COMPILE_START", None)
-    result = subprocess.run(
+    result = _run(
         [sys.executable, "-c", _PREWARM_PROBE_SRC],
         env=env,
-        capture_output=True,
-        text=True,
         timeout=120,
     )
     out = result.stdout + result.stderr
@@ -684,18 +728,16 @@ def test_strict_refuses_a_disabled_cache(tmp_path):
     env = dict(os.environ, QUACK_CACHE_ENABLED="0")
     env.pop("PYTEST_XDIST_WORKER", None)
     cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--async-compile=2"]
-    strict = subprocess.run(
+    strict = _run(
         cmd + ["--async-compile-strict"],
         cwd=tmp_path,
         env=env,
-        capture_output=True,
-        text=True,
         timeout=300,
     )
     assert strict.returncode == 4 and "needs the kernel cache" in strict.stderr, (
         strict.stdout + strict.stderr
     )
-    plain = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300)
+    plain = _run(cmd, cwd=tmp_path, env=env, timeout=300)
     assert plain.returncode == 0, plain.stdout + plain.stderr
 
 
@@ -896,7 +938,7 @@ def test_defer_and_retry_cold_session(tmp_path):
     env = dict(os.environ)
     env["QUACK_CACHE_DIR"] = str(tmp_path / "cache")
     env.pop("PYTEST_XDIST_WORKER", None)  # inner session is single-proc
-    result = subprocess.run(
+    result = _run(
         [
             sys.executable,
             "-m",
@@ -907,8 +949,6 @@ def test_defer_and_retry_cold_session(tmp_path):
             "no:cacheprovider",
             "--async-compile=4",
         ],
-        capture_output=True,
-        text=True,
         env=env,
         timeout=600,
         cwd=str(suite),
@@ -949,10 +989,10 @@ def test_warm_session_with_flag_submits_nothing(tmp_path):
         "no:cacheprovider",
         "--async-compile=4",
     ]
-    kw = dict(capture_output=True, text=True, env=env, timeout=600, cwd=str(suite))
-    first = subprocess.run(cmd, **kw)
+    kw = dict(env=env, timeout=600, cwd=str(suite))
+    first = _run(cmd, **kw)
     assert first.returncode == 0, first.stdout + first.stderr
-    second = subprocess.run(cmd, **kw)
+    second = _run(cmd, **kw)
     out = second.stdout + second.stderr
     assert second.returncode == 0, out
     assert "0 keys submitted" in out, out
@@ -1001,7 +1041,7 @@ def test_xdist_drain_escapes_wedged_pool(tmp_path):
     env = dict(os.environ)
     env["QUACK_CACHE_DIR"] = str(tmp_path / "cache")
     env.pop("PYTEST_XDIST_WORKER", None)  # the inner master must not be a worker
-    result = subprocess.run(
+    result = _run(
         [
             sys.executable,
             "-m",
@@ -1014,8 +1054,6 @@ def test_xdist_drain_escapes_wedged_pool(tmp_path):
             "-n",
             "1",
         ],
-        capture_output=True,
-        text=True,
         env=env,
         timeout=600,
         cwd=str(suite),
@@ -1086,7 +1124,7 @@ def test_oom_retry_compile_pending_defers_not_warns(tmp_path):
     env = dict(os.environ)
     env["QUACK_CACHE_DIR"] = str(tmp_path / "cache")
     env.pop("PYTEST_XDIST_WORKER", None)
-    result = subprocess.run(
+    result = _run(
         [
             sys.executable,
             "-m",
@@ -1097,8 +1135,6 @@ def test_oom_retry_compile_pending_defers_not_warns(tmp_path):
             "no:cacheprovider",
             "--async-compile=2",
         ],
-        capture_output=True,
-        text=True,
         env=env,
         timeout=600,
         cwd=str(suite),
@@ -1135,9 +1171,7 @@ def test_gpu_blind_device_attr_shim():
         print("shim-ok")
         """
     )
-    result = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, timeout=300
-    )
+    result = _run([sys.executable, "-c", code], timeout=300)
     assert result.returncode == 0 and "shim-ok" in result.stdout, result.stderr
 
 
@@ -1180,9 +1214,7 @@ def test_pool_arch_pin_survives_early_dsl_construction():
         print("arch-pin-ok")
         """
     )
-    result = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, timeout=300
-    )
+    result = _run([sys.executable, "-c", code], timeout=300)
     assert result.returncode == 0 and "arch-pin-ok" in result.stdout, result.stderr
 
 
