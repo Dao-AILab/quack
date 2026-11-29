@@ -376,8 +376,8 @@ def _detect_arch_major() -> int:
 
     Honors the ``QUACK_ARCH`` override (via ``get_device_capacity``) so
     GPU-blind processes — compile-pool workers, CPU-only boxes — never
-    initialize CUDA here. This function runs at ``import quack`` time (the
-    module-level ``get_all_fwd_configs()`` call in ``rmsnorm.py``), so a raw
+    initialize CUDA here. This function runs when ``quack.rmsnorm`` is imported
+    (its module-level ``get_all_fwd_configs()`` call), so a raw
     ``torch.cuda.current_device()`` would create a CUDA context on import,
     which both slows imports and poisons forked children (torch's
     "Cannot re-initialize CUDA in forked subprocess" guard).
