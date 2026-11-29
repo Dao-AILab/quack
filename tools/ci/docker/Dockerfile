@@ -82,7 +82,9 @@ RUN --mount=type=bind,from=helpers,source=/strip-elf,target=/usr/local/bin/strip
 
 # Install quack-kernels and its dependencies. CI replaces the package with an
 # editable --no-deps install and then runs `pip check`, so every dependency in
-# pyproject.toml must already be installed here.
+# pyproject.toml must already be installed here. That install also skips build
+# isolation, so the build requirements (setuptools; >= 64 for an editable
+# install) must be here too.
 # Install only the test runner here; lint runs in its own workflow job.
 #
 # Note on cu13 install order: nvidia-cutlass-dsl-libs-cu13 is an OVERLAY on top

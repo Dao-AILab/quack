@@ -147,7 +147,10 @@ and manual `--sqsh` / `--sif` builds. Existing cached images are not repacked.
 The image tags are **pinned in `.github/workflows/_test.yml`** (used by both
 ci.yml and ci-pr.yml). CI installs the checkout with `--no-deps` and then runs
 `pip check`, so a dependency that `pyproject.toml` requires and the image lacks
-fails CI until a new image is cut. Three steps:
+fails CI until a new image is cut. The install also uses `--no-build-isolation`,
+so the image must provide the build requirements (`[build-system] requires`,
+currently just `setuptools`; an editable install needs setuptools >= 64).
+Three steps:
 
 ```bash
 # 1. Build & push from a box that has docker (one-time Hub login: `docker login -u tridao`)
