@@ -367,17 +367,22 @@ def test_rms_final_reduce_matches_reference():
 
 
 @pytest.mark.parametrize("k", [2, 4])
-def test_topk_narrow_rows(k):
+@pytest.mark.parametrize("values_dtype", [None, torch.float32, torch.float16])
+def test_topk_narrow_rows(k, values_dtype):
     # A bf16 input vector holds 8 values, but the int32 indices cap result vectors at 4.
     x = torch.randn(17, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     fwd, bwd = OPS["quack::_topk_fwd"], OPS["quack::_topk_bwd"]
     s0, s1 = fwd.stats(), bwd.stats()
-    values, indices = topk(x, k)
+    values, indices = topk(x, k, values_dtype=values_dtype)
     grad = torch.randn_like(values)
     (dx,) = torch.autograd.grad(values, x, grad)
-    torch.testing.assert_close(values, x.detach().topk(k).values)
-    torch.testing.assert_close(values, x.detach().gather(1, indices.long()))
-    torch.testing.assert_close(dx, torch.zeros_like(x).scatter_(1, indices.long(), grad))
+    eff_dtype = values_dtype or x.dtype
+    assert values.dtype == eff_dtype and dx.dtype == x.dtype
+    torch.testing.assert_close(values, x.detach().topk(k).values.to(eff_dtype))
+    torch.testing.assert_close(values, x.detach().gather(1, indices.long()).to(eff_dtype))
+    torch.testing.assert_close(
+        dx, torch.zeros_like(x).scatter_(1, indices.long(), grad.to(x.dtype))
+    )
     assert _delta(fwd, s0).get("body", 0) == 0
     assert _delta(bwd, s1).get("body", 0) == 0
 
