@@ -877,6 +877,7 @@ def test_rmsnorm_fwd_tuned_dispatch():
     torch.testing.assert_close(out, out_ref, atol=2 * TOLERANCES[dtype], rtol=1e-3)
 
 
+@pytest.mark.long_running  # ~12 s warm: benchmarks every bwd config
 def test_rmsnorm_bwd_tuned_dispatch():
     """End-to-end autotune dispatch for the bwd. See fwd counterpart."""
     _device_capacity_or_skip()

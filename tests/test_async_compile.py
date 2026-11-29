@@ -19,6 +19,9 @@ import pytest
 from quack.cache import jit_cache
 from quack.cache.async_compile import CompilePending, CompilePool, _flock_held_exclusively
 
+# Most tests here run nested pytest sessions, 4-17 s each on a warm run.
+pytestmark = pytest.mark.long_running
+
 
 def _inner_pytest(cwd, *args, timeout=300):
     """Run a pytest session with the async-compile pool in ``cwd``.
@@ -1204,3 +1207,113 @@ def test_oom_retry_recognizes_cutlass_cuda_oom():
     assert not _is_oom(KeyboardInterrupt, KeyboardInterrupt("out of memory"))
     # Text alone is not enough: a failure merely quoting an OOM must still fail.
     assert not _is_oom(AssertionError, AssertionError("inner run printed: CUDA out of memory"))
+
+
+def _worksteal_first_shares(items, n_workers):
+    """What xdist's worksteal scheduler first sends each of ``n_workers``
+    workers, as lists of items, given the collection ``items``."""
+    from types import SimpleNamespace
+
+    WorkStealingScheduling = pytest.importorskip("xdist.scheduler").WorkStealingScheduling
+
+    class Worker:  # what the scheduler calls on a worker
+        gateway = SimpleNamespace(id="gw")
+        shutting_down = False
+
+        def __init__(self):
+            self.sent = []
+
+        def send_runtest_some(self, indices):
+            self.sent += indices
+
+        def shutdown(self):
+            pass
+
+    config = SimpleNamespace(getvalue=lambda name: [f"{n_workers}*popen"])  # --tx, as -n sets it
+    scheduler = WorkStealingScheduling(config)
+    workers = [Worker() for _ in range(n_workers)]
+    for worker in workers:
+        scheduler.add_node(worker)
+        scheduler.add_node_collection(worker, [x.nodeid for x in items])
+    scheduler.schedule()
+    return [[items[i] for i in worker.sent] for worker in workers]
+
+
+class _Item:
+    def __init__(self, nodeid, long_running):
+        self.nodeid, self.long_running = nodeid, long_running
+
+    def get_closest_marker(self, name):
+        return name == "long_running" and self.long_running
+
+
+@pytest.mark.parametrize(
+    "n_short, n_long, at, n_workers",
+    [
+        (997, 10, 40, 4),  # the shape of the CI suite
+        (12, 8, 4, 8),  # uneven shares: worksteal's first split is 2,2,2,2,3,3,3,3
+        (96, 4, 0, 4),  # -k selected the 4 long tests plus a tail of short ones
+        (3, 6, 1, 2),  # more long tests than fit in a quarter of a share
+    ],
+)
+def test_worksteal_starts_every_worker_on_long_running_tests(n_short, n_long, at, n_workers):
+    """tests/conftest.py gives each worksteal worker an even slice of the
+    long_running tests (this file's nested sessions), inside the first half of
+    the share worksteal hands it first: out of reach of steals, which take the
+    far half of the longest queue. Collected in place, they all sat in one
+    share and the few stolen from it at the end ran last; on warm CI legs the
+    slowest worker finished ~8 s after the mean. Checked against xdist's own
+    scheduler, so a change to its initial split fails here instead of silently
+    bringing the tail back."""
+    from types import SimpleNamespace
+
+    from conftest import pytest_collection_modifyitems
+
+    collected = [_Item(f"test_a.py::test_{i}", False) for i in range(n_short)]
+    collected[at:at] = [_Item(f"test_nested.py::test_{i}", True) for i in range(n_long)]
+    items = list(collected)
+    for workerinput in [None, {"workercount": n_workers, "dist": "load"}]:
+        config = (
+            SimpleNamespace() if workerinput is None else SimpleNamespace(workerinput=workerinput)
+        )
+        pytest_collection_modifyitems(config, items)
+        assert items == collected  # serial, or a mode without worksteal's shares
+    config = SimpleNamespace(workerinput={"workercount": n_workers, "dist": "worksteal"})
+    pytest_collection_modifyitems(config, items)
+    assert sorted(items, key=id) == sorted(collected, key=id)
+    assert [x for x in items if not x.long_running] == [x for x in collected if not x.long_running]
+
+    for share in _worksteal_first_shares(items, n_workers):
+        long_at = [k for k, x in enumerate(share) if x.long_running]
+        assert len(long_at) in (n_long // n_workers, -(-n_long // n_workers)), long_at
+        # A quarter of the way in (in the first half, out of reach of steals),
+        # or as far in as the share has room for.
+        start = min(len(share) // 4, len(share) - len(long_at))
+        assert long_at == list(range(start, start + len(long_at))), (long_at, len(share))
+
+
+def test_long_running_spread_sees_the_deselected_collection(request):
+    """The spread computes worksteal's shares from the collection, so it must
+    run after -k/-m/--deselect drop tests: before, its shares were of the
+    whole suite and could put every long test in one worker's share."""
+    from conftest import pytest_collection_modifyitems
+
+    hook = request.config.pluginmanager.hook.pytest_collection_modifyitems
+    # get_hookimpls() lists implementations in reverse call order.
+    order = [getattr(impl.plugin, "__name__", impl.plugin_name) for impl in hook.get_hookimpls()]
+    ours = order.index(pytest_collection_modifyitems.__module__)
+    for deselecting in ["_pytest.mark", "_pytest.main"]:
+        assert ours < order.index(deselecting), order
+
+
+def test_workers_learn_the_dist_mode():
+    """xdist resets a worker's own --dist to "no"; the controller passes it on."""
+    from types import SimpleNamespace
+
+    from conftest import pytest_configure_node
+
+    node = SimpleNamespace(
+        workerinput={}, config=SimpleNamespace(getvalue={"dist": "worksteal"}.get)
+    )
+    pytest_configure_node(node)
+    assert node.workerinput == {"dist": "worksteal"}

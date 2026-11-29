@@ -448,6 +448,7 @@ def test_epi_mod_async_compile(through_pool):
         _rel_check(D, expected, label)
 
 
+@pytest.mark.long_running  # ~5 s: starts a fresh interpreter
 def test_library_mods_ship_to_a_fresh_process(tmp_path):
     """The epilogues of quack.epilogue.{library,rotary,scaled_exp}, a few
     factory products and four transforms survive the trip to an async-compile

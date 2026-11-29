@@ -26,7 +26,7 @@ pytest tests/test_rmsnorm.py::test_rmsnorm_fwd -x -k "bfloat16"
 # Misses are compiled by a pool of N CPU workers (forkserver sidecar) while
 # deferred tests retry once their .o lands. No-op when the cache is warm.
 pytest tests/test_rmsnorm.py --async-compile=16
-pytest tests/ -n 8 --async-compile=32
+pytest tests/ -n 8 --dist worksteal --async-compile=32
 ```
 
 ## CuTe DSL Conventions
@@ -81,6 +81,10 @@ Key rules:
 Tests use pytest with parametrize across dtypes (`float32`, `float16`, `bfloat16`), dimensions, and batch sizes. Each test includes a reference implementation for numerical validation.
 
 Every test must verify **numerical correctness** against a reference, not just shapes or smoke. A test that only checks `.shape` or "doesn't crash" is not a test — it hides bugs. Always compare kernel output values against a PyTorch reference (float32 for ground truth, same dtype for tolerance baseline).
+
+With xdist, pass `--dist worksteal` as CI does (`-n` alone means `--dist load`). Mark tests
+that take seconds `@pytest.mark.long_running`; under worksteal, `tests/conftest.py` starts
+them early, spread over the workers.
 
 ## Iteration Speed
 

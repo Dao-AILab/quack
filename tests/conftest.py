@@ -22,6 +22,7 @@ Multi-GPU with xdist:
 """
 
 import gc
+import itertools
 import json
 import logging
 import os
@@ -102,6 +103,12 @@ pytest_plugins = ["quack.testing.pytest_plugin"]
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "long_running: takes seconds (nested pytest sessions, autotuning); under"
+        " --dist worksteal these tests start early, spread over the workers"
+        " (pytest_collection_modifyitems)",
+    )
     # Compile-only context lifecycle is owned by quack.testing.pytest_plugin.
     # This hook handles only project-specific concerns: xdist GPU assignment
     # logging. The actual assignment happens at conftest import time above so
@@ -120,6 +127,55 @@ def pytest_configure(config):
                 assigned_gpu,
                 gpu_ids,
             )
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node):
+    """Tell xdist workers the controller's ``--dist`` mode: a worker's own
+    ``config.option.dist`` reads "no"."""
+    node.workerinput["dist"] = node.config.getvalue("dist")
+
+
+@pytest.hookimpl(trylast=True)  # after -k/-m/--deselect: the shares are of what runs
+def pytest_collection_modifyitems(config, items):
+    """Under ``--dist worksteal``, start the ``long_running`` tests early, spread
+    over the workers.
+
+    worksteal (CI) first hands each worker one contiguous share of the
+    collection; an idle worker then steals the far half of the longest queue.
+    Collected in place, test_async_compile.py's nested sessions (a third of a
+    warm run's test time) all sat in one share, and the ones stolen from it at
+    the end ran last: the slowest worker finished ~8 s after the mean. Each
+    share now gets a round-robin slice of them a quarter of the way in, out of
+    reach of steals, so they run side by side and short tests fill in the end.
+    Not at the very start: on a cold run, the tests before them queue compiles
+    for the pool to work through while the nested sessions run.
+
+    Other modes are left alone: ``load`` hands out tests in small batches, so
+    the shares above do not exist, and ``loadscope``/``loadfile`` keep a
+    module's tests on one worker regardless of order.
+    """
+    workerinput = getattr(config, "workerinput", {})
+    if workerinput.get("dist") == "worksteal":
+        _spread_long_running(items, workerinput["workercount"])
+
+
+def _spread_long_running(items, n_workers):
+    long_running = [item for item in items if item.get_closest_marker("long_running")]
+    if n_workers < 2 or not long_running:
+        return
+    rest = iter([item for item in items if not item.get_closest_marker("long_running")])
+    spread, start = [], 0
+    for i in range(n_workers):
+        # worksteal's first split: each worker in turn gets an even share of what is left.
+        share = (len(items) - start) // (n_workers - i)
+        mine = long_running[i::n_workers]
+        offset = max(0, min(share // 4, share - len(mine)))
+        spread += itertools.islice(rest, max(0, start + offset - len(spread)))
+        spread += mine
+        start += share
+        spread += itertools.islice(rest, max(0, start - len(spread)))
+    items[:] = spread + list(rest)
 
 
 def pytest_collection_finish(session):

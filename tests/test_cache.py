@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 
 # Note: ``quack.cache`` is intentionally re-imported inside each test below;
 # the inside-function import makes the dependency explicit at the test
@@ -69,6 +71,7 @@ def test_jit_module_sees_live_flags():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.long_running  # ~8 s: starts several interpreters
 def test_jit_cache_lock_serializes_redundant_compiles(tmp_path):
     """N concurrent processes hitting the same cold key compile exactly once.
 
