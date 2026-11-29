@@ -694,3 +694,24 @@ def test_sm100_dtype_gate():
     # vec-16 (nvfp4 scale config) requires fp4 on BOTH operands
     assert not ok(f4, e4m3, e4m3, 16, bf16)
     assert not ok(f6a, f6a, e4m3, 16, bf16, a_copy_dtype=u8, b_copy_dtype=u8)
+
+
+def test_make_tiled_mma_rejects_mxfp4_vec32_non_e8m0():
+    """The DSL's vec-32 fp4 op (MmaMXF4Op) hard-codes e8m0 scales and would
+    silently accept e4m3; make_tiled_mma must reject non-e8m0 directly rather
+    than relying on GemmSm100's outer assert."""
+    from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
+    from quack.sm100_utils import make_tiled_mma
+
+    with pytest.raises(ValueError, match="e8m0"):
+        make_tiled_mma(
+            MmaKind.MXF4NVF4,
+            (128, 128, 64),
+            cutlass.Float4E2M1FN,
+            cutlass.Float4E2M1FN,
+            OperandMajorMode.K,
+            OperandMajorMode.K,
+            tcgen05.CtaGroup.ONE,
+            sf_dtype=cutlass.Float8E4M3FN,
+            sf_vec_size=32,
+        )
