@@ -4,7 +4,6 @@
 
 from typing import Optional, Type, Tuple, Union, Callable, Literal
 from functools import partial
-import math
 
 import cuda.bindings.driver as cuda
 
@@ -43,7 +42,6 @@ from quack.tile_scheduler import (
 from quack.varlen_utils import VarlenArguments, VarlenManager
 from quack.gemm_base import GemmTmaBase, NamedBarrierGemm
 from quack.gemm_config import SplitKMode, is_2cta_sm100
-from quack.cute_dsl_utils import HAS_SM107_MMA
 from quack import layout_utils
 from quack import pipeline_checks
 import quack.copy_utils as copy_utils
@@ -353,7 +351,6 @@ class GemmSm100(GemmTmaBase):
         arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
         wide = (
             (arch.major, arch.minor) == (10, 7)
-            and HAS_SM107_MMA
             and kind in (MmaKind.F8F6F4, MmaKind.MXF8F6F4, MmaKind.MXF4NVF4)
             # varlen_k groups may end mid wide instruction, whose pad scale is arbitrary.
             and not (kind is MmaKind.MXF8F6F4 and self.varlen_k)
@@ -511,16 +508,6 @@ class GemmSm100(GemmTmaBase):
             layout_c=self.c_layout if self.c_layout is not None else tile_load_layout,
             elem_ty_c=self.c_dtype if self.c_dtype is not None else tile_load_dtype,
         )
-        # TMA store tile starts must stay aligned when advancing across CTA-N tiles.
-        # There's a bug w compute_epilogue_tile_shape (as of cutlass-dsl 4.4.2) where if
-        # tile_n = 224 and there's C, it will set epi_tile to (128, 64).
-        if const_expr(self.cta_tile_shape_mnk[1] % cute.size(self.epi_tile[1]) != 0):
-            warp_n = 2 if (self.cta_tile_shape_mnk[0] == 64 and self.use_2cta_instrs) else 1
-            epi_tile_n = math.gcd(self.cta_tile_shape_mnk[1], cute.size(self.epi_tile[1]))
-            epi_tile_n_layout = cute.make_layout(
-                (epi_tile_n // warp_n, warp_n), stride=(1, self.cta_tile_shape_mnk[1] // warp_n)
-            )
-            self.epi_tile = (self.epi_tile[0], cute.coalesce(epi_tile_n_layout))
         # Quantized-output SF vectors must be produced within one epi subtile.
         # Widen the epi tile N when an active BlockScaleFactorStore needs a
         # larger run (e.g. fp4 D with a small tile may default to epi N below
@@ -530,13 +517,10 @@ class GemmSm100(GemmTmaBase):
         _, sfd_min_n = active_row_sfd_reqs(getattr(self, "_epi_ops", ()), epilogue_args)
         if sfd_min_n:
             epi_tile_n = self.epi_tile[1]
-            # Only widen a contiguous N tile (an int or a trivial n:1 layout);
-            # the strided non-pow2 fixup layout can't be widened.
-            contiguous = not isinstance(epi_tile_n, cute.Layout) or (
-                cute.coalesce(epi_tile_n).stride == 1
-            )
+            # Only widen a contiguous N tile: with 2x2 epilogue warps (CTA M 64 with
+            # 2-CTA instructions) a partial N tile is a strided (n/2, 2) layout.
             if (
-                contiguous
+                epi_tile_n.stride == 1
                 and cute.size(epi_tile_n) < sfd_min_n
                 and self.cta_tile_shape_mnk[1] % sfd_min_n == 0
             ):

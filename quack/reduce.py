@@ -13,11 +13,6 @@ from cutlass.experimental import primitives as prims
 import quack.utils as utils
 
 
-_operator_max = getattr(operator, "max", None)
-_operator_min = getattr(operator, "min", None)
-_cutlass_min = getattr(cutlass, "min", None)
-
-
 @cute.jit
 def warp_reduce(
     val: cute.Numeric,
@@ -41,8 +36,8 @@ def warp_reduce(
     """
     arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
     val_dtype = dtype if const_expr(dtype is not None) else getattr(val, "dtype", None)
-    is_max = const_expr(op is max or op is cutlass.max or op is _operator_max)
-    is_min = const_expr(op is min or op is _cutlass_min or op is _operator_min)
+    is_max = const_expr(op is max or op is cutlass.max)
+    is_min = const_expr(op is min or op is cutlass.min)
     kind = None
     if const_expr(val_dtype == Int32):
         if const_expr(op is operator.add):

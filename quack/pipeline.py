@@ -141,7 +141,11 @@ def make_pipeline_state(type: PipelineUserType, stages: int):
 
 
 class _PipelineIndexPhaseMixin:
-    """Mixin providing _w_index_phase / _w_index methods that delegate to PipelineState-based parents."""
+    """Mixin providing _w_index_phase / _w_index methods that delegate to PipelineState-based parents.
+
+    Used by downstream kernels (e.g. flash-attention, mamba-cute) that track stage index
+    and phase explicitly rather than via a PipelineState object.
+    """
 
     @dsl_user_op
     def producer_acquire_w_index_phase(
@@ -185,7 +189,7 @@ class _PipelineIndexPhaseMixin:
 
 @dataclass(frozen=True)
 class NamedBarrier(NamedBarrierOg):
-    create = _override_create(NamedBarrierOg, None)  # patched below
+    """NamedBarrier with indexed arrive / arrive_and_wait (used by flash-attention)."""
 
     @dsl_user_op
     def arrive_w_index(self, index: Int32, *, loc=None, ip=None) -> None:
@@ -208,9 +212,6 @@ class NamedBarrier(NamedBarrierOg):
             loc=loc,
             ip=ip,
         )
-
-
-NamedBarrier.create = _override_create(NamedBarrierOg, NamedBarrier)
 
 
 # ── PipelineAsync ────────────────────────────────────────────────────────────
@@ -278,9 +279,6 @@ class PipelineAsync(_PipelineIndexPhaseMixin, PipelineAsyncOg):
             ip,
         )
 
-    # _w_index variants inherited from _PipelineIndexPhaseMixin, which delegate
-    # to producer_commit / consumer_release above.
-
 
 # ── PipelineCpAsync ──────────────────────────────────────────────────────────
 
@@ -316,15 +314,13 @@ class PipelineCpAsync(_PipelineIndexPhaseMixin, PipelineCpAsyncOg):
             ip,
         )
 
-    # _w_index variants inherited from _PipelineIndexPhaseMixin.
-
 
 # ── PipelineTmaAsync ────────────────────────────────────────────────────────
 
 
 @dataclass(frozen=True)
 class PipelineTmaAsync(_PipelineIndexPhaseMixin, PipelineTmaAsyncOg):
-    """PipelineTmaAsync with extra_tx_count plus optional elected consumer release."""
+    """PipelineTmaAsync with expected_tx plus optional elected consumer release."""
 
     _elect_one_release: bool = False
     _syncwarp_before_release: bool = True
@@ -347,8 +343,8 @@ class PipelineTmaAsync(_PipelineIndexPhaseMixin, PipelineTmaAsyncOg):
         self,
         state: PipelineState,
         try_acquire_token: Optional[Boolean] = None,
-        extra_tx_count: int = 0,
         *,
+        expected_tx: Optional[Int32] = None,
         loc=None,
         ip=None,
     ):
@@ -361,11 +357,10 @@ class PipelineTmaAsync(_PipelineIndexPhaseMixin, PipelineTmaAsyncOg):
             loc=loc,
             ip=ip,
         )
-        if const_expr(isinstance(extra_tx_count, int) and extra_tx_count == 0):
+        if const_expr(expected_tx is None):
             self.sync_object_full.arrive(state.index, self.producer_mask, loc=loc, ip=ip)
         else:
-            tx_count = self.sync_object_full.tx_count + extra_tx_count
-            self.sync_object_full.arrive_and_expect_tx(state.index, tx_count, loc=loc, ip=ip)
+            self.sync_object_full.arrive_and_expect_tx(state.index, expected_tx, loc=loc, ip=ip)
 
     @dsl_user_op
     def consumer_release(self, state: PipelineState, *, loc=None, ip=None):
@@ -551,7 +546,7 @@ class PipelineTmaStore(PipelineTmaStoreOg):
 
 @dataclass(frozen=True)
 class PipelineTmaUmma(_PipelineIndexPhaseMixin, PipelineTmaUmmaOg):
-    """Override producer_acquire to take in extra_tx_count parameter."""
+    """PipelineTmaUmma whose producer_acquire takes is_tma_warp and expected_tx."""
 
     @dsl_user_op
     def producer_acquire(
@@ -559,8 +554,8 @@ class PipelineTmaUmma(_PipelineIndexPhaseMixin, PipelineTmaUmmaOg):
         state: PipelineState,
         try_acquire_token: Optional[Boolean] = None,
         is_tma_warp: Optional[Boolean] = True,
-        extra_tx_count: int = 0,
         *,
+        expected_tx: Optional[Int32] = None,
         loc=None,
         ip=None,
     ):
@@ -575,7 +570,7 @@ class PipelineTmaUmma(_PipelineIndexPhaseMixin, PipelineTmaUmmaOg):
         )
         # This is the difference between this and PipelineTmaAsync: we could have multiple
         # warps calling this, but only 1 warp should do the arrive on the full barrier
-        if const_expr(extra_tx_count == 0):
+        if const_expr(expected_tx is None):
             if_generate(
                 and_(self.is_leader_cta, is_tma_warp),
                 lambda: self.sync_object_full.arrive(
@@ -585,11 +580,10 @@ class PipelineTmaUmma(_PipelineIndexPhaseMixin, PipelineTmaUmmaOg):
                 ip=ip,
             )
         else:
-            tx_count = self.sync_object_full.tx_count + extra_tx_count
             if_generate(
                 and_(self.is_leader_cta, is_tma_warp),
                 lambda: self.sync_object_full.arrive_and_expect_tx(
-                    state.index, tx_count, loc=loc, ip=ip
+                    state.index, expected_tx, loc=loc, ip=ip
                 ),
                 loc=loc,
                 ip=ip,
@@ -763,40 +757,12 @@ PipelineTmaCpAsync.create = _override_create(PipelineTmaAsyncOg, PipelineTmaCpAs
 
 
 @dataclass(frozen=True)
-class PipelineTmaCpAsyncUmma(PipelineTmaUmmaOg):
+class PipelineTmaCpAsyncUmma(PipelineTmaUmma):
     """
-    PipelineTmaCpAsync is used for CpAsync + TMA producers and UMMA consumers
-    (e.g. Blackwell mainloops)
+    PipelineTmaCpAsyncUmma is used for CpAsync + TMA producers and UMMA consumers
+    (e.g. Blackwell mainloops). Inherits producer_acquire(is_tma_warp=...) from
+    PipelineTmaUmma.
     """
-
-    @dsl_user_op
-    def producer_acquire(
-        self,
-        state: PipelineState,
-        try_acquire_token: Optional[Boolean] = None,
-        is_tma_warp: Optional[Boolean] = True,
-        *,
-        loc=None,
-        ip=None,
-    ):
-        """
-        TMA producer commit conditionally waits on buffer empty and sets the
-        transaction barrier for leader threadblocks.
-        """
-        if_generate(
-            try_acquire_token is None or try_acquire_token == 0,
-            lambda: self.sync_object_empty.wait(state.index, state.phase, loc=loc, ip=ip),
-            loc=loc,
-            ip=ip,
-        )
-        # This is the difference between this and PipelineTmaAsync: we could have multiple
-        # warps calling this, but only 1 warp should do the arrive on the full barrier
-        if_generate(
-            and_(self.is_leader_cta, is_tma_warp),
-            lambda: self.sync_object_full.arrive(state.index, self.producer_mask, loc=loc, ip=ip),
-            loc=loc,
-            ip=ip,
-        )
 
     @dsl_user_op
     def producer_cpasync_commit(self, state: PipelineState, *, loc=None, ip=None):

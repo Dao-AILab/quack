@@ -6,6 +6,7 @@ from typing import Type, Union
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils_og
+import cutlass.utils.rubin_helpers as rubin_helpers
 from cutlass.cutlass_dsl import Numeric, dsl_user_op
 from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
 
@@ -89,8 +90,6 @@ def make_tiled_mma(
     the form: 256 on SM10x, 512 for sm_107's fp8/fp4 forms."""
     k_bits = inst_mnk[2] * kind.k_element_bits
     if k_bits == 512:
-        import cutlass.utils.rubin_helpers as rubin_helpers  # cutlass-dsl 4.8+
-
         if kind is MmaKind.F8F6F4:
             return rubin_helpers.make_trivial_tiled_mma(
                 a_dtype, b_dtype, a_major, b_major, acc_dtype, cta_group, inst_mnk

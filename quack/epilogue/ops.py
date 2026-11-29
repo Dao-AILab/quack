@@ -1027,8 +1027,8 @@ class TileStore(EpiOp):
     def smem_bytes(self, arg_tensor, cta_tile_shape_mnk, epi_tile, warp_shape_mnk=None):
         if self.epi_tile_fn is not None:
             epi_tile = self.epi_tile_fn(None, epi_tile)
-        # epi_tile may contain Layout entries (from SM100's compute_epilogue_tile_shape
-        # fixup path), so extract the int shape first.
+        # epi_tile may contain Layout entries (e.g. SM100 2-CTA CTA-M=64 (2,2)
+        # warp layout), so extract the int shape first.
         return EpiSmemBytes(
             # multiply before dividing: sub-byte dtypes (fp4) would floor to 0
             d_stage=cute.size(cute.shape(epi_tile)) * arg_tensor.element_type.width // 8
@@ -1357,8 +1357,8 @@ class TileLoad(EpiOp):
     def smem_bytes(self, arg_tensor, cta_tile_shape_mnk, epi_tile, warp_shape_mnk=None):
         if self.epi_tile_fn is not None:
             epi_tile = self.epi_tile_fn(None, epi_tile)
-        # epi_tile may contain Layout entries from SM100's compute_epilogue_tile_shape
-        # fixup; extract the int shape first.
+        # epi_tile may contain Layout entries (e.g. SM100 2-CTA CTA-M=64 (2,2)
+        # warp layout); extract the int shape first.
         return EpiSmemBytes(
             # multiply before dividing: sub-byte dtypes (fp4) would floor to 0
             c_stage=cute.size(cute.shape(epi_tile)) * arg_tensor.element_type.width // 8

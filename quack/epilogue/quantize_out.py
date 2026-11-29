@@ -293,14 +293,10 @@ class BlockScaleFactorStore(EpiOp):
         assert gemm.cta_tile_shape_mnk[1] % vec_acc == 0
         epi_tile_n = gemm.epi_tile[1]
         # Each SF vector must be produced within a single epilogue subtile: the
-        # contiguous N run of a subtile must cover whole SF vectors. epi_tile_n
-        # is an int shape normally, or a strided layout from the non-pow2
-        # tile_n fixup in which case mode 0 is the contiguous run.
-        if isinstance(epi_tile_n, cute.Layout):
-            shape = epi_tile_n.shape
-            epi_n_run = shape if isinstance(shape, int) else shape[0]
-        else:
-            epi_n_run = cute.size(epi_tile_n)
+        # contiguous N run of a subtile must cover whole SF vectors. The sole
+        # strided epi N tile (SM100 2-CTA CTA-M=64 (2,2) warp layout) is already
+        # rejected above, so every surviving epi_tile_n is contiguous.
+        epi_n_run = cute.size(epi_tile_n)
         assert epi_n_run % vec_acc == 0, (
             f"epi tile N run ({epi_n_run}) must cover whole SF vectors of {vec_acc} acc columns"
         )

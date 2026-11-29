@@ -185,8 +185,8 @@ def sfd_config_valid(
         # both vec sizes (32 for mx, 16 for nvfp4). Per-CTA tile M must be 128
         # (the (4,1) epilogue warp shape, one full epi row per thread): dense
         # (128, *, 2, *) selects 2-CTA MMA whose 64-row CTA tile uses the (2,2)
-        # warp shape, splitting SF vectors across threads and producing strided
-        # fixup epi tiles the SF atom layout cannot divide; blockscaled
+        # warp shape, splitting SF vectors across threads and producing a strided
+        # (n/2, 2) epi N tile the SF atom layout cannot divide; blockscaled
         # (128, *, 2, *) stays 1-CTA MMA (CTA M = 128).
         return (
             c.tile_n % max(64, min_tile_n) == 0
