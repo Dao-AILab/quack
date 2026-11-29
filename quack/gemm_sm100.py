@@ -74,8 +74,6 @@ from quack.layout_utils import tile_atom_to_shape_SF_strided
 #     ~nothing where NVLink delivery fits the GEMM window (matches the
 #     overhead model in quack/distributed/all_gather_gemm.py's docstring).
 
-# return PipelineStateWAdvance instead of PipelineState
-
 """
 A high-performance persistent batched dense GEMM example for the NVIDIA Blackwell SM100 architecture
 using CUTE DSL.

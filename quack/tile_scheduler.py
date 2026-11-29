@@ -13,7 +13,6 @@ from cutlass.experimental import primitives as prims
 
 import quack.utils as utils
 from quack.fast_math import FastDivmod
-from quack.pipeline import PipelineStateWAdvance
 from quack.cute_dsl_utils import mlir_namedtuple
 
 
@@ -359,7 +358,7 @@ class TileScheduler:
         phantom_retire: Int32,
         sched_smem: Optional[cute.Tensor],
         scheduler_pipeline: Optional[cutlass.pipeline.PipelineAsync],
-        pipeline_state: PipelineStateWAdvance,
+        pipeline_state: cutlass.pipeline.PipelineState,
         throttle_barrier: Optional[cutlass.pipeline.NamedBarrier],
         params: Params,
         *,
@@ -389,11 +388,11 @@ class TileScheduler:
     def to_underlying_arguments(args: TileSchedulerArguments, *, loc=None, ip=None) -> Params:
         return TileScheduler.Params.create(args, loc=loc, ip=ip)
 
-    def _producer_state(self) -> PipelineStateWAdvance:
+    def _producer_state(self) -> cutlass.pipeline.PipelineState:
         """Producer-side view of this warp's consumer pipeline state: same stage
         index/count, phase flipped — the producer's phase is always the consumer's
         phase ^ 1, since each slot is filled exactly once per consume cycle."""
-        return PipelineStateWAdvance(
+        return cutlass.pipeline.PipelineState(
             self._pipeline_state.stages,
             self._pipeline_state.count,
             self._pipeline_state.index,
@@ -449,7 +448,7 @@ class TileScheduler:
             Int32(0),  # phantom_retire (set on a decoded-phantom steal)
             sched_smem,
             scheduler_pipeline,
-            PipelineStateWAdvance(stages, Int32(0), Int32(0), Int32(0)),
+            cutlass.pipeline.PipelineState(stages, Int32(0), Int32(0), Int32(0)),
             throttle_barrier,
             params,
             loc=loc,
@@ -977,7 +976,7 @@ class TileScheduler:
         params = self.params
         self.num_tiles_executed += Int32(advance_count)
         if const_expr(self._pipeline_state is not None and advance_count > 1):
-            self._pipeline_state.advance_iters(advance_count - 1)
+            self._pipeline_state.advance(advance_count - 1)
         if const_expr(params.persistence_mode in [PersistenceMode.STATIC, PersistenceMode.DYNAMIC]):
             # We assume here that advance_count is 1 for scheduler_warp
             if is_scheduler_warp:

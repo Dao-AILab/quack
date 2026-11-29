@@ -8,7 +8,7 @@ from cutlass import Boolean, Int32, const_expr
 from cutlass.cutlass_dsl import if_generate, and_, dsl_user_op
 from cutlass.cute.typing import Int, Pointer
 from cutlass.experimental import primitives as prims
-from cutlass.pipeline import PipelineState, PipelineUserType
+from cutlass.pipeline import PipelineState
 from cutlass.pipeline import Agent, CooperativeGroup, PipelineOp
 from cutlass.pipeline import agent_sync, alloc_reserved_mbarrier
 from cutlass.pipeline import NamedBarrier as NamedBarrierOg
@@ -103,38 +103,6 @@ def _call_with_elect_one(parent_method, self, state, elect_one, syncwarp, loc, i
             parent_method(self, state, loc=loc, ip=ip)
     else:
         parent_method(self, state, loc=loc, ip=ip)
-
-
-# ── Pipeline state ──────────────────────────────────────────────────────────
-
-
-class PipelineStateWAdvance(PipelineState):
-    @dsl_user_op
-    def advance_iters(self, num_iterations: Int32, *, loc=None, ip=None):
-        self._count += Int32(num_iterations)
-        new_index = self._index + Int32(num_iterations)
-        # How many times did we cross the stages boundary
-        num_crossings = new_index // self.stages
-        self._phase ^= num_crossings
-        self._index = new_index % self.stages
-
-    # This can be overridden by derived classes
-    def __new_from_mlir_values__(self, values):
-        return PipelineStateWAdvance(
-            self.stages, Int32(values[0]), Int32(values[1]), Int32(values[2])
-        )
-
-
-def make_pipeline_state(type: PipelineUserType, stages: int):
-    """
-    Creates a pipeline state. Producers are assumed to start with an empty buffer and have a flipped phase bit of 1.
-    """
-    if type is PipelineUserType.Producer:
-        return PipelineStateWAdvance(stages, Int32(0), Int32(0), Int32(1))
-    elif type is PipelineUserType.Consumer:
-        return PipelineStateWAdvance(stages, Int32(0), Int32(0), Int32(0))
-    else:
-        assert False, "Error: invalid PipelineUserType specified for make_pipeline_state."
 
 
 # ── Mixin: _w_index / _w_index_phase variants ───────────────────────────────

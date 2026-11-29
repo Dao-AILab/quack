@@ -46,7 +46,6 @@ import cutlass.utils.blackwell_helpers as blackwell_helpers
 from cutlass.utils import blockscaled_layout
 
 from quack.varlen_utils import VarlenManager
-from quack.pipeline import make_pipeline_state
 from quack import copy_utils
 from quack.gemm_sm90 import GemmSm90, NamedBarrierGemm
 from quack.gemm_config import SplitKMode
@@ -961,7 +960,7 @@ class GemmSm120(GemmSm90):
                 tile_scheduler = TileSchedulerCls()
                 work_tile = tile_scheduler.initial_work_tile_info()
                 ag_last_gate = Int32(-1)  # 1-entry satisfied-gate cache (see ag_wait_m_tile)
-                ab_producer_state = make_pipeline_state(
+                ab_producer_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Producer, self.ab_stage
                 )
                 while work_tile.is_valid_tile:
@@ -1287,12 +1286,14 @@ class GemmSm120(GemmSm90):
             )
             c_tile_cnt = cute.size(cute.ceil_div(self.cta_tile_shape_mnk[:2], self.epi_tile))
 
-            ab_read_state = make_pipeline_state(pipeline.PipelineUserType.Consumer, self.ab_stage)
+            ab_read_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Consumer, self.ab_stage
+            )
             epi_store_pipeline = self.make_epi_store_pipeline()
-            epi_read_state = make_pipeline_state(
+            epi_read_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.epi_c_stage
             )
-            epi_producer_state = make_pipeline_state(
+            epi_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.epi_c_stage
             )
             tile_scheduler = TileSchedulerCls()
@@ -1302,9 +1303,9 @@ class GemmSm120(GemmSm90):
                 if warp_idx >= 4:
                     # Advance 2nd Math WG pipeline states to the end of 1st Math WG
                     if const_expr(pingpong_sched_skip):
-                        epi_read_state.advance_iters(c_tile_cnt)
-                        epi_producer_state.advance_iters(c_tile_cnt)
-                        ab_read_state.advance_iters(k_tile_cnt_static)
+                        epi_read_state.advance(c_tile_cnt)
+                        epi_producer_state.advance(c_tile_cnt)
+                        ab_read_state.advance(k_tile_cnt_static)
                         tile_scheduler.advance_to_next_work()
                         work_tile = tile_scheduler.get_current_work()
                     else:
@@ -1340,9 +1341,9 @@ class GemmSm120(GemmSm90):
                         # would wait forever. (Static grids never exceed the
                         # tile count, so this only bites under CLC.)
                         if work_tile.is_valid_tile:
-                            ab_read_state.advance_iters(k_tile_cnt)
-                            epi_read_state.advance_iters(c_cnt)
-                            epi_producer_state.advance_iters(c_cnt)
+                            ab_read_state.advance(k_tile_cnt)
+                            epi_read_state.advance(c_cnt)
+                            epi_producer_state.advance(c_cnt)
                             tile_scheduler.advance_to_next_work()
                             work_tile = tile_scheduler.get_current_work()
             while work_tile.is_valid_tile:
@@ -1522,9 +1523,9 @@ class GemmSm120(GemmSm90):
                 else:  # Skip a tile for pingpong
                     # Update starting load/store/mainloop pipeline states for the next tile
                     if const_expr(pingpong_sched_skip):
-                        epi_read_state.advance_iters(c_tile_cnt)
-                        epi_producer_state.advance_iters(c_tile_cnt)
-                        ab_read_state.advance_iters(k_tile_cnt_static)
+                        epi_read_state.advance(c_tile_cnt)
+                        epi_producer_state.advance(c_tile_cnt)
+                        ab_read_state.advance(k_tile_cnt_static)
                         tile_scheduler.advance_to_next_work(advance_count=self.mma_warp_groups)
                         work_tile = tile_scheduler.get_current_work()
                     else:
@@ -1542,7 +1543,7 @@ class GemmSm120(GemmSm90):
                             _, k_tile_cnt = tile_scheduler.get_split_k_tile_range(
                                 k_tile_total, split_idx_pp
                             )
-                            ab_read_state.advance_iters(k_tile_cnt)
+                            ab_read_state.advance(k_tile_cnt)
                             # Under split-K, only finalizer tiles run the epilogue (and
                             # thus produce/consume C stages); the peer advance must match.
                             c_cnt = Int32(c_tile_cnt)
@@ -1551,8 +1552,8 @@ class GemmSm120(GemmSm90):
                             ):
                                 if split_idx_pp != self.split_k - 1:
                                     c_cnt = Int32(0)
-                            epi_read_state.advance_iters(c_cnt)
-                            epi_producer_state.advance_iters(c_cnt)
+                            epi_read_state.advance(c_cnt)
+                            epi_producer_state.advance(c_cnt)
                             tile_scheduler.advance_to_next_work()
                             work_tile = tile_scheduler.get_current_work()
 

@@ -27,7 +27,7 @@ from quack.compile_utils import (
 )
 from quack.dsl import cute_op
 
-from quack.pipeline import make_pipeline_state, PipelineStasAsync
+from quack.pipeline import PipelineStasAsync
 from quack.reduce import row_reduce
 from quack.reduction_base import ReductionBase
 from quack.cache import jit_cache
@@ -1109,8 +1109,12 @@ class RMSNormBackward(ReductionBase):
         # This CTA is both producer and consumer of the reduction buffers: the producer
         # view gates publishing on the empty barriers, the consumer view tracks the
         # full-barrier phase. Both advance in lockstep, one stage per row iteration.
-        prod_state_reduce = make_pipeline_state(pipeline.PipelineUserType.Producer, self.stage)
-        cons_state_reduce = make_pipeline_state(pipeline.PipelineUserType.Consumer, self.stage)
+        prod_state_reduce = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Producer, self.stage
+        )
+        cons_state_reduce = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Consumer, self.stage
+        )
         next_wave_work_id = (NUM_PIPE_STAGES - 1) * gdim
         next_wave_row_id = next_wave_work_id * tiler_mn[0]
 
