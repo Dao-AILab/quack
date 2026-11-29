@@ -34,7 +34,7 @@ import subprocess
 # so the pinning here is NOT enough for the ptxas target: the explicit
 # ``_pin_dsl_arch`` re-latch at the bottom of this module is what actually
 # lands it. The env vars still matter for everything that reads them lazily
-# (QUACK_ARCH dispatch, the gpu-blind smem-capacity shim).
+# (QUACK_ARCH dispatch).
 #
 # The two overrides are pinned independently: QUACK_ARCH (dispatch) is
 # respected if the caller set it (the CI proxy legs), while CUTE_DSL_ARCH

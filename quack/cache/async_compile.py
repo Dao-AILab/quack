@@ -177,40 +177,6 @@ def _detect_arch_env() -> tuple[Optional[str], Optional[str]]:
     return quack_arch, cute_arch
 
 
-def _install_gpu_blind_device_attrs() -> None:
-    """Serve the DSL's one TRACE-time driver query from its own static table.
-
-    ``cute.compile`` is driver-free except for one path:
-    ``cutlass_dsl.cutlass._generate_kernel_attrs`` calls
-    ``cuDeviceGetAttribute(MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)`` when the
-    launch sets ``min_blocks_per_mp > 1`` without an explicit
-    ``preferred_smem_carveout`` (occupancy-bound kernels, e.g. the W4
-    small-N decode configs) — in a GPU-blind worker that raises
-    ``CUDA_ERROR_NOT_INITIALIZED`` and the key falls back to an in-process
-    compile. Answer it from the DSL's static per-arch capacity table
-    instead: SM total = per-CTA capacity + the 1 KiB reserved slice
-    (233472 on sm_90, verified against the driver), keyed by the pinned
-    ``CUTE_DSL_ARCH`` — so worker ``.o`` files stay bit-identical to
-    in-process compiles for the target arch. Any other attribute keeps the
-    original driver path (fails in the worker, consumer falls back, as
-    designed); an arch outside the table raises ValueError, which fails the
-    worker the same way."""
-    from cutlass.base_dsl.runtime import cuda as cuda_helpers
-    from cutlass.memory import get_smem_capacity_in_bytes
-
-    smem_attr = cuda_helpers.cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR
-    orig = cuda_helpers.get_device_attribute
-
-    def get_device_attribute(attribute, device_id: int = 0):
-        if attribute == smem_attr:
-            sm = os.environ.get("CUTE_DSL_ARCH", "").removesuffix("a")
-            capacity = get_smem_capacity_in_bytes(sm)
-            return capacity + 1024  # per-CTA capacity + reserved = SM total
-        return orig(attribute, device_id)
-
-    cuda_helpers.get_device_attribute = get_device_attribute
-
-
 def _pin_dsl_arch(cute_dsl_arch: Optional[str]) -> None:
     """Force the ptxas target onto the already-built DSL singleton.
 
@@ -253,11 +219,6 @@ def _pool_initializer(quack_arch: Optional[str], cute_dsl_arch: Optional[str]):
     # pinning (spawn: no; forkserver: yes, in the sidecar) — re-latch either
     # way, it is idempotent.
     _pin_dsl_arch(cute_dsl_arch)
-
-    if quack_arch is not None:
-        # GPU-blind: the driver can never answer, so the one trace-time
-        # device query must come from the static arch table.
-        _install_gpu_blind_device_attrs()
 
 
 def _pool_worker(mod_name: str, qualname: str, key_b64: str, o_path: str) -> Optional[str]:

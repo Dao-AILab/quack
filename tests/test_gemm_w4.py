@@ -500,6 +500,97 @@ def test_packed_fn_transform_async_compile(through_pool):
     torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
 
 
+def test_occupancy2_pool_object_matches_in_process(through_pool, tmp_path_factory, monkeypatch):
+    """An occupancy-2 decode kernel (min_blocks_per_mp=2) must export the same
+    .o from a GPU-blind pool worker as from an in-process compile. Regression
+    (cutlass-dsl 4.9): the DSL derives the automatic smem carveout only when the
+    CUDA device matches the target arch, so pool workers silently dropped the
+    kernel's preferred-carveout attribute and every numerical test still passed."""
+    from pathlib import Path
+
+    import quack.cache as cache_state
+    from quack.cache import async_compile
+    from quack.gemm_runtime import host
+
+    compile_fn = host._compile_gemm_epi
+    keys = []
+
+    def recording_compile(*args, **kwargs):
+        keys.append((args, kwargs))
+        return compile_fn(*args, **kwargs)
+
+    monkeypatch.setattr(host, "_compile_gemm_epi", recording_compile)
+    torch.manual_seed(4)
+    # weight geometry is static in the kernel: a shape no other test uses keeps
+    # the key cold in the session pool, which dedupes requests by key
+    m, n, k = 16, 640, 1280
+    act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    fmt = W4_FORMATS["qtip2s"]
+    q = _random_qtip_stream(fmt, n, k)
+    blob, _ = fmt.prepare(q, None)
+    out, compiled = through_pool(
+        lambda: gemm_w4a16(act, blob, wformat="qtip2s", tile_m=64, tile_n=16), cold=[compile_fn]
+    )
+    assert compiled == 1, "the compile did not go through the pool"
+    ref = act.float() @ fmt.dequant_reference(q, None).t()
+    atol = ref.abs().max().item() * 2**-7 + 1e-5
+    torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
+    pool_dir = Path(cache_state.CACHE_DIR)
+
+    # Same key, compiled in this (GPU-visible) process into a fresh cache dir.
+    in_process_dir = tmp_path_factory.mktemp("in_process")
+    monkeypatch.setattr(cache_state, "CACHE_DIR", str(in_process_dir))
+    args, kwargs = keys[-1]
+    saved = dict(compile_fn.cache)
+    compile_fn.cache.clear()
+    n_fallbacks = len(async_compile._fallbacks)
+    try:
+        with async_compile.suppress_pool():
+            compile_fn(*args, **kwargs)
+    finally:
+        compile_fn.cache.clear()
+        compile_fn.cache.update(saved)
+        del async_compile._fallbacks[n_fallbacks:]  # deliberate, not a pool miss
+    (in_process_obj,) = in_process_dir.rglob("*.o")
+    (pool_obj,) = pool_dir.rglob(in_process_obj.name)
+    assert pool_obj.read_bytes() == in_process_obj.read_bytes(), (
+        "pool .o differs from the in-process compile of the same key"
+    )
+    # On cutlass-dsl >= 4.9, also assert the .o actually carries the explicit
+    # preferred_smem_carveout=100 call inside __cute_internal_func_cuda_load
+    # (not just that both sides dropped it).
+    import platform
+    import re
+    import shutil
+    import subprocess
+    import cutlass
+
+    ver = tuple(int(p) for p in cutlass.__version__.split(".")[:2] if p.isdigit())
+    objdump = shutil.which("objdump")
+    if ver >= (4, 9) and platform.machine() == "x86_64" and objdump:
+        ver_out = subprocess.run([objdump, "--version"], capture_output=True, text=True).stdout
+        if "GNU objdump" in ver_out:
+            dis = subprocess.run(
+                [objdump, "-dr", str(pool_obj)], capture_output=True, text=True, check=True
+            ).stdout
+            # Extract __cute_internal_func_cuda_load and check that attr=9 (0x9 -> %esi)
+            # and value=100 (0x64 -> %edx) appear together right before a call.
+            m_fn = re.search(
+                r"<__cute_internal_func_cuda_load>:(.*?)(?:\n[0-9a-f]+ <|\Z)", dis, re.S
+            )
+            assert m_fn is not None, "__cute_internal_func_cuda_load not found in pool .o"
+            body = m_fn.group(1)
+            assert re.search(
+                r"mov\s+\$0x9,%esi\b(?:(?!\bcall\b).){0,200}mov\s+\$0x64,%edx\b(?:(?!\bcall\b).){0,200}\bcall\b",
+                body,
+                re.S,
+            ) or re.search(
+                r"mov\s+\$0x64,%edx\b(?:(?!\bcall\b).){0,200}mov\s+\$0x9,%esi\b(?:(?!\bcall\b).){0,200}\bcall\b",
+                body,
+                re.S,
+            ), "expected cudaFuncSetAttribute(PREFERRED_SHARED_MEMORY_CARVEOUT=9, 100) in pool .o"
+
+
 def test_format_is_its_own_transform_handle(monkeypatch):
     """A decode format is the ``transform_a=`` mod itself, whether it is
     written as a class or as a packed fn, and a registry name is only a way

@@ -865,6 +865,11 @@ class GemmSm90(GemmTmaBase):
             # occupancy > 1 (e.g. W4 decode shapes) needs the launch bound so
             # ptxas caps registers for 2 resident CTAs
             min_blocks_per_mp=self.occupancy,
+            # _compute_stages fills capacity // occupancy per CTA, so the DSL's
+            # auto carveout here is 100% (W4 decode: 2 x (113 + 1) KiB = 228 KiB).
+            # Pass it explicitly: the auto path needs a live device matching the
+            # target, which GPU-blind async-compile workers do not have.
+            preferred_smem_carveout=100 if self.occupancy > 1 else None,
             use_pdl=self.use_pdl,
         )
         return

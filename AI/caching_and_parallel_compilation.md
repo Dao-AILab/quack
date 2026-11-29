@@ -143,6 +143,16 @@ process pays the heavy import once, workers fork from it copy-on-write.
   initializes CUDA. (This flushed out a real bug: `import quack` used to initialize
   CUDA at import time via `rmsnorm_config._detect_arch_major()`; it now honors
   `QUACK_ARCH`.)
+- **Any kernel launching with `min_blocks_per_mp > 1` must also pass `preferred_smem_carveout`.**
+  When `min_blocks_per_mp > 1` and `preferred_smem_carveout is None`, CuTe DSL's
+  `_generate_kernel_attrs` queries the live CUDA driver for
+  `MAX_SHARED_MEMORY_PER_MULTIPROCESSOR` to auto-compute the carveout percentage.
+  In GPU-blind workers, 4.8.1 fails with `CUDA_ERROR_NOT_INITIALIZED` (falling back
+  to in-process compilation) and 4.9.0 silently drops the carveout attribute with a
+  warning (making pool `.o` files diverge from in-process `.o` files). Passing an
+  explicit `preferred_smem_carveout` (e.g. `100` for occupancy-2 kernels that fill
+  `smem_capacity // occupancy` per CTA, as in `GemmSm90`) bypasses the driver query
+  and keeps pool and in-process `.o` files byte-identical.
 - **`_neutral_main()`**: multiprocessing child prep re-executes the user's `__main__`
   script (`runpy.run_path`) so pickles referencing `__main__` resolve. Our tasks never
   reference `__main__`, and a user script with CUDA work at top level would kill every
