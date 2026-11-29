@@ -22,6 +22,7 @@ rules (which live with the transform handles:
 quack.operand_transform.host.pick_w4_cfg), and the split-k buffer reuse.
 """
 
+import math
 from typing import Optional
 
 import torch
@@ -30,8 +31,6 @@ from torch import Tensor
 from quack.cute_dsl_utils import get_device_capacity
 from quack.operand_transform.formats import decode_format
 from quack.epilogue.ops import ColVecLoad, RowVecLoad
-from quack.gemm import _split_k_buffers
-from quack.gemm_config import SplitKMode
 from quack.epilogue.frontend import gemm_epilogue
 from quack.operand_transform.host import (
     pick_w4_cfg as _pick_w4_cfg,
@@ -40,7 +39,62 @@ from quack.operand_transform.host import (
 
 __all__ = ["gemm_w4a16", "gemm_w4a8", "prepare_w4_weight", "quantize_act_per_token_fp8"]
 
+# Serial split-k turnstile + partials workspace, one grow-only pair of flat
+# buffers per (n_full, tile_m, tile_n, cluster_n, device): every call takes an
+# exact-shape contiguous view of the prefix, so the layout is the same as a
+# fresh allocation and memory is bounded by the largest M seen (keying on the
+# exact M kept one workspace per distinct M alive forever). The kernel leaves
+# the semaphore reset, so the prefix is reusable by any later M.
 _splitk_buf_cache = {}
+# Outgrown buffers that a CUDA graph was captured on: the graph keeps their
+# addresses, so they must stay alive. At most one per doubling.
+_splitk_buf_retired = []
+
+
+def _splitk_shapes(n_full: int, m_act: int, tile_m: int, tile_n: int, cluster_n: int):
+    """Semaphore / workspace shapes that _split_k_buffers allocates for the
+    kernel-oriented D (1, n_full, m_act), SERIAL, cluster_m 1, no 2-CTA MMA."""
+    ntile_m = (n_full + tile_m - 1) // tile_m
+    ntile_n = ((m_act + tile_n - 1) // tile_n + cluster_n - 1) // cluster_n * cluster_n
+    return (1, ntile_m, ntile_n), (1, ntile_m, ntile_n, tile_m * tile_n)
+
+
+def _splitk_buffers(out: Tensor, tile_m: int, tile_n: int, cluster_n: int):
+    # Assumes one stream per device: calls with different M share one buffer
+    # (calls with the same M already did), so concurrent split-k calls on two
+    # streams would race on the workspace and the semaphore.
+    m_act, n_full = out.shape
+    key = (n_full, tile_m, tile_n, cluster_n, out.device.index)
+    entry = _splitk_buf_cache.get(key)
+    capturing = torch.cuda.is_current_stream_capturing()
+    if entry is not None:
+        cached = entry[3]  # (M, views), published in one write below
+        if cached is not None and cached[0] == m_act:  # same M as last call
+            if capturing:
+                entry[2] = True
+            return cached[1]
+    sem_shape, ws_shape = _splitk_shapes(n_full, m_act, tile_m, tile_n, cluster_n)
+    sem_n, ws_n = math.prod(sem_shape), math.prod(ws_shape)
+    if entry is None or entry[0].numel() < sem_n or entry[1].numel() < ws_n:
+        cap_sem, cap_ws = sem_n, ws_n
+        if entry is not None:
+            # double, so a growing M reallocates O(log M) times
+            cap_sem = max(cap_sem, 2 * entry[0].numel())
+            cap_ws = max(cap_ws, 2 * entry[1].numel())
+            if entry[2]:
+                _splitk_buf_retired.append(entry)
+        entry = [
+            torch.zeros(cap_sem, dtype=torch.int32, device=out.device),
+            torch.empty(cap_ws, dtype=torch.float32, device=out.device),
+            False,  # captured into a CUDA graph
+            None,  # (M, (semaphore, workspace) views for that M)
+        ]
+        _splitk_buf_cache[key] = entry
+    if capturing:
+        entry[2] = True
+    views = (entry[0][:sem_n].view(sem_shape), entry[1][:ws_n].view(ws_shape))
+    entry[3] = (m_act, views)
+    return views
 
 
 def prepare_w4_weight(q, sf=None, wformat="qtip2s"):
@@ -110,15 +164,7 @@ def gemm_w4a16(
 
     bufs = None
     if split_k > 1:
-        # serial split-k turnstile + partials workspace; the kernel leaves the
-        # semaphore reset, so the buffers are cached and reused across calls
-        buf_key = (n_full, m_act, tile_m, tile_n, cluster_n, act.device.index)
-        bufs = _splitk_buf_cache.get(buf_key)
-        if bufs is None:
-            bufs = _split_k_buffers(
-                out.t()[None], SplitKMode.SERIAL, tile_m, tile_n, 1, cluster_n, False
-            )
-            _splitk_buf_cache[buf_key] = bufs
+        bufs = _splitk_buffers(out, tile_m, tile_n, cluster_n)
     # out crosses caller-oriented (M_act, N_full) row-major; the trace
     # relabels it to the kernel's (N_full, M_act) m-major D (cd_transposed)
     _w4a16_alpha.gemm(

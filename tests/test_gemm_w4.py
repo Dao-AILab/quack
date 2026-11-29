@@ -191,6 +191,114 @@ def test_gemm_w4a16_split_k_auto():
     torch.testing.assert_close(out_auto[:, :n].float(), ref, atol=atol, rtol=1e-2)
 
 
+def _awq_operands(n, k, seed):
+    torch.manual_seed(seed)
+    fmt = W4_FORMATS["int4awq"]
+    q, sf = fmt.quantize_reference(torch.randn(n, k, device="cuda", dtype=torch.float32))
+    return fmt.prepare(q, sf)
+
+
+def test_gemm_w4a16_split_k_workspace_bounded():
+    """Serving calls split-k at many distinct M. The cached turnstile +
+    partials workspace must not grow per distinct M: one grow-only buffer per
+    (shape, tile) key, bounded by 2x the largest M's need. Reusing the prefix
+    after a larger M must give the same bits as the ascending first pass
+    (serial split-k is deterministic, so any stale semaphore or wrong view
+    shows up as a mismatch)."""
+    import quack.gemm_w4 as gw
+
+    n, k = 1024, 4096
+    blob, sf_blob = _awq_operands(n, k, 17)
+    ms = list(range(1, 400, 4))  # 100 distinct M
+    gw._splitk_buf_cache.clear()
+    gw._splitk_buf_retired.clear()
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
+
+    def run(m):
+        act = torch.randn(
+            m,
+            k,
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=torch.Generator("cuda").manual_seed(m),
+        )
+        return gemm_w4a16(act, blob, sf_blob, wformat="int4awq", tile_m=128, tile_n=64, split_k=2)
+
+    first = {m: run(m) for m in ms}
+    torch.cuda.synchronize()
+    assert len(gw._splitk_buf_cache) == 1
+    out_bytes = sum(o.numel() * o.element_size() for o in first.values())
+    ws_need = n * (-(-ms[-1] // 64) * 64) * 4  # f32 partials for the largest M
+    held = torch.cuda.memory_allocated() - base - out_bytes
+    assert held <= 2 * ws_need + 2**20, f"split-k workspace holds {held} B for need {ws_need} B"
+    for m in reversed(ms):
+        assert torch.equal(run(m), first[m]), f"M={m} after larger M differs"
+
+
+@pytest.mark.parametrize("tile_m,tile_n,cluster_n", [(128, 16, 1), (64, 64, 1), (128, 128, 2)])
+def test_gemm_w4a16_split_k_shapes_match(tile_m, tile_n, cluster_n):
+    """The cache's shape arithmetic must equal what _split_k_buffers allocates."""
+    import quack.gemm_w4 as gw
+    from quack.gemm import _split_k_buffers
+    from quack.gemm_config import SplitKMode
+
+    for n_full, m in [(1024, 1), (1024, 17), (5120, 300), (51200, 2049)]:
+        sem, ws = _split_k_buffers(
+            torch.empty((1, n_full, m), device="meta"),
+            SplitKMode.SERIAL,
+            tile_m,
+            tile_n,
+            1,
+            cluster_n,
+            False,
+        )
+        assert gw._splitk_shapes(n_full, m, tile_m, tile_n, cluster_n) == (
+            tuple(sem.shape),
+            tuple(ws.shape),
+        )
+
+
+def test_gemm_w4a16_split_k_workspace_cuda_graph():
+    """A graph captured on the split-k buffers keeps their addresses: growing
+    the workspace for a larger eager M must not free them."""
+    import quack.gemm_w4 as gw
+
+    n, k = 1024, 4096
+    blob, sf_blob = _awq_operands(n, k, 18)
+    gw._splitk_buf_cache.clear()
+    gw._splitk_buf_retired.clear()
+    act = torch.randn(8, k, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty(8, n, device="cuda", dtype=torch.bfloat16)
+
+    def f():
+        gemm_w4a16(act, blob, sf_blob, out=out, wformat="int4awq", tile_m=128, tile_n=64, split_k=2)
+
+    f()
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        f()
+    torch.cuda.current_stream().wait_stream(s)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        f()
+    big = torch.randn(1024, k, device="cuda", dtype=torch.bfloat16)
+    gemm_w4a16(big, blob, sf_blob, wformat="int4awq", tile_m=128, tile_n=64, split_k=2)
+    assert len(gw._splitk_buf_retired) == 1  # the captured buffers were kept
+    # Had the captured buffers been freed, same-size allocations would land on
+    # them and the replay (which writes partials and resets the semaphore)
+    # would overwrite those tensors.
+    junk = [torch.full((8,), 7, device="cuda", dtype=torch.int32) for _ in range(64)]
+    junk += [torch.full((128 * 64 * 8,), 7.0, device="cuda") for _ in range(64)]
+    act.copy_(torch.randn_like(act))
+    g.replay()
+    torch.cuda.synchronize()
+    assert all(bool((t == 7).all()) for t in junk), "graph replay wrote into freed split-k buffers"
+    expect = gemm_w4a16(act, blob, sf_blob, wformat="int4awq", tile_m=128, tile_n=64, split_k=2)
+    assert torch.equal(out, expect)
+
+
 @pytest.mark.parametrize(
     "fmtname", ["nvfp4", "mxfp4", "mxfp8", "int4", "int4_g64", "int4_g32", "int4awq"]
 )
