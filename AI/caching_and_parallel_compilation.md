@@ -270,9 +270,9 @@ gap prints the missing tests and flips the exit status to failure.
 
 ### CI (`.github/actions/gpu-test/action.yml`)
 
-Single pass: `pytest tests/ -n $NUM_GPUS --dist worksteal --async-compile=$((12 * NUM_GPUS))`
-(12 compile processes per xdist worker on its 8 CPUs: the private pools are busy at
-different times, and an idle one costs nothing). The
+Single pass: `pytest tests/ -n $NUM_GPUS --dist worksteal --async-compile=$((8 * NUM_GPUS))`
+(8 compile processes per xdist worker, one per CPU it is given: the private pools are
+busy at different times, and an idle one costs nothing). The
 persistent `QUACK_CACHE_DIR` carries `.o` files across runs: one directory shared by
 the Slurm (H100) runners, a per-runner one under Docker or Apptainer. Tuning results
 (`QUACK_AUTOTUNE_CACHE_DIR`) and Inductor/Triton caches are per run. Cross-arch legs
