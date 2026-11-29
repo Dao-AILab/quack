@@ -1,20 +1,11 @@
 __version__ = "0.6.5"
 
 import importlib
-import os
 import sys
 import types
 from typing import TYPE_CHECKING
 
 import quack.dsl as _quack_dsl  # noqa: F401
-
-if os.environ.get("CUTE_DSL_PTXAS_PATH", None) is not None:
-    from quack.dsl import cute_dsl_ptxas as _cute_dsl_ptxas
-
-    # Patch before importing any modules that instantiate CuTeDSL. The patch
-    # forces PTX dumping so the CUDA library loader can replace CUTLASS DSL's
-    # embedded ptxas-library cubin with one assembled by system ptxas.
-    _cute_dsl_ptxas.patch()
 
 # Pythonic CuTe tensor indexing (`:` / `...` sugar) is installed as a side effect
 # of importing `quack.dsl`, which imports `quack.dsl.cute_tensor_indexing` and
