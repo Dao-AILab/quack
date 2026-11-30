@@ -79,7 +79,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { gpu: b300, cuda: cu132 }
+          # Re-enable when dedalusb300 is back online.
+          # - { gpu: b300, cuda: cu132 }
           - { gpu: h100, cuda: cu132 }
           - { gpu: h100, cuda: cu132, arch: '120' }
     runs-on: [self-hosted, '${{ matrix.gpu }}']
