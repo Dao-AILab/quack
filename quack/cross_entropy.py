@@ -282,18 +282,18 @@ class CrossEntropy(ReductionBase):
         x_cute = fake_tensor(dtype, (batch_sym, N), div)
         dx_cute = fake_tensor(dtype, (batch_sym, N), div) if has_dx else None
         target_cute = fake_tensor(target_dtype, (batch_sym,))
+        # With partial LSEs, N counts partials rather than classes.
+        num_classes = N if target_logit_dtype is None else cute.sym_int()
         if target_logit_dtype is not None:
             if target_logit_ndim == 2:
-                target_logit_cute = fake_tensor(
-                    target_logit_dtype, (batch_sym, cute.sym_int()), div
-                )
+                target_logit_cute = fake_tensor(target_logit_dtype, (batch_sym, num_classes), div)
             else:
                 target_logit_cute = fake_tensor(target_logit_dtype, (batch_sym,))
         else:
             target_logit_cute = None
         loss_cute = fake_tensor(Float32, (batch_sym,))
         lse_cute = fake_tensor(Float32, (batch_sym,)) if has_lse else None
-        weight_cute = fake_tensor(weight_dtype, (N,)) if weight_dtype is not None else None
+        weight_cute = fake_tensor(weight_dtype, (num_classes,), leading_dim=None)
         # If there's dx, it's faster to not use online softmax since we want the exp(x - max)
         return cute.compile(
             CrossEntropy(dtype, N, online_softmax=not has_dx),
@@ -308,6 +308,15 @@ class CrossEntropy(ReductionBase):
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )
+
+
+def _normalize_ignore_index(target: Tensor, ignore_index: int) -> tuple[Tensor, int]:
+    if -(2**31) <= ignore_index < 2**31:
+        return target, ignore_index
+    # Native class indices are int32. Only an int64 target can contain this ignore label.
+    if target.dtype == torch.int64:
+        target = torch.where(target == ignore_index, -1, target)
+    return target, -1
 
 
 @cute_op("quack::cross_entropy_fwd_out", mutates_args={"loss", "lse", "dx"})
@@ -347,6 +356,7 @@ def cross_entropy_fwd_out(
         return
     N = x.size(1)
     dtype = torch2cute_dtype_map[x.dtype]
+    target, ignore_index = _normalize_ignore_index(target, ignore_index)
     target_dtype = torch2cute_dtype_map[target.dtype]
     target_logit_dtype = (
         torch2cute_dtype_map[target_logit.dtype] if target_logit is not None else None
@@ -557,7 +567,7 @@ class CrossEntropyBackward:
             Float32, (batch_sym,), stride=(cute.sym_int64(),)
         )
         lse_cute = fake_tensor(Float32, (batch_sym,))
-        weight_cute = fake_tensor(weight_dtype, (N,)) if weight_dtype is not None else None
+        weight_cute = fake_tensor(weight_dtype, (N,), leading_dim=None)
         return cute.compile(
             CrossEntropyBackward(dtype, N),
             x_cute,
@@ -609,6 +619,7 @@ def _cross_entropy_backward(
         return
     N = x.size(1)
     dtype = torch2cute_dtype_map[x.dtype]
+    target, ignore_index = _normalize_ignore_index(target, ignore_index)
     target_dtype = torch2cute_dtype_map[target.dtype]
     weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
     CrossEntropyBackward.compile(dtype, target_dtype, N, weight_dtype)(
@@ -731,8 +742,9 @@ def cross_entropy(
         weight: Optional per-class weight tensor of shape (N,)
         ignore_index: Index to ignore in loss computation (loss will be 0 for these indices)
         reduction: Specifies the reduction to apply to the output:
-            'none': no reduction will be applied (default)
-            'mean': the sum of the output will be divided by the number of elements
+            'none': no reduction will be applied
+            'mean': divide the summed loss by the number of non-ignored targets,
+                or by the sum of their class weights when weight is given (default)
             'sum': the output will be summed
         inplace_backward: Whether to perform backward pass in-place
 
@@ -742,6 +754,7 @@ def cross_entropy(
             - If reduction='mean': scalar tensor with mean loss
             - If reduction='sum': scalar tensor with sum of losses
     """
+    target, ignore_index = _normalize_ignore_index(target, ignore_index)
     loss = CrossEntropyFunction.apply(
         x,
         target,
@@ -753,7 +766,8 @@ def cross_entropy(
     if reduction == "mean":
         if weight is not None:
             valid = target != ignore_index
-            denom = (weight[target.clamp(min=0)] * valid).sum()
+            target_weight = weight[torch.where(valid, target, 0)]
+            denom = torch.where(valid, target_weight, 0).sum(dtype=loss.dtype)
             return loss.sum() / denom
         return loss.sum() / (target != ignore_index).sum().float()
     elif reduction == "sum":
