@@ -1,16 +1,17 @@
 import argparse
+from functools import partial
 import os
 
 os.environ.setdefault("TORCH_COMPILE_DYNAMIC", "0")
 
 import torch
 import torch.nn.functional as F
-from triton.testing import Benchmark, do_bench, perf_report
+from triton.testing import Benchmark, perf_report
 
 import cutlass
 import cutlass.torch as cutlass_torch
 
-from quack.bench.bench_utils import run_and_print
+from quack.bench.bench_utils import do_bench, run_and_print
 from quack.cross_entropy import cross_entropy, cross_entropy_fwd
 
 
@@ -40,15 +41,13 @@ def _result(num_bytes: int, ms: float) -> dict:
     return {"ms": round(ms, 4), "GB/s": round(gbps)}
 
 
-def _bench(fn, **kwargs) -> float:
-    return do_bench(fn, warmup=10, rep=100, **kwargs)
-
-
 def _providers():
     return [("quack", "quack"), ("torch_compile", "torch.compile")]
 
 
-def make_fwd_benchmark(dtype_name: str, return_dx: bool, x_vals=None) -> Benchmark:
+def make_fwd_benchmark(
+    dtype_name: str, return_dx: bool, x_vals=None, l2_cold: bool = True
+) -> Benchmark:
     line_vals, line_names = zip(*_providers())
     suffix = dtype_name + ("-with-dx" if return_dx else "")
     return Benchmark(
@@ -58,13 +57,13 @@ def make_fwd_benchmark(dtype_name: str, return_dx: bool, x_vals=None) -> Benchma
         line_vals=list(line_vals),
         line_names=list(line_names),
         plot_name=f"cross-entropy-fwd-{suffix}",
-        args={"dtype_name": dtype_name, "return_dx": return_dx},
+        args={"dtype_name": dtype_name, "return_dx": return_dx, "l2_cold": l2_cold},
         xlabel="(M, N)",
         ylabel="GB/s",
     )
 
 
-def make_bwd_benchmark(dtype_name: str, x_vals=None) -> Benchmark:
+def make_bwd_benchmark(dtype_name: str, x_vals=None, l2_cold: bool = True) -> Benchmark:
     line_vals, line_names = zip(*_providers())
     return Benchmark(
         x_names=["M", "N"],
@@ -73,13 +72,13 @@ def make_bwd_benchmark(dtype_name: str, x_vals=None) -> Benchmark:
         line_vals=list(line_vals),
         line_names=list(line_names),
         plot_name=f"cross-entropy-bwd-{dtype_name}",
-        args={"dtype_name": dtype_name},
+        args={"dtype_name": dtype_name, "l2_cold": l2_cold},
         xlabel="(M, N)",
         ylabel="GB/s",
     )
 
 
-def cross_entropy_fwd_runner(M, N, provider, dtype_name, return_dx):
+def cross_entropy_fwd_runner(M, N, provider, dtype_name, return_dx, l2_cold=True):
     dtype = DTYPE_MAP[dtype_name]
     torch_dtype = cutlass_torch.dtype(dtype)
     db = dtype.width // 8
@@ -88,14 +87,14 @@ def cross_entropy_fwd_runner(M, N, provider, dtype_name, return_dx):
     target = torch.randint(0, N, (M,), device="cuda", dtype=torch.int64)
 
     if provider == "quack":
-        fn = lambda: cross_entropy_fwd(x, target, return_dx=return_dx)
-        ms = _bench(fn)
+        fn = partial(cross_entropy_fwd, x, target, return_dx=return_dx)
+        ms = do_bench(fn, l2_cold=l2_cold)
         # I/O: read x (+ write dx if return_dx) + read target + write loss
         nbytes = M * N * db * (2 if return_dx else 1) + M * 8 + M * 4
     elif provider == "torch_compile":
         compiled = torch.compile(lambda x, target: F.cross_entropy(x, target, reduction="none"))
-        fn = lambda: compiled(x, target)
-        ms = _bench(fn)
+        fn = partial(compiled, x, target)
+        ms = do_bench(fn, l2_cold=l2_cold)
         nbytes = M * N * db + M * 8 + M * 4
     else:
         raise ValueError(provider)
@@ -103,7 +102,7 @@ def cross_entropy_fwd_runner(M, N, provider, dtype_name, return_dx):
     return _result(nbytes, ms)
 
 
-def cross_entropy_bwd_runner(M, N, provider, dtype_name):
+def cross_entropy_bwd_runner(M, N, provider, dtype_name, l2_cold=True):
     dtype = DTYPE_MAP[dtype_name]
     torch_dtype = cutlass_torch.dtype(dtype)
 
@@ -114,14 +113,14 @@ def cross_entropy_bwd_runner(M, N, provider, dtype_name):
     if provider == "quack":
         loss = cross_entropy(x, target, reduction="none")
         fn = lambda: torch.autograd.grad(loss, x, grad_outputs=dloss, retain_graph=True)
-        ms = _bench(fn, grad_to_none=(x,))
+        ms = do_bench(fn, l2_cold=l2_cold, grad_to_none=(x,))
     elif provider == "torch_compile":
         x_ref = x.detach().clone().requires_grad_()
         loss_ref = F.cross_entropy(x_ref, target, reduction="none")
         compiled = torch.compile(
             lambda: torch.autograd.grad(loss_ref, x_ref, grad_outputs=dloss, retain_graph=True)
         )
-        ms = _bench(compiled, grad_to_none=(x_ref,))
+        ms = do_bench(compiled, l2_cold=l2_cold, grad_to_none=(x_ref,))
     else:
         raise ValueError(provider)
 
@@ -142,20 +141,28 @@ def main():
     parser.add_argument("--fwd_dx", action="store_true", help="Forward pass that also computes dx")
     parser.add_argument("--M", type=int, default=None, help="Bench a single M (requires --N)")
     parser.add_argument("--N", type=int, default=None, help="Bench a single N (requires --M)")
+    parser.add_argument(
+        "--l2-hot",
+        action="store_true",
+        help="Run single-buffer L2-hot CUDA graph instead of default L2-cold rotation",
+    )
     parser.add_argument("--save_path", default=None)
     args = parser.parse_args()
 
     if (args.M is None) != (args.N is None):
         parser.error("--M and --N must be given together")
     x_vals = [(args.M, args.N)] if args.M is not None else None
+    l2_cold = not args.l2_hot
 
     torch.manual_seed(0)
     cutlass.cuda.initialize_cuda_context()
 
     if args.backward:
-        bench = perf_report(make_bwd_benchmark(args.dtype, x_vals))(cross_entropy_bwd_runner)
+        bench = perf_report(make_bwd_benchmark(args.dtype, x_vals, l2_cold=l2_cold))(
+            cross_entropy_bwd_runner
+        )
     else:
-        bench = perf_report(make_fwd_benchmark(args.dtype, args.fwd_dx, x_vals))(
+        bench = perf_report(make_fwd_benchmark(args.dtype, args.fwd_dx, x_vals, l2_cold=l2_cold))(
             cross_entropy_fwd_runner
         )
 

@@ -1,11 +1,19 @@
 # Copyright (c) 2025, Wentao Guo, Ted Zadouri, Tri Dao.
 
+import math
+
 import pytest
 import torch
 
+from quack.autotuner import AutotuneConfig
 from quack.cute_dsl_utils import get_device_capacity
 from quack.rmsnorm import (
-    _compile_rmsnorm_fwd,
+    RMSNorm,
+    RMSNormBackward,
+    _compile_rmsnorm_bwd_kernel,
+    _compile_rmsnorm_fwd_kernel,
+    layernorm_bwd,
+    layernorm_fwd,
     rmsnorm,
     rmsnorm_bwd,
     rmsnorm_bwd_ref,
@@ -14,7 +22,14 @@ from quack.rmsnorm import (
     rmsnorm_fwd_tuned,
     rmsnorm_ref,
 )
-from quack.rmsnorm_config import RmsNormBwdConfig, RmsNormFwdConfig
+from quack.rmsnorm_config import (
+    RmsNormBwdConfig,
+    RmsNormFwdConfig,
+    _max_dynamic_smem_bytes,
+    prune_invalid_rmsnorm_bwd_configs,
+    prune_invalid_rmsnorm_fwd_configs,
+    resolve_rmsnorm_fwd_config,
+)
 
 torch._dynamo.config.cache_size_limit = 1024
 torch._dynamo.config.accumulated_cache_size_limit = 1024
@@ -45,12 +60,28 @@ def test_rmsnorm_forward_backward(M, N, input_dtype, weight_dtype, eps, use_comp
     """Test RMSNorm forward pass against reference implementation."""
     if N >= 256 * 1024 and input_dtype == torch.float32 and M >= 8 * 1024:
         pytest.skip("Skipping large tensor test for float32 to avoid OOM")
-    major, _ = torch.cuda.get_device_capability()
-    if major == 12:
-        # SM12x 99 KB SMEM: bwd double-buffers 2 tensors; fp32 exceeds at N > 32K, fp16/bf16 at N > 64K
-        smem_n_limit = 32768 if input_dtype == torch.float32 else 65536
-        if N > smem_n_limit:
-            pytest.skip("SM12x: exceeds 99 KB SMEM")
+    # Skip shapes that exceed per-CTA opt-in dynamic SMEM on lower-SMEM / smaller-cluster GPUs.
+    # For the power-of-2 N grid above (all N <= 262144 fit on SM90/SM100 227 KB, max cluster 16):
+    # - SM120 (99 KB, max cluster 8): skips fwd for N > 131072 (fp32); skips bwd for
+    #   N > 131072 (bf16/fp16) and N > 65536 (fp32).
+    # - SM80 (163 KB, no clusters): skips fwd for N > 65536 (bf16/fp16) / N > 32768 (fp32);
+    #   skips bwd for N > 32768 (bf16/fp16) / N > 16384 (fp32).
+    # - SM86/SM89 (99 KB, no clusters): skips fwd for N > 32768 (bf16/fp16) / N > 16384 (fp32);
+    #   skips bwd for N > 16384 (bf16/fp16) / N > 8192 (fp32).
+    major, _ = get_device_capacity()
+    cap = _max_dynamic_smem_bytes()
+    x_bits = input_dtype.itemsize * 8
+    w_bits = weight_dtype.itemsize * 8 if weight_dtype is not None else x_bits
+    vecsize = math.gcd(N, 128 // max(x_bits, w_bits))
+    fwd_cfg = RmsNormFwdConfig.from_analytical_heuristic(N, x_bits, vecsize=vecsize)
+    if cap and fwd_cfg.smem_bytes(N, x_bits, vecsize=vecsize, arch_major=major) > cap:
+        pytest.skip(f"sm_{major}x: fwd exceeds {cap} B opt-in SMEM")
+    bwd_cfg = RmsNormBwdConfig.from_analytical_heuristic(
+        N, x_bits, x_bits, T_hint=M, num_acc=int(weight_dtype is not None), vecsize=vecsize
+    )
+    skip_bwd = bool(
+        cap and bwd_cfg.smem_bytes(N, x_bits, x_bits, vecsize=vecsize, arch_major=major) > cap
+    )
     torch.cuda.empty_cache()
     device = "cuda"
     atol = TOLERANCES[input_dtype]
@@ -63,15 +94,14 @@ def test_rmsnorm_forward_backward(M, N, input_dtype, weight_dtype, eps, use_comp
     x_ref = x.detach().clone().requires_grad_()
     weight_ref = weight.detach().clone().requires_grad_() if weight is not None else None
     function = torch.compile(rmsnorm, fullgraph=True) if use_compile else rmsnorm
-    # Compile ref for large inputs to avoid OOMs.
-    compile_ref = N >= 256 * 1024 and M >= 8 * 1024
+    # Compile ref for large inputs so eager autograd intermediates don't OOM 32 GiB GPUs (e.g. 5090).
+    compile_ref = N >= 128 * 1024 and M >= 8 * 1024
     ref_function = torch.compile(rmsnorm_ref) if compile_ref else rmsnorm_ref
     # Run all kernel calls (fwd + bwd) first, then do numerical assertions.
     # and bwd kernels to be dispatched (and therefore compiled). `assert_close` raises
     # on fake tensors, so run all kernel calls FIRST, then do numerical assertions.
     out = function(x, weight, eps=eps)
     out_ref = ref_function(x_ref, weight_ref, eps=eps)
-    skip_bwd = N > 128 * 1024 and input_dtype == torch.float32  # Not enough smem for bwd
     if not skip_bwd:
         grad_out = torch.randn_like(out)
         torch.cuda.synchronize()
@@ -387,39 +417,39 @@ def test_rmsnorm_compile_cache():
     eps = 1e-6
 
     # Clear cache
-    _compile_rmsnorm_fwd.cache_clear()
-    assert _compile_rmsnorm_fwd.cache_info().currsize == 0
+    _compile_rmsnorm_fwd_kernel.cache_clear()
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 0
 
     x1 = torch.randn(M, N, device=device, dtype=torch.float16)
     weight1 = torch.randn(N, device=device, dtype=torch.float32)
 
     # First call should compile
     out1 = rmsnorm_fwd(x1, weight1, eps=eps)
-    assert _compile_rmsnorm_fwd.cache_info().currsize == 1
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 1
 
     # Same shape should reuse cache
     x2 = torch.randn(M, N, device=device, dtype=torch.float16)
     weight2 = torch.randn(N, device=device, dtype=torch.float32)
     out2 = rmsnorm_fwd(x2, weight2, eps=eps)
-    assert _compile_rmsnorm_fwd.cache_info().currsize == 1
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 1
 
     # Changing batch size should reuse cache
     x2 = torch.randn(M * 2, N, device=device, dtype=torch.float16)
     weight2 = torch.randn(N, device=device, dtype=torch.float32)
     out2 = rmsnorm_fwd(x2, weight2, eps=eps)
-    assert _compile_rmsnorm_fwd.cache_info().currsize == 1
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 1
 
     # Different shape should create new cache entry
     x3 = torch.randn(M, N * 2, device=device, dtype=torch.float16)
     weight3 = torch.randn(N * 2, device=device, dtype=torch.float32)
     out3 = rmsnorm_fwd(x3, weight3, eps=eps)
-    assert _compile_rmsnorm_fwd.cache_info().currsize == 2
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 2
 
     # Different dtype should create new cache entry
     x4 = torch.randn(M, N, device=device, dtype=torch.float32)
     weight4 = torch.randn(N, device=device, dtype=torch.float32)
     out4 = rmsnorm_fwd(x4, weight4, eps=eps)
-    assert _compile_rmsnorm_fwd.cache_info().currsize == 3
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 3
 
 
 @pytest.mark.parametrize("use_compile", [False, True])
@@ -820,26 +850,59 @@ def test_rmsnorm_bwd_tuned_config(num_threads, threads_per_row, cluster_n, reloa
         use_tma=False,
         smem_stages=2,
     )
-    rmsnorm_bwd_tuned.fn(
-        x,
-        weight,
-        dout,
-        rstd,
-        dx,
-        dw_partial=dw_partial,
-        db_partial=None,
-        dresidual_out=None,
-        dresidual=None,
-        sm_count=sm_count,
-        per_head=False,
-        has_dw_partial=True,
-        has_db_partial=False,
-        config=config,
+    kwargs = dict(dw_partial=dw_partial, has_dw_partial=True, sm_count=sm_count)
+    capacity = _max_dynamic_smem_bytes()
+    needed = config.smem_bytes(N, 16, 16, vecsize=8, arch_major=device_capacity)
+    candidate = AutotuneConfig(config=config)
+    # Include a one-row CTA that fits even when the four-row candidate does not.
+    other = AutotuneConfig(config=RmsNormBwdConfig(128, 128, 1, None, None, False))
+    candidates = prune_invalid_rmsnorm_bwd_configs(
+        [candidate, other], dict(x=x, weight=weight, dout=dout, dx=dx)
     )
-    dw = dw_partial.sum(dim=0).to(weight.dtype)
+    if capacity and needed > capacity:
+        assert candidates == [other]
+        assert needed == 131104  # two bf16 tiles, four rows, two stages + 32 reduction bytes
+        major, minor = get_device_capacity()
+        with pytest.raises(
+            ValueError, match=f"{needed} bytes.*sm_{major}{minor} supports {capacity} bytes"
+        ):
+            rmsnorm_bwd_tuned.fn(x, weight, dout, rstd, dx, **kwargs, config=config)
+        # The explicit config is impossible, not the shape: check the analytical path.
+        dx, dw, _, _ = rmsnorm_bwd(x, weight, dout, rstd)
+    else:
+        assert candidates == [candidate, other]
+        rmsnorm_bwd_tuned.fn(x, weight, dout, rstd, dx, **kwargs, config=config)
+        dw = dw_partial.sum(dim=0).to(weight.dtype)
     dx_ref, dw_ref = rmsnorm_bwd_ref(x, weight, dout, rstd, eps=1e-6)
     torch.testing.assert_close(dx, dx_ref, atol=2 * TOLERANCES[dtype], rtol=1e-3)
     torch.testing.assert_close(dw, dw_ref, atol=2 * TOLERANCES[dtype], rtol=1e-3)
+
+
+def test_rmsnorm_bwd_prune_no_smem_fit():
+    """Autotune pruners must raise a clear error when every candidate overflows CTA smem."""
+    capacity = _max_dynamic_smem_bytes()
+    if not capacity:
+        pytest.skip("No target arch smem capacity available")
+    x = torch.empty(1, 65536, device="meta", dtype=torch.float32)
+    bwd_configs = [
+        AutotuneConfig(config=RmsNormBwdConfig(128, 128, 1, None, None, False, stages))
+        for stages in (3, 2)
+    ]
+    major, minor = get_device_capacity()
+    with pytest.raises(
+        ValueError,
+        match=f"N=65536, x=32 bits, dout=32 bits: smallest requires 1048608 bytes.*"
+        f"sm_{major}{minor} supports {capacity} bytes",
+    ):
+        prune_invalid_rmsnorm_bwd_configs(bwd_configs, dict(x=x, dout=x))
+
+    fwd_configs = [AutotuneConfig(config=RmsNormFwdConfig(128, 128, 1, None, False))]
+    with pytest.raises(
+        ValueError,
+        match=f"N=65536, x=32 bits: smallest requires 262160 bytes.*"
+        f"sm_{major}{minor} supports {capacity} bytes",
+    ):
+        prune_invalid_rmsnorm_fwd_configs(fwd_configs, dict(x=x))
 
 
 def test_rmsnorm_fwd_tuned_dispatch():
@@ -939,3 +1002,529 @@ def test_rmsnorm_bwd_tuned_requires_config():
     dx = torch.empty_like(x)
     with pytest.raises(RuntimeError, match="requires a config"):
         rmsnorm_bwd_tuned.fn(x, weight, dout, rstd, dx)
+
+
+def test_rmsnorm_bwd_config_sm120_smem_budget():
+    """Regression test: SM120 heuristic must stay within 99 KB dynamic smem and max_cluster=8,
+    while SM100 (227 KB) and SM90 keep their separate arch ladders.
+    """
+    sm120_cap = _max_dynamic_smem_bytes(arch_major=12)
+    sm100_cap = _max_dynamic_smem_bytes(arch_major=10)
+    sm90_cap = _max_dynamic_smem_bytes(arch_major=9)
+    assert sm120_cap == 101376
+    assert sm100_cap == 232448
+    assert sm90_cap == 232448
+
+    # All widths that fit in SM120 99 KB smem (up to 64K fp32 / 128K bf16 with cluster_n=8, stages=1)
+    cases = [
+        (dw, dout_w, N)
+        for dw, dout_w, Ns in [
+            (
+                32,
+                32,
+                [1024, 4096, 6144, 6152, 7168, 8192, 10240, 12284, 16384, 32768, 49152, 65536],
+            ),
+            (16, 16, [1024, 4096, 8192, 12288, 12304, 16384, 24576, 32768, 65536, 98304, 131072]),
+            (32, 16, [6144, 8192, 16384, 32768, 65536]),
+        ]
+        for N in Ns
+    ]
+    for dw, dout_w, N in cases:
+        vecsize = math.gcd(N, 128 // max(dw, dout_w))
+        for T_hint in (0, 1, 199, 4096):
+            for num_acc in (1, 2):
+                for is_ln in (False, True):
+                    cfg = RmsNormBwdConfig.from_analytical_heuristic(
+                        N,
+                        dw,
+                        dout_w,
+                        arch_major=12,
+                        T_hint=T_hint,
+                        num_acc=num_acc,
+                        vecsize=vecsize,
+                        is_layernorm=is_ln,
+                    )
+                    assert cfg.cluster_n in (1, 2, 4, 8), (
+                        f"SM120 cluster_n must be power-of-2 <= 8 for {(N, dw, dout_w)}: {cfg}"
+                    )
+                    est = cfg.smem_bytes(
+                        N,
+                        dw,
+                        dout_w,
+                        vecsize=vecsize,
+                        arch_major=12,
+                        is_layernorm=is_ln,
+                    )
+                    assert est <= sm120_cap, (
+                        f"SM120 smem overflow for N={N} dw={dw} dout_w={dout_w} T={T_hint}: "
+                        f"est={est} > {sm120_cap}, cfg={cfg}"
+                    )
+
+    # Specifically verify the previously-failing regimes:
+    cfg_8k_f32 = RmsNormBwdConfig.from_analytical_heuristic(8192, 32, 32, arch_major=12)
+    assert cfg_8k_f32.cluster_n >= 2 and cfg_8k_f32.smem_stages == 2
+    cfg_16k_bf16 = RmsNormBwdConfig.from_analytical_heuristic(16384, 16, 16, arch_major=12)
+    assert cfg_16k_bf16.cluster_n >= 2 and cfg_16k_bf16.smem_stages == 2
+    cfg_64k_f32 = RmsNormBwdConfig.from_analytical_heuristic(65536, 32, 32, arch_major=12)
+    assert cfg_64k_f32.cluster_n == 8 and cfg_64k_f32.smem_stages == 1
+    cfg_128k_bf16 = RmsNormBwdConfig.from_analytical_heuristic(131072, 16, 16, arch_major=12)
+    assert cfg_128k_bf16.cluster_n == 8 and cfg_128k_bf16.smem_stages == 1
+
+    # SM100 (227 KB smem) must remain single-CTA double-buffered for 8K fp32 and 16K bf16,
+    # SM90 uses 2-CTA TMA for 16K bf16, and SM8x stays non-clustered non-TMA with smem_stages=1
+    # fallback + reload_wdy/reload_x for wide rows.
+    cfg_sm100_8k = RmsNormBwdConfig.from_analytical_heuristic(8192, 32, 32, arch_major=10)
+    assert cfg_sm100_8k.cluster_n == 1 and cfg_sm100_8k.smem_stages == 2
+    cfg_sm100_16k = RmsNormBwdConfig.from_analytical_heuristic(16384, 16, 16, arch_major=10)
+    assert cfg_sm100_16k.cluster_n == 1 and cfg_sm100_16k.smem_stages == 2
+    cfg_sm90_16k = RmsNormBwdConfig.from_analytical_heuristic(16384, 16, 16, arch_major=9)
+    assert cfg_sm90_16k.cluster_n == 2 and cfg_sm90_16k.use_tma
+    cfg_sm80_16k = RmsNormBwdConfig.from_analytical_heuristic(16384, 16, 16, arch_major=8)
+    sm8x_cap = _max_dynamic_smem_bytes(8)
+    assert (
+        cfg_sm80_16k.cluster_n == 1
+        and not cfg_sm80_16k.use_tma
+        and cfg_sm80_16k.reload_wdy == "smem"
+        # A100 (sm_80, 163 KB) fits 2 stages (128 KB); RTX 3090/4090 (sm_86/sm_89, 99 KB) step to 1.
+        and cfg_sm80_16k.smem_stages == (2 if sm8x_cap >= 132 * 1024 else 1)
+    )
+    # Explicitly verify SM86/SM89 (99 KB) steps bf16 16K and fp32 8K down to smem_stages=1
+    # while SM80 (163 KB) keeps smem_stages=2 for bf16 16K and steps bf16 32K down to 1.
+    assert _max_dynamic_smem_bytes(8, 0) == 166912
+    assert _max_dynamic_smem_bytes(8, 6) == 101376
+    assert _max_dynamic_smem_bytes(8, 9) == 101376
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(
+            16384, 16, 16, arch_major=8, arch_minor=0
+        ).smem_stages
+        == 2
+    )
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(
+            16384, 16, 16, arch_major=8, arch_minor=9
+        ).smem_stages
+        == 1
+    )
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(
+            8192, 32, 32, arch_major=8, arch_minor=9
+        ).smem_stages
+        == 1
+    )
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(
+            8192, 16, 16, arch_major=8, arch_minor=9
+        ).smem_stages
+        == 2
+    )
+    cfg_sm80_32k = RmsNormBwdConfig.from_analytical_heuristic(
+        32768, 16, 16, arch_major=8, arch_minor=0
+    )
+    assert (
+        cfg_sm80_32k.cluster_n == 1
+        and not cfg_sm80_32k.use_tma
+        and cfg_sm80_32k.reload_wdy == "smem"
+        and cfg_sm80_32k.reload_x == "smem"
+        and cfg_sm80_32k.smem_stages == 1
+    )
+
+    # TMA alignment guard: non-16B-aligned row strides must disable TMA even when cluster_n >= 2.
+    for odd_n, width in ((4097, 32), (8193, 16), (8193, 32), (24577, 16)):
+        c_tma = RmsNormBwdConfig(128, 128, 2, "smem", None, True, smem_stages=2)
+        assert not c_tma.uses_tma(odd_n, width, width, per_head=False), (
+            f"uses_tma must be False for unaligned N={odd_n}, width={width}"
+        )
+
+    # Forward heuristic: reload_from="smem" at >=64 elems/thread (fixes 12x LN spill on A100),
+    # 256 threads at tile_n >= 16K, and smem fitting bumps cluster_n when residual is present.
+    fwd_16k_ln = RmsNormFwdConfig.from_analytical_heuristic(
+        16384, 16, arch_major=8, arch_minor=0, is_layernorm=True
+    )
+    assert fwd_16k_ln.reload_from == "smem" and fwd_16k_ln.num_threads == 256
+    fwd_sm120_64k_f32 = RmsNormFwdConfig.from_analytical_heuristic(65536, 32, arch_major=12)
+    assert fwd_sm120_64k_f32.cluster_n == 8
+    fwd_sm120_res = RmsNormFwdConfig.from_analytical_heuristic(
+        16384, 16, arch_major=12, res_width=32
+    )
+    assert fwd_sm120_res.smem_bytes(16384, 16, vecsize=4, arch_major=12, res_width=32) <= sm120_cap
+
+    # Autotune pruners and host validators must reject configs exceeding live device smem.
+    if torch.cuda.is_available():
+        smem_max = _max_dynamic_smem_bytes()
+        # Construct one multi-row config that overflows any GPU (> 512 KB) and one single-row
+        # config (64 KB bwd / 16 KB fwd) that fits every GPU including SM80 and SM120.
+        x_dummy = torch.empty((4, 4096), dtype=torch.float32)
+        dout_dummy = torch.empty((4, 4096), dtype=torch.float32)
+        too_big_bwd = AutotuneConfig(
+            config=RmsNormBwdConfig(256, 16, 1, None, None, False, smem_stages=2)
+        )
+        ok_bwd = AutotuneConfig(
+            config=RmsNormBwdConfig(128, 128, 1, "smem", "smem", False, smem_stages=2)
+        )
+        kept_bwd = prune_invalid_rmsnorm_bwd_configs(
+            [too_big_bwd, ok_bwd], {"x": x_dummy, "dout": dout_dummy}
+        )
+        assert kept_bwd == [ok_bwd], f"smem_max={smem_max}, kept={kept_bwd}"
+
+        too_big_fwd_cfg = RmsNormFwdConfig(256, 8, 1, None, False)
+        too_big_fwd = AutotuneConfig(config=too_big_fwd_cfg)
+        ok_fwd = AutotuneConfig(config=RmsNormFwdConfig(128, 128, 1, "smem", False))
+        kept_fwd = prune_invalid_rmsnorm_fwd_configs([too_big_fwd, ok_fwd], {"x": x_dummy})
+        assert kept_fwd == [ok_fwd], f"smem_max={smem_max}, kept={kept_fwd}"
+        with pytest.raises(ValueError, match="dynamic shared memory"):
+            resolve_rmsnorm_fwd_config(4096, 32, vecsize=4, config=too_big_fwd_cfg)
+
+
+@pytest.mark.parametrize(
+    "kind,N,dtype,res_dtype,is_ln,cfg",
+    [
+        ("fwd", 4096, torch.bfloat16, None, False, RmsNormFwdConfig(128, 128, 1, None, False)),
+        (
+            "fwd",
+            4096,
+            torch.bfloat16,
+            torch.float32,
+            True,
+            RmsNormFwdConfig(128, 128, 2, "smem", False),
+        ),
+        (
+            "fwd",
+            12304,
+            torch.bfloat16,
+            None,
+            True,
+            RmsNormFwdConfig(128, 128, 4, "smem", False),
+        ),
+        (
+            "bwd",
+            4096,
+            torch.bfloat16,
+            None,
+            False,
+            RmsNormBwdConfig(128, 128, 1, "smem", None, False, smem_stages=2),
+        ),
+        (
+            "bwd",
+            4096,
+            torch.bfloat16,
+            None,
+            False,
+            RmsNormBwdConfig(128, 128, 2, "smem", None, True, smem_stages=2),
+        ),
+        (
+            "bwd",
+            4096,
+            torch.bfloat16,
+            None,
+            True,
+            RmsNormBwdConfig(128, 128, 2, "smem", None, True, smem_stages=1),
+        ),
+        (
+            "bwd",
+            12304,
+            torch.bfloat16,
+            None,
+            True,
+            RmsNormBwdConfig(128, 128, 8, "smem", None, True, smem_stages=1),
+        ),
+        (
+            "bwd",
+            256,
+            torch.float32,
+            None,
+            False,
+            RmsNormBwdConfig(128, 64, 1, None, None, False, smem_stages=1),
+        ),
+    ],
+)
+def test_rmsnorm_smem_bytes_matches_compiled_kernel(kind, N, dtype, res_dtype, is_ln, cfg):
+    """Verify RmsNorm{Fwd,Bwd}Config.smem_bytes matches MLIR InferKernelSmemUsagePass byte-for-byte."""
+    import cutlass
+    import cutlass.cute as cute
+    import cutlass.memory as cmem
+    from quack.compile_utils import make_fake_tensor as fake_tensor
+    from quack.cute_dsl_utils import torch2cute_dtype_map
+
+    major = _device_capacity_or_skip()
+    if major < 9 and (cfg.cluster_n > 1 or getattr(cfg, "use_tma", False)):
+        pytest.skip("cluster/TMA requires SM90+")
+
+    dt_c = torch2cute_dtype_map[dtype]
+    f32 = cutlass.Float32
+    res_c = torch2cute_dtype_map[res_dtype] if res_dtype is not None else None
+    all_w = [dt_c.width, 32] + ([res_c.width] if res_c is not None else [])
+    vs = math.gcd(N, 128 // max(all_w))
+    b, bp = cute.sym_int(), cute.sym_int()
+    out_smem = torch.zeros(1, device="cuda", dtype=torch.int64)
+    ob = fake_tensor(cutlass.Int64, (1,))
+
+    @cute.kernel
+    def _store_smem_k(val: cutlass.Int64, out: cute.Tensor):
+        out[0] = val
+
+    if kind == "fwd":
+        op = RMSNorm(dt_c, N, is_layernorm=is_ln, config=cfg, res_dtype=res_c, vecsize=vs)
+
+        @cute.jit
+        def _probe_fwd(op: cutlass.Constexpr, x, w, res, out, res_o, rstd, mean, out_b, stream):
+            op(x, w, None, res, out, res_o, rstd, mean, cutlass.Float32(1e-6), stream)
+            smem = cmem.get_kernel_smem_size(op.kernel)
+            _store_smem_k(smem, out_b).launch(grid=[1, 1, 1], block=[1, 1, 1], stream=stream)
+
+        x_f = fake_tensor(dt_c, (b, N), vs)
+        w_f = fake_tensor(f32, (N,), vs)
+        res_f = fake_tensor(res_c, (b, N), vs) if res_c is not None else None
+        r_f = fake_tensor(f32, (b,))
+        m_f = fake_tensor(f32, (b,)) if is_ln else None
+        k = cute.compile(
+            _probe_fwd,
+            op,
+            x_f,
+            w_f,
+            res_f,
+            x_f,
+            res_f,
+            r_f,
+            m_f,
+            ob,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--enable-tvm-ffi",
+        )
+        tx = torch.randn(4, N, device="cuda", dtype=dtype)
+        tw = torch.randn(N, device="cuda", dtype=torch.float32)
+        tres = torch.randn(4, N, device="cuda", dtype=res_dtype) if res_dtype is not None else None
+        tres_o = torch.empty_like(tres) if tres is not None else None
+        tr = torch.empty(4, device="cuda", dtype=torch.float32)
+        tm = torch.empty(4, device="cuda", dtype=torch.float32) if is_ln else None
+        k(tx, tw, tres, torch.empty_like(tx), tres_o, tr, tm, out_smem)
+        est = cfg.smem_bytes(
+            N,
+            dt_c.width,
+            vecsize=vs,
+            arch_major=major,
+            res_width=res_c.width if res_c is not None else 0,
+            is_layernorm=is_ln,
+        )
+    else:
+        op = RMSNormBackward(dt_c, N, dout_dtype=dt_c, is_layernorm=is_ln, vecsize=vs, config=cfg)
+
+        @cute.jit
+        def _probe_bwd(op: cutlass.Constexpr, x, w, dout, rstd, mean, dx, dw, out_b, stream):
+            op(x, w, dout, None, rstd, mean, dx, dw, None, None, 1, stream)
+            smem = cmem.get_kernel_smem_size(op.kernel)
+            _store_smem_k(smem, out_b).launch(grid=[1, 1, 1], block=[1, 1, 1], stream=stream)
+
+        x_f = fake_tensor(dt_c, (b, N), vs)
+        w_f = fake_tensor(f32, (N,), vs)
+        r_f = fake_tensor(f32, (b,))
+        m_f = fake_tensor(f32, (b,)) if is_ln else None
+        dw_f = fake_tensor(f32, (bp, N), vs)
+        k = cute.compile(
+            _probe_bwd,
+            op,
+            x_f,
+            w_f,
+            x_f,
+            r_f,
+            m_f,
+            x_f,
+            dw_f,
+            ob,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--enable-tvm-ffi",
+        )
+        tx = torch.randn(4, N, device="cuda", dtype=dtype)
+        tw = torch.randn(N, device="cuda", dtype=torch.float32)
+        tr = torch.ones(4, device="cuda", dtype=torch.float32)
+        tm = torch.zeros(4, device="cuda", dtype=torch.float32) if is_ln else None
+        tdw = torch.empty(4, N, device="cuda", dtype=torch.float32)
+        k(tx, tw, tx, tr, tm, torch.empty_like(tx), tdw, out_smem)
+        est = cfg.smem_bytes(
+            N, dt_c.width, dt_c.width, vecsize=vs, arch_major=major, is_layernorm=is_ln
+        )
+
+    actual = int(out_smem.item())
+    assert actual == est, (
+        f"{kind} smem_bytes mismatch for N={N} dt={dtype} ln={is_ln} cfg={cfg}: "
+        f"model={est} vs compiled={actual}"
+    )
+
+
+@pytest.mark.long_running
+@pytest.mark.parametrize(
+    "M,N,dtype",
+    [
+        (199, 6152, torch.float32),  # ragged tile_n rounding over 99 KB at cn=1
+        (199, 8192, torch.float32),  # row_bytes=32 KB (16 KB < row_bytes < 48 KB)
+        (199, 12304, torch.bfloat16),  # ragged tile_n rounding over 99 KB at cn=1
+        (199, 16384, torch.bfloat16),  # row_bytes=32 KB
+        (1024, 65536, torch.float32),  # SM120 single-stage fallback, multi-iter persistent loop
+        (1024, 131072, torch.bfloat16),  # SM120 single-stage fallback, multi-iter persistent loop
+    ],
+)
+def test_rmsnorm_layernorm_bwd_smem_boundary_shapes(M, N, dtype):
+    """End-to-end numerical regression test on SM120 smem-boundary shapes for RMSNorm & LayerNorm."""
+    major = _device_capacity_or_skip()
+    cap = _max_dynamic_smem_bytes()
+    x_bits = dtype.itemsize * 8
+    vecsize = math.gcd(N, 128 // max(x_bits, 32))
+    bwd_cfg = RmsNormBwdConfig.from_analytical_heuristic(
+        N, x_bits, x_bits, T_hint=M, num_acc=2, vecsize=vecsize, is_layernorm=True
+    )
+    if (
+        cap
+        and bwd_cfg.smem_bytes(
+            N, x_bits, x_bits, vecsize=vecsize, arch_major=major, is_layernorm=True
+        )
+        > cap
+    ):
+        pytest.skip(f"sm_{major}x: bwd exceeds {cap} B opt-in SMEM")
+    if major == 12:
+        # Ensure heuristic actually exercises the intended SM120 paths.
+        if (dtype == torch.float32 and N == 65536) or (dtype == torch.bfloat16 and N == 131072):
+            assert bwd_cfg.cluster_n == 8 and bwd_cfg.smem_stages == 1
+        else:
+            assert bwd_cfg.cluster_n >= 2
+
+    device = "cuda"
+    atol = TOLERANCES[dtype]
+    torch.random.manual_seed(0)
+
+    x = torch.randn(M, N, device=device, dtype=dtype, requires_grad=True)
+    w = torch.randn(N, device=device, dtype=torch.float32, requires_grad=True)
+    dout = torch.randn(M, N, device=device, dtype=dtype)
+
+    # RMSNorm fwd + bwd
+    x_ref = x.detach().clone().requires_grad_()
+    w_ref = w.detach().clone().requires_grad_()
+    out = rmsnorm(x, w, eps=1e-6)
+    out_ref = rmsnorm_ref(x_ref, w_ref, eps=1e-6)
+    out.backward(dout)
+    out_ref.backward(dout)
+    torch.testing.assert_close(out, out_ref, atol=atol, rtol=1e-3)
+    torch.testing.assert_close(x.grad, x_ref.grad, atol=atol, rtol=1e-3)
+    torch.testing.assert_close(w.grad, w_ref.grad, atol=5e-6 * (M**0.5), rtol=1e-3)
+
+    # LayerNorm fwd + bwd (with bias -> num_acc=2)
+    x_ln = x.detach().clone()
+    w_ln = w.detach().clone()
+    x_ln_ref = x_ln.float().requires_grad_()
+    w_ln_ref = w_ln.clone().requires_grad_()
+    b_ln_ref = torch.zeros(N, device=device, dtype=torch.float32, requires_grad=True)
+    out_ln, rstd, mean = layernorm_fwd(x_ln, w_ln, eps=1e-6, return_rstd=True, return_mean=True)
+    dx_ln, dw_ln, db_ln = layernorm_bwd(x_ln, w_ln, dout, rstd, mean, has_bias=True)
+    out_ln_ref = torch.nn.functional.layer_norm(x_ln_ref, (N,), w_ln_ref, b_ln_ref, eps=1e-6)
+    out_ln_ref.backward(dout.float())
+    torch.testing.assert_close(out_ln, out_ln_ref.detach().to(dtype), atol=atol, rtol=1e-2)
+    torch.testing.assert_close(dx_ln, x_ln_ref.grad.to(dtype), atol=atol, rtol=2e-2)
+    sum_atol = 5e-6 * (M**0.5) if dtype == torch.float32 else 1e-3 * (M**0.5)
+    torch.testing.assert_close(dw_ln, w_ln_ref.grad, atol=sum_atol, rtol=1e-3)
+    torch.testing.assert_close(db_ln, b_ln_ref.grad, atol=sum_atol, rtol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "N,dtype",
+    [
+        (4097, torch.float32),  # 16388 B (% 16 == 4), vecsize=1 (32-bit cp.async)
+        (8193, torch.float32),  # 32772 B (% 16 == 4), cn=2 -> 8193 // 2 == 4096 (old bug!)
+        (16390, torch.bfloat16),  # 32780 B (% 16 == 12), vecsize=2 (32-bit cp.async)
+        (24580, torch.bfloat16),  # 49160 B (% 16 == 8), cn=8 -> 24580 // 8 == 3072 (old bug!)
+    ],
+)
+def test_rmsnorm_bwd_odd_n_tma_guard(N, dtype):
+    """Regression test: unaligned row strides (N*bytes % 16 != 0) must disable TMA cleanly."""
+    major = _device_capacity_or_skip()
+    cap = _max_dynamic_smem_bytes()
+    x_bits = dtype.itemsize * 8
+    vecsize = math.gcd(N, 128 // max(x_bits, 32))
+    bwd_cfg = RmsNormBwdConfig.from_analytical_heuristic(
+        N, x_bits, x_bits, T_hint=37, num_acc=2, vecsize=vecsize, is_layernorm=True
+    )
+    assert not bwd_cfg.uses_tma(N, x_bits, x_bits, per_head=False)
+    if (
+        cap
+        and bwd_cfg.smem_bytes(
+            N, x_bits, x_bits, vecsize=vecsize, arch_major=major, is_layernorm=True
+        )
+        > cap
+    ):
+        pytest.skip(f"sm_{major}x: exceeds {cap} B opt-in SMEM")
+
+    M = 37
+    atol = TOLERANCES[dtype]
+    torch.random.manual_seed(0)
+    x = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
+    w = torch.randn(N, device="cuda", dtype=torch.float32, requires_grad=True)
+    dout = torch.randn(M, N, device="cuda", dtype=dtype)
+    x_ref = x.detach().clone().requires_grad_()
+    w_ref = w.detach().clone().requires_grad_()
+    out = rmsnorm(x, w, eps=1e-6)
+    out_ref = rmsnorm_ref(x_ref, w_ref, eps=1e-6)
+    out.backward(dout)
+    out_ref.backward(dout)
+    torch.testing.assert_close(out, out_ref, atol=atol, rtol=1e-3)
+    torch.testing.assert_close(x.grad, x_ref.grad, atol=atol, rtol=1e-3)
+    torch.testing.assert_close(w.grad, w_ref.grad, atol=5e-6 * (M**0.5), rtol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "N,cfg",
+    [
+        (4096, RmsNormBwdConfig(128, 128, 1, "smem", None, False, smem_stages=1)),
+        (4096, RmsNormBwdConfig(128, 128, 1, "smem", None, True, smem_stages=1)),
+        (4096, RmsNormBwdConfig(128, 128, 2, "smem", None, True, smem_stages=1)),
+        (512, RmsNormBwdConfig(128, 64, 1, None, None, False, smem_stages=1)),
+    ],
+)
+def test_rmsnorm_bwd_smem_stages_1_explicit(N, cfg):
+    """Exercise smem_stages=1 across cp.async, TMA, clustered, and multi-row paths on every GPU."""
+    major = _device_capacity_or_skip()
+    if major < 9 and (cfg.cluster_n > 1 or cfg.use_tma):
+        pytest.skip("cluster/TMA requires SM90+")
+    M = 199
+    dtype = torch.bfloat16
+    torch.random.manual_seed(0)
+    x = torch.randn(M, N, device="cuda", dtype=dtype)
+    w = torch.randn(N, device="cuda", dtype=torch.float32)
+    dout = torch.randn(M, N, device="cuda", dtype=dtype)
+    rstd = torch.rsqrt(x.float().square().mean(dim=-1) + 1e-6)
+    dx = torch.empty_like(x)
+    sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count * 2
+    dw_partial = torch.empty((sm_count, N), device="cuda", dtype=torch.float32)
+    rmsnorm_bwd_tuned.fn(
+        x,
+        w,
+        dout,
+        rstd,
+        dx,
+        dw_partial=dw_partial,
+        has_dw_partial=True,
+        has_db_partial=False,
+        config=cfg,
+    )
+    dx_ref, dw_ref = rmsnorm_bwd_ref(x, w, dout, rstd, eps=1e-6)
+    torch.testing.assert_close(dx, dx_ref, atol=TOLERANCES[dtype], rtol=1e-3)
+    torch.testing.assert_close(dw_partial.sum(dim=0), dw_ref, atol=5e-6 * (M**0.5), rtol=1e-3)
+
+
+def test_rmsnorm_bwd_through_pool(through_pool):
+    """Verify _compile_rmsnorm_bwd_kernel submits cleanly to the async-compile pool."""
+    _device_capacity_or_skip()
+    # Use an N not shared with other tests so the session async-compile pool
+    # hasn't already marked this sha done in the global CACHE_DIR under --async-compile.
+    M, N = 64, 1040
+    dtype = torch.bfloat16
+    torch.random.manual_seed(0)
+    x = torch.randn(M, N, device="cuda", dtype=dtype)
+    w = torch.randn(N, device="cuda", dtype=torch.float32)
+    dout = torch.randn(M, N, device="cuda", dtype=dtype)
+    rstd = torch.rsqrt(x.float().square().mean(dim=-1) + 1e-6)
+
+    def _call():
+        return rmsnorm_bwd(x, w, dout, rstd)
+
+    (dx, dw, *_), n_submitted = through_pool(_call, cold=(_compile_rmsnorm_bwd_kernel,))
+    assert n_submitted >= 1
+    dx_ref, dw_ref = rmsnorm_bwd_ref(x, w, dout, rstd, eps=1e-6)
+    torch.testing.assert_close(dx, dx_ref, atol=TOLERANCES[dtype], rtol=1e-3)
+    torch.testing.assert_close(dw, dw_ref, atol=5e-6 * (M**0.5), rtol=1e-3)

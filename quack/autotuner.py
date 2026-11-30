@@ -17,6 +17,7 @@ from quack.bench.bench_utils import (
     _bench_cuda_graph_l2_rotate,
     _clone_l2_rotate_inputs,
     _pick_l2_rotate_count,
+    gpu_thermal_warmup,
 )
 
 import torch
@@ -84,14 +85,7 @@ def _gpu_warmup(duration_ms=200):
     Without this, the first autotuning config gets artificially good numbers
     because the GPU hasn't been power-throttled yet.
     """
-    a = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16)
-    torch.cuda.synchronize()
-    target = duration_ms / 1000
-    t0 = time.time()
-    while time.time() - t0 < target:
-        for _ in range(100):
-            a = a @ a
-        torch.cuda.synchronize()
+    gpu_thermal_warmup(duration_ms / 1000.0)
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +217,8 @@ class Autotuner:
                     l2_cold_arg_sets,
                     l2_cold_kwarg_sets,
                     extra_kwargs=config.all_kwargs(),
+                    warmup=200.0,
+                    rep=100.0,
                     quantiles=(0.5, 0.2, 0.8),
                 )
             except (RuntimeError, MemoryError) as e:
@@ -376,7 +372,7 @@ class Autotuner:
                         # fallback in _bench).
                         if self._do_bench is None and not has_hooks:
                             try:
-                                n_buffers = _pick_l2_rotate_count(args, kwargs)
+                                n_buffers = _pick_l2_rotate_count(args, kwargs, max_buffers=16)
                                 arg_sets, kwarg_sets = _clone_l2_rotate_inputs(
                                     args, kwargs, n_buffers
                                 )
