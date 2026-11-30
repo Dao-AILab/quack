@@ -73,14 +73,12 @@ jobs:
       needs.changes.outputs.code == 'true' &&
       (github.event_name == 'push' ||
        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-       (github.event_name == 'pull_request_target' && inputs.environment == 'gpu-ci'))
+       (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository && inputs.environment == 'gpu-ci'))
     environment: ${{ inputs.environment }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Re-enable when dedalusb300 is back online.
-          # - { gpu: b300, cuda: cu132 }
           - { gpu: h100, cuda: cu132 }
           - { gpu: h100, cuda: cu132, arch: '120' }
     runs-on: [self-hosted, '${{ matrix.gpu }}']
@@ -100,3 +98,76 @@ jobs:
           cuda: ${{ matrix.cuda }}
           image: ${{ env.IMAGE_CU132 }}
           arch: ${{ matrix.arch }}
+
+  test-vast:
+    needs: changes
+    # All PRs use main's controller, never the PR's workflow or checkout.
+    if: >
+      github.repository == 'Dao-AILab/quack' && needs.changes.outputs.code == 'true' &&
+      (github.event_name == 'push' || github.event_name == 'pull_request_target')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { leg: rtx5090, gpu: 'RTX 5090', num_gpus: 2, capability: '12.0', min_vram_mib: 30000, max_dph: 0.85 }
+          - { leg: b200, gpu: B200, num_gpus: 1, capability: '10.0', min_vram_mib: 175000, max_dph: 12 }
+    name: test (${{ matrix.leg }} / cu132)
+    runs-on: ubuntu-24.04
+    permissions: {}
+    environment: ${{ github.event_name == 'push' && 'vast-main' || 'gpu-ci' }}
+    # Leave time for down even if a lost SSH connection exhausts the test step.
+    timeout-minutes: 75
+    env:
+      GPUBOX_ACCOUNT_ID: ${{ vars.GPUBOX_ACCOUNT_ID }}
+      NUM_GPUS: ${{ matrix.num_gpus }}
+    steps:
+      # Never check out the code under test on the controller that holds the key.
+      - run: python3 -m pip install gpubox==0.2.3
+      - name: Rent one box (race the default spare)
+        id: up
+        timeout-minutes: 17
+        env:
+          VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
+          LEG: ${{ matrix.leg }}
+          GPU: ${{ matrix.gpu }}
+          CAPABILITY: ${{ matrix.capability }}
+          MIN_VRAM_MIB: ${{ matrix.min_vram_mib }}
+          MAX_DPH: ${{ matrix.max_dph }}
+        run: >
+          gpubox up --provider vast --namespace quack-ci --name "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$LEG"
+          --image "$IMAGE_CU132" --gpu "$GPU" --num-gpus "$NUM_GPUS" --max-dph-per-gpu "$MAX_DPH"
+          --min-cuda 13.2 --capability "$CAPABILITY" --min-vram-mib "$MIN_VRAM_MIB" --min-ram-gb 64
+          --must-reach https://github.com/
+          --overall-timeout 900 --ttl-min 65
+      - name: Fetch the exact commit and test it on the rental
+        timeout-minutes: 45
+        env:
+          VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # Remote stdout is PR-controlled; it must not issue Actions workflow commands.
+          marker=$(uuidgen)
+          echo "::stop-commands::$marker"
+          trap 'echo "::$marker::"' EXIT
+          gpubox run --env REPO_URL --env SHA --env NUM_GPUS --timeout-min 40 --script /dev/stdin <<'REMOTE'
+          set -euo pipefail
+          work=$(mktemp -d)
+          cd "$work"
+          git init -q
+          git fetch --no-tags --depth=1 "$REPO_URL" "$SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SHA"
+          export PYTHONNOUSERSITE=1 TORCHINDUCTOR_COMPILE_THREADS=1 TRITON_DEFAULT_FP_FUSION=1
+          python3 -m pip install --break-system-packages --no-deps --no-build-isolation -q -e .
+          python3 -m pip check
+          # Disposable, exclusive GPUs: one worker per GPU, no cache prune or free-GPU polling.
+          python3 -m pytest tests/ -n "$NUM_GPUS" --dist worksteal --max-worker-restart "$NUM_GPUS" \
+            --async-compile="$((8 * NUM_GPUS))" --async-compile-strict
+          REMOTE
+      - name: Destroy the rental, including any unfinished race
+        if: always() && steps.up.outputs.run_id != ''
+        env:
+          VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
+          RUN_ID: ${{ steps.up.outputs.run_id }}
+        run: gpubox down --run-id "$RUN_ID"

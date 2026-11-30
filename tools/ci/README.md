@@ -1,7 +1,7 @@
 # QuACK CI
 
-CI runs on self-hosted H100 (sm90 and an sm120-override leg) and B300 runners
-using the same pinned Docker Hub image: Slurm/Pyxis on H100, Docker on B300.
+CI runs on self-hosted H100s (sm90 and an sm120-override leg) and on Vast
+(one B200 and a separate pair of RTX 5090s). All use the same pinned Docker Hub image.
 Triggered on every push to `main` and on PRs.
 
 ## Files
@@ -12,6 +12,7 @@ Triggered on every push to `main` and on PRs.
 | `tools/ci/docker/build.sh` | `--image` / `--push` / `--sif` / `--sqsh`: build and publish the Docker image, or convert it for Apptainer or Enroot |
 | `.github/workflows/_test.yml` | reusable workflow with lint/changes/test jobs and the matrix; **the image tag pins live here** |
 | `.github/workflows/ci.yml`, `ci-pr.yml` | thin shells that call `_test.yml` on push / PR |
+| `.github/workflows/vast-reaper.yml` | scheduled cleanup for both Vast legs |
 | `.github/actions/gpu-test/action.yml` | composite action — fetches the image (sqsh or SIF), runs single-pass pytest |
 
 ## Image
@@ -35,24 +36,56 @@ The Dockerfile no longer builds a CUDA 12 image, and `_test.yml` no longer runs
 |-----|----------------|-------|
 | h100 | (none, sm90) | ✓ |
 | h100 | sm120 | ✓ |
-| b300 | (none, sm103) | ✓ |
+| 1× B200 (Vast) | (none, real sm100) | ✓ |
+| 2× RTX 5090 (Vast) | (none, real sm120) | ✓ |
 
 The h100/sm120 job selects QuACK's SM120 implementations with `QUACK_ARCH=120`
 but compiles and executes on H100 hardware.
 
 ## PR workflows
 
-Same-repo PRs use `pull_request` for hosted lint and GPU tests. Fork PRs use
-`pull_request` for hosted lint (subject to GitHub's fork workflow approval
-policy), and `pull_request_target` for change detection and GPU tests. The
-target run uses the base workflow and requires `gpu-ci` approval before
-checking out the fork's exact head SHA on a GPU runner. Checkout v7 blocks
-that checkout by default, so only that step opts in. Tests use a read-only
-GitHub token and checkout does not persist it in Git config. The two fork
-runs have separate concurrency groups so a new revision supersedes each
-independently.
+| PR source | `pull_request` (PR workflow) | `pull_request_target` (base workflow) |
+|-----------|------------------------------|--------------------------------------|
+| Same repo | Hosted lint, H100 | Vast B200 and 5090 |
+| Fork | Hosted lint | H100, Vast B200 and 5090 |
+
+All Vast PR jobs require `gpu-ci` approval. Their controller runs `main`'s
+workflow; only the rental fetches the PR head SHA. For self-hosted fork tests,
+the approved target job explicitly opts in to checking out the fork SHA on
+the listener, without persisting checkout credentials. The two events have
+separate concurrency groups so a new revision supersedes each independently.
 
 ## Runners
+
+### B200 and RTX 5090 on Vast
+
+`test-vast` in `_test.yml` runs two independent jobs on GitHub-hosted Ubuntu;
+neither rental is a registered GitHub runner. One job requests one B200 at up
+to $12/hour; the other requests two 5090s at up to $0.85/GPU-hour. Each uses
+gpubox's default spare: when offers are available it races two hosts, keeps
+one healthy box, and destroys the loser. The GitHub controller does not check out the PR.
+`gpubox run` passes the public repo URL and exact SHA to the rental, which
+fetches that commit and runs the full suite with one worker per GPU. The
+rental SSH key stays on the controller. Neither the kernel cache nor machine
+failure history is persisted between CI jobs.
+
+**One-time setup:** put a scoped `VASTAI_API_KEY` environment secret in `gpu-ci`
+(required reviewers; all Vast PR jobs) and `vast-main` (main branch only;
+pushes and reaper). Prefer a CI-only Vast account; `quack-ci` is a cleanup
+namespace, not an access restriction. Set `GPUBOX_ACCOUNT_ID` as a GitHub
+variable to make gpubox reject a key for the wrong account. The key needs
+offer search, instance read/write, and user read for the account check.
+Never forward it to the rental. `gpu-ci` is shared with self-hosted tests;
+review same-repo workflow changes that request that environment before
+approving it. GitHub environment secrets aren't restricted to a named job.
+
+`down` runs even after failed tests or provisioning. If the controller dies,
+the Vast box has a 65-minute self-destruct timer. If the image never starts,
+that timer cannot run: `.github/workflows/vast-reaper.yml` independently
+destroys expired `quack-ci` rentals every half hour. To inspect without
+destroying anything, run `gpubox reap --provider vast --namespace quack-ci`.
+
+### H100 listeners
 
 The `h100` runner lives on the cluster login node in
 `~/actions-runner-quack`; `gpu-test` detects Slurm + Pyxis there and runs each
@@ -95,25 +128,6 @@ Four GPUs is deliberate: wall time scales almost linearly with xdist workers
 (warm cache 2.7 / 4.7 / 9.8 min and cold 8 / 16 / 32 min on 4 / 2 / 1 GPUs),
 and several workers cannot share one GPU because the largest tests need most
 of its memory.
-
-### B300 listener
-
-Like H100, the listener handles checkout and launches the pinned CI image for
-each job. Here the launcher is a dedicated account's rootless Docker daemon,
-not Slurm. The listener uses GitHub's stock `actions-runner` image, needs no
-GPU, and mounts the workspace at its host path so it can pass the checkout to
-Docker. `QUACK_CI_DOCKER_GPUS=0,1,2,3` selects the Docker backend and devices.
-Each test container gets only those GPUs, the checkout, and a cache volume;
-it gets neither the Docker socket nor the listener credentials. The checkout
-on the listener can access the CI account's daemon: keep the PR approval gate.
-
-GitHub logs both runner name and machine name. Keep the registration, listener
-hostname and rootless daemon name `quack-b300`; test containers use `quack-job`.
-As the CI account, `docker --context rootless logs --tail 20 quack-b300` checks
-the listener. Its restart policy is `unless-stopped`, and the rootless daemon
-is a lingering systemd user service. No listener rebuild on a CI image bump.
-The job container enforces its own 30-minute timeout (including GPU wait),
-then force-kills after a 60-second grace period, even if the listener exits.
 
 ## Test strategy
 

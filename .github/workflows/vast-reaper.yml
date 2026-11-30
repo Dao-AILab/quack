@@ -1,0 +1,21 @@
+name: Reap expired Vast CI rentals
+
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  reap:
+    if: github.repository == 'Dao-AILab/quack' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: vast-main
+    timeout-minutes: 5
+    steps:
+      - run: python3 -m pip install gpubox==0.2.3
+      - env:
+          VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
+          GPUBOX_ACCOUNT_ID: ${{ vars.GPUBOX_ACCOUNT_ID }}
+        run: gpubox reap --provider vast --namespace quack-ci --destroy

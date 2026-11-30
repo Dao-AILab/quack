@@ -11,18 +11,17 @@ permissions:
   pull-requests: read
 
 concurrency:
-  # A fork's hosted lint and approval-gated GPU run must not cancel each other.
+  # The PR run and the base-branch GPU controller must not cancel each other.
   group: ci-pr-${{ github.event.pull_request.number }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
   test:
-    # Same-repo PRs use the ordinary pull_request run for both lint and GPU CI.
-    if: github.event_name == 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    # Both events are needed on every PR: only the target run may drive Vast.
     uses: ./.github/workflows/_test.yml
     with:
       ref: ${{ github.event.pull_request.head.sha }}
-      # Require review for forks and for updates that were not triggered by a maintainer.
+      # Self-hosted legs: require review for forks and non-maintainer updates.
       # github.actor is the original trigger, so a maintainer rerunning CI cannot waive review.
       environment: >-
         ${{ (github.event.pull_request.head.repo.full_name != github.repository ||
