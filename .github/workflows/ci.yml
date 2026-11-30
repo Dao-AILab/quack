@@ -114,7 +114,7 @@ jobs:
       matrix:
         include:
           - { leg: rtx5090, gpu: 'RTX 5090', num_gpus: 2, capability: '12.0', min_vram_mib: 30000, max_dph: 0.85 }
-          - { leg: b200, gpu: B200, num_gpus: 2, capability: '10.0', min_vram_mib: 175000, max_dph: 12 }
+          - { leg: b200, gpu: B200, num_gpus: 1, capability: '10.0', min_vram_mib: 175000, max_dph: 12 }
     name: test (${{ matrix.leg }} / cu132)
     runs-on: ubuntu-24.04
     permissions: {}
@@ -145,8 +145,8 @@ jobs:
             # gpubox 0.2.3 search exits zero even for an empty offer list.
             offers=$(gpubox search "${filters[@]}" --num-gpus "$NUM_GPUS")
             if [[ $offers == '0 host(s) '* ]]; then
-              echo 'No two-B200 offers; requesting a single B200.'
-              NUM_GPUS=1
+              echo 'No single-B200 offers; requesting a two-B200 box.'
+              NUM_GPUS=2
             fi
           fi
           echo "num_gpus=$NUM_GPUS" >> "$GITHUB_OUTPUT"

@@ -35,7 +35,7 @@ The Dockerfile no longer builds a CUDA 12 image, and `ci.yml` no longer runs
 |-----|----------------|-------|
 | h100 | (none, sm90) | ✓ |
 | h100 | sm120 | ✓ |
-| 2× B200 (1× fallback, Vast) | (none, real sm100) | ✓ |
+| 1× B200 (2× fallback, Vast) | (none, real sm100) | ✓ |
 | 2× RTX 5090 (Vast) | (none, real sm120) | ✓ |
 
 The h100/sm120 job selects QuACK's SM120 implementations with `QUACK_ARCH=120`
@@ -59,8 +59,8 @@ separate concurrency groups so a new revision supersedes each independently.
 ### B200 and RTX 5090 on Vast
 
 `test-vast` in `ci.yml` runs two independent jobs on GitHub-hosted Ubuntu;
-neither rental is a registered GitHub runner. The B200 job prefers two GPUs on
-one host; if the offer search finds no pair, it requests one B200 instead.
+neither rental is a registered GitHub runner. The B200 job prefers one GPU;
+if the offer search finds no single B200, it requests two on one host instead.
 The cap is $12/GPU-hour ($24/hour for the pair). The 5090 job always requests two at
 up to $0.85/GPU-hour. Each uses
 gpubox's default spare: when offers are available it races two hosts, keeps
