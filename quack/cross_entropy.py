@@ -33,9 +33,11 @@ from cutlass import Arch
 
 def _encode_target(target_raw, elem_ty, ignore_index, limit) -> Int32:
     """Label state as one Int32: >= 0 a class in [0, limit), -1 ``ignore_index``, -2 any other
-    label. Compares in the label's own width, so an int64 label is not truncated first."""
+    label. Compares in 64-bit when either the label or ``ignore_index`` is 64-bit, so neither
+    is truncated before comparison."""
     u_ty = Uint64 if const_expr(elem_ty == Int64) else Uint32
-    ignored = target_raw == elem_ty(ignore_index)
+    cmp_ty = Int64 if const_expr(elem_ty == Int64 or isinstance(ignore_index, Int64)) else Int32
+    ignored = cmp_ty(target_raw) == cmp_ty(ignore_index)
     # Explicit >= 0 guard: in CuTe-DSL, Uint32(Int32) < Uint32(sym_int) can reflect into
     # IntValue.__gt__ and emit signed sgt; LLVM folds this back to a single ult for static limits.
     in_range = (target_raw >= elem_ty(0)) & (u_ty(target_raw) < u_ty(limit))
@@ -101,7 +103,7 @@ class CrossEntropy(ReductionBase):
         mLSE: Optional[cute.Tensor],  # (M,)
         mdX: Optional[cute.Tensor],  # (M, N) - if provided, compute gradient
         mWeight: Optional[cute.Tensor],
-        ignore_index: Int32,  # Index to ignore in loss computation
+        ignore_index: Int32 | Int64,  # Index to ignore in loss computation
         stream: cuda.CUstream,
     ):
         assert mX.element_type == self.dtype
@@ -149,7 +151,7 @@ class CrossEntropy(ReductionBase):
         mLSE: Optional[cute.Tensor],  # (M,)
         mdX: Optional[cute.Tensor],  # (M, N) - if provided, compute gradient
         mWeight: Optional[cute.Tensor],
-        ignore_index: Int32,  # Index to ignore in loss computation
+        ignore_index: Int32 | Int64,  # Index to ignore in loss computation
         tiler_mn: cute.Shape,
         tiled_copy: cute.TiledCopy,
         threads_per_row: cutlass.Constexpr[int],
@@ -203,7 +205,7 @@ class CrossEntropy(ReductionBase):
         # is never stalled on mTarget[row]'s load scoreboard before commit_group().
         use_async = const_expr(vecsize * mX.element_type.width >= 32)
         row = tXcX[0][0]
-        target_raw = mTarget.element_type(ignore_index)
+        target_raw = mTarget.element_type(0)
         if row < shape[0]:
             target_raw = mTarget[row]
             copy(tXgX, tXsX, is_async=use_async)
@@ -377,7 +379,7 @@ class CrossEntropy(ReductionBase):
             lse_cute,
             dx_cute,
             weight_cute,
-            Int32(0),  # ignore_index, just for compilation
+            Int64(0),  # ignore_index, just for compilation
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )
@@ -597,7 +599,7 @@ class CrossEntropyBackward:
         mdX: cute.Tensor,
         mLSE: cute.Tensor,
         mWeight: Optional[cute.Tensor],
-        ignore_index: Int32,  # Index to ignore in gradient computation
+        ignore_index: Int32 | Int64,  # Index to ignore in gradient computation
         stream: cuda.CUstream,
     ):
         assert mX.element_type == self.dtype
@@ -642,7 +644,7 @@ class CrossEntropyBackward:
         mdX: cute.Tensor,  # (M, N)
         mLSE: cute.Tensor,  # (M,)
         mWeight: Optional[cute.Tensor],
-        ignore_index: Int32,  # Index to ignore in gradient computation
+        ignore_index: Int32 | Int64,  # Index to ignore in gradient computation
         shape: cute.Shape,
         tiler_mn: cute.Shape,
         tiled_copy: cute.TiledCopy,
@@ -741,7 +743,7 @@ class CrossEntropyBackward:
             dx_cute,
             lse_cute,
             weight_cute,
-            Int32(0),  # ignore_index, just for compilation
+            Int64(0),  # ignore_index, just for compilation
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )
@@ -944,8 +946,8 @@ def cross_entropy(
         weight: Optional per-class weight tensor of shape (N,)
         ignore_index: Index to ignore in loss computation (loss will be 0 for these indices)
         reduction: Specifies the reduction to apply to the output:
-            'none': no reduction will be applied (default)
-            'mean': the sum of the output will be divided by the number of elements
+            'none': no reduction will be applied
+            'mean': the sum of the output will be divided by the number of elements (default)
             'sum': the output will be summed
         inplace_backward: Whether to perform backward pass in-place
 
@@ -964,11 +966,13 @@ def cross_entropy(
         inplace_backward,
     )
     if reduction == "mean":
+        not_ignored = target.long() != ignore_index
         if weight is not None:
-            valid = (target != ignore_index) & (target >= 0) & (target < weight.shape[0])
-            denom = (weight[target.clamp(0, max(weight.shape[0] - 1, 0))] * valid).sum()
+            valid = not_ignored & (target >= 0) & (target < weight.shape[0])
+            target_weight = weight[target.clamp(0, max(weight.shape[0] - 1, 0))]
+            denom = torch.where(valid, target_weight, 0.0).sum(dtype=torch.float32)
             return loss.sum() / denom
-        return loss.sum() / (target != ignore_index).sum().float()
+        return loss.sum() / not_ignored.sum().float()
     elif reduction == "sum":
         return loss.sum()
     elif reduction == "none":

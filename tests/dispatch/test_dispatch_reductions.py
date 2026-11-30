@@ -290,6 +290,23 @@ def test_cross_entropy_matches_reference(dtype):
     # Batch is free: at most one new key each for the lse and the weight variants.
     assert d.get("body", 0) == 0 and d.get("misses", 0) <= 2, d
 
+    # ignore_index is a pass-through scalar: switching between int32 and int64 values
+    # reuses the same dispatch entry without body fallback or truncation.
+    s1 = fwd.stats()
+    x64 = torch.randn(8, N, device="cuda", dtype=dtype, requires_grad=True)
+    t64 = torch.randint(0, N, (8,), device="cuda", dtype=torch.int64)
+    t64[0] = 2**32 + 3
+    t64[1] = 3
+    l64 = cross_entropy(x64, t64, ignore_index=2**32 + 3, reduction="none")
+    l64.sum().backward()
+    x64_ref = x64.detach().float().requires_grad_(True)
+    l64_ref = F.cross_entropy(x64_ref, t64, ignore_index=2**32 + 3, reduction="none")
+    l64_ref.sum().backward()
+    torch.testing.assert_close(l64, l64_ref, atol=10 * TOL[dtype], rtol=10 * TOL[dtype])
+    torch.testing.assert_close(x64.grad.float(), x64_ref.grad, atol=10 * TOL[dtype], rtol=5e-2)
+    d1 = _delta(fwd, s1)
+    assert d1.get("body", 0) == 0 and d1.get("misses", 0) == 0, d1
+
 
 @pytest.mark.parametrize("broadcast", [False, True])
 def test_cross_entropy_strided_scalar_inputs(broadcast):

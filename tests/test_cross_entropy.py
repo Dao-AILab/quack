@@ -215,13 +215,56 @@ def test_cross_entropy_ignore_index_edge_cases(use_compile):
     torch.testing.assert_close(loss_none_ignored, loss_ref, atol=1e-4, rtol=1e-4)
     # Test with default ignore_index (-100)
     target_with_default = torch.randint(0, N, (M,), device=device, dtype=torch.int64)
-    target_with_default[
-        0
-    ] = -100  # Won't actually be -100 due to randint range, just for illustration
-    # Since -100 is out of valid range [0, N), it won't match any targets
+    target_with_default[0] = -100
     loss_default = function(x, target_with_default)  # Uses default ignore_index=-100
     loss_ref_default = F.cross_entropy(x, target_with_default, reduction="none")
     torch.testing.assert_close(loss_default, loss_ref_default, atol=1e-4, rtol=1e-4)
+
+    # Test int32 and int64 ignore_index extremes across both int32 and int64 targets (reusing
+    # one compiled function so Dynamo also exercises symbolic ignore_index values).
+    torch.random.manual_seed(0)
+    weight = torch.rand(N, device=device, dtype=torch.float16) + 0.1
+    weight[0] = torch.inf  # Unused unless class 0 is actually selected.
+    ce_fn = torch.compile(cross_entropy, fullgraph=True) if use_compile else cross_entropy
+    for target_dtype in (torch.int32, torch.int64):
+        for ig in (-100, 0, -(2**31), 2**31 - 1, 2**32 + 3, -(2**32) - 5, -(2**63), 2**63 - 1):
+            target = torch.randint(1, N, (M,), device=device, dtype=target_dtype)
+            target[1] = 3  # Valid class even when ig wraps to 3 in int32 (2**32 + 3).
+            if target_dtype == torch.int64 or -(2**31) <= ig < 2**31:
+                target[::4] = ig
+            target_ref = target.to(torch.int64)
+
+            for w, w_ref in [(None, None), (weight, weight.float())]:
+                for reduction in ("none", "mean"):
+                    x_cur = x.detach().clone().requires_grad_()
+                    x_ref = x.detach().clone().requires_grad_()
+                    loss = ce_fn(x_cur, target, weight=w, ignore_index=ig, reduction=reduction)
+                    loss_ref = F.cross_entropy(
+                        x_ref, target_ref, weight=w_ref, ignore_index=ig, reduction=reduction
+                    )
+                    if reduction == "none":
+                        dloss = torch.randn_like(loss)
+                        (dx,) = torch.autograd.grad(loss, x_cur, grad_outputs=dloss)
+                        (dx_ref,) = torch.autograd.grad(loss_ref, x_ref, grad_outputs=dloss)
+                    else:
+                        (dx,) = torch.autograd.grad(loss, x_cur)
+                        (dx_ref,) = torch.autograd.grad(loss_ref, x_ref)
+                    torch.testing.assert_close(loss, loss_ref, atol=1e-4, rtol=1e-4)
+                    torch.testing.assert_close(dx, dx_ref, atol=1e-4, rtol=1e-4)
+
+            loss_f, lse_f, dx_f = function(
+                x, target, weight=weight, ignore_index=ig, return_lse=True, return_dx=True
+            )
+            x_ref_f = x.detach().clone().requires_grad_()
+            loss_ref_f = F.cross_entropy(
+                x_ref_f, target_ref, weight=weight.float(), ignore_index=ig, reduction="none"
+            )
+            (dx_ref_f,) = torch.autograd.grad(
+                loss_ref_f, x_ref_f, grad_outputs=torch.ones_like(loss_ref_f)
+            )
+            torch.testing.assert_close(loss_f, loss_ref_f, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(lse_f, torch.logsumexp(x, dim=-1), atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(dx_f, dx_ref_f, atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -333,10 +376,15 @@ def test_cross_entropy_bwd_empty():
 
 @pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("N", [1024, 32768, 128256])
-@pytest.mark.parametrize("M", [77, 289])
+@pytest.mark.parametrize(
+    "M,weight_dtype,weight_stride,ignore_index",
+    [(77, torch.float32, 1, -100), (289, torch.float16, 2, 2**32 + 3)],
+)
 @pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
 @pytest.mark.parametrize("use_compile", [False, True])
-def test_cross_entropy_weight_reduction(M, N, input_dtype, reduction, use_compile):
+def test_cross_entropy_weight_reduction(
+    M, N, input_dtype, weight_dtype, weight_stride, ignore_index, reduction, use_compile
+):
     """Test weighted cross entropy with different reduction modes."""
     major, _ = torch.cuda.get_device_capability()
     if major == 12 and input_dtype == torch.float32 and N > 131072:
@@ -346,15 +394,22 @@ def test_cross_entropy_weight_reduction(M, N, input_dtype, reduction, use_compil
     torch.random.manual_seed(0)
 
     x = (0.1 * torch.randn(M, N, device=device, dtype=input_dtype)).requires_grad_()
-    target = torch.randint(0, N, (M,), device=device, dtype=torch.int64)
-    weight = torch.rand(N, device=device, dtype=torch.float32) + 0.1
+    target = torch.randint(1, N, (M,), device=device, dtype=torch.int64)
+    target[::8] = ignore_index
+    target[1] = 3  # Remains a real class even when the ignore label wraps to 3 in int32.
+    weight = (torch.rand(N * weight_stride, device=device) + 0.1).to(weight_dtype)[::weight_stride]
+    if reduction == "mean" and weight_dtype == torch.float16:
+        weight *= 2048  # The summed weight exceeds the fp16 range.
+    weight[0] = torch.inf  # This class is never selected.
 
     x_ref = x.detach().clone().float().requires_grad_()
     target_ref = target.detach().clone()
 
     function = torch.compile(cross_entropy, fullgraph=True) if use_compile else cross_entropy
-    loss = function(x, target, weight=weight, reduction=reduction)
-    loss_ref = F.cross_entropy(x_ref, target_ref, weight=weight, reduction=reduction)
+    loss = function(x, target, weight=weight, ignore_index=ignore_index, reduction=reduction)
+    loss_ref = F.cross_entropy(
+        x_ref, target_ref, weight=weight.float(), ignore_index=ignore_index, reduction=reduction
+    )
 
     if reduction in ("mean", "sum"):
         loss.backward()
