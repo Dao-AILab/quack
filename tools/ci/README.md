@@ -10,8 +10,7 @@ Triggered on every push to `main` and on PRs.
 |------|---------|
 | `tools/ci/docker/Dockerfile` | image recipe (one CUDA 13 image) |
 | `tools/ci/docker/build.sh` | `--image` / `--push` / `--sif` / `--sqsh`: build and publish the Docker image, or convert it for Apptainer or Enroot |
-| `.github/workflows/_test.yml` | reusable workflow with lint/changes/test jobs and the matrix; **the image tag pins live here** |
-| `.github/workflows/ci.yml`, `ci-pr.yml` | thin shells that call `_test.yml` on push / PR |
+| `.github/workflows/ci.yml` | push and PR triggers, lint, change detection, GPU matrix, and **the pinned image tag** |
 | `.github/workflows/vast-reaper.yml` | scheduled cleanup for both Vast legs |
 | `.github/actions/gpu-test/action.yml` | composite action — fetches the image (sqsh or SIF), runs single-pass pytest |
 
@@ -25,12 +24,12 @@ The image is CUDA 13 only and bundles no forward-compatibility libcuda, so a
 runner's driver must itself support CUDA 13. The `cu13.2` tag names torch's wheel
 index, the same one `pyproject.toml`'s `cu13` extra installs.
 
-The Dockerfile no longer builds a CUDA 12 image, and `_test.yml` no longer runs
+The Dockerfile no longer builds a CUDA 12 image, and `ci.yml` no longer runs
 `cu129` legs.
 
 ## Test matrix
 
-`_test.yml` has the following GPU test legs:
+`ci.yml` has the following GPU test legs:
 
 | GPU | Arch override | cu132 |
 |-----|----------------|-------|
@@ -59,7 +58,7 @@ separate concurrency groups so a new revision supersedes each independently.
 
 ### B200 and RTX 5090 on Vast
 
-`test-vast` in `_test.yml` runs two independent jobs on GitHub-hosted Ubuntu;
+`test-vast` in `ci.yml` runs two independent jobs on GitHub-hosted Ubuntu;
 neither rental is a registered GitHub runner. One job requests one B200 at up
 to $12/hour; the other requests two 5090s at up to $0.85/GPU-hour. Each uses
 gpubox's default spare: when offers are available it races two hosts, keeps
@@ -172,8 +171,7 @@ and manual `--sqsh` / `--sif` builds. Existing cached images are not repacked.
 
 ## Cutting a new image
 
-The image tags are **pinned in `.github/workflows/_test.yml`** (used by both
-ci.yml and ci-pr.yml). CI installs the checkout with `--no-deps` and then runs
+The image tags are **pinned in `.github/workflows/ci.yml`**. CI installs the checkout with `--no-deps` and then runs
 `pip check`, so a dependency that `pyproject.toml` requires and the image lacks
 fails CI until a new image is cut. The install also uses `--no-build-isolation`,
 so the image must provide the build requirements (`[build-system] requires`,
@@ -190,7 +188,7 @@ Three steps:
 ```
 
 ```yaml
-# 2. Bump IMAGE_CU132 in .github/workflows/_test.yml:
+# 2. Bump IMAGE_CU132 in .github/workflows/ci.yml:
 env:
   IMAGE_CU132: tridao/quack-kernels:cu13.2-NEW_DATE
 ```
