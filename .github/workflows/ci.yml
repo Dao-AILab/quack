@@ -114,7 +114,7 @@ jobs:
       matrix:
         include:
           - { leg: rtx5090, gpu: 'RTX 5090', num_gpus: 2, capability: '12.0', min_vram_mib: 30000, max_dph: 0.85 }
-          - { leg: b200, gpu: B200, num_gpus: 1, capability: '10.0', min_vram_mib: 175000, max_dph: 12 }
+          - { leg: b200, gpu: B200, num_gpus: 2, capability: '10.0', min_vram_mib: 175000, max_dph: 12 }
     name: test (${{ matrix.leg }} / cu132)
     runs-on: ubuntu-24.04
     permissions: {}
@@ -123,7 +123,6 @@ jobs:
     timeout-minutes: 75
     env:
       GPUBOX_ACCOUNT_ID: ${{ vars.GPUBOX_ACCOUNT_ID }}
-      NUM_GPUS: ${{ matrix.num_gpus }}
     steps:
       # Never check out the code under test on the controller that holds the key.
       - run: python3 -m pip install gpubox==0.2.3
@@ -134,21 +133,32 @@ jobs:
           VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
           LEG: ${{ matrix.leg }}
           GPU: ${{ matrix.gpu }}
+          NUM_GPUS: ${{ matrix.num_gpus }}
           CAPABILITY: ${{ matrix.capability }}
           MIN_VRAM_MIB: ${{ matrix.min_vram_mib }}
           MAX_DPH: ${{ matrix.max_dph }}
-        run: >
-          gpubox up --provider vast --namespace quack-ci --name "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$LEG"
-          --image "$IMAGE_CU132" --gpu "$GPU" --num-gpus "$NUM_GPUS" --max-dph-per-gpu "$MAX_DPH"
-          --min-cuda 13.2 --capability "$CAPABILITY" --min-vram-mib "$MIN_VRAM_MIB" --min-ram-gb 64
-          --must-reach https://github.com/
-          --overall-timeout 900 --ttl-min 65
+        run: |
+          filters=(--provider vast --gpu "$GPU" --max-dph-per-gpu "$MAX_DPH" --ttl-min 65
+                   --min-cuda 13.2 --capability "$CAPABILITY" --min-vram-mib "$MIN_VRAM_MIB"
+                   --min-ram-gb 64 --must-reach https://github.com/)
+          if [[ $LEG == b200 ]]; then
+            # gpubox 0.2.3 search exits zero even for an empty offer list.
+            offers=$(gpubox search "${filters[@]}" --num-gpus "$NUM_GPUS")
+            if [[ $offers == '0 host(s) '* ]]; then
+              echo 'No two-B200 offers; requesting a single B200.'
+              NUM_GPUS=1
+            fi
+          fi
+          echo "num_gpus=$NUM_GPUS" >> "$GITHUB_OUTPUT"
+          gpubox up "${filters[@]}" --num-gpus "$NUM_GPUS" --image "$IMAGE_CU132" \
+            --namespace quack-ci --name "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$LEG" --overall-timeout 900
       - name: Fetch the exact commit and test it on the rental
         timeout-minutes: 45
         env:
           VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          NUM_GPUS: ${{ steps.up.outputs.num_gpus }}
         run: |
           # Remote stdout is PR-controlled; it must not issue Actions workflow commands.
           marker=$(uuidgen)

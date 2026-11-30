@@ -1,7 +1,7 @@
 # QuACK CI
 
 CI runs on self-hosted H100s (sm90 and an sm120-override leg) and on Vast
-(one B200 and a separate pair of RTX 5090s). All use the same pinned Docker Hub image.
+(B200 and RTX 5090). All use the same pinned Docker Hub image.
 Triggered on every push to `main` and on PRs.
 
 ## Files
@@ -35,7 +35,7 @@ The Dockerfile no longer builds a CUDA 12 image, and `ci.yml` no longer runs
 |-----|----------------|-------|
 | h100 | (none, sm90) | ✓ |
 | h100 | sm120 | ✓ |
-| 1× B200 (Vast) | (none, real sm100) | ✓ |
+| 2× B200 (1× fallback, Vast) | (none, real sm100) | ✓ |
 | 2× RTX 5090 (Vast) | (none, real sm120) | ✓ |
 
 The h100/sm120 job selects QuACK's SM120 implementations with `QUACK_ARCH=120`
@@ -59,8 +59,10 @@ separate concurrency groups so a new revision supersedes each independently.
 ### B200 and RTX 5090 on Vast
 
 `test-vast` in `ci.yml` runs two independent jobs on GitHub-hosted Ubuntu;
-neither rental is a registered GitHub runner. One job requests one B200 at up
-to $12/hour; the other requests two 5090s at up to $0.85/GPU-hour. Each uses
+neither rental is a registered GitHub runner. The B200 job prefers two GPUs on
+one host; if the offer search finds no pair, it requests one B200 instead.
+The cap is $12/GPU-hour ($24/hour for the pair). The 5090 job always requests two at
+up to $0.85/GPU-hour. Each uses
 gpubox's default spare: when offers are available it races two hosts, keeps
 one healthy box, and destroys the loser. The GitHub controller does not check out the PR.
 `gpubox run` passes the public repo URL and exact SHA to the rental, which
