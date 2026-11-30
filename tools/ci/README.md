@@ -40,6 +40,18 @@ The Dockerfile no longer builds a CUDA 12 image, and `_test.yml` no longer runs
 The h100/sm120 job selects QuACK's SM120 implementations with `QUACK_ARCH=120`
 but compiles and executes on H100 hardware.
 
+## PR workflows
+
+Same-repo PRs use `pull_request` for hosted lint and GPU tests. Fork PRs use
+`pull_request` for hosted lint (subject to GitHub's fork workflow approval
+policy), and `pull_request_target` for change detection and GPU tests. The
+target run uses the base workflow and requires `gpu-ci` approval before
+checking out the fork's exact head SHA on a GPU runner. Checkout v7 blocks
+that checkout by default, so only that step opts in. Tests use a read-only
+GitHub token and checkout does not persist it in Git config. The two fork
+runs have separate concurrency groups so a new revision supersedes each
+independently.
+
 ## Runners
 
 The `h100` runner lives on the cluster login node in

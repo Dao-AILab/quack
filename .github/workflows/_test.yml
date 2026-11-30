@@ -14,17 +14,23 @@ on:
         required: false
         default: ''
 
+permissions:
+  contents: read
+
 env:
   # Bump this when pushing a new image; CI prunes tags unused for a week.
   IMAGE_CU132: tridao/quack-kernels:cu13.2-26.11.28
 
 jobs:
   lint:
+    # Run PR code only under pull_request, not under pull_request_target.
+    if: github.event_name != 'pull_request_target'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
+          persist-credentials: false
       - name: Install ruff
         # Pin to the same version as .pre-commit-config.yaml and the dev image
         # (RUFF_VERSION in tools/dev/docker/Dockerfile) — ruff releases change
@@ -37,13 +43,18 @@ jobs:
         run: ruff format --check quack/ tests/
 
   changes:
+    # The fork's pull_request run is lint-only; its target run handles GPU CI.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       code: ${{ steps.filter.outputs.code }}
     steps:
       # paths-filter needs git history on push events; for PRs it uses the API.
       - if: github.event_name == 'push'
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: dorny/paths-filter@v4
@@ -62,7 +73,7 @@ jobs:
       needs.changes.outputs.code == 'true' &&
       (github.event_name == 'push' ||
        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
-       github.event_name == 'pull_request_target')
+       (github.event_name == 'pull_request_target' && inputs.environment == 'gpu-ci'))
     environment: ${{ inputs.environment }}
     strategy:
       fail-fast: false
@@ -77,9 +88,12 @@ jobs:
     # a 30-minute limit on the run itself, independent of the Actions listener.
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
+          persist-credentials: false
+          # Only the approved fork GPU job may check out a fork SHA in a target run.
+          allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository && inputs.environment == 'gpu-ci' }}
       - uses: ./.github/actions/gpu-test
         with:
           cuda: ${{ matrix.cuda }}
