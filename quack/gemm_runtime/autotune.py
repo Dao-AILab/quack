@@ -54,6 +54,7 @@ from quack.autotuner import AutotuneConfig, Autotuner
 from quack.cute_dsl_utils import get_device_capacity
 from quack.gemm_config import (
     blockscaled_config_ok,
+    config_capacity,
     config_supports,
     cta_tile_shape_m,
     get_all_configs,
@@ -74,12 +75,12 @@ def _cdiv(a, b):
 
 def _config_space(mod, device):
     """Coarse per-arch config list for this mod (before per-call pruning)."""
-    cap = get_device_capacity(device)[0]
+    cap = config_capacity(get_device_capacity(device)[0])
     hint = "gated" if mod.mode in ("acc_pair", "packed_cd_b16x2") else None
     cfgs = [
         c
         for c in get_all_configs(epilogue=hint)
-        if c.device_capacity == cap
+        if config_capacity(c.device_capacity) == cap
         # swap_ab rides swap-at-trace (2026-07-14): element-mode sink-less
         # mods only, enforced in _prune_for_mod per call.
         and not (c.swap_ab and (mod.mode != "element" or mod.sinks))
@@ -178,7 +179,7 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
     has_concat = bool(kwargs.get("concat_layout"))
     for conf in configs:
         c = conf.kwargs["config"]
-        if c.device_capacity != cap:
+        if config_capacity(c.device_capacity) != config_capacity(cap):
             continue
         if not config_supports(c, gather_A=A_idx is not None, varlen_m=varlen_m):
             continue

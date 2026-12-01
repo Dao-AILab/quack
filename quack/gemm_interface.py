@@ -21,6 +21,7 @@ from quack.gemm_config import (
     SplitKMode,
     blockscaled_config_ok,
     blockscaled_default_config,
+    config_capacity,
     config_supports,
     cta_tile_shape_m,
     default_config,
@@ -399,7 +400,12 @@ def _expand_split_k_configs(configs, A, B, device_capacity, blockscaled=False):
 def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
     kwargs = named_args | kwargs
     device_capacity = get_device_capacity(kwargs["A"].device)[0]
-    configs = [conf for conf in configs if conf.kwargs["config"].device_capacity == device_capacity]
+    configs = [
+        conf
+        for conf in configs
+        if config_capacity(conf.kwargs["config"].device_capacity)
+        == config_capacity(device_capacity)
+    ]
     gather_A = kwargs.get("A_idx", None) is not None
     varlen_m = kwargs.get("cu_seqlens_m", None) is not None
     varlen_k = kwargs.get("cu_seqlens_k", None) is not None

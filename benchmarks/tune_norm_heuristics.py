@@ -79,11 +79,11 @@ from quack.bench.bench_utils import (
     collect_gpu_env,
     gpu_thermal_warmup,
 )
+from quack.cute_dsl_utils import max_cluster_size
 from quack.rmsnorm import _bucket_T_hint, rmsnorm_bwd_tuned, rmsnorm_fwd_tuned
 from quack.rmsnorm_config import (
     RmsNormBwdConfig,
     RmsNormFwdConfig,
-    _max_cluster_for,
     get_all_bwd_configs,
     get_all_fwd_configs,
     get_sm_count,
@@ -395,7 +395,7 @@ def fwd_candidates(
     grid_mode: str,
     heuristic_cfg: RmsNormFwdConfig,
 ) -> List[RmsNormFwdConfig]:
-    max_cn = _max_cluster_for(arch_major)
+    max_cn = max_cluster_size(arch_major)
     if grid_mode == "heuristic":
         raw = []
     elif grid_mode == "full":
@@ -452,7 +452,7 @@ def bwd_candidates(
     grid_mode: str,
     heuristic_cfg: RmsNormBwdConfig,
 ) -> List[RmsNormBwdConfig]:
-    max_cn = _max_cluster_for(arch_major)
+    max_cn = max_cluster_size(arch_major)
     if grid_mode == "heuristic":
         raw = []
     elif grid_mode == "full":

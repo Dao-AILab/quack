@@ -25,7 +25,7 @@ from quack.pipeline import make_pipeline_state, PipelineStasAsync
 from quack.reduce import row_reduce
 from quack.reduction_base import ReductionBase
 from quack.cache import jit_cache
-from quack.cute_dsl_utils import torch2cute_dtype_map
+from quack.cute_dsl_utils import max_cluster_size, torch2cute_dtype_map
 from quack.autotuner import autotune, AutotuneConfig
 from quack.rmsnorm_config import (
     RmsNormBwdConfig,
@@ -110,9 +110,7 @@ class RMSNorm(ReductionBase):
         if arch < Arch.sm_90:
             self.cluster_n = 1
             return
-        # SM12x supports cluster up to 8
-        max_cluster = 8 if arch.major == 12 else 16
-        self.cluster_n = min(self._cluster_n_val, max_cluster)
+        self.cluster_n = min(self._cluster_n_val, max_cluster_size(arch.major))
 
     @cute.jit
     def __call__(
@@ -747,8 +745,7 @@ class RMSNormBackward(ReductionBase):
         if arch < Arch.sm_90:
             self.cluster_n = 1
             return
-        max_cluster = 8 if arch.major == 12 else 16
-        self.cluster_n = min(self._cluster_n_val, max_cluster)
+        self.cluster_n = min(self._cluster_n_val, max_cluster_size(arch.major))
 
     @cute.jit
     def __call__(

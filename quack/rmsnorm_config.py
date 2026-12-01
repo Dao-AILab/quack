@@ -17,6 +17,8 @@ from typing import List, Optional
 
 import torch
 
+from quack.cute_dsl_utils import max_cluster_size
+
 
 @dataclass(frozen=True)
 class RmsNormFwdConfig:
@@ -41,7 +43,7 @@ class RmsNormFwdConfig:
     ) -> int:
         """Dynamic bytes per CTA, in RMSNorm.kernel's allocation order."""
         row_quantum = self.threads_per_row * vecsize
-        cluster_n = min(self.cluster_n, _max_cluster_for(arch_major), max(1, N // row_quantum))
+        cluster_n = min(self.cluster_n, max_cluster_size(arch_major), max(1, N // row_quantum))
         quantum = row_quantum * cluster_n
         tile_n = (N + quantum - 1) // quantum * row_quantum
         tile_elems = self.num_threads // self.threads_per_row * tile_n
@@ -74,7 +76,7 @@ class RmsNormFwdConfig:
         ``arch_major`` / ``arch_minor`` default to the current device's
         capability. One unified ``row_bytes``-based ladder covers SM80/SM86/SM89,
         SM90, SM100/103, and SM120, parameterized by each arch's hardware
-        ``max_cluster`` (1 on SM8x, 8 on SM12x, 16 on SM90/SM10x) and exact
+        ``max_cluster`` (1 on SM8x, 8 on SM110/SM12x, 16 on SM90/SM10x) and exact
         opt-in smem capacity. For autotuning, use :func:`get_all_fwd_configs`.
         """
         capacity = _max_dynamic_smem_bytes(arch_major, arch_minor)
@@ -111,13 +113,13 @@ def _select_fwd_config(
 
     Knob rationale (validated on A100, RTX 4090, H100, B300, and RTX 5090):
     - **Clustering (``cluster_n``):** Sized in ``row_bytes = N * dtype_bytes``
-      (capped by ``_max_cluster_for(arch_major)``) so fp16/bf16 and fp32 share
+      (capped by ``max_cluster_size(arch_major)``) so fp16/bf16 and fp32 share
       one smem- and bandwidth-proportional ladder:
       - ``<= 32 KB``: single CTA (<=32 KB ``sX``, <=64 KB with same-dtype
         residual -> fits SM120's 99 KB smem and avoids cluster sync on narrow rows).
       - ``<= 64 KB``: 4-CTA clusters (16 KB/CTA; beats c1/c2 by 4-13% on H100/B300).
       - ``<= 128 KB``: 8-CTA clusters (16 KB/CTA; beats c1/c2 by ~22% on B300 fp32 32K).
-      - ``> 128 KB``: ``max_cluster`` (16 on SM90/SM100, 8 on SM120; keeps each
+      - ``> 128 KB``: ``max_cluster`` (16 on SM90/SM100, 8 on SM110/SM120; keeps each
         CTA <=32 KB without residual and <=64 KB with same-dtype residual up to
         bf16 128K / fp32 64K).
       If the chosen cluster overflows ``capacity`` (e.g. mixed-dtype fp32
@@ -140,7 +142,7 @@ def _select_fwd_config(
       elems/thread (e.g. N=8K) avoids widening overhead and reloading 256 B/thread
       from smem is slower (up to 1.32x on B300).
     """
-    max_cluster = _max_cluster_for(arch_major)
+    max_cluster = max_cluster_size(arch_major)
     row_bytes = N * (dtype_width // 8)
     if max_cluster == 1 or row_bytes <= 32 * 1024:
         cluster_n = 1
@@ -284,7 +286,7 @@ class RmsNormBwdConfig:
         # ReductionBase caps the cluster to nonempty tiles, then rounds each tile
         # up to a whole vector per thread (including partial rows).
         row_quantum = self.threads_per_row * vecsize
-        cluster_n = min(self.cluster_n, _max_cluster_for(arch_major), max(1, N // row_quantum))
+        cluster_n = min(self.cluster_n, max_cluster_size(arch_major), max(1, N // row_quantum))
         quantum = row_quantum * cluster_n
         tile_n = (N + quantum - 1) // quantum * row_quantum
         tile_elems = self.num_threads // self.threads_per_row * tile_n
@@ -433,7 +435,7 @@ def _fit_bwd_smem(
     2. If max cluster still overflows, step ``smem_stages`` down to 1 so wide
        rows (e.g. fp32 64K / bf16 128K on SM120) still launch single-buffered.
     """
-    max_cluster = _max_cluster_for(arch_major)
+    max_cluster = max_cluster_size(arch_major)
     if vecsize is None:
         vecsize = math.gcd(N, 128 // max(dtype_width, dout_width))
     if capacity is None:
@@ -545,7 +547,7 @@ def _select_sm90_plus_bwd_config(
     - **Clustering (``cluster_n``):** Sized in ``row_bytes = N * max(x, dout)``
       and 1-stage ``sX + sdO`` bytes ``stage_row_bytes = N * (x + dout)``:
       - ``stage_row_bytes >= 256 KB`` (bf16/bf16 >= 64K, fp32/fp32 >= 32K):
-        ``max_cluster`` (16 on SM90/SM100, 8 on SM120). Capping at 8 on 227 KB
+        ``max_cluster`` (16 on SM90/SM100, 8 on SM110/SM120). Capping at 8 on 227 KB
         GPUs left 16K elems/CTA at bf16 128K and spilled registers (1.5-2.2x
         slower on B300, 4.6-6x slower on H100), and slowed bf16 64K by 12-18%
         on H100. Gating on ``stage_row_bytes`` rather than ``max(x, dout)``
@@ -591,7 +593,7 @@ def _select_sm90_plus_bwd_config(
     # Actual 1-stage sX + sdO smem bytes; avoids overestimating mixed-dtype
     # (bf16/fp32, fp32/bf16) 32K rows (192 KB) as fp32/fp32 (256 KB).
     stage_row_bytes = N * (dtype_width + dout_width) // 8
-    max_cluster = _max_cluster_for(arch_major)
+    max_cluster = max_cluster_size(arch_major)
 
     if stage_row_bytes >= 256 * 1024:
         cluster_n = max_cluster
@@ -784,14 +786,6 @@ def _detect_arch_major() -> int:
     return get_device_capacity()[0]
 
 
-def _max_cluster_for(arch_major: int) -> int:
-    """Maximum cluster_n supported on this arch."""
-    if arch_major < 9:
-        return 1
-    # SM12x (RTX 50) supports up to 8; Hopper/Blackwell up to 16.
-    return 8 if arch_major == 12 else 16
-
-
 def get_all_fwd_configs() -> List[RmsNormFwdConfig]:
     """Exhaustive search space of RMSNorm fwd configs for the current device.
 
@@ -800,7 +794,7 @@ def get_all_fwd_configs() -> List[RmsNormFwdConfig]:
     used to bound ``cluster_n``.
     """
     arch_major = _detect_arch_major()
-    max_cluster = _max_cluster_for(arch_major)
+    max_cluster = max_cluster_size(arch_major)
     cluster_vals = tuple(c for c in (1, 2, 4, 8, 16) if c <= max_cluster)
     reload_from_vals = (None, "smem", "gmem")
     delay_w_load_vals = (False,)
@@ -837,7 +831,7 @@ def get_all_bwd_configs() -> List[RmsNormBwdConfig]:
     sweeps the safe depths in :data:`_AUTOTUNE_SMEM_STAGES`.
     """
     arch_major = _detect_arch_major()
-    max_cluster = _max_cluster_for(arch_major)
+    max_cluster = max_cluster_size(arch_major)
     cluster_vals = tuple(c for c in (1, 2, 4, 8, 16) if c <= max_cluster)
     use_tma_vals = (False, True) if arch_major >= 9 else (False,)
     reload_vals = (None, "smem")
