@@ -1,5 +1,8 @@
 # Copyright (c) 2026, Han Guo, Tri Dao.
-"""Generic host-side plan/compile/launch layer for epilogue GEMM variants.
+"""Generic host-side plan/compile/launch layer for GEMM variants.
+
+See ``docs/gemm_interface_design.md`` for the end-to-end GEMM interface and
+host runtime architecture.
 
 The per-variant host plumbing (fake-tensor construction, jit_cache'd compile
 wrapper, plan NamedTuple + cache key + build/run pair) used to be ~400
@@ -14,27 +17,27 @@ generic implementation driven by the variant's EpiOp schema:
   minted again wherever the compile runs (a dynamic class exists only in the
   process that made it). Mods are passed as themselves; the jit cache keys
   on their ``semantic_digest`` and ships them to async workers by value.
-
-A variant file keeps only: its mixin(s), the per-SM class stampings, its
-validation asserts, and thin ``gemm_X`` / ``run_gemm_X_plan`` wrappers that
-map the public signature onto ``epi_values`` dicts.
 """
 
 from __future__ import annotations
 
+import threading
 from typing import NamedTuple, Optional
 
+import torch
 import cutlass.cute as cute
 from cutlass import Float32, Int32
 
 from quack.cache import jit_cache
-from quack.compile_utils import make_fake_tensor
+from quack.compile_utils import div_for_dtype, make_fake_tensor
 from quack.cute_dsl_utils import get_max_active_clusters, torch2cute_dtype_map
 from quack.gemm_config import SplitKMode, cta_tile_shape_m
 from quack.epilogue.ops import EpiOp
+from quack.split_k_reduce import split_k_reduce
 from quack.gemm_tvm_ffi_utils import (
     compile_gemm_kernel,
     compute_cu_tiles_m,
+    fake_batched,
     launch_gemm,
     make_fake_gemm_tensors,
     make_fake_scheduler_args,
@@ -44,6 +47,28 @@ from quack.gemm_tvm_ffi_utils import (
     make_varlen_args,
     plan_scheduler_args,
 )
+
+
+class BoundedPlanCache(dict):
+    """Fast plan cache: lock-free C-level ``dict.get`` on warm hits, locked FIFO
+    eviction on cold inserts so dynamic/varlen shapes stay memory-bounded.
+
+    Entries hold metadata only (no tensors or GPU resources, ~1–2 KB each,
+    sharing ``compiled_fn`` with ``@jit_cache``), so ``maxsize=32768`` (matching
+    cuBLASLt's heuristic cache capacity) caps worst-case host RAM at ~32–64 MB
+    while giving ample headroom for MoE training and dynamic-batch serving.
+    """
+
+    def __init__(self, maxsize: int = 32768):
+        super().__init__()
+        self.maxsize = maxsize
+        self._lock = threading.Lock()
+
+    def __setitem__(self, key, value):
+        with self._lock:
+            if key not in self and len(self) >= self.maxsize:
+                self.pop(next(iter(self)), None)
+            super().__setitem__(key, value)
 
 
 class FakeArgCtx(NamedTuple):
@@ -77,12 +102,159 @@ def _has_m_fold_sink(ops, epi_keys):
     )
 
 
+def alloc_split_k_kernel_buffers(
+    D: torch.Tensor,
+    split_k_mode: int,
+    tile_M: int,
+    tile_N: int,
+    cluster_M: int,
+    cluster_N: int,
+    device_capacity_major: int,
+    blockscaled: bool = False,
+    d_transposed: bool = False,
+):
+    """Allocate (semaphore, workspace) directly in kernel stride order
+    ((ntile_m, ntile_n, L) and (tile_elems, ntile_m, ntile_n, L)) with zero
+    host .permute() view dispatches."""
+    num_l = D.shape[0] if D.ndim == 3 else 1
+    # Logical (M, N) before any trace-time transpose: packed fp4 stores two
+    # elements per byte along N, while the tile scheduler counts logical tiles.
+    orig_m = D.shape[-2]
+    orig_n = D.shape[-1] * (2 if D.dtype == torch.float4_e2m1fn_x2 else 1)
+    len_m, len_n = (orig_n, orig_m) if d_transposed else (orig_m, orig_n)
+    cta_tile_m = cta_tile_shape_m(tile_M, cluster_M, device_capacity_major, blockscaled)
+    ntile_m = (len_m + cta_tile_m - 1) // cta_tile_m
+    ntile_n = (len_n + tile_N - 1) // tile_N
+    ntile_m = (ntile_m + cluster_M - 1) // cluster_M * cluster_M
+    ntile_n = (ntile_n + cluster_N - 1) // cluster_N * cluster_N
+    tile_elems = cta_tile_m * tile_N
+
+    sem = torch.empty_strided(
+        (ntile_m, ntile_n, num_l),
+        (ntile_n, 1, ntile_m * ntile_n),
+        dtype=torch.int32,
+        device=D.device,
+    )
+    sem.zero_()
+    ws = torch.empty_strided(
+        (tile_elems, ntile_m, ntile_n, num_l),
+        (1, tile_elems * ntile_n, tile_elems, tile_elems * ntile_m * ntile_n),
+        dtype=torch.float32,
+        device=D.device,
+    )
+    if split_k_mode != SplitKMode.SERIAL:
+        # SERIAL: Split 0's in-order plain store initializes each region.
+        # PARALLEL: every split red.adds in arrival order; no initializing store.
+        ws.zero_()
+    return sem, ws
+
+
+def _staged_split_k_workspace(D: torch.Tensor, split_k: int) -> torch.Tensor:
+    """f32 partials workspace for SplitKMode.SEPARATE.
+
+    The GEMM stores raw f32 partials into a workspace whose batch mode is the
+    combined (l * split_k + split) index (majorness matches D, contiguous dim
+    padded to 16 bytes for TMA); the separate reduction kernel sums the splits
+    in fixed order and applies the epilogue — so all epi operands are routed
+    there, not into the GEMM.
+    """
+    num_l, len_m, len_n = D.shape
+    if D.stride(-1) == 1:  # n-major
+        n_pad = (len_n + 3) // 4 * 4
+        return torch.empty((num_l * split_k, len_m, n_pad), dtype=torch.float32, device=D.device)[
+            ..., :len_n
+        ]
+    else:  # m-major
+        m_pad = (len_m + 3) // 4 * 4
+        return torch.empty((num_l * split_k, len_n, m_pad), dtype=torch.float32, device=D.device)[
+            ..., :len_m
+        ].mT
+
+
+def _interleave_concat_epi(t: torch.Tensor, is_vec: bool = False) -> torch.Tensor:
+    if is_vec:
+        half = t.shape[-1] // 2
+        return t.unflatten(-1, (2, half)).transpose(-2, -1).flatten(-2, -1)
+    dim = -2 if t.stride(-1) == 1 else -1
+    return t.unflatten(dim, (2, t.shape[dim] // 2)).transpose(dim - 1, dim).flatten(dim - 1, dim)
+
+
+def _deinterleave_concat_epi(t: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    if dim == -2:
+        return torch.cat([t[..., ::2, :], t[..., 1::2, :]], dim=-2)
+    return torch.cat([t[..., ::2], t[..., 1::2]], dim=-1)
+
+
+def _reduce_staged_split_k(
+    split_k_workspace,
+    D,
+    C,
+    split_k,
+    alpha,
+    beta,
+    rowvec_bias,
+    colvec_bias,
+    add_to_output,
+    concat_layout=(),
+):
+    # The reduction kernel wants the contiguous dim last; transpose the views for
+    # m-major outputs (the kernel is elementwise in (m, n), so this is free; the
+    # row/col vector roles swap in the transposed space).
+    ws_v, out_v, c_v = split_k_workspace, D, C
+    rowvec_v, colvec_v = rowvec_bias, colvec_bias
+    if concat_layout:
+        out_concat = "out" in concat_layout
+        d_nc_dim = -2 if D.stride(-1) == 1 else -1
+        c_nc_dim = (-2 if c_v.stride(-1) == 1 else -1) if c_v is not None else d_nc_dim
+        # 1. Convert concat-stored epilogue inputs to logical (interleaved) order,
+        # skipping the round-trip when both C and out are [first; second] along the same axis.
+        same_c_out = out_concat and "C" in concat_layout and c_nc_dim == d_nc_dim
+        if "C" in concat_layout and c_v is not None and not same_c_out:
+            c_v = _interleave_concat_epi(c_v, is_vec=False)
+        if "mRowVecBroadcast" in concat_layout and rowvec_v is not None:
+            rowvec_v = _interleave_concat_epi(rowvec_v, is_vec=True)
+        if "mColVecBroadcast" in concat_layout and colvec_v is not None:
+            colvec_v = _interleave_concat_epi(colvec_v, is_vec=True)
+        # 2. When "out" is in concat_layout, the GEMM wrote ws in [first; second]
+        # order along d_nc_dim, so de-interleave epilogue inputs along d_nc_dim to match.
+        if out_concat:
+            if c_v is not None and not same_c_out:
+                c_v = _deinterleave_concat_epi(c_v, dim=d_nc_dim)
+            if d_nc_dim == -2 and colvec_v is not None:
+                colvec_v = _deinterleave_concat_epi(colvec_v, dim=-1)
+            elif d_nc_dim == -1 and rowvec_v is not None:
+                rowvec_v = _deinterleave_concat_epi(rowvec_v, dim=-1)
+    if rowvec_v is not None and rowvec_v.ndim == 1:
+        rowvec_v = rowvec_v.unsqueeze(0).expand(D.shape[0], -1)
+    if colvec_v is not None and colvec_v.ndim == 1:
+        colvec_v = colvec_v.unsqueeze(0).expand(D.shape[0], -1)
+    if D.stride(-1) != 1:
+        ws_v, out_v = ws_v.transpose(1, 2), out_v.transpose(1, 2)
+        c_v = c_v.transpose(1, 2) if c_v is not None else None
+        rowvec_v, colvec_v = colvec_v, rowvec_v
+    if c_v is not None and c_v.stride(-1) != 1:
+        # The reduce kernel requires C contiguous along out's contiguous dim; a C
+        # whose majorness differs from D's (legal in the GEMM epilogue, which
+        # tracks c_major independently) is materialized once here.
+        c_v = c_v.contiguous()
+    split_k_reduce(
+        ws_v,
+        out_v,
+        split_k,
+        alpha=alpha,
+        beta=beta,
+        C=c_v,
+        rowvec_bias=rowvec_v,
+        colvec_bias=colvec_v,
+        add_to_output=add_to_output,
+    )
+
+
 @jit_cache
 def _compile_gemm_epi(
     gemm_cls,  # a GEMM class, or (epi_mod, mint_key) for a class an EpiMod mints
     device_capacity,
-    a_dtype,  # the gemm ctor a_dtype: the MMA dtype (= A's dtype except for
-    # layout-owning transforms, where A crosses as a storage blob)
+    a_dtype,  # ctor a_dtype: MMA dtype (= A's dtype except for layout-owning transforms)
     b_dtype,
     d_dtype,
     c_dtype,
@@ -114,47 +286,42 @@ def _compile_gemm_epi(
     packed_cd=None,  # "n" | "m": raw 16-bit D/C, f32-recast at trace (dgated)
     has_ag=False,  # AllGather+GEMM: ag scheduler fields in the compiled signature
     split_k=1,  # K-dim split factor, constexpr kernel specialization
-    split_k_mode=SplitKMode.SERIAL,  # SERIAL/PARALLEL only (SEPARATE rejected upstream)
-    # A-operand transform (SM90 RS / SM120 warp-MMA mainloop,
-    # quack.operand_transform): the transform mod. Layout-owning (packed W4)
-    # transforms replace the standard fake operands: A is the repacked blob
-    # (static geometry from transform_dims = (n_full, k)), the SF strip rides
-    # a trailing AuxA arg, kernel-N (the activation M) is the only symbolic dim.
+    split_k_mode=SplitKMode.SERIAL,  # SERIAL/PARALLEL in-kernel; SEPARATE uses f32 workspace
+    # A-operand transform (SM90 RS / SM120 warp-MMA mainloop, quack.operand_transform):
+    # layout-owning (packed W4) transforms replace standard fake operands — A is the
+    # repacked blob (static geometry from transform_dims), optional SF strip rides a
+    # trailing AuxA arg, and kernel-N (activation M) is the only symbolic dim.
     transform_a=None,
     transform_dims=None,
+    varlen_k=False,
+    has_batch_idx_permute=False,
+    sfa_batched=None,
+    sfb_batched=None,
+    num_warps=None,
 ):
     """Compile one epilogue-GEMM variant against fake symbolic tensors.
 
-    Every argument is a picklable primitive or a mod (an EpiMod inside
-    ``gemm_cls``, ``transform_a``). jit_cache pickles the tuple for the disk
-    key, a mod standing in as its ``semantic_digest``, and ships cold misses
-    to async-compile workers by value.
-    """
+    Every argument is a picklable primitive or a mod (an ``EpiMod`` inside
+    ``gemm_cls``, ``transform_a``). ``jit_cache`` pickles the tuple for the
+    disk key, a mod standing in as its ``semantic_digest``, and ships cold
+    misses to async-compile workers by value."""
     GemmCls = gemm_cls if isinstance(gemm_cls, type) else gemm_cls[0]._mint(*gemm_cls[1])
     transform_mod = transform_a
     owned_fmt = None
     if transform_mod is not None:
         owned_fmt = transform_mod.owned_fmt
     if owned_fmt is not None:
-        assert not (varlen_m or gather_A or batched or b_kn or swap_ab or concat_layout), (
-            "layout-owning transforms support the plain dense path only"
-        )
-        n_full, k_static = transform_dims
-        # mA is the TransformAOperand bundle (blob + optional strip): ONE
-        # argument slot, the same shape as the runtime views
-        mA = transform_mod.fake_operands(n_full, k_static, tile_shape_mn[0])
+        assert not (
+            varlen_m or varlen_k or gather_A or batched or b_kn or swap_ab or concat_layout
+        ), "layout-owning transforms support the plain dense path only"
+        n_full, k_static = transform_dims[:2]
+        mA = transform_mod.fake_operands(transform_dims, tile_shape_mn[0])
         n_sym = cute.sym_int()
-        # activations: (m_act, k) k-major with a STATIC compact stride
-        # (mark_compact_shape_dynamic(mode=0)). D crosses CALLER-oriented
-        # (m_act, n_full) row-major and is relabeled at trace via
-        # cd_transposed (kernel D = (n_full, m_act) m-major) — the swap-at-
-        # trace convention, so tile-shaped epi operands stay caller-oriented
-        # too (fctx.swapped below).
-        mB = cute.runtime.make_fake_tensor(
-            b_dtype, (n_sym, k_static), stride=(k_static, 1), assumed_align=16
+        mB = make_fake_tensor(
+            b_dtype, (n_sym, k_static), leading_dim=1, divisibility=div_for_dtype(b_dtype)
         )
-        mD = cute.runtime.make_fake_tensor(
-            d_dtype, (n_sym, n_full), stride=(n_full, 1), assumed_align=16
+        mD = make_fake_tensor(
+            d_dtype, (n_sym, n_full), leading_dim=1, divisibility=div_for_dtype(d_dtype)
         )
         mC = None
         m, n, k, l = n_full, n_sym, k_static, 1
@@ -169,6 +336,7 @@ def _compile_gemm_epi(
             d_major,
             c_major,
             varlen_m=varlen_m,
+            varlen_k=varlen_k,
             gather_A=gather_A,
             batched=batched,
             b_kn=b_kn,
@@ -177,10 +345,14 @@ def _compile_gemm_epi(
             a_mma_dtype=a_mma_dtype,
             b_mma_dtype=b_mma_dtype,
         )
+        if split_k > 1 and split_k_mode == SplitKMode.SEPARATE:
+            # D is the f32 partials workspace; its batch extent is l * split_k,
+            # not l, so it needs its own symbolic batch dim.
+            mD = fake_batched(
+                d_dtype, m, n, cute.sym_int(), 1 if d_major == "n" else 0, 128 // d_dtype.width
+            )
         if transform_mod is not None and transform_mod.needs_operands:
-            # value transform with runtime operands: A crosses as a (plain A,
-            # operand view) bundle in the one mA slot (same-arity trick as W4)
-            assert not (varlen_m or gather_A or batched or swap_ab or concat_layout), (
+            assert not (varlen_m or varlen_k or gather_A or batched or swap_ab or concat_layout), (
                 "transform runtime operands support the plain dense path only"
             )
             mA = transform_mod.fake_bundle(
@@ -194,8 +366,6 @@ def _compile_gemm_epi(
         if fake is not None:
             fields[name] = fake
     if split_k > 1 and split_k_mode != SplitKMode.SEPARATE:
-        # Mirrors quack.gemm: (ntile_m, ntile_n, L) Int32 per-tile flag and
-        # (cta_tile_m * cta_tile_n, ntile_m, ntile_n, L) f32 partials stripes.
         fields["split_k_semaphore"] = make_fake_tensor(
             Int32, (cute.sym_int(), cute.sym_int(), cute.sym_int()), leading_dim=1
         )
@@ -208,17 +378,28 @@ def _compile_gemm_epi(
     epi_args = GemmCls.EpilogueArguments(**fields)
 
     scheduler_args = make_fake_scheduler_args(
-        (is_dynamic_persistent and device_capacity[0] == 9), False, l, has_ag=has_ag
+        (is_dynamic_persistent and device_capacity[0] <= 9),
+        has_batch_idx_permute,
+        l,
+        has_ag=has_ag,
     )
+    aidx_len = m if varlen_m else (k if varlen_k else None)
     varlen_args = make_fake_varlen_args(
         varlen_m,
-        False,
+        varlen_k,
         gather_A,
-        m if varlen_m else None,
+        aidx_len,
         has_cu_tiles_m=varlen_m and _has_m_fold_sink(ops, epi_keys),
     )
-    mSFA = make_fake_sf_tensor(sf_dtype, l if sf_batched else None) if sf_dtype else None
-    mSFB = make_fake_sf_tensor(sf_dtype, l if sf_batched else None) if sf_dtype else None
+    if sf_dtype is not None:
+        sfa_b = sf_batched if sfa_batched is None else sfa_batched
+        sfb_b = sf_batched if sfb_batched is None else sfb_batched
+        mSFA = make_fake_sf_tensor(
+            sf_dtype, 1 if (varlen_m or varlen_k) else (l if sfa_b else None)
+        )
+        mSFB = make_fake_sf_tensor(sf_dtype, 1 if varlen_k else (l if sfb_b else None))
+    else:
+        mSFA, mSFB = None, None
     post_init = None
     if post_init_attrs:
 
@@ -249,6 +430,7 @@ def _compile_gemm_epi(
         mSFB=mSFB,
         use_tma_gather=use_tma_gather,
         concat_layout=concat_layout or None,
+        num_warps=num_warps,
         sf_vec_size=sf_vec_size,
         a_mma_dtype=a_mma_dtype,
         b_mma_dtype=b_mma_dtype,
@@ -266,29 +448,29 @@ class GemmEpiPlan(NamedTuple):
 
     Cached by the variant wrapper per metadata key, so warm calls skip
     validation, major/dtype derivation, and the compile-cache lookup.
-    ``epi_arg_keys`` replays each op's compile-time descriptor at launch
-    (host_call_arg needs e.g. the scalar mode); ``gemm_cls`` carries the op
-    schema and EpilogueArguments type into run_gemm_epi_plan.
-    """
+    ``epi_arg_keys`` / ``call_ops`` replay each op's compile-time descriptor
+    at launch (``host_call_arg`` needs e.g. the scalar mode); ``gemm_cls``
+    carries the op schema and ``EpilogueArguments`` type into
+    ``run_gemm_epi_plan``."""
 
     compiled_fn: object
     gemm_cls: type
     is_sm100_family: bool  # SM100/110 use 2-CTA MMA
     max_active_clusters: int
     max_swizzle_size: int
-    scheduler_uses_semaphore: bool  # only the SM90 dynamic scheduler consumes the semaphore
+    scheduler_uses_semaphore: bool  # only SM8x/SM90 dynamic scheduler consumes the semaphore
     scheduler_static: Optional[object]  # TileSchedulerOptions when it has no per-call values
     epi_arg_keys: tuple  # ((op_name, key), ...) as compiled
     tile_M: int  # scheduler-cluster geometry, for launch-time AG validation
     cluster_M: int  # (see validate_ag_geometry in plan_scheduler_args)
     # Launch-overhead precomputation (host hot path): (name, converter, key)
     # triples — converter is the op's bound ``host_call_arg``, or None when the
-    # op inherits the identity default (the value passes straight through) —
-    # plus an all-None EpilogueArguments field template in field order, so warm
-    # calls do a dict .copy() + positional ``_make`` instead of rebuilding both
-    # dicts and parsing kwargs.
+    # op inherits the identity default — plus an all-None EpilogueArguments
+    # field template in field order, so warm calls do dict.copy() + positional
+    # ``_make`` instead of rebuilding dicts and parsing kwargs.
     call_ops: tuple = ()
-    arg_template: dict = {}
+    arg_template: Optional[dict] = None
+    epi_static: Optional[object] = None
     # Split-K (SERIAL/PARALLEL): run allocates the per-call flag/workspace
     # buffers, sized from D and the tile/cluster geometry below.
     split_k: int = 1
@@ -296,12 +478,19 @@ class GemmEpiPlan(NamedTuple):
     tile_N: int = 0
     cluster_N: int = 1
     # D crosses caller-oriented and is transposed at trace (layout-owning
-    # transforms): split-k buffer sizing must use kernel orientation (D.mT).
+    # transforms): split-K buffer sizing must use kernel orientation (D.mT).
     d_transposed: bool = False
     # varlen_m + active M-fold sink: per-CTA M-tile extent used to compute the
     # cu_tiles_m prefix at launch (None = no prefix needed). Also consumed by
     # the interface layer's per-sequence finalize.
     cu_tiles_tile_m: Optional[int] = None
+    device_capacity_major: int = 9
+    blockscaled: bool = False
+    staged_split_k: bool = False
+    staged_add_to_output: bool = False
+    staged_concat_layout: tuple = ()
+    use_d_as_c: bool = False
+    clone_aliased_c: bool = False
 
 
 def _get_major(t, m_label, n_label):
@@ -316,39 +505,42 @@ def build_gemm_epi_plan(
     D,
     C,
     *,
-    epi_values,  # {op_name: torch value or scalar}; missing/None = op inactive
-    epi_key_overrides=None,  # {op_name: key} when the wrapper owns the key rule (scalar modes)
+    epi_values,
+    epi_key_overrides=None,
     tile_M,
     tile_N,
     cluster_M,
     cluster_N,
+    cluster_K=1,
     tile_K=None,
+    num_warps=None,
     pingpong=False,
     persistent=True,
     is_dynamic_persistent=False,
     max_swizzle_size=8,
     varlen_m=False,
+    varlen_k=False,
     gather_A=False,
+    has_batch_idx_permute=False,
     b_kn=False,
-    swap_ab=False,  # swap-at-trace: slot tensors in, caller-oriented D/C
+    swap_ab=False,
     use_tma_gather=False,
     concat_layout=(),
     sf_dtype=None,
     sf_vec_size=None,
     sf_batched=True,
+    sfa_batched=None,
+    sfb_batched=None,
     a_mma_dtype=None,
     b_mma_dtype=None,
     post_init_attrs=(),
-    minted_by=None,  # (epi_mod, mint_key) when an EpiMod minted GemmCls
-    packed_cd=None,  # "n" | "m": D/C passed RAW 16-bit, f32-recast at trace (dgated)
-    has_ag=False,  # AllGather+GEMM (see quack/distributed/): dense persistent only
+    minted_by=None,
+    packed_cd=None,
+    has_ag=False,
     split_k=1,
     split_k_mode=SplitKMode.SERIAL,
-    # A-operand transform handle (format name / DecodeFormat / a_transform
-    # mod). Layout-owning transforms: A is the TransformAOperand bundle from
-    # operand_transform.host.w4_operand_views (blob view + optional strip);
-    # the ctor a_dtype comes from the format's mma_dtype.
     transform_a=None,
+    use_d_as_c=False,
 ) -> GemmEpiPlan:
     """Derive majors/dtypes/epi keys from tensor metadata and compile (or hit
     the jit cache). Variant wrappers call this after their validation asserts."""
@@ -359,16 +551,15 @@ def build_gemm_epi_plan(
         transform_mod = as_transform_mod(transform_a)
         owned_fmt = transform_mod.owned_fmt
         if owned_fmt is not None:
-            # A is the TransformAOperand bundle; recover the static problem
-            # geometry for the fake construction (the handle owns the blob
-            # anatomy). Metadata derivation below reads the blob; the bundle
-            # itself never crosses into the picklable compile args.
+            # A is the TransformAOperand bundle; recover static problem + raw
+            # layout dims for fake construction. Metadata derivation below reads
+            # the blob; the bundle itself never crosses into picklable compile args.
             transform_dims = transform_mod.compile_dims(A)
             A = A.blob
         elif transform_mod.needs_operands:
-            # value transform with runtime operands: A arrives bundled with
-            # the operand view (transform_a_operand); metadata derivation
-            # reads the plain operand, the bundle itself crosses at launch.
+            # Value transform with runtime operands: A arrives bundled with the
+            # operand view (transform_a_operand); metadata derivation reads the
+            # plain operand while the bundle itself crosses at launch.
             from quack.operand_transform.transform import TransformAOperand
 
             assert isinstance(A, TransformAOperand), (
@@ -376,8 +567,8 @@ def build_gemm_epi_plan(
                 "transform_a_operand(mod, A, values, tile_M)"
             )
             A = A.blob
-    batched = A.ndim == 3 or varlen_m
-    a_major = _get_major(A, "m", "k")
+    batched = False if owned_fmt is not None else (A.ndim == 3 or varlen_m or varlen_k)
+    a_major = "m" if owned_fmt is not None else _get_major(A, "m", "k")
     b_major = _get_major(B, "n", "k")
     if b_kn:
         # Majors are logical (n, k) labels: with B stored (k, n), a contiguous
@@ -387,16 +578,16 @@ def build_gemm_epi_plan(
     c_major = _get_major(C, "m", "n") if C is not None else None
     if swap_ab:
         # Slot tensors: A-slot = caller B (k, n) native (a_transposed relabels
-        # at trace) — kernel-A is (m_k, k) with m_k the caller n, so the label
-        # flips vs the standard derivation. B-slot = caller A (m, k) is
-        # already kernel-ordered (n_k, k): the standard formula holds. D/C
-        # cross caller-oriented, so their kernel labels flip like A's.
+        # at trace) — kernel-A is (m_k, k) with m_k = caller n, so the label
+        # flips vs the standard derivation. B-slot = caller A (m, k) is already
+        # kernel-ordered (n_k, k). D/C cross caller-oriented, so their kernel
+        # labels flip like A's.
         a_major = "m" if A.stride(-1) == 1 else "k"
         d_major = ("m" if D.stride(-1) == 1 else "n") if D is not None else None
         c_major = ("m" if C.stride(-1) == 1 else "n") if C is not None else None
     if owned_fmt is not None:
-        # the ctor a_dtype is the MMA compute dtype the format decodes to,
-        # decoupled from the blob's storage dtype
+        # The ctor a_dtype is the MMA compute dtype the format decodes to,
+        # decoupled from the blob's storage dtype.
         a_dtype = owned_fmt.mma_dtype
         batched = False
     else:
@@ -405,14 +596,48 @@ def build_gemm_epi_plan(
     d_dtype = torch2cute_dtype_map[D.dtype] if D is not None else None
     c_dtype = torch2cute_dtype_map[C.dtype] if C is not None else None
 
+    split_k_mode = SplitKMode.SERIAL if split_k == 1 else SplitKMode(split_k_mode)
     ops = _ops_by_name(GemmCls)
-    overrides = epi_key_overrides or {}
-    epi_keys = []
-    for name, op in ops.items():
-        key = overrides[name] if name in overrides else op.host_arg_key(epi_values.get(name))
-        if key is not None:
-            epi_keys.append((name, key))
-    epi_keys = tuple(sorted(epi_keys, key=lambda nk: nk[0]))
+    staged_split_k = split_k > 1 and split_k_mode == SplitKMode.SEPARATE
+    staged_add_to_output = False
+    staged_concat_layout = ()
+    if staged_split_k:
+        assert (
+            batched
+            and D is not None
+            and D.ndim == 3
+            and D.dtype != torch.float4_e2m1fn_x2
+            and not swap_ab
+            and packed_cd is None
+            and owned_fmt is None
+        ), "SplitKMode.SEPARATE requires a 3-D non-swapped non-packed dense GEMM"
+        # SEPARATE split-K routes every epi operand (alpha, beta*C, bias,
+        # add_to_output) to the reduce kernel; the GEMM itself writes raw f32
+        # partials into a per-call workspace with D's majorness.
+        d_dtype = Float32
+        c_dtype, c_major = None, None
+        epi_keys = ()
+        if concat_layout:
+            epi_concat_keys = {"C", "mRowVecBroadcast", "mColVecBroadcast"}
+            staged_concat_layout = tuple(
+                k for k in concat_layout if k in epi_concat_keys or k == "out"
+            )
+            concat_layout = tuple(k for k in concat_layout if k not in epi_concat_keys)
+        if post_init_attrs:
+            staged_add_to_output = any(
+                attr == "add_to_output" and bool(val) for attr, val in post_init_attrs
+            )
+            post_init_attrs = tuple(
+                (attr, val) for attr, val in post_init_attrs if attr != "add_to_output"
+            )
+    else:
+        overrides = epi_key_overrides or {}
+        epi_keys = []
+        for name, op in ops.items():
+            key = overrides[name] if name in overrides else op.host_arg_key(epi_values.get(name))
+            if not op.is_absent_key(key):
+                epi_keys.append((name, key))
+        epi_keys = tuple(sorted(epi_keys, key=lambda nk: nk[0]))
 
     compiled_fn = _compile_gemm_epi(
         GemmCls if minted_by is None else minted_by,
@@ -426,7 +651,7 @@ def build_gemm_epi_plan(
         d_major,
         c_major,
         (tile_M, tile_N, tile_K) if tile_K is not None else (tile_M, tile_N),
-        (cluster_M, cluster_N, 1),
+        (cluster_M, cluster_N, cluster_K),
         pingpong,
         persistent,
         is_dynamic_persistent,
@@ -450,17 +675,25 @@ def build_gemm_epi_plan(
         split_k_mode=split_k_mode,
         transform_a=transform_mod,
         transform_dims=transform_dims,
+        varlen_k=varlen_k,
+        has_batch_idx_permute=has_batch_idx_permute,
+        sfa_batched=sfa_batched,
+        sfb_batched=sfb_batched,
+        num_warps=num_warps,
     )
 
-    max_active_clusters = get_max_active_clusters(cluster_M * cluster_N) if persistent else 0
+    cluster_size = cluster_M * cluster_N * cluster_K
+    max_active_clusters = (
+        get_max_active_clusters(cluster_size, device_capacity=device_capacity) if persistent else 0
+    )
     # Must mirror make_fake_scheduler_args above: only the SM90 dynamic
-    # scheduler consumes the semaphore, so it's the only non-static case.
-    scheduler_uses_semaphore = is_dynamic_persistent and device_capacity[0] == 9
-    # AG plans get PER-CALL scheduler args (the flags seq advances every
+    # scheduler consumes the semaphore, so it is the only non-static case.
+    # AG plans get PER-CALL scheduler args (the flags epoch advances every
     # iteration), never the prebuilt static tuple.
+    scheduler_uses_semaphore = is_dynamic_persistent and device_capacity[0] <= 9
     scheduler_static = (
         make_scheduler_args(max_active_clusters, max_swizzle_size, None)
-        if not scheduler_uses_semaphore and not has_ag
+        if not scheduler_uses_semaphore and not has_batch_idx_permute and not has_ag
         else None
     )
     plan_ops = _ops_by_name(GemmCls)
@@ -474,11 +707,18 @@ def build_gemm_epi_plan(
         )
         for name, key in epi_keys
     )
+    arg_template = {name: None for name in GemmCls.EpilogueArguments._fields}
+    epi_static = (
+        GemmCls.EpilogueArguments._make(arg_template.values())
+        if not call_ops and (split_k == 1 or staged_split_k)
+        else None
+    )
     return GemmEpiPlan(
         compiled_fn=compiled_fn,
         gemm_cls=GemmCls,
         call_ops=call_ops,
-        arg_template={name: None for name in GemmCls.EpilogueArguments._fields},
+        arg_template=arg_template,
+        epi_static=epi_static,
         is_sm100_family=device_capacity[0] in [10, 11],
         max_active_clusters=max_active_clusters,
         max_swizzle_size=max_swizzle_size,
@@ -491,11 +731,20 @@ def build_gemm_epi_plan(
         split_k_mode=split_k_mode,
         tile_N=tile_N,
         cluster_N=cluster_N,
-        d_transposed=owned_fmt is not None,
+        d_transposed=swap_ab or owned_fmt is not None,
         cu_tiles_tile_m=(
             cta_tile_shape_m(tile_M, cluster_M, device_capacity[0], sf_dtype is not None)
             if varlen_m and _has_m_fold_sink(plan_ops, epi_keys)
             else None
+        ),
+        device_capacity_major=device_capacity[0],
+        blockscaled=sf_dtype is not None,
+        staged_split_k=staged_split_k,
+        staged_add_to_output=staged_add_to_output,
+        staged_concat_layout=staged_concat_layout,
+        use_d_as_c=use_d_as_c,
+        clone_aliased_c=bool(
+            concat_layout and (("C" in concat_layout) != ("out" in concat_layout))
         ),
     )
 
@@ -508,56 +757,99 @@ def run_gemm_epi_plan(
     C,
     epi_values,
     *,
-    ag_args=None,  # forwarded to the scheduler (AllGather+GEMM flags contract)
+    ag_args=None,
     tile_count_semaphore=None,
     cu_seqlens_m=None,
     cu_seqlens_k=None,
     A_idx=None,
+    batch_idx_permute=None,
     SFA=None,
     SFB=None,
-    split_k_buffers=None,  # (sem, ws) raw from _split_k_buffers: reuse across
-    # calls when the kernel leaves them reusable (serial self-resets)
+    split_k_buffers=None,
 ) -> None:
     """Launch a resolved plan: only per-call pointers and scalar values here.
 
     The tensors must match the metadata the plan was built from (the variant
     wrapper guarantees that via its plan-cache key). Constexpr fields are
-    passed None — they are baked into the compiled kernel.
-    """
-    # arg_template preserves EpilogueArguments field order, so the values()
-    # view feeds _make positionally (no kwargs parsing).
-    fields = plan.arg_template.copy()
-    for name, convert, key in plan.call_ops:
-        value = epi_values.get(name)
-        if convert is not None:
-            value = convert(value, key)
-        if value is not None:
-            fields[name] = value
-    if plan.split_k > 1:
-        if split_k_buffers is None:
-            # Fresh per-call buffers (mirrors quack.gemm.run_gemm_plan); lazy import —
-            # quack.gemm sits above this module in the import graph.
-            from quack.gemm import _split_k_buffers
+    passed ``None`` — they are baked into the compiled kernel."""
+    if plan.use_d_as_c:
+        C = D
+    elif (
+        plan.clone_aliased_c
+        and C is not None
+        and D is not None
+        and C.data_ptr() == D.data_ptr()
+        and not plan.staged_split_k
+    ):
+        C = C.clone()
+    D_gemm, C_gemm = D, C
+    staged_ws = None
+    if plan.staged_split_k:
+        staged_ws = _staged_split_k_workspace(D, plan.split_k)
+        D_gemm, C_gemm = staged_ws, None
 
-            Dk = D.mT if plan.d_transposed else D  # size in KERNEL orientation
-            split_k_buffers = _split_k_buffers(
-                Dk if Dk.ndim == 3 else Dk[None],
-                plan.split_k_mode,
-                plan.tile_M,
-                plan.tile_N,
-                plan.cluster_M,
-                plan.cluster_N,
-                plan.is_sm100_family,
-            )
-        sem, ws = split_k_buffers
-        fields["split_k_semaphore"] = sem.permute(1, 2, 0)
-        fields["split_k_workspace"] = ws.permute(3, 1, 2, 0)
-    epi_args = plan.gemm_cls.EpilogueArguments._make(fields.values())
-    scheduler_args = plan_scheduler_args(plan, tile_count_semaphore, ag_args=ag_args, A=A)
-    cu_tiles_m = (
-        compute_cu_tiles_m(cu_seqlens_m, plan.cu_tiles_tile_m)
-        if cu_seqlens_m is not None and plan.cu_tiles_tile_m is not None
-        else None
+    if plan.epi_static is not None:
+        epi_args = plan.epi_static
+    else:
+        # arg_template preserves EpilogueArguments field order, so values()
+        # feeds _make positionally (no kwargs parsing on the hot path).
+        fields = plan.arg_template.copy()
+        for name, convert, key in plan.call_ops:
+            value = epi_values.get(name)
+            if convert is not None:
+                value = convert(value, key)
+            if value is not None:
+                fields[name] = value
+        if plan.split_k > 1 and not plan.staged_split_k:
+            if split_k_buffers is None:
+                sem, ws = alloc_split_k_kernel_buffers(
+                    D,
+                    plan.split_k_mode,
+                    plan.tile_M,
+                    plan.tile_N,
+                    plan.cluster_M,
+                    plan.cluster_N,
+                    plan.device_capacity_major,
+                    blockscaled=plan.blockscaled,
+                    d_transposed=plan.d_transposed,
+                )
+            else:
+                sem, ws = split_k_buffers
+            fields["split_k_semaphore"] = sem
+            fields["split_k_workspace"] = ws
+        epi_args = plan.gemm_cls.EpilogueArguments._make(fields.values())
+
+    scheduler_args = (
+        plan.scheduler_static
+        if (plan.scheduler_static is not None and ag_args is None and batch_idx_permute is None)
+        else plan_scheduler_args(
+            plan, tile_count_semaphore, batch_idx_permute=batch_idx_permute, ag_args=ag_args, A=A
+        )
     )
-    varlen_args = make_varlen_args(cu_seqlens_m, cu_seqlens_k, A_idx, cu_tiles_m=cu_tiles_m)
-    launch_gemm(plan, A, B, D, C, epi_args, scheduler_args, varlen_args, SFA, SFB)
+    if cu_seqlens_m is None and cu_seqlens_k is None:
+        varlen_args = None
+    else:
+        cu_tiles_m = (
+            compute_cu_tiles_m(cu_seqlens_m, plan.cu_tiles_tile_m)
+            if cu_seqlens_m is not None and plan.cu_tiles_tile_m is not None
+            else None
+        )
+        varlen_args = make_varlen_args(cu_seqlens_m, cu_seqlens_k, A_idx, cu_tiles_m=cu_tiles_m)
+    launch_gemm(plan, A, B, D_gemm, C_gemm, epi_args, scheduler_args, varlen_args, SFA, SFB)
+
+    if staged_ws is not None:
+        ev = epi_values or {}
+        alpha_v = ev.get("alpha")
+        beta_v = ev.get("beta")
+        _reduce_staged_split_k(
+            staged_ws,
+            D,
+            C,
+            plan.split_k,
+            alpha=1.0 if alpha_v is None else alpha_v,
+            beta=1.0 if beta_v is None else beta_v,
+            rowvec_bias=ev.get("mRowVecBroadcast"),
+            colvec_bias=ev.get("mColVecBroadcast"),
+            add_to_output=plan.staged_add_to_output,
+            concat_layout=plan.staged_concat_layout,
+        )

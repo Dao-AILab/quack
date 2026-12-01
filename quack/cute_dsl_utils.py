@@ -17,7 +17,7 @@ except ImportError:
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Float16, BFloat16, Float32, Float8E4M3FN, Float8E5M2
+from cutlass import Int32, Int64, Float16, BFloat16, Float32
 from cutlass.base_dsl.tvm_ffi_builder import spec
 from cutlass.cutlass_dsl import NumericMeta
 from cutlass.cute.nvgpu import tcgen05
@@ -70,10 +70,12 @@ _converter_module._convert_single_arg = _patched_convert_single_arg
 
 torch2cute_dtype_map = {
     torch.uint8: cutlass.Uint8,
+    torch.int8: cutlass.Int8,
+    torch.uint16: cutlass.Uint16,
+    torch.int16: cutlass.Int16,
+    torch.uint32: cutlass.Uint32,
     # Packed fp4: dlpack presents the logical (doubled) K extent to the DSL.
     torch.float4_e2m1fn_x2: cutlass.Float4E2M1FN,
-    torch.float8_e4m3fn: Float8E4M3FN,
-    torch.float8_e5m2: Float8E5M2,
     torch.float8_e4m3fn: cutlass.Float8E4M3FN,
     torch.float8_e5m2: cutlass.Float8E5M2,
     torch.float8_e8m0fnu: cutlass.Float8E8M0FNU,

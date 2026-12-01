@@ -141,6 +141,11 @@ class DecodeFormat(TransformModBase):
     def owned_fmt(self):
         return self
 
+    def _module_locator(self):
+        if W4_FORMATS.get(self.name) is self:
+            return ("quack.operand_transform.formats", f"_w4_fmt_{self.name}")
+        return super()._module_locator()
+
     def __call__(self, gemm):
         from quack.operand_transform.transform import TransformAW4
 
@@ -163,6 +168,10 @@ class DecodeFormat(TransformModBase):
 
     def prepare(self, q, sf):
         raise NotImplementedError
+
+    def logical_n(self, q) -> int:
+        """Unpadded logical N row count of quantized input ``q``."""
+        return q.shape[0]
 
 
 class Nvfp4(DecodeFormat):
@@ -553,6 +562,9 @@ class Qtip(DecodeFormat):
             q = torch.cat([q, q.new_zeros(g_pad, *q.shape[1:])])
         return q.contiguous(), None
 
+    def logical_n(self, q) -> int:
+        return q.shape[0] * 64
+
 
 class Qtip2(DecodeFormat):
     """QTIP bitshift trellis, V=2 variant: one 16-bit state decodes a whole
@@ -584,6 +596,9 @@ class Qtip2(DecodeFormat):
         if g_pad:  # padded rows decode to (finite) garbage, callers slice
             q = torch.cat([q, q.new_zeros(g_pad, *q.shape[1:])])
         return q.contiguous(), None
+
+    def logical_n(self, q) -> int:
+        return q.shape[0] * 64
 
 
 class Qtip2S(Qtip2):
@@ -632,6 +647,9 @@ W4_FORMATS = {
         Qtip2S(),
     )
 }
+
+for _fmt_k, _fmt_v in W4_FORMATS.items():
+    globals()[f"_w4_fmt_{_fmt_k}"] = _fmt_v
 
 
 def decode_format(fmt):

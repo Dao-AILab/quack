@@ -168,6 +168,8 @@ class BlockScaleFactorStore(EpiOp):
     either fully inside or fully outside the padded SF extent.
     """
 
+    is_mutated = True
+
     def __init__(self, name, direction="row", output="D"):
         """direction selects the SF vector orientation: "row" = vec contiguous
         elements along N (output feeds the next GEMM's K = this N), "col" =

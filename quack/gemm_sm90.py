@@ -605,7 +605,7 @@ class GemmSm90(GemmTmaBase):
                 mB = reinterpret_packed_fp6(mB, self.b_mma_dtype_cfg)
 
         # setup static attributes before smem/grid/tma computation
-        self.a_dtype = mA.element_type
+        self.a_dtype = cutlass.Uint8 if const_expr(a_owned) else mA.element_type
         self.b_dtype = mB.element_type
         self.d_dtype = mD.element_type if mD is not None else None
         self.c_dtype = mC.element_type if mC is not None else None
@@ -618,7 +618,7 @@ class GemmSm90(GemmTmaBase):
         self.b_smem_dtype = self.b_dtype
         self.a_tma_internal_dtype = None
         self.b_tma_internal_dtype = None
-        self.a_layout = LayoutEnum.from_tensor(mA)
+        self.a_layout = LayoutEnum.COL_MAJOR if const_expr(a_owned) else LayoutEnum.from_tensor(mA)
         self.b_layout = LayoutEnum.from_tensor(mB)
         self.d_layout = LayoutEnum.from_tensor(mD) if mD is not None else None
         self.c_layout = LayoutEnum.from_tensor(mC) if mC is not None else None

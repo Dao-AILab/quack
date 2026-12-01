@@ -16,11 +16,10 @@ the ctor factory and their semantic digest to the compile key.
 """
 
 import functools
-from typing import Optional
+from typing import NamedTuple, Optional
 
-import torch
+from torch import Tensor
 
-import cutlass
 import cutlass.cute as cute
 
 from quack.operand_transform.formats import DecodeFormat, decode_format
@@ -28,6 +27,8 @@ from quack.operand_transform.kinds import ARG_KINDS
 from quack.operand_transform.transform import TransformAOperand
 
 __all__ = [
+    "PackedWeight",
+    "TransformedOperand",
     "as_transform_mod",
     "pick_w4_cfg",
     "pick_w4a8_cfg",
@@ -47,6 +48,47 @@ def as_transform_mod(handle):
     if not hasattr(handle, "semantic_digest"):
         raise TypeError(f"not a transform handle: {handle!r}")
     return handle
+
+
+class PackedWeight(NamedTuple):
+    """Self-contained W4/W8 packed weight container for operand ``B`` in
+    :class:`~quack.epilogue.EpiMod` and :mod:`quack.gemm_w4`."""
+
+    blob: Tensor
+    sf: Optional[Tensor] = None
+    format: object = "qtip2s"  # DecodeFormat or W4_FORMATS registry name
+    n_out: Optional[int] = None
+
+    @property
+    def mod(self):
+        return as_transform_mod(self.format)
+
+    @classmethod
+    def from_quantized(cls, q: Tensor, sf=None, format="qtip2s", n_out: Optional[int] = None):
+        fmt = decode_format(format)
+        resolved_n = fmt.logical_n(q) if n_out is None else int(n_out)
+        blob, sf_blob = fmt.prepare(q, sf)
+        n_full = w4_padded_n(blob)
+        if not (0 < resolved_n <= n_full):
+            raise ValueError(f"PackedWeight n_out ({resolved_n}) must be in (0, {n_full}]")
+        return cls(
+            blob=blob,
+            sf=sf_blob,
+            format=fmt,
+            n_out=resolved_n,
+        )
+
+
+class TransformedOperand:
+    """Self-contained A-operand container pairing a dense ``(M, K)`` activation
+    tensor with its value transform mod and optional runtime operand tensors."""
+
+    __slots__ = ("data", "mod", "operands")
+
+    def __init__(self, data: Tensor, mod, **operands):
+        self.data = data
+        self.mod = as_transform_mod(mod)
+        self.operands = operands
 
 
 def w4_padded_n(blob) -> int:
@@ -266,54 +308,76 @@ def transform_a_fake_operand(mod, mA_fake, a_dtype, tile_m: int, tile_k: int) ->
 # ---- W4 blob / strip geometry ----------------------------------------------
 
 
-def _w4_views(fmt: DecodeFormat, blob_u8, sf_u8, tile_m: int):
-    """The kernel-facing views: blob (g, kt, 128, wpt*... bytes) ->
-    (256, wpt, tm64, Gt, Kt, 1) with a 256 B contiguous TMA inner run, and
-    the SF strip -> (sfb, tm64, Gt, Kt, 1). Works on real AND meta tensors —
-    the fake path below reuses it so trace and launch layouts match by
-    construction."""
-    tm64 = tile_m // 64
-    g, kt = blob_u8.shape[:2]
-    gt = g // tm64
-    wpt = (16 if fmt.w8 else 8) * (fmt.tile_k // 64)  # 256 B runs per (m64, k-tile)
-    mA_t = blob_u8.view(gt, tm64, kt, wpt, 256).permute(4, 3, 1, 0, 2).unsqueeze(-1)
-    mSFA_t = None
-    if fmt.sf_words > 0:
-        sfb = fmt.sf_bytes
-        mSFA_t = sf_u8.reshape(g, kt, sfb).view(gt, tm64, kt, sfb).permute(3, 1, 0, 2).unsqueeze(-1)
-    return mA_t, mSFA_t
+def _cell_contiguous_and_elems(t) -> tuple[bool, int]:
+    """Check contiguity and count elements of ``t[0, 0]`` from shape/stride
+    metadata alone (zero PyTorch slice/view dispatches on the warm path)."""
+    sh, st = t.shape, t.stride()
+    elems = 1
+    expected = 1
+    for d in range(len(sh) - 1, 1, -1):
+        s = sh[d]
+        if s > 1 and st[d] != expected:
+            return False, 0
+        expected *= s
+        elems *= s
+    return True, elems
 
 
-def w4_operand_views(fmt: DecodeFormat, blob, sf, tile_m: int) -> TransformAOperand:
-    """The kernel's A operand: a TransformAOperand bundle of torch views
-    (blob + optional SF strip). It crosses the boundary in the mA slot as one
-    argument — the host layer never unpacks it."""
+def w4_operand_views(fmt: DecodeFormat, blob, sf) -> TransformAOperand:
+    """The kernel's A operand: a TransformAOperand bundle of validated raw
+    ``blob`` + optional ``sf`` strip (0 host views; reshaped to 6D/5D TMA boxes
+    at ``@cute.jit`` trace time inside ``TransformAW4`` / ``AuxKTileStrip``)."""
     assert (sf is not None) == (fmt.sf_words > 0), (
         f"format {fmt.name!r} takes {'a repacked SF blob' if fmt.sf_words else 'sf=None'}"
     )
-    blob_u8 = blob.view(torch.uint8) if blob.dtype != torch.uint8 else blob
-    sf_u8 = sf.view(torch.uint8) if sf is not None else None
-    return TransformAOperand(*_w4_views(fmt, blob_u8, sf_u8, tile_m))
+    wpt = (16 if fmt.w8 else 8) * (fmt.tile_k // 64)  # 256 B runs per (m64, k-tile)
+    cell_bytes = wpt * 256
+    if blob.ndim < 3:
+        raise ValueError(f"repacked blob must have >=3 dims: {blob.shape}")
+    blob_contig, blob_elems = _cell_contiguous_and_elems(blob)
+    if not blob_contig:
+        raise ValueError(f"repacked blob must have contiguous (g, kt) cells: {blob.shape}")
+    if blob_elems * blob.element_size() != cell_bytes:
+        raise ValueError(
+            f"format {fmt.name!r} expects {cell_bytes} B per (m64, k-tile) cell, "
+            f"got {blob_elems * blob.element_size()} B"
+        )
+    if blob.data_ptr() % 16 != 0:
+        raise ValueError("repacked blob data_ptr must be 16-byte aligned for TMA")
+    if sf is not None:
+        if sf.ndim < 3 or sf.shape[:2] != blob.shape[:2]:
+            raise ValueError(
+                f"repacked SF strip must match blob[:2]={blob.shape[:2]} with >=3 dims, "
+                f"got {sf.shape}"
+            )
+        sf_contig, sf_elems = _cell_contiguous_and_elems(sf)
+        if not sf_contig:
+            raise ValueError(f"repacked SF strip must have contiguous cells: {sf.shape}")
+        if sf_elems * sf.element_size() != fmt.sf_bytes:
+            raise ValueError(
+                f"format {fmt.name!r} expects {fmt.sf_bytes} SF bytes per cell, "
+                f"got {sf_elems * sf.element_size()} B"
+            )
+        if sf.data_ptr() % 16 != 0:
+            raise ValueError("repacked SF strip data_ptr must be 16-byte aligned for TMA")
+    return TransformAOperand(blob, sf)
 
 
-def w4_fake_operands(fmt: DecodeFormat, n_full: int, k: int, tile_m: int) -> TransformAOperand:
-    """Trace-time fake bundle with the exact (static) shapes/strides the
-    runtime views produce."""
+def w4_fake_operands(
+    fmt: DecodeFormat,
+    n_full: int,
+    k: int,
+    blob_spec,
+    sf_spec,
+) -> TransformAOperand:
+    """Trace-time fake bundle matching the raw shapes/strides passed by
+    :func:`w4_operand_views`."""
     tk = fmt.tile_k
     assert n_full % 64 == 0 and k % tk == 0
-    g, kt = n_full // 64, k // tk
-    wpt = (16 if fmt.w8 else 8) * (tk // 64)
-    blob_meta = torch.empty(g * kt * wpt * 256, dtype=torch.uint8, device="meta")
-    sf_meta = None
-    if fmt.sf_words > 0:
-        sf_meta = torch.empty(g * kt * fmt.sf_bytes, dtype=torch.uint8, device="meta")
-    mA_m, mSFA_m = _w4_views(
-        fmt,
-        blob_meta.view(g, kt, wpt * 256),
-        sf_meta.view(g, kt, fmt.sf_bytes) if sf_meta is not None else None,
-        tile_m,
-    )
-    fake = lambda t: cute.runtime.make_fake_tensor(
-        cutlass.Uint8, tuple(t.shape), stride=tuple(t.stride()), assumed_align=16
-    )
-    return TransformAOperand(fake(mA_m), fake(mSFA_m) if mSFA_m is not None else None)
+    b_dt, b_shape, b_stride = blob_spec
+    mA_fake = cute.runtime.make_fake_tensor(b_dt, b_shape, stride=b_stride, assumed_align=16)
+    mSF_fake = None
+    if sf_spec is not None:
+        s_dt, s_shape, s_stride = sf_spec
+        mSF_fake = cute.runtime.make_fake_tensor(s_dt, s_shape, stride=s_stride, assumed_align=16)
+    return TransformAOperand(mA_fake, mSF_fake)

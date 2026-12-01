@@ -370,6 +370,16 @@ def split_k_reduce(
     assert ws.shape[1:] == out.shape[1:]
     alpha_t = alpha if isinstance(alpha, Tensor) else None
     beta_t = beta if isinstance(beta, Tensor) else None
+    for name, t in (("alpha", alpha_t), ("beta", beta_t)):
+        if t is not None:
+            if t.numel() != 1:
+                raise ValueError(f"scalar '{name}' tensor must contain exactly one element")
+            if not t.is_cuda:
+                raise ValueError(f"scalar '{name}' tensor must be on CUDA")
+            if torch2cute_dtype_map.get(t.dtype) != Float32:
+                raise TypeError(
+                    f"scalar '{name}' tensor must have dtype torch.float32, got {t.dtype}"
+                )
     # Dispatch through the cute_op so torch.compile sees a registered custom op (the
     # fake is a pure no-op; compilation is owned by jit_cache + the async compile pool).
     _split_k_reduce_out(

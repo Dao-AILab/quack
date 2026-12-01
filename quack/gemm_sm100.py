@@ -42,7 +42,7 @@ from quack.tile_scheduler import (
 )
 from quack.varlen_utils import VarlenArguments, VarlenManager
 from quack.gemm_base import GemmTmaBase, NamedBarrierGemm
-from quack.gemm_config import SplitKMode
+from quack.gemm_config import SplitKMode, is_2cta_sm100
 from quack.cute_dsl_utils import HAS_SM107_MMA
 from quack import layout_utils
 from quack import pipeline_checks
@@ -257,8 +257,9 @@ class GemmSm100(GemmTmaBase):
         self.sf_vec_size = sf_vec_size
         self.blockscaled = sf_vec_size is not None
         assert len(mma_tiler_mnk) in [2, 3], "MMA tiler must be (M, N) or (M, N, K)"
-        valid_2cta_m = (128, 256) if not self.blockscaled else (256,)
-        self.use_2cta_instrs = cluster_shape_mnk[0] % 2 == 0 and mma_tiler_mnk[0] in valid_2cta_m
+        self.use_2cta_instrs = is_2cta_sm100(
+            mma_tiler_mnk[0], cluster_shape_mnk[0], self.blockscaled
+        )
         self.cluster_shape_mnk = cluster_shape_mnk
         assert cluster_shape_mnk[2] == 1, "Cluster shape K must be 1"
         # K dimension: if user provides 3 values, use their K; otherwise default in _setup_attributes

@@ -24,12 +24,14 @@ class _EpiModMixinBase(ComposableEpiMixin):
 
     _epi_mod_fn = None
     _epi_mod_operands = ()
+    _epi_mod_inactive_defaults = ()  # ((name, None), ...) for inactive optional fn params
     _epi_mod_outputs = ()
     _epi_mod_sinks = ()  # names of sink-port ops (fn returns them; op consumes)
     _epi_mod_group_n = 1  # 2 = gated: fn consumes adjacent-N pairs, aux is half-width
     _epi_mod_packed_cd = False  # dgated: C/D pack 2 x implicit_dtype lanes per f32
     _epi_mod_prepass_fn = None  # fn run over the raw accumulator before any store
     _epi_mod_prepass_operands = ()  # ((name, kind), ...) subset the prepass fn reads
+    _epi_mod_prepass_inactive_defaults = ()
     _epi_mod_prepass_outs = ()  # sink-op names the prepass fn returns
     _epi_mod_rounding = RoundingMode.RN  # kernel-global rounding (D store + default for TileStores)
     _epi_mod_vectorize = None  # False = keep the SM100 loop vectorizer off (escape hatch)
@@ -48,7 +50,8 @@ class _EpiModMixinBase(ComposableEpiMixin):
         d = self._epi_ops_to_params_dict(args)
         for key in getattr(self, "concat_layout", None) or ():
             if key in d:
-                d[key] = layout_utils.concat_to_interleave(d[key], 1)
+                dim = 0 if cute.rank(d[key]) == 1 else 1
+                d[key] = layout_utils.concat_to_interleave(d[key], dim)
         d["split_k_semaphore"] = getattr(args, "split_k_semaphore", None)
         d["split_k_workspace"] = getattr(args, "split_k_workspace", None)
         return self.EpilogueParams(**d)
@@ -100,12 +103,13 @@ class _EpiModMixinBase(ComposableEpiMixin):
             name: cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype)
             for name in self._epi_mod_prepass_outs
         }
+        base_pkw = dict(self._epi_mod_prepass_inactive_defaults)
         for i in cutlass.range(cute.size(tRS_rD), unroll_full=True):
             kw = {
                 name: (frags[name] if kind == "scalar" else frags[name][i])
                 for name, kind in self._epi_mod_prepass_operands
             }
-            res = pfn(tRS_rD[i], **kw)
+            res = pfn(tRS_rD[i], **base_pkw, **kw)
             for name in self._epi_mod_prepass_outs:
                 tmps[name][i] = res[name]
         for name in self._epi_mod_prepass_outs:
@@ -139,6 +143,7 @@ class _EpiModMixinBase(ComposableEpiMixin):
     @cute.jit
     def epi_visit_subtile(self, params, epi_loop_tensors, tRS_rD, tRS_rC=None):
         fn = self._epi_mod_fn
+        base_kw = dict(self._epi_mod_inactive_defaults)
         ops_by_name = {op.name: op for op in self._epi_ops}
         paired = self._epi_mod_group_n == 2
         # SM100 element mode with 16-bit full-tile inputs (the C operand,
@@ -230,7 +235,7 @@ class _EpiModMixinBase(ComposableEpiMixin):
                     )
                     for name, kind in self._epi_mod_operands
                 }
-                res = fn(tRS_rD[i], **kw)
+                res = fn(tRS_rD[i], **base_kw, **kw)
                 d = res["D"]  # required: it carries the (dx, dy) pair to pack
                 dxv[i], dyv[i] = d[0], d[1]
                 for vname, vfrag in zip(val_names, val_frags):
@@ -308,7 +313,7 @@ class _EpiModMixinBase(ComposableEpiMixin):
                     )
                     for name, kind in self._epi_mod_operands
                 }
-                res = fn(Pair(acc0[i], acc1[i]), **kw)
+                res = fn(Pair(acc0[i], acc1[i]), **base_kw, **kw)
                 for oname, ofrag in zip(self._epi_mod_outputs, outs):
                     ofrag[i] = res[oname]
                 for (s0, s1), sname in zip(sink_views, self._epi_mod_sinks):
@@ -348,7 +353,7 @@ class _EpiModMixinBase(ComposableEpiMixin):
                     )
                     for name, kind in self._epi_mod_operands
                 }
-                res = fn(F2(tRS_rD[2 * i], tRS_rD[2 * i + 1]), **kw)
+                res = fn(F2(tRS_rD[2 * i], tRS_rD[2 * i + 1]), **base_kw, **kw)
                 if const_expr("D" in res):
                     d = res["D"]
                     tRS_rD[2 * i], tRS_rD[2 * i + 1] = d[0], d[1]
@@ -370,7 +375,7 @@ class _EpiModMixinBase(ComposableEpiMixin):
                     )
                     for name, kind in self._epi_mod_operands
                 }
-                res = fn(tRS_rD[i], **kw)
+                res = fn(tRS_rD[i], **base_kw, **kw)
                 if const_expr("D" in res):
                     tRS_rD[i] = res["D"]
                 for vname, vfrag in zip(val_names, val_frags):

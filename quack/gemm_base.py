@@ -20,6 +20,7 @@ from quack.cute_dsl_utils import ParamsBase
 from quack.epilogue.ops import DStore, EpiSmemBytes, TileLoad, TileStore, VecReduce
 from quack.gemm_config import SplitKMode
 from quack.pipeline import PipelineTmaAsync, PipelineTmaCpAsync
+from quack.rounding import RoundingMode
 from quack.sync import Semaphore
 from quack.tile_scheduler import (
     PersistenceMode,
@@ -74,6 +75,8 @@ class GemmBase:
     """Common non-mainloop pieces shared by GEMM architectures."""
 
     arch = 0
+    rounding_mode = RoundingMode.RN
+    add_to_output = False
     # Epilogue mixins that need a reduction over the full accumulator tile
     # BEFORE any subtile is stored (e.g. QK-norm's per-head sum of squares)
     # set this in epi_to_underlying_arguments. The epilogue then runs a
@@ -153,15 +156,15 @@ class GemmBase:
         .unsqueeze() views. Varlen calls must leave it False — their rank-2
         operands are flattened, not unbatched.
 
-        ``self.b_transposed`` (dense only): mB crossed the boundary in the
-        caller's (k, n[, l]) orientation and is transposed to kernel order
-        (n, k, l) here, saving the host a per-call .mT view.
+        ``self.b_transposed`` (SM90+): mB crossed the boundary in the caller's
+        (k, n[, l]) or varlen_k (total_k, n) orientation and is transposed to
+        kernel order (n, k[, l]) here, saving the host a per-call .mT view.
         """
         mA, mB, mD, mC = (self.permute_batch_last(t, append_batch_if_2d) for t in (mA, mB, mD, mC))
-        if const_expr(self.a_transposed):
-            mA = layout_utils.select(mA, [1, 0, 2])
-        if const_expr(self.b_transposed):
-            mB = layout_utils.select(mB, [1, 0, 2])
+        if const_expr(self.a_transposed and mA is not None):
+            mA = layout_utils.select(mA, [1, 0] if cute.rank(mA) == 2 else [1, 0, 2])
+        if const_expr(self.b_transposed and mB is not None):
+            mB = layout_utils.select(mB, [1, 0] if cute.rank(mB) == 2 else [1, 0, 2])
         if const_expr(self.cd_transposed):
             if const_expr(mD is not None):
                 mD = layout_utils.select(mD, [1, 0, 2])
@@ -1127,7 +1130,8 @@ class GemmTmaBase(GemmBase):
         varlen_m: bool,
     ):
         add_to_output = const_expr(
-            hasattr(epilogue_args, "add_to_output") and epilogue_args.add_to_output
+            self.add_to_output
+            or (hasattr(epilogue_args, "add_to_output") and epilogue_args.add_to_output)
         )
         # Split-K needs no special D atom: only the finalizing entity stores D (a plain
         # store, or the reduce-add atom with add_to_output, exactly like the non-split

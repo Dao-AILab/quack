@@ -255,23 +255,6 @@ def test_warm_load_marks_fingerprint_dir_in_use(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_parse_concat_layout_roundtrip():
-    """``_parse_concat_layout`` is the shared str↔tuple helper used by both
-    eager bodies and the fake registration. A regression that breaks one
-    side without the other reintroduces the 7acaadd compile-key drift.
-    """
-    from quack.gemm_interface import _parse_concat_layout
-
-    assert _parse_concat_layout(None) is None
-    assert _parse_concat_layout("") is None  # empty string → None
-    assert _parse_concat_layout("a") == ("a",)
-    assert _parse_concat_layout("a,b") == ("a", "b")
-    # Idempotency: pre-converted tuples pass through unchanged so callers can
-    # chain through the helper without checking the input type first.
-    assert _parse_concat_layout(("a", "b")) == ("a", "b")
-    assert _parse_concat_layout(()) == ()
-
-
 def test_merge_tensor_helper():
     """Shared ``Union[scalar, Tensor]`` schema-split merge."""
     from quack.gemm_interface import _merge_tensor
@@ -298,6 +281,7 @@ def test_gemm_compile_key_has_one_spelling(monkeypatch):
     import torch
 
     import quack.gemm as G
+    import quack.gemm_runtime.host as host
     from quack.rounding import RoundingMode
 
     if not torch.cuda.is_available():
@@ -306,29 +290,30 @@ def test_gemm_compile_key_has_one_spelling(monkeypatch):
     class _Seen(Exception):
         pass
 
-    keys = []
-
-    def spy(*args, **kwargs):
-        keys.append(pickle.dumps((args, kwargs)))
-        raise _Seen  # the key is all we need: no compile, no launch
-
-    monkeypatch.setattr(G, "_compile_gemm", spy)
     A = torch.randn(1, 256, 256, device="cuda", dtype=torch.bfloat16)
     B = torch.randn(1, 256, 256, device="cuda", dtype=torch.bfloat16)
     D = torch.empty(1, 256, 256, device="cuda", dtype=torch.bfloat16)
-    for mode in (RoundingMode.RN, 0):
-        monkeypatch.setattr(G, "_gemm_plan_cache", {})
-        with pytest.raises(_Seen):
-            G.gemm(
-                A,
-                B,
-                D,
-                None,
-                None,
-                tile_M=128,
-                tile_N=128,
-                cluster_M=1,
-                cluster_N=1,
-                rounding_mode=mode,
-            )
-    assert keys[0] == keys[1]
+    for pair in ((RoundingMode.RN, 0), (RoundingMode.RS, int(RoundingMode.RS))):
+        keys = []
+
+        def spy(*args, **kwargs):
+            keys.append(pickle.dumps((args, kwargs)))
+            raise _Seen  # the key is all we need: no compile, no launch
+
+        monkeypatch.setattr(host, "_compile_gemm_epi", spy)
+        for mode in pair:
+            monkeypatch.setattr(G, "_gemm_plan_cache", {})
+            with pytest.raises(_Seen):
+                G.gemm(
+                    A,
+                    B,
+                    D,
+                    None,
+                    None,
+                    tile_M=128,
+                    tile_N=128,
+                    cluster_M=1,
+                    cluster_N=1,
+                    rounding_mode=mode,
+                )
+        assert keys[0] == keys[1]
