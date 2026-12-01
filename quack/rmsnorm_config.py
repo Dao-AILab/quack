@@ -17,7 +17,7 @@ from typing import List, Optional
 
 import torch
 
-from quack.cute_dsl_utils import max_cluster_size
+from quack.cute_dsl_utils import max_cluster_size, max_full_gpu_cluster_size
 
 
 @dataclass(frozen=True)
@@ -122,6 +122,10 @@ def _select_fwd_config(
       - ``> 128 KB``: ``max_cluster`` (16 on SM90/SM100, 8 on SM110/SM120; keeps each
         CTA <=32 KB without residual and <=64 KB with same-dtype residual up to
         bf16 128K / fp32 64K).
+      The ladder stops at ``max_full_gpu_cluster_size`` (4 on SM110, whose 8-CTA
+      clusters only run on 8 of 20 SMs: c4 matched or beat c8, by up to 2x, at
+      bf16 64K-128K / fp32 32K-128K on Thor), so CTAs there hold up to twice
+      the bytes above (e.g. 64 KB ``sX`` at bf16 128K).
       If the chosen cluster overflows ``capacity`` (e.g. mixed-dtype fp32
       residual on SM120), ``cluster_n`` is doubled up to ``max_cluster``.
     - **CTA threads (``num_threads``, ``threads_per_row``):** Narrow rows
@@ -143,15 +147,16 @@ def _select_fwd_config(
       from smem is slower (up to 1.32x on B300).
     """
     max_cluster = max_cluster_size(arch_major)
+    spread_cluster = max_full_gpu_cluster_size(arch_major)
     row_bytes = N * (dtype_width // 8)
     if max_cluster == 1 or row_bytes <= 32 * 1024:
         cluster_n = 1
     elif row_bytes <= 64 * 1024:
-        cluster_n = min(4, max_cluster)
+        cluster_n = min(4, spread_cluster)
     elif row_bytes <= 128 * 1024:
-        cluster_n = min(8, max_cluster)
+        cluster_n = min(8, spread_cluster)
     else:
-        cluster_n = max_cluster
+        cluster_n = spread_cluster
 
     if vecsize is None:
         vecsize = math.gcd(N, 128 // max(dtype_width, res_width or dtype_width))
@@ -430,12 +435,16 @@ def _fit_bwd_smem(
 ) -> RmsNormBwdConfig:
     """Fit ``(cluster_n, smem_stages)`` under ``capacity`` while keeping derived flags in sync.
 
-    1. Double ``cluster_n`` up to ``min(max_cluster, _cap_cluster_n)`` until the
-       exact CTA smem footprint fits.
-    2. If max cluster still overflows, step ``smem_stages`` down to 1 so wide
-       rows (e.g. fp32 64K / bf16 128K on SM120) still launch single-buffered.
+    1. Double ``cluster_n`` up to ``min(max_full_gpu_cluster_size, _cap_cluster_n)``
+       until the exact CTA smem footprint fits.
+    2. If that still overflows, step ``smem_stages`` down to 1 so wide rows
+       (e.g. fp32 64K / bf16 128K on SM120) still launch single-buffered.
+    3. Only then double ``cluster_n`` on up to ``max_cluster``. This only differs
+       from 1-2 on SM110, where single-stage c4 beat double-stage c8 at bf16 128K
+       by up to 2.3x (but lost 1.2x on bf16/fp32 LayerNorm).
     """
     max_cluster = max_cluster_size(arch_major)
+    spread_cluster = max_full_gpu_cluster_size(arch_major)
     if vecsize is None:
         vecsize = math.gcd(N, 128 // max(dtype_width, dout_width))
     if capacity is None:
@@ -450,16 +459,18 @@ def _fit_bwd_smem(
             per_head=per_head,
             is_layernorm=is_layernorm,
         )
-        useful_max_cluster = min(max_cluster, max(1, (N // vecsize) // threads_per_row))
-        while (
-            cn * 2 <= useful_max_cluster
-            and cfg.smem_bytes(N, dtype_width, dout_width, **layout) > capacity
-        ):
-            cn *= 2
-            cfg = make_cfg(cn, stages)
-        while stages > 1 and cfg.smem_bytes(N, dtype_width, dout_width, **layout) > capacity:
-            stages -= 1
-            cfg = make_cfg(cn, stages)
+        useful_max_cluster = max(1, (N // vecsize) // threads_per_row)
+
+        def overflows(c: RmsNormBwdConfig) -> bool:
+            return c.smem_bytes(N, dtype_width, dout_width, **layout) > capacity
+
+        for limit in (spread_cluster, max_cluster):
+            while cn * 2 <= min(limit, useful_max_cluster) and overflows(cfg):
+                cn *= 2
+                cfg = make_cfg(cn, stages)
+            while stages > 1 and overflows(cfg):
+                stages -= 1
+                cfg = make_cfg(cn, stages)
     return cfg
 
 
@@ -557,6 +568,9 @@ def _select_sm90_plus_bwd_config(
       - ``row_bytes >= 48 KB`` (bf16 32K, fp32 16K, mixed 32K): 8-CTA clusters
         (step back to 4 only when ``T_hint <= 1024`` and ``row_bytes <= 64 KB``
         so small batches keep enough clusters per wave).
+      - Both cap at ``max_full_gpu_cluster_size`` (4 on SM110, whose 8-CTA
+        clusters only run on 8 of 20 SMs: c4 beat c8 by up to 1.8x at bf16
+        32K-128K / fp32 32K-64K on Thor).
       - ``16..48 KB`` (bf16 16K, fp32 8K): single CTA on SM100 (empirically
         beats 2-CTA by ~1.6x on B300); 2-CTA on SM90 (empirically +15-39% on
         H100); auto-bumped from 1 to 2 on SM120 by ``_fit_bwd_smem`` (128 KB
@@ -573,17 +587,33 @@ def _select_sm90_plus_bwd_config(
         on SM90/SM120 (on SM100, ``128/c1/T/sm/sm`` beats ``256/c1/T/sm/-`` by
         ~1.3x at bf16 8K LN).
     - **TMA (``use_tma``):** Frees per-thread ``cp.async`` address registers and
-      wins or ties across SM90, SM100, and SM120 (up to +18-27% on H100, +11-20%
-      on B300). Kept off only for single-CTA bf16 RMSNorm at 16..32 KB where
-      ``cp.async`` matches or edges out TMA on B300.
+      wins or ties on SM90 and SM100 (up to +18-27% on H100, +11-20% on B300).
+      Kept off for single-CTA bf16 RMSNorm at 16..32 KB, where ``cp.async``
+      matches or edges out TMA on B300, and for clustered tiles on SM110/SM12x:
+      there ``cp.async`` was 1.06x faster on average on the RTX 5090 (up to
+      1.24x at bf16 64K-128K) and 1.03x on Thor (up to 1.44x, but 5-15% slower
+      at bf16 32K LayerNorm).
+      The SM90/SM100 TMA wins predate that measurement and have not been
+      re-measured since. The same 5090 sweep found the earlier SM120 "TMA wins"
+      result no longer held for clustered tiles, so re-check H100/B300 before
+      relying on these numbers.
     - **Reloading (``reload_wdy``, ``reload_x``):** Reload ``wdy`` from smem on
       clustered rows or ``>= 64 B``/thread fragments. Reload ``x`` only on wide
       single-CTA tiles (fp32 ``>= 64 B``/thread, or ``num_acc >= 2`` with
       ``>= 128 B``/thread such as B300 bf16 8K LN at 128 threads); clustered
       tiles keep ``x`` in registers (avoids smem traffic, +31% on 5090 bf16 128K LN).
-    - **SMEM fitting (``_fit_bwd_smem``):** Guarantees exact ``smem_bytes <= capacity``
-      by doubling ``cluster_n`` (up to ``max_cluster``) and then stepping
-      ``smem_stages`` down from 2 to 1 (enabling fp32 64K / bf16 128K on SM120).
+    - **Huge clustered tiles (``>= 128`` allocated elems/thread, SM110 only):**
+      Reached when the cluster is capped below what the row needs (bf16 128K at
+      c4). Reload ``x`` from smem: 1.25-2.5x faster than keeping it in registers
+      on Thor, except bf16/fp32 LayerNorm (1.3x slower). Unmeasured elsewhere, so
+      not applied (reachable at bf16 ~128K with 128 threads on SM12x and from
+      bf16 512K on SM90/SM100).
+    - **SMEM fitting (``_fit_bwd_smem``):** Reaches exact ``smem_bytes <= capacity``
+      whenever some cluster/stage combination fits, by doubling ``cluster_n`` (up
+      to ``max_full_gpu_cluster_size``), stepping ``smem_stages`` down from 2 to 1
+      (enabling fp32 64K / bf16 128K on SM120), and only then doubling
+      ``cluster_n`` up to ``max_cluster``. Otherwise it returns the last candidate
+      and ``resolve_rmsnorm_bwd_config`` rejects the shape.
     """
     if (narrow := _narrow_row_bwd_config(N)) is not None:
         return narrow
@@ -594,11 +624,12 @@ def _select_sm90_plus_bwd_config(
     # (bf16/fp32, fp32/bf16) 32K rows (192 KB) as fp32/fp32 (256 KB).
     stage_row_bytes = N * (dtype_width + dout_width) // 8
     max_cluster = max_cluster_size(arch_major)
+    spread_cluster = max_full_gpu_cluster_size(arch_major)
 
     if stage_row_bytes >= 256 * 1024:
-        cluster_n = max_cluster
+        cluster_n = spread_cluster
     elif row_bytes >= 48 * 1024:
-        cluster_n = 4 if 0 < T_hint <= 1024 and row_bytes <= 64 * 1024 else 8
+        cluster_n = min(4 if 0 < T_hint <= 1024 and row_bytes <= 64 * 1024 else 8, spread_cluster)
     elif row_bytes > 16 * 1024:
         cluster_n = 2 if arch_major == 9 else 1
     else:
@@ -614,21 +645,34 @@ def _select_sm90_plus_bwd_config(
     else:
         num_threads, threads_per_row = 128, 128
 
+    if vecsize is None:
+        vecsize = math.gcd(N, 128 // max(dtype_width, dout_width))
+    # Clustered tiles load with cp.async on SM110/SM12x (measured on Thor and the RTX 5090);
+    # SM90/SM100 keep TMA.
+    cp_async_clusters = arch_major in (11, 12)
+
     def _make_cfg(cn: int, stages: int) -> RmsNormBwdConfig:
         bytes_per_thread_frag = (N // cn) // threads_per_row * max_bytes
-        use_tma = (
-            cn >= 2
-            or (max_bytes >= 4 and row_bytes >= 16 * 1024)
-            or num_acc >= 2
-            or row_bytes <= 8 * 1024
-        )
+        # Elements per thread as the kernel allocates them (tiles round up to whole vectors).
+        alloc_elems_per_thread = -(-N // (threads_per_row * vecsize * cn)) * vecsize
+        # The x reload for huge clustered tiles was measured only on SM110.
+        huge_cluster_tile = arch_major == 11 and cn >= 2 and alloc_elems_per_thread >= 128
+        if cn >= 2:
+            use_tma = not cp_async_clusters
+        else:
+            use_tma = (
+                (max_bytes >= 4 and row_bytes >= 16 * 1024) or num_acc >= 2 or row_bytes <= 8 * 1024
+            )
         reload_wdy = "smem" if cn >= 2 or bytes_per_thread_frag >= 64 else None
         reload_x = (
             "smem"
-            if cn == 1
-            and (
-                (max_bytes >= 4 and bytes_per_thread_frag >= 64)
-                or (num_acc >= 2 and bytes_per_thread_frag >= 128)
+            if huge_cluster_tile
+            or (
+                cn == 1
+                and (
+                    (max_bytes >= 4 and bytes_per_thread_frag >= 64)
+                    or (num_acc >= 2 and bytes_per_thread_frag >= 128)
+                )
             )
             else None
         )
