@@ -82,3 +82,22 @@ def test_empty_queue(rental):
     proc.run.assert_not_called()
     assert not h.token_file.exists()
     assert not Path("outputs").exists()
+
+
+def test_cleanup_after_failed_renewal(rental):
+    proc, run = rental
+    h.offer()
+    h.state.rename("original")
+
+    def renew_or_down(cmd, *, check):
+        # A cancellation during renew must leave the outer cleanup step a run ID.
+        assert f"run_id={run}" in Path("outputs").read_text().splitlines()
+        return Mock(returncode=75 if cmd[1] == "renew" else 0)
+
+    proc.run.reset_mock()
+    proc.run.side_effect = renew_or_down
+    assert not h.claim()
+    renew, down = [call.args[0] for call in proc.run.call_args_list]
+    assert renew[:3] == ["gpubox", "renew", "--state-dir"]
+    assert down == ["gpubox", "down", "--state-dir", renew[3], "--run-id", run]
+    assert not h.state.exists()
