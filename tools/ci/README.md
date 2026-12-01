@@ -50,11 +50,13 @@ but compiles and executes on H100 hardware.
 | Same repo | Hosted lint, H100, Thor | Vast B200 and 5090 |
 | Fork | Hosted lint | H100, Thor, Vast B200 and 5090 |
 
-All Vast PR jobs require `gpu-ci` approval. Their controller runs `main`'s
-workflow; only the rental fetches the PR head SHA. For self-hosted fork tests,
-the approved target job explicitly opts in to checking out the fork SHA on
-the listener, without persisting checkout credentials. The two events have
-separate concurrency groups so a new revision supersedes each independently.
+All Vast PR jobs require `vast-pr` approval. Their controller runs `main`'s
+workflow; only the rental fetches the PR head SHA. Self-hosted fork and
+non-maintainer PR jobs use the separate, secret-free `gpu-ci` environment. For
+self-hosted fork tests, the approved target job explicitly opts in to checking
+out the fork SHA on the listener, without persisting checkout credentials. The
+two events have separate concurrency groups so a new revision supersedes each
+independently.
 
 ## Runners
 
@@ -88,15 +90,21 @@ rentals they use one GPU each and 16 compile workers total. The rental SSH
 key stays on the controller. Neither the kernel cache nor machine
 failure history is persisted between CI jobs.
 
-**One-time setup:** put a scoped `VASTAI_API_KEY` environment secret in `gpu-ci`
-(required reviewers; all Vast PR jobs) and `vast-main` (main branch only;
-pushes and reaper). Prefer a CI-only Vast account; `quack-ci` is a cleanup
-namespace, not an access restriction. Set `GPUBOX_ACCOUNT_ID` as a GitHub
-variable to make gpubox reject a key for the wrong account. The key needs
-offer search, instance read/write, and user read for the account check.
-Never forward it to the rental. `gpu-ci` is shared with self-hosted tests;
-review same-repo workflow changes that request that environment before
-approving it. GitHub environment secrets aren't restricted to a named job.
+**One-time setup:** put a scoped `VASTAI_API_KEY` environment secret in `vast-pr`
+(required reviewers + selected branch `main` only; all Vast PR jobs) and
+`vast-main` (selected branch `main` only; pushes and reaper). Pre-create both
+environments before referencing them from a workflow — an auto-created
+environment starts without protection rules. Prefer a CI-only Vast account;
+`quack-ci` is a cleanup namespace, not an access restriction. Set
+`GPUBOX_ACCOUNT_ID` as a GitHub variable to make gpubox reject a key for the
+wrong account. The key needs offer search, instance read/write, and user read
+for the account check. Never forward it to the rental. Keep `gpu-ci`
+secret-free (self-hosted PR approval only) and do not set `VASTAI_API_KEY` at
+the repo/org level: ordinary `pull_request` runs evaluate environment branch
+policies against `refs/pull/N/merge` (rejected by the `main`-only rule), while
+`pull_request_target` runs `main`'s workflow on `refs/heads/main` and waits for
+`vast-pr` approval. The branch rule restricts refs rather than workflow names,
+so any workflow merged to `main` can still reference `vast-main`/`vast-pr`.
 
 `down` runs even after failed tests or provisioning. If the controller dies,
 the Vast box has a 65-minute self-destruct timer. If the image never starts,

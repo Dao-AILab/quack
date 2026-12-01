@@ -129,7 +129,7 @@ jobs:
     name: test (${{ matrix.leg }} / cu132)
     runs-on: ubuntu-24.04
     permissions: {}
-    environment: ${{ github.event_name == 'push' && 'vast-main' || 'gpu-ci' }}
+    environment: ${{ github.event_name == 'push' && 'vast-main' || 'vast-pr' }}
     # Leave time for down even if a lost SSH connection exhausts the test step.
     timeout-minutes: 75
     env:
