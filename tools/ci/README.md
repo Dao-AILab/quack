@@ -108,15 +108,19 @@ The `h100` runner lives on the cluster login node in
 `~/actions-runner-quack`; `gpu-test` detects Slurm + Pyxis there and runs each
 job as `srun --gres=gpu:4 --container-image=<sqsh>` on a compute node, so the
 login node only hosts the listener. The image is imported once per tag into
-`$CI_WORK_DIR` (`~/quack-ci`, shared storage) as an Enroot SquashFS. The login
-pod restarting kills the listener; restart it on the login node with
-`bash ~/actions-runner-quack/start.sh`. The action also supports an Apptainer
-SIF on runners without Slurm or a configured Docker backend.
+`$CI_WORK_DIR` (`~/quack-ci`, shared storage) as an Enroot SquashFS. The action
+also supports an Apptainer SIF on runners without Slurm or a configured Docker
+backend.
 
 A second listener in `~/actions-runner-quack-2` lets both legs
 (or two runs) go at once; its `.env` sets `CI_WORK_DIR=~/quack-ci-2`, so it has
-its own image copy and `container-home`. Restart both listeners after a login
-pod restart. The kernel `.o` cache is not per runner: all Slurm runners of the
+its own image copy and `container-home`. A login pod restart kills both
+listeners. A login hook starts them again on the runner owner's next
+interactive SSH login; to restart them without one, run
+`bash ~/actions-runner-quack/start.sh` and `bash ~/actions-runner-quack-2/start.sh`
+on the login node.
+
+The kernel `.o` cache is not per runner: all Slurm runners of the
 account share `~/quack-ci-kernel-cache` (set `CI_KERNEL_CACHE_DIR` in a runner's
 `.env` to move it), so a leg is warm on whichever runner takes it. Concurrent
 runs, of the same or different code, are safe there: entries live under a
