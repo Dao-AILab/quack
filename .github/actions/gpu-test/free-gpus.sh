@@ -4,7 +4,7 @@ if ! [[ "$GPU_WAIT_SECONDS" =~ ^[0-9]+$ && "$GPU_POLL_SECONDS" =~ ^[1-9][0-9]*$ 
     echo '::error::gpu_wait_seconds must be non-negative and gpu_poll_seconds must be positive'
     exit 2
 fi
-deadline=$((SECONDS + GPU_WAIT_SECONDS))
+deadline=$((SECONDS + 10#$GPU_WAIT_SECONDS))
 while :; do
     # Thor shares system RAM and reports [N/A] for free VRAM. Don't let awk
     # compare that string lexically to a number and accept a busy machine.

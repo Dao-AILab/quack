@@ -12,7 +12,7 @@ Triggered on every push to `main` and on PRs.
 | `tools/ci/docker/build.sh` | `--image` / `--push` / `--sif` / `--sqsh`: build and publish the Docker image, or convert it for Apptainer or Enroot |
 | `.github/workflows/ci.yml` | push and PR triggers, lint, change detection, GPU matrix, and **the pinned image tag** |
 | `.github/workflows/vast-reaper.yml` | scheduled cleanup for both Vast legs |
-| `.github/actions/gpu-test/action.yml` | composite action — fetches the image (sqsh or SIF), runs single-pass pytest |
+| `.github/actions/gpu-test/action.yml` | composite action — fetches the image (Docker, sqsh, or SIF), runs single-pass pytest |
 
 ## Image
 
@@ -130,12 +130,12 @@ destroying anything, run `gpubox reap --provider vast --namespace quack-ci`.
 ### H100 listeners
 
 The `h100` runner lives on the cluster login node in
-`~/actions-runner-quack`; `gpu-test` detects Slurm + Pyxis there and runs each
-job as `srun --gres=gpu:4 --container-image=<sqsh>` on a compute node, so the
-login node only hosts the listener. The image is imported once per tag into
-`$CI_WORK_DIR` (`~/quack-ci`, shared storage) as an Enroot SquashFS. The action
-also supports an Apptainer SIF on runners without Slurm or a configured Docker
-backend.
+`~/actions-runner-quack`; `gpu-test` uses the explicit `slurm` backend
+(Slurm + Pyxis) there and runs each job as `srun --gres=gpu:4 --container-image=<sqsh>`
+on a compute node, so the login node only hosts the listener. The image is
+imported once per tag into `$CI_WORK_DIR` (`~/quack-ci`, shared storage) as an
+Enroot SquashFS. The action also supports an explicit `apptainer` backend for
+trusted runs (refused for isolated fork runs).
 
 A second listener in `~/actions-runner-quack-2` lets both legs
 (or two runs) go at once; its `.env` sets `CI_WORK_DIR=~/quack-ci-2`, so it has
