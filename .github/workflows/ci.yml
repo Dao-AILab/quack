@@ -224,7 +224,8 @@ jobs:
           marker=$(uuidgen)
           echo "::stop-commands::$marker"
           trap 'echo "::$marker::"' EXIT
-          gpubox run --env REPO_URL --env SHA --env COMPILE_JOBS --env REUSE --timeout-min 40 --script /dev/stdin <<'REMOTE'
+          rc=0
+          gpubox run --env REPO_URL --env SHA --env COMPILE_JOBS --env REUSE --timeout-min 40 --script /dev/stdin <<'REMOTE' || rc=$?
           set -euo pipefail
           work=$(mktemp -d)
           trap 'rm -rf -- "$work"' EXIT
@@ -247,17 +248,29 @@ jobs:
           python3 -m pip check
           # Both workers share the single B200; on two-GPU rentals each gets its own GPU.
           python3 -m pytest tests/ -n 2 --dist worksteal --max-worker-restart 2 \
-            --async-compile="$COMPILE_JOBS" --async-compile-strict
+            --async-compile="$COMPILE_JOBS" --async-compile-strict || {
+              rc=$?
+              # Distinguish pytest's TESTS_FAILED (1) from setup/transport errors.
+              if [[ $rc == 1 ]]; then exit 41; fi
+              exit "$rc"
+            }
           REMOTE
+          if [[ $rc == 41 ]]; then
+            echo 'pytest_failed=true' >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          exit "$rc"
       - name: Offer the rental to the next queued main job
         id: offer
-        if: env.REUSE == 'true' && success()
+        if: ${{ !cancelled() && env.REUSE == 'true' && (steps.test.outcome == 'success' || steps.test.outputs.pytest_failed == 'true') }}
         continue-on-error: true
+        timeout-minutes: 3
         env:
           GH_TOKEN: ${{ github.token }}
           HANDOFF_KEY: ${{ secrets.VAST_HANDOFF_KEY }}
           VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
           COMPILE_JOBS: ${{ steps.up.outputs.compile_jobs }}
+          PYTEST_FAILED: ${{ steps.test.outputs.pytest_failed }}
         run: python3 .github/vast/handoff.py offer
       - name: Save encrypted handoff (short lease)
         id: save

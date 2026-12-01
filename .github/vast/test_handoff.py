@@ -25,7 +25,8 @@ def rental(tmp_path, monkeypatch):
     ).items():
         monkeypatch.setenv(k, v)
     run = "quack-ci.test.0123456789ab"
-    for f, text in zip(h.state_files(run), [json.dumps({"run": run}), "secret", "public", "host"]):
+    manifest = json.dumps({"run": run, "meta": {"num_gpus": 2}})
+    for f, text in zip(h.state_files(run), [manifest, "secret", "public", "host"]):
         path = h.state / f
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
@@ -82,6 +83,26 @@ def test_empty_queue(rental):
     proc.run.assert_not_called()
     assert not h.token_file.exists()
     assert not Path("outputs").exists()
+
+
+@pytest.mark.parametrize(
+    "probe_exit", [0, 1, 124, 255], ids=["healthy", "unhealthy", "timeout", "ssh"]
+)
+def test_offer_after_failed_tests(rental, monkeypatch, probe_exit):
+    proc, _ = rental
+    monkeypatch.setenv("PYTEST_FAILED", "true")
+    proc.run.return_value.returncode = probe_exit
+    h.offer()
+    commands = [call.args[0] for call in proc.run.call_args_list]
+    assert commands[0][:3] == ["gpubox", "ssh", "--"]
+    assert commands[0][-1] == "2"  # actual rental size, not the preferred B200 count
+    if probe_exit == 0:
+        assert commands[1:] == [["gpubox", "renew", "--ttl-min", "4"]]
+        assert Path("outputs").read_text() == "next_job=123\n"
+    else:
+        assert len(commands) == 1
+        assert not Path("outputs").exists()
+    assert h.token_file.exists() == (probe_exit == 0)
 
 
 def test_cleanup_after_failed_renewal(rental):

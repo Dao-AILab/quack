@@ -112,13 +112,15 @@ the **`vast-main` environment only** as `VAST_HANDOFF_KEY`, then set the
 No additional service or always-on runner is required. PR jobs never participate.
 
 GitHub queues main jobs per GPU leg (`queue: max`), rather than canceling intermediate
-pushes. If another job is pending when pytest passes,
+pushes. If another job is pending when pytest passes (or when pytest reports
+failed tests and a fresh CUDA process verifies a small computation on every rented GPU),
 the controller shortens its lease to four minutes and saves **only authenticated
 ciphertext** in the Actions cache, addressed to the pending job's unique check ID.
 Treat the cache as public: fork jobs can read default-branch caches. The payload
 binds the recipient, repo, image and matrix config, and expires after four minutes.
 On receipt, `gpubox renew` checks SSH and renews the lease before running the new SHA.
-No queue, cancellation, or any test or infrastructure failure: destroy as usual. A lost cache,
+Test failures still mark their commit red. No queue, cancellation, setup or infrastructure
+failure, or failed CUDA check: destroy as usual. A lost cache,
 canceled recipient, or config change costs at most the short remaining lease under
 normal cleanup; the next job rents normally. Reuse trades parallelism for fewer
 allocations: main bursts queue behind one box per leg.

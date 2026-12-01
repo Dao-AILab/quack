@@ -44,8 +44,36 @@ def offer():
     if job is None:
         return  # Empty queue: normal down step destroys the rental immediately.
     cipher = Fernet(env["HANDOFF_KEY"])
+    manifest = json.loads((state / "run.json").read_text())
+    if env.get("PYTEST_FAILED") == "true":
+        # A red test doesn't necessarily mean a bad box. Use a fresh CUDA context
+        # on every GPU we rented (including the two-B200 fallback); .item() syncs.
+        probe = """\
+import sys, torch
+n = int(sys.argv[1])
+if torch.cuda.device_count() != n:
+    sys.exit(1)
+for i in range(n):
+    if (torch.ones(8, device=f'cuda:{i}') + 1).sum().item() != 16:
+        sys.exit(1)
+"""
+        cmd = [
+            "gpubox",
+            "ssh",
+            "--",
+            "timeout",
+            "45",
+            "python3",
+            "-c",
+            probe,
+            str(manifest["meta"]["num_gpus"]),
+        ]
+        if subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT).returncode:
+            print("::warning::Post-failure CUDA check did not pass; releasing the rental")
+            return
+        print("Post-failure CUDA check passed; offering the rental")
     subprocess.run(["gpubox", "renew", "--ttl-min", "4"], check=True)
-    run = json.loads((state / "run.json").read_text())["run"]
+    run = manifest["run"]
     data = [
         context(job),
         int(env["COMPILE_JOBS"]),
