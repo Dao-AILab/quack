@@ -905,16 +905,16 @@ def test_rmsnorm_bwd_prune_no_smem_fit():
         prune_invalid_rmsnorm_fwd_configs(fwd_configs, dict(x=x))
 
 
-def test_rmsnorm_fwd_tuned_dispatch():
+@pytest.mark.long_running
+@pytest.mark.parametrize("N", [4, 1024])  # Partial warp and one warp per row (issue #211).
+def test_rmsnorm_fwd_tuned_dispatch(N):
     """End-to-end autotune dispatch: invoke rmsnorm_fwd_tuned (no .fn) so the
     @autotune decorator picks a config from the search space, benchmarks, and
     caches it. Validates the autotune cache key + prune flow."""
     _device_capacity_or_skip()
     torch.random.manual_seed(0)
     device = "cuda"
-    # Small N keeps prune_invalid_rmsnorm_fwd_configs filtered list short so
-    # the bench doesn't dominate the test runtime.
-    M, N = 256, 256
+    M = 256
     dtype = torch.bfloat16
     x = torch.randn(M, N, device=device, dtype=dtype)
     weight = torch.randn(N, device=device, dtype=dtype) * 0.1
@@ -933,7 +933,8 @@ def test_rmsnorm_fwd_tuned_dispatch():
         is_layernorm=False,
         per_head=False,
     )
-    assert rmsnorm_fwd_tuned.best_config is not None
+    heuristic = RmsNormFwdConfig.from_analytical_heuristic(N, dtype.itemsize * 8)
+    assert math.isfinite(rmsnorm_fwd_tuned.configs_timings[AutotuneConfig(config=heuristic)][0])
     out_ref = rmsnorm_ref(x, weight, eps=1e-6)
     # Tuned path may pick a config with a different reduction tree than the
     # analytical heuristic, so allow 2x the un-tuned bf16 noise budget.

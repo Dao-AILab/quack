@@ -744,13 +744,12 @@ def get_sm_count(N: int, device: torch.device) -> int:
 
 
 _CTA_THREAD_SIZE = (128, 256)
-# Full launch-knob menu lives here; the per-call pruner in
-# ``prune_invalid_rmsnorm_{fwd,bwd}_configs`` drops layouts that don't fit the
-# current row. The tiny widths (8, 16, 32) are kept for the analytical
-# heuristic's narrow-row safety floor (N <= 512) but are dropped from the
-# autotune search space below since they're only optimal for that floor.
-_THREADS_PER_REDUCTION_DIM = (8, 16, 32, 64, 128, 256)
-_AUTOTUNE_THREADS_PER_REDUCTION_DIM = (64, 128, 256)
+# Both tuners sweep 64/128/256 threads per row. The forward grid is built before N
+# is known, so it must also enumerate 8/16/32: the heuristic uses these widths for
+# narrow rows (e.g. 32 at N=1024). The per-call pruner keeps only the exact heuristic
+# config at those widths, rather than benchmarking every narrow-row variant.
+_SWEEP_THREADS_PER_ROW = (64, 128, 256)
+_FWD_THREADS_PER_ROW = (8, 16, 32, *_SWEEP_THREADS_PER_ROW)
 # Stage 1 enables wide rows on 99 KB/163 KB GPUs (and 256K fp32 on 227 KB);
 # stages 2-3 cover double/triple prefetching, and the pruner drops any
 # candidate whose exact smem_bytes exceeds opt-in capacity.
@@ -846,7 +845,7 @@ def get_all_fwd_configs() -> List[RmsNormFwdConfig]:
     configs: List[RmsNormFwdConfig] = []
     for num_threads, threads_per_row, cluster_n, reload_from, delay_w_load in itertools.product(
         _CTA_THREAD_SIZE,
-        _AUTOTUNE_THREADS_PER_REDUCTION_DIM,
+        _FWD_THREADS_PER_ROW,
         cluster_vals,
         reload_from_vals,
         delay_w_load_vals,
@@ -891,7 +890,7 @@ def get_all_bwd_configs() -> List[RmsNormBwdConfig]:
         smem_stages,
     ) in itertools.product(
         _CTA_THREAD_SIZE,
-        _AUTOTUNE_THREADS_PER_REDUCTION_DIM,
+        _SWEEP_THREADS_PER_ROW,
         cluster_vals,
         reload_vals,
         reload_vals,
@@ -917,12 +916,13 @@ def get_all_bwd_configs() -> List[RmsNormBwdConfig]:
 
 
 def prune_invalid_rmsnorm_fwd_configs(configs, named_args: dict, **kwargs):
-    """Drop configs whose CTA layout doesn't fit the row width or smem budget.
+    """Select forward autotune candidates for this row from the device-specific grid.
 
-    The search space (see :func:`get_all_fwd_configs`) is already restricted to
-    the current device's capability, so all that's left is per-call shape and
-    smem checks: ``threads_per_row * cluster_n > N`` leaves cluster CTAs idle,
-    and tiles exceeding opt-in dynamic smem fail at launch.
+    The regular sweep drops layouts with ``threads_per_row * cluster_n > N`` to
+    avoid idle lanes or CTAs. This is a performance filter, not a launch limit:
+    on tiny rows even the heuristic can leave lanes idle. Keep its exact config
+    so the tuner can compare against the untuned path. The per-CTA shared-memory
+    limit still applies to every candidate, including the heuristic.
     """
     kwargs = named_args | kwargs
     x = kwargs["x"]
@@ -939,11 +939,22 @@ def prune_invalid_rmsnorm_fwd_configs(configs, named_args: dict, **kwargs):
     vecsize = math.gcd(N, 16 // largest_bytes)
     arch_major = _detect_arch_major()
     capacity = _max_dynamic_smem_bytes()
+    heuristic = _select_fwd_config(
+        N,
+        x_width,
+        arch_major,
+        is_layernorm,
+        res_width=res_width,
+        vecsize=vecsize,
+        capacity=capacity,
+    )
     smallest_overflow = None
     pruned = []
     for ac in configs:
         c = ac.kwargs["config"]
-        if c.threads_per_row * c.cluster_n > N:
+        if c != heuristic and (
+            c.threads_per_row not in _SWEEP_THREADS_PER_ROW or c.threads_per_row * c.cluster_n > N
+        ):
             continue
         if capacity:
             needed = c.smem_bytes(
