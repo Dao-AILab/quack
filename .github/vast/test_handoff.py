@@ -89,7 +89,7 @@ def test_cleanup_after_failed_renewal(rental):
     h.offer()
     h.state.rename("original")
 
-    def renew_or_down(cmd, *, check):
+    def renew_or_down(cmd, *, check=False):
         # A cancellation during renew must leave the outer cleanup step a run ID.
         assert f"run_id={run}" in Path("outputs").read_text().splitlines()
         return Mock(returncode=75 if cmd[1] == "renew" else 0)
