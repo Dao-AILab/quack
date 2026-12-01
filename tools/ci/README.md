@@ -102,8 +102,26 @@ one healthy box, and destroys the loser. The GitHub controller does not check ou
 fetches that commit and runs the full suite with two pytest workers. On a single
 B200 they share the GPU and use 24 async compile workers total; on two-GPU
 rentals they use one GPU each and 16 compile workers total. The rental SSH
-key stays on the controller. Neither the kernel cache nor machine
-failure history is persisted between CI jobs.
+key never goes to the test process. On reusable rentals each checkout gets its
+own work directory, Python environment, home and temporary/cache directories.
+
+**Optional reuse on main:** generate a Fernet key
+(`python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`), put it in
+the **`vast-main` environment only** as `VAST_HANDOFF_KEY`, then set the
+**repository variable** `VAST_MAIN_REUSE=true`. Unset the variable to roll back.
+No additional service or always-on runner is required. PR jobs never participate.
+
+GitHub queues main jobs per GPU leg (`queue: max`), rather than canceling intermediate
+pushes. If another job is pending when pytest passes,
+the controller shortens its lease to four minutes and saves **only authenticated
+ciphertext** in the Actions cache, addressed to the pending job's unique check ID.
+Treat the cache as public: fork jobs can read default-branch caches. The payload
+binds the recipient, repo, image and matrix config, and expires after four minutes.
+On receipt, `gpubox renew` checks SSH and renews the lease before running the new SHA.
+No queue, cancellation, or any test or infrastructure failure: destroy as usual. A lost cache,
+canceled recipient, or config change costs at most the short remaining lease under
+normal cleanup; the next job rents normally. Reuse trades parallelism for fewer
+allocations: main bursts queue behind one box per leg.
 
 **One-time setup:** put a scoped `VASTAI_API_KEY` environment secret in `vast-pr`
 (required reviewers + selected branch `main` only; all Vast PR jobs) and
@@ -121,7 +139,7 @@ policies against `refs/pull/N/merge` (rejected by the `main`-only rule), while
 `vast-pr` approval. The branch rule restricts refs rather than workflow names,
 so any workflow merged to `main` can still reference `vast-main`/`vast-pr`.
 
-`down` runs even after failed tests or provisioning. If the controller dies,
+Outside a successful handoff, `down` runs even after failed tests or provisioning. If the controller dies,
 the Vast box has a 65-minute self-destruct timer. If the image never starts,
 that timer cannot run: `.github/workflows/vast-reaper.yml` independently
 destroys expired `quack-ci` rentals every half hour. To inspect without

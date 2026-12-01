@@ -147,27 +147,52 @@ jobs:
           - { leg: b200, gpu: B200, num_gpus: 1, capability: '10.0', min_vram_mib: 175000, max_dph: 12 }
     name: test (${{ matrix.leg }} / cu132)
     runs-on: ubuntu-24.04
-    permissions: {}
+    # One main job owns each leg; don't supersede intermediate commits in a burst.
+    concurrency:
+      group: vast-${{ matrix.leg }}-${{ github.event_name == 'push' && vars.VAST_MAIN_REUSE == 'true' && 'main' || github.run_id }}
+      queue: max
+    permissions:
+      actions: read
+      contents: read
     environment: ${{ github.event_name == 'push' && 'vast-main' || 'vast-pr' }}
     # Leave time for down even if a lost SSH connection exhausts the test step.
     timeout-minutes: 75
     env:
       GPUBOX_ACCOUNT_ID: ${{ vars.GPUBOX_ACCOUNT_ID }}
+      REUSE: ${{ github.event_name == 'push' && vars.VAST_MAIN_REUSE == 'true' }}
+      LEG: ${{ matrix.leg }}
+      RENTAL_CONFIG: ${{ toJSON(matrix) }}
     steps:
-      # Never check out the code under test on the controller that holds the key.
+      # Only main's handoff helper ever runs on a controller. Never check out PR code.
+      - if: env.REUSE == 'true'
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/vast
+          persist-credentials: false
       - run: python3 -m pip install gpubox==0.2.3
+      - if: env.REUSE == 'true'
+        run: python3 -m pip install cryptography
+      - if: env.REUSE == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: rental.fernet
+          key: vast-v1-${{ matrix.leg }}-${{ job.check_run_id }}
       - name: Rent one box (race the default spare)
         id: up
         timeout-minutes: 17
         env:
           VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
-          LEG: ${{ matrix.leg }}
+          HANDOFF_KEY: ${{ github.event_name == 'push' && secrets.VAST_HANDOFF_KEY || '' }}
+          JOB_ID: ${{ job.check_run_id }}
           GPU: ${{ matrix.gpu }}
           NUM_GPUS: ${{ matrix.num_gpus }}
           CAPABILITY: ${{ matrix.capability }}
           MIN_VRAM_MIB: ${{ matrix.min_vram_mib }}
           MAX_DPH: ${{ matrix.max_dph }}
         run: |
+          if [[ $REUSE == true && -f rental.fernet ]] && python3 .github/vast/handoff.py claim; then
+            exit 0
+          fi
           filters=(--provider vast --gpu "$GPU" --max-dph-per-gpu "$MAX_DPH" --ttl-min 65
                    --min-cuda 13.2 --capability "$CAPABILITY" --min-vram-mib "$MIN_VRAM_MIB"
                    --min-ram-gb 64 --must-reach https://github.com/)
@@ -187,6 +212,7 @@ jobs:
           gpubox up "${filters[@]}" --num-gpus "$NUM_GPUS" --image "$IMAGE_CU132" \
             --namespace quack-ci --name "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$LEG" --overall-timeout 900
       - name: Fetch the exact commit and test it on the rental
+        id: test
         timeout-minutes: 45
         env:
           VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
@@ -198,23 +224,49 @@ jobs:
           marker=$(uuidgen)
           echo "::stop-commands::$marker"
           trap 'echo "::$marker::"' EXIT
-          gpubox run --env REPO_URL --env SHA --env COMPILE_JOBS --timeout-min 40 --script /dev/stdin <<'REMOTE'
+          gpubox run --env REPO_URL --env SHA --env COMPILE_JOBS --env REUSE --timeout-min 40 --script /dev/stdin <<'REMOTE'
           set -euo pipefail
           work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
           cd "$work"
           git init -q
           git fetch --no-tags --depth=1 "$REPO_URL" "$SHA"
           git checkout -q --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$SHA"
           export PYTHONNOUSERSITE=1 TORCHINDUCTOR_COMPILE_THREADS=1 TRITON_DEFAULT_FP_FUSION=1
+          if [[ $REUSE == true ]]; then
+            export HOME="$work/home" XDG_CACHE_HOME="$work/home/.cache" TMPDIR="$work/tmp"
+            export PYTHONPATH="$work${PYTHONPATH:+:$PYTHONPATH}"
+            mkdir -p "$HOME" "$TMPDIR"
+            python3 -m venv --system-site-packages --without-pip "$work/venv"
+            source "$work/venv/bin/activate"
+          fi
           python3 -m pip install --break-system-packages --no-deps --no-build-isolation -q -e .
           python3 -m pip check
           # Both workers share the single B200; on two-GPU rentals each gets its own GPU.
           python3 -m pytest tests/ -n 2 --dist worksteal --max-worker-restart 2 \
             --async-compile="$COMPILE_JOBS" --async-compile-strict
           REMOTE
+      - name: Offer the rental to the next queued main job
+        id: offer
+        if: env.REUSE == 'true' && success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HANDOFF_KEY: ${{ secrets.VAST_HANDOFF_KEY }}
+          VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
+          COMPILE_JOBS: ${{ steps.up.outputs.compile_jobs }}
+        run: python3 .github/vast/handoff.py offer
+      - name: Save encrypted handoff (short lease)
+        id: save
+        if: ${{ !cancelled() && steps.offer.outputs.next_job != '' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: rental.fernet
+          key: vast-v1-${{ matrix.leg }}-${{ steps.offer.outputs.next_job }}
       - name: Destroy the rental, including any unfinished race
-        if: always() && steps.up.outputs.run_id != ''
+        if: always() && steps.up.outputs.run_id != '' && steps.save.outcome != 'success'
         env:
           VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
           RUN_ID: ${{ steps.up.outputs.run_id }}
