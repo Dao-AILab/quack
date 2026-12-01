@@ -228,15 +228,17 @@ jobs:
           set -euo pipefail
           work=$(mktemp -d)
           trap 'rm -rf -- "$work"' EXIT
-          cd "$work"
-          git init -q
+          # Keep TMPDIR outside the checkout: nested pytest sessions must not
+          # discover this repository's pyproject.toml and change their node IDs.
+          git init -q "$work/repo"
+          cd "$work/repo"
           git fetch --no-tags --depth=1 "$REPO_URL" "$SHA"
           git checkout -q --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$SHA"
           export PYTHONNOUSERSITE=1 TORCHINDUCTOR_COMPILE_THREADS=1 TRITON_DEFAULT_FP_FUSION=1
           if [[ $REUSE == true ]]; then
             export HOME="$work/home" XDG_CACHE_HOME="$work/home/.cache" TMPDIR="$work/tmp"
-            export PYTHONPATH="$work${PYTHONPATH:+:$PYTHONPATH}"
+            export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
             mkdir -p "$HOME" "$TMPDIR"
             python3 -m venv --system-site-packages --without-pip "$work/venv"
             source "$work/venv/bin/activate"
