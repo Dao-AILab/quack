@@ -169,7 +169,8 @@ jobs:
         with:
           sparse-checkout: .github/vast
           persist-credentials: false
-      - run: python3 -m pip install gpubox==0.2.3
+      # Includes the Vast create-throttle fix; return to a release pin once published.
+      - run: python3 -m pip install 'gpubox @ git+https://github.com/tridao/gpubox.git@ed3d48f4937a61bc29c64daa60927151d2921486'
       - if: env.REUSE == 'true'
         run: python3 -m pip install cryptography
       - if: env.REUSE == 'true'
@@ -197,7 +198,7 @@ jobs:
                    --min-cuda 13.2 --capability "$CAPABILITY" --min-vram-mib "$MIN_VRAM_MIB"
                    --min-ram-gb 64 --must-reach https://github.com/)
           if [[ $LEG == b200 ]]; then
-            # gpubox 0.2.3 search exits zero even for an empty offer list.
+            # gpubox search exits zero even for an empty offer list.
             offers=$(gpubox search "${filters[@]}" --num-gpus "$NUM_GPUS")
             if [[ $offers == '0 host(s) '* ]]; then
               echo 'No single-B200 offers; requesting a two-B200 box.'
