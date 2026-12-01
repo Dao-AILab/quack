@@ -65,6 +65,7 @@ from quack.epilogue.library import (
     rms_partial_epi,
     rope_epi,
     rstd_swiglu_epi,
+    scaled_mm,
     scaled_residual,
     swiglu_mod,
 )
@@ -82,6 +83,22 @@ def _rel_check(out, ref, name, tol=2e-2):
     err = (out.float() - ref).abs().max().item()
     scale = ref.abs().max().item()
     assert err < tol * scale + 1e-2, f"{name}: err {err} vs scale {scale}"
+
+
+def test_rowwise_fp8_scaled_mm():
+    # M == N so the scale axes must come from the epilogue, not shape inference.
+    m = n = 256
+    k = 512
+    torch.manual_seed(0)
+    a = torch.randint(-4, 5, (m, k), device="cuda").to(torch.float8_e4m3fn)
+    w = torch.randint(-4, 5, (n, k), device="cuda").to(torch.float8_e4m3fn)
+    sa = torch.randint(1, 8, (m,), device="cuda").float() / 8
+    sb = torch.randint(1, 8, (n,), device="cuda").float() / 8
+
+    out = scaled_mm(a, w.T, sa=sa[None, :], sb=sb[None, :], out_dtype=torch.bfloat16, tuned=False)
+    # These inputs are exactly representable, so only the BF16 output rounds.
+    ref = (a.float() * sa[:, None]) @ (w.float() * sb[:, None]).T
+    torch.testing.assert_close(out["D"], ref.bfloat16(), atol=0, rtol=0)
 
 
 def _cache_config_epi_fn(acc):
