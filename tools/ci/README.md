@@ -38,7 +38,7 @@ The Dockerfile no longer builds a CUDA 12 image, and `ci.yml` no longer runs
 | h100 | sm120 | ✓ |
 | Jetson Thor | (none, real sm110) | ✓ |
 | 1× B200 (2× fallback, Vast) | (none, real sm100) | ✓ |
-| 2× RTX 5090 (Vast) | (none, real sm120) | ✓ |
+| 2× RTX 5090 (4× then 1× fallback, Vast) | (none, real sm120) | ✓ |
 
 The h100/sm120 job selects QuACK's SM120 implementations with `QUACK_ARCH=120`
 but compiles and executes on H100 hardware.
@@ -47,8 +47,8 @@ but compiles and executes on H100 hardware.
 
 | PR source | `pull_request` (PR workflow) | `pull_request_target` (base workflow) |
 |-----------|------------------------------|--------------------------------------|
-| Same repo | Hosted lint, H100, Thor | Vast B200 and 5090 |
-| Fork | Hosted lint | H100, Thor, Vast B200 and 5090 |
+| Same repo | Hosted lint and offline Vast controller tests, H100, Thor | Vast B200 and 5090 |
+| Fork | Hosted lint and offline Vast controller tests | H100, Thor, Vast B200 and 5090 |
 
 All Vast PR jobs require `vast-pr` approval. Their controller runs `main`'s
 workflow; only the rental fetches the PR head SHA. Self-hosted fork and
@@ -92,18 +92,26 @@ before approving.
 ### B200 and RTX 5090 on Vast
 
 `test-vast` in `ci.yml` runs two independent jobs on GitHub-hosted Ubuntu;
-neither rental is a registered GitHub runner. The B200 job prefers one GPU;
-if the offer search finds no single B200, it requests two on one host instead.
-The cap is $12/GPU-hour ($24/hour for the pair). The 5090 job always requests two at
-up to $0.85/GPU-hour. Each uses
-gpubox's default spare: when offers are available it races two hosts, keeps
-one healthy box, and destroys the loser. The GitHub controller does not check out the PR.
-`gpubox run` passes the public repo URL and exact SHA to the rental, which
-fetches that commit and runs the full suite with two pytest workers. On a single
-B200 they share the GPU and use 24 async compile workers total; on two-GPU
-rentals they use one GPU each and 16 compile workers total. The rental SSH
-key never goes to the test process. On reusable rentals each checkout gets its
-own work directory, Python environment, home and temporary/cache directories.
+neither rental is a registered GitHub runner. Each size below is a single host.
+
+| Leg | Sizes in preference order | Shared acquisition deadline | Price cap | Pytest workers / total compile workers (in order) |
+| --- | --- | --- | --- | --- |
+| B200 | 1× → 2× | 15 min | $12/GPU-hour | 2 / 24 → 2 / 16 |
+| RTX 5090 | 2× → 4× → 1× | 22½ min | $0.85/GPU-hour | 2 / 16 → 4 / 32 → 1 / 8 |
+
+If no box passes admission (including no matching offers), `rent.py` confirms
+cleanup before trying the next size. Config errors and unconfirmed cleanup stop
+the job. Unused time carries forward; CI won't start another rental without a
+full startup window plus cleanup reserve. The 2× B200 and 4× 5090 sizes run
+without a spare; smaller sizes can race two hosts. This caps simultaneous
+rentals at two B200 GPUs ($24/hour) or four 5090 GPUs ($3.40/hour).
+
+The controller checks out the trusted `.github/vast` helpers, never the PR head.
+`gpubox run` passes the public repo URL and exact SHA to the rental, which fetches
+that commit and runs the full suite. Worker counts follow the actual rental,
+including after handoff. Only a single B200 shares its GPU between workers. The
+rental SSH key never goes to the test process. On reusable rentals each checkout
+gets its own work directory, Python environment, home and temporary/cache directories.
 
 **Optional reuse on main:** generate a Fernet key
 (`python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`), put it in
