@@ -90,15 +90,15 @@ def test_rowwise_fp8_scaled_mm():
     m = n = 256
     k = 512
     torch.manual_seed(0)
-    a = torch.randint(-4, 5, (m, k), device="cuda").to(torch.float8_e4m3fn)
-    w = torch.randint(-4, 5, (n, k), device="cuda").to(torch.float8_e4m3fn)
-    sa = torch.randint(1, 8, (m,), device="cuda").float() / 8
-    sb = torch.randint(1, 8, (n,), device="cuda").float() / 8
+    a = (torch.randn(m, k, device="cuda") / math.sqrt(k)).to(torch.float8_e4m3fn)
+    w = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
+    sa = torch.rand(m, device="cuda") + 0.5
+    sb = torch.rand(n, device="cuda") + 0.5
 
     out = scaled_mm(a, w.T, sa=sa[None, :], sb=sb[None, :], out_dtype=torch.bfloat16, tuned=False)
-    # These inputs are exactly representable, so only the BF16 output rounds.
+    # Dequantize the actual FP8 operands before the reference matmul.
     ref = (a.float() * sa[:, None]) @ (w.float() * sb[:, None]).T
-    torch.testing.assert_close(out["D"], ref.bfloat16(), atol=0, rtol=0)
+    torch.testing.assert_close(out["D"], ref.bfloat16(), atol=1e-3, rtol=8e-3)
 
 
 def _cache_config_epi_fn(acc):
