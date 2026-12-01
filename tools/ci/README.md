@@ -82,8 +82,10 @@ up to $0.85/GPU-hour. Each uses
 gpubox's default spare: when offers are available it races two hosts, keeps
 one healthy box, and destroys the loser. The GitHub controller does not check out the PR.
 `gpubox run` passes the public repo URL and exact SHA to the rental, which
-fetches that commit and runs the full suite with one worker per GPU. The
-rental SSH key stays on the controller. Neither the kernel cache nor machine
+fetches that commit and runs the full suite with two pytest workers. On a single
+B200 they share the GPU and use 24 async compile workers total; on two-GPU
+rentals they use one GPU each and 16 compile workers total. The rental SSH
+key stays on the controller. Neither the kernel cache nor machine
 failure history is persisted between CI jobs.
 
 **One-time setup:** put a scoped `VASTAI_API_KEY` environment secret in `gpu-ci`

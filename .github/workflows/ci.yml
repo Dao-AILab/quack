@@ -160,7 +160,11 @@ jobs:
               NUM_GPUS=2
             fi
           fi
-          echo "num_gpus=$NUM_GPUS" >> "$GITHUB_OUTPUT"
+          compile_jobs=$((8 * NUM_GPUS))
+          if [[ $LEG == b200 && $NUM_GPUS == 1 ]]; then
+            compile_jobs=24
+          fi
+          echo "compile_jobs=$compile_jobs" >> "$GITHUB_OUTPUT"
           gpubox up "${filters[@]}" --num-gpus "$NUM_GPUS" --image "$IMAGE_CU132" \
             --namespace quack-ci --name "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$LEG" --overall-timeout 900
       - name: Fetch the exact commit and test it on the rental
@@ -169,13 +173,13 @@ jobs:
           VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          NUM_GPUS: ${{ steps.up.outputs.num_gpus }}
+          COMPILE_JOBS: ${{ steps.up.outputs.compile_jobs }}
         run: |
           # Remote stdout is PR-controlled; it must not issue Actions workflow commands.
           marker=$(uuidgen)
           echo "::stop-commands::$marker"
           trap 'echo "::$marker::"' EXIT
-          gpubox run --env REPO_URL --env SHA --env NUM_GPUS --timeout-min 40 --script /dev/stdin <<'REMOTE'
+          gpubox run --env REPO_URL --env SHA --env COMPILE_JOBS --timeout-min 40 --script /dev/stdin <<'REMOTE'
           set -euo pipefail
           work=$(mktemp -d)
           cd "$work"
@@ -186,9 +190,9 @@ jobs:
           export PYTHONNOUSERSITE=1 TORCHINDUCTOR_COMPILE_THREADS=1 TRITON_DEFAULT_FP_FUSION=1
           python3 -m pip install --break-system-packages --no-deps --no-build-isolation -q -e .
           python3 -m pip check
-          # Disposable, exclusive GPUs: one worker per GPU, no cache prune or free-GPU polling.
-          python3 -m pytest tests/ -n "$NUM_GPUS" --dist worksteal --max-worker-restart "$NUM_GPUS" \
-            --async-compile="$((8 * NUM_GPUS))" --async-compile-strict
+          # Both workers share the single B200; on two-GPU rentals each gets its own GPU.
+          python3 -m pytest tests/ -n 2 --dist worksteal --max-worker-restart 2 \
+            --async-compile="$COMPILE_JOBS" --async-compile-strict
           REMOTE
       - name: Destroy the rental, including any unfinished race
         if: always() && steps.up.outputs.run_id != ''
