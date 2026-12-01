@@ -402,3 +402,121 @@ the current row's compute + SMEM exchange. Two staged plans:
 
 fp32 has no comparable headroom — it already runs at clone bandwidth — so
 the gain from these structural changes is expected to be bf16/fp16-only.
+
+## Bounded-SMEM 32K strategies (99 KB GPUs: SM86 / SM89 / SM120)
+
+At `16384 < N <= 32768` (`N_padded = 32768`, `ept = 32`, `threads_per_transform = 1024`),
+the full-row fp32 `exchange()` buffer takes **128 KB** (`131,072 B`), and persistent
+`cp.async` prefetch (`sX`) for 16-bit `N = 32768` adds **64 KB** (`65,536 B`) → **192 KB**
+total:
+
+- **SM90 / SM100 / SM103 / SM110 (227 KB):** full 128 KB `exchange()` + 64 KB `sX` fits.
+- **SM80 A100 (163 KB):** 128 KB `exchange()` fits, 192 KB with `sX` overflows → disable
+  `persistent` (`async_load`).
+- **SM86 / SM89 / SM120 / SM121 (99 KB = `101,376 B`):** even the 128 KB `exchange()`
+  alone overflows.
+
+Two bounded-SMEM designs fit `N_padded = 32768` into **64 KB** SMEM on 99 KB GPUs and
+both hit ~100% of `torch.clone` bandwidth on standalone RTX 5090.
+
+### 1. Active implementation: chunked cross-warp transpose + warp shuffles
+
+Implemented in `quack/transform/hadamard.py` (`_hadamard_cross_warp_chunked`), gated
+strictly to `full_bytes > smem_capacity` (99 KB GPUs only):
+
+- Factors $H_{2^{15}} = H_W \otimes H_L \otimes H_V$: local `_hadamard_thread_col` on `V`,
+  `_hadamard_warp` on `L`, then transposes `(warp, lane_lo) <-> (lane_lo, warp)` in
+  `chunk_size = 16` slices (**64 KB SMEM**, 2 chunks, 4 CTA barriers, in-place with
+  **0 extra registers** → 32 live floats) and runs `_hadamard_warp` on `W`.
+- Leaves `exchange()` completely untouched on SM80/SM90/SM100/SM110.
+- Uses 10 warp-shuffle stages, so it is **~35% slower on A100** (891 vs. 1196 GB/s bf16,
+  matching the roofline above), but hidden behind DRAM on 99 KB consumer GPUs.
+
+### 2. Shuffle-free alternative: sliced `exchange()` (2-slice approach)
+
+Useful to recreate if shuffle-free MIO headroom ever matters on 99 KB GPUs
+(e.g., fused/cache-resident Hadamard on SM120), or if one unified exchange
+algorithm is preferred over two paths.
+
+#### Mechanism
+
+Instead of changing the 3-stage `(W, L, V) -> (V, W, L)` algorithm, slice the contiguous
+`(threads_per_transform, ept)` exchange SMEM address space into `slices` passes of
+`store_ept = ept // slices` elements/thread (for 32K in 64 KB: `slices = 2`,
+`store_ept = 16`, `threads_per_transform = 1024`).
+
+Each pass keeps every `radix`-element load vector intact inside one slice by reducing the
+number of active reader threads per pass when `radix > store_ept`:
+
+```python
+store_ept = cute.size(smem) // threads_per_transform          # 16 (for 64 KB at 32K)
+slices = ept // store_ept                                     # 2
+load_ept = max(radix, store_ept)                              # 32 (keeps radix=32 contiguous)
+load_threads = cute.size(smem) // load_ept                    # 512
+reader_groups = threads_per_transform // load_threads         # 2
+
+smem_store_base = cute.make_layout((threads_per_transform, store_ept))
+smem_load_base = cute.make_layout(
+    (load_threads, (radix, load_ept // radix)),
+    stride=(radix, (1, threads_per_transform * radix)),
+)
+# Same swizzle as full exchange():
+#   swizzle = cute.make_swizzle(log_threads_in_phase, log_vecsize, bit_shift - log_vecsize)
+# Never moves an address outside its slice (bounded within store_ept * threads_per_transform).
+
+sX_store = smem_store[tidx, None]                             # (store_ept,)
+sX_load = smem_load[tidx % load_threads, None]                # (radix, load_ept // radix)
+r_store = cute.composition(vals, cute.make_layout((store_ept, slices)))
+vals_exchanged = cute.make_rmem_tensor((load_ept, ept // load_ept), vals.element_type)
+
+for part in cutlass.range_constexpr(slices):
+    if const_expr(part > 0):
+        sync_fn()  # wait for previous reader group before overwriting slice
+    cute.autovec_copy(r_store[None, part], sX_store)
+    sync_fn()
+    if const_expr(reader_groups == 1) or tidx // load_threads == part % reader_groups:
+        cute.autovec_copy(sX_load, vals_exchanged[None, part // reader_groups])
+# Followed by the existing `if const_expr(bit_shift < log_ept)` tail register permute.
+```
+
+How the 2-slice 32K trace works (`slices = 2, store_ept = 16, load_ept = 32, load_threads = 512, reader_groups = 2`):
+- **Part 0:** All 1024 threads write `vals[0..15]` (64 KB) → `barrier` → threads `0..511`
+  load all 32 of their exchanged values into `vals_exchanged[0..31]`.
+- **Part 1:** `barrier` → all 1024 threads write `vals[16..31]` (64 KB) → `barrier` →
+  threads `512..1023` load all 32 of their exchanged values into `vals_exchanged[0..31]`.
+- Preserves exact `BitOrder` semantics, `TailDirectStorePlan`, and 0 warp shuffles
+  (same 384 KB SMEM traffic as full 3-stage exchange, 11 CTA barriers total vs. 5).
+
+#### Critical implementation caveats
+
+1. **Must set `persistent = False` when `slices > 1` (and whenever `sX` doesn't fit):**
+   In Part 0, threads `0..511` hold all `load_ept = 32` floats of `vals_exchanged` live
+   simultaneously with the unstored half `r_store[:, 1]` (`16` floats of `vals`) —
+   **48 live floats (`1.5× ept`)** under the 64-register/thread cap at 1024 threads/CTA.
+   Keeping `persistent=True` (`unroll=2` on the persistent loop, even with `async_load=False`)
+   spilled heavily and caused a **7.4× slowdown on RTX 5090** (205 GB/s vs. 1521 GB/s).
+2. **Guard `slices == 1` to keep the original `exchange()` fast path byte-identical:**
+   Always constructing a fresh `vals_exchanged` tensor even for `slices == 1` changes
+   SM80/SM90/SM100 codegen; branch `if const_expr(slices == 1):` to leave datacenter PTX
+   untouched.
+3. **Choose `exchange_slices` on the host and pass it into `HadamardTransform.compile(...)`:**
+   Query `cutlass.memory.get_smem_capacity_in_bytes(f"sm_{major}{minor}")` from
+   `get_device_capacity(x.device)` on the host rather than calling no-arg
+   `get_smem_capacity_in_bytes()` inside `@cute.kernel`. That keeps the slice count in
+   the `@jit_cache` key and ensures `QUACK_ARCH=120` proxy legs on H100 exercise the
+   sliced path.
+
+### Measured comparison at `M = 8192, N = 32768` (L2-cold, GB/s)
+
+| GPU (SM / SMEM) | Variant | `bfloat16` | `float16` | `float32` |
+|---|---|---:|---:|---:|
+| **RTX 5090** (SM120 / 99 KB) | `torch.clone` (roofline) | 1517 | 1516 | 1519 |
+| | Chunked cross-warp (`chunk=16`, 64 KB, `pers=False`) | **1516** (100%) | **1509** (100%) | **1508** (99%) |
+| | Chunked cross-warp (`chunk=8`, 32 KB, `pers=False`) | **1523** (100%) | **1519** (100%) | **1515** (100%) |
+| | Sliced `exchange()` (`slices=2`, 64 KB, `pers=False`) | **1521** (100%) | **1517** (100%) | **1517** (100%) |
+| | Sliced `exchange()` (`slices=2`, `pers=True`/no-async) | 205 (14%) | 205 (14%) | 1516 (100%) |
+| **RTX 4090** (SM89 / 99 KB) | `torch.clone` (roofline) | 919 | 918 | 920 |
+| | Chunked cross-warp (`chunk=16`, 64 KB, `pers=False`) | **917** (100%) | **914** (100%) | **913** (99%) |
+| **A100 PCIE** (SM80 / 163 KB) | `torch.clone` (roofline) | 1360 | 1364 | 1376 |
+| | Full staged `exchange()` (128 KB, `pers=False`) | **1196** (88%) | **1192** (87%) | **1356** (99%) |
+| | Chunked cross-warp forced (`chunk=8`, 32 KB) | 891 (66%) | 873 (64%) | 1347 (98%) |

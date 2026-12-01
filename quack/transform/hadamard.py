@@ -2,7 +2,7 @@
 
 import math
 import os
-from functools import partial
+from functools import lru_cache, partial
 from typing import Literal, NamedTuple, Type
 
 import torch
@@ -17,7 +17,11 @@ from cutlass import Boolean, Float32, Int32, const_expr
 from quack import copy_utils, layout_utils
 from quack.cache import jit_cache
 from quack.compile_utils import make_fake_tensor as fake_tensor
-from quack.cute_dsl_utils import get_device_multiprocessor_count, torch2cute_dtype_map
+from quack.cute_dsl_utils import (
+    get_device_capacity,
+    get_device_multiprocessor_count,
+    torch2cute_dtype_map,
+)
 from quack.dsl import cute_op
 
 
@@ -69,10 +73,54 @@ def _get_num_sms(device: torch.device) -> int:
     return max(1, get_device_multiprocessor_count(device_id))
 
 
-def _should_use_persistent(x: Tensor, N: int) -> bool:
-    # Persistent mode is intended only for the known occupancy-1 case: 32K rows
-    # with 16-bit elements. Other sizes keep the regular CTA-per-row launch.
-    return N == _MAX_N and x.dtype in (torch.float16, torch.bfloat16)
+@lru_cache(maxsize=256)
+def _select_smem_schedule(
+    dtype: Type[cutlass.Numeric],
+    N: int,
+    smem_capacity: int,
+) -> tuple[bool, int | None]:
+    """Choose `(persistent, exchange_chunk_size)` fitting in `smem_capacity`.
+
+    A Hadamard transform applies 2-point butterflies along every logical bit.
+    Bits owned by a thread's registers run in-place (`_hadamard_thread_col`);
+    transforming bits owned across threads requires an **exchange** via SMEM:
+
+    * **Full staged exchange (`exchange_chunk_size=None`):** Each stage rotates
+      all `N_padded` fp32 values through a full-row SMEM buffer
+      (`N_padded * rows_per_block * 4` B; 128 KB at `N_padded=32768`) with zero
+      warp shuffles. Minimizes SM-local/MIO pipe pressure, which matters on
+      high-HBM-BW/SM datacenter GPUs (A100/H100/B200; see
+      `AI/hadamard_roofline_analysis.md`). For 16-bit 32K rows, `persistent=True`
+      adds a 64 KB `cp.async` input prefetch buffer `sX` (192 KB total — fits on
+      227 KB SM90/SM100/SM110; disabled on 163 KB SM80 where 128 KB fits alone).
+    * **Chunked cross-warp exchange (`exchange_chunk_size=k`):** When even the
+      full-row fp32 buffer overflows (99 KB GPUs: SM86/SM89/SM120 at `N_padded=32768`),
+      we instead transform lane bits with warp shuffles and transform warp-id
+      bits in chunks of `k` elements/thread (`threads_per_transform * k * 4` B
+      SMEM, `2 * (ept // k)` CTA barriers, in-place with no extra registers).
+      We pick the largest power-of-2 `k` that fits (`k=16` -> 64 KB, 4 barriers)
+      to minimize barriers (1024 threads/CTA is already occupancy 1 CTA/SM).
+      Shuffles would bottleneck A100/H100 (~35% slower on A100), so this path is
+      only used when full staged exchange doesn't fit; on 99 KB consumer GPUs
+      (RTX 4090/5090), DRAM BW hides the shuffles (~100% of `torch.clone`).
+    """
+    if N <= 128:
+        return False, None
+    N_padded = _next_power_of_2(N)
+    ept = _EPT_BY_N_PADDED[N_padded]
+    tpt = N_padded // ept
+    rows = HadamardTransformPlan.default_rows_per_block(tpt, N_padded)
+    full_bytes = N_padded * rows * 4
+    if full_bytes <= smem_capacity:
+        prefetch_bytes = N_padded * rows * (dtype.width // 8)
+        persistent = (
+            N == _MAX_N and dtype.width == 16 and full_bytes + prefetch_bytes <= smem_capacity
+        )
+        return persistent, None
+    max_chunk = smem_capacity // (tpt * rows * 4)
+    if max_chunk < 1:
+        raise ValueError(f"Hadamard N={N} cannot fit even 1 float/thread in {smem_capacity} B SMEM")
+    return False, min(ept // 2, 1 << (max_chunk.bit_length() - 1))
 
 
 # ─── Compile-time bit ownership ─────────────────────────────────────────────
@@ -303,6 +351,9 @@ class HadamardTransformPlan:
         `threads_per_transform`, `rows_per_block`, `num_threads`
       * Log variants: `log_n`, `log_ept`, `log_threads_per_transform`,
         `log_copy_vecsize`
+      * Execution/SMEM mode: `use_shuffle`, `persistent`, `async_load`,
+        `exchange_chunk_size` (`None` = full-row staged SMEM exchange;
+        `int` = elements/thread per chunk in `_hadamard_cross_warp_chunked`)
       * Stage schedule: `stages`, `bit_shifts`, `tail_bit_shift`, `bit_orders`
       * Tail-store decision: `tail_store: TailDirectStorePlan | None`
     """
@@ -333,6 +384,8 @@ class HadamardTransformPlan:
         ept: int | None = None,
         rows_per_block: int | None = None,
         tail_direct_store_enabled: bool | None = None,
+        persistent: bool = False,
+        exchange_chunk_size: int | None = None,
     ):
         # ── Sizes
         assert 2 <= N <= _MAX_N, f"Hadamard requires 2 <= last dim <= {_MAX_N}"
@@ -340,6 +393,9 @@ class HadamardTransformPlan:
         self.N = N
         self.N_padded = _next_power_of_2(N)
         assert self.N_padded <= _MAX_N, f"Padded Hadamard dim must be <= {_MAX_N}"
+        self.use_shuffle = N <= 128  # slightly faster to use shuffles than smem for small N
+        self.persistent = persistent
+        self.async_load = persistent
 
         if ept is None:
             ept = self.default_ept_for(self.N_padded)
@@ -350,6 +406,20 @@ class HadamardTransformPlan:
         assert self.threads_per_transform >= 1 and (
             self.threads_per_transform & (self.threads_per_transform - 1) == 0
         ), "N_padded / ept must be a power of 2"
+
+        if exchange_chunk_size is not None:
+            if self.use_shuffle or self.threads_per_transform <= cute.arch.WARP_SIZE:
+                raise ValueError(
+                    "exchange_chunk_size requires cross-warp transforms (threads_per_transform > 32)"
+                )
+            if not (
+                1 <= exchange_chunk_size <= self.ept
+                and (exchange_chunk_size & (exchange_chunk_size - 1)) == 0
+            ):
+                raise ValueError(
+                    f"exchange_chunk_size={exchange_chunk_size} must be a power of 2 in [1, {self.ept}]"
+                )
+        self.exchange_chunk_size = exchange_chunk_size
 
         max_vecsize = 4 if dtype.width == 32 else 8
         self.vecsize = min(max_vecsize, self.ept)
@@ -386,7 +456,7 @@ class HadamardTransformPlan:
             for stage in range(self.stages)
         )
 
-        # ── Tail direct store decision
+        # ── Tail direct store decision (staged SMEM path only)
         #
         # The final stage can be a "tail" when log_N is not an exact multiple of
         # log_ept.  Normally we would run the final local Hadamard, do one more
@@ -404,32 +474,38 @@ class HadamardTransformPlan:
         if tail_direct_store_enabled is None:
             tail_direct_store_enabled = os.getenv("QUACK_HADAMARD_TAIL_DIRECT_STORE", "1") != "0"
 
-        # Compute bit orders without tail direct store first, so feasibility can
-        # be checked on `bit_orders[-2]` (the order before the final stage,
-        # which is identical in both schedules).
-        self.bit_orders = self._compute_bit_orders(tail_direct_store=False)
-        use_tail_direct_store = (
-            tail_direct_store_enabled
-            and self.tail_bit_shift < self.log_ept
-            and TailDirectStorePlan.is_feasible(
-                self.log_n,
-                self.bit_orders[-2],
-                self.tail_bit_shift,
-                self.log_copy_vecsize,
-                self.dtype.width,
+        if self.use_shuffle or self.exchange_chunk_size is not None:
+            self.bit_orders = (
+                BitOrder.initial(self.log_n, self.log_threads_per_transform, self.log_copy_vecsize),
             )
-        )
-        if use_tail_direct_store:
-            self.bit_orders = self._compute_bit_orders(tail_direct_store=True)
-            self.tail_store: TailDirectStorePlan | None = TailDirectStorePlan.build(
-                self.log_n,
-                self.bit_orders[-2],
-                self.tail_bit_shift,
-                self.log_copy_vecsize,
-                self.dtype.width,
-            )
+            self.tail_store: TailDirectStorePlan | None = None
         else:
-            self.tail_store = None
+            # Compute bit orders without tail direct store first, so feasibility
+            # can be checked on `bit_orders[-2]` (the order before the final
+            # stage, which is identical in both schedules).
+            self.bit_orders = self._compute_bit_orders(tail_direct_store=False)
+            use_tail_direct_store = (
+                tail_direct_store_enabled
+                and self.tail_bit_shift < self.log_ept
+                and TailDirectStorePlan.is_feasible(
+                    self.log_n,
+                    self.bit_orders[-2],
+                    self.tail_bit_shift,
+                    self.log_copy_vecsize,
+                    self.dtype.width,
+                )
+            )
+            if use_tail_direct_store:
+                self.bit_orders = self._compute_bit_orders(tail_direct_store=True)
+                self.tail_store = TailDirectStorePlan.build(
+                    self.log_n,
+                    self.bit_orders[-2],
+                    self.tail_bit_shift,
+                    self.log_copy_vecsize,
+                    self.dtype.width,
+                )
+            else:
+                self.tail_store = None
 
         # If one transform fits in a warp, every smem exchange stays within that
         # warp.  The rows_per_block packing uses a power-of-two x dimension, so
@@ -438,23 +514,51 @@ class HadamardTransformPlan:
         self.exchange_uses_syncwarp = self.threads_per_transform <= cute.arch.WARP_SIZE
 
     @property
+    def exchange_elems_per_thread(self) -> int:
+        return self.ept if self.exchange_chunk_size is None else self.exchange_chunk_size
+
+    def smem_bytes(self) -> int:
+        """Exact dynamic shared memory bytes per CTA (matches kernel allocations)."""
+        size = 0
+        if self.async_load:
+            size = (self.N_padded * self.rows_per_block * (self.dtype.width // 8) + 15) // 16 * 16
+        if not self.use_shuffle:
+            size += (
+                self.threads_per_transform
+                * self.exchange_elems_per_thread
+                * self.rows_per_block
+                * 4
+            )
+        return size
+
+    @property
     def use_tail_direct_store(self) -> bool:
         return self.tail_store is not None
 
     def __str__(self) -> str:
+        mode = (
+            "shuffle"
+            if self.use_shuffle
+            else (
+                f"chunked(chunk={self.exchange_chunk_size})"
+                if self.exchange_chunk_size is not None
+                else "staged_smem"
+            )
+        )
         lines = [
-            "Hadamard bit order: "
+            f"Hadamard plan ({mode}, smem={self.smem_bytes()} B): "
             f"N={self.N} N_padded={self.N_padded} ept={self.ept} "
             f"threads={self.threads_per_transform} copy_vecsize={self.copy_vecsize}"
         ]
-        for stage, bit_shift in enumerate(self.bit_shifts):
-            before = self.bit_orders[stage]
-            after = self.bit_orders[stage + 1]
-            lines.append(
-                f"  stage {stage} bit_shift={bit_shift} "
-                f"hadamard_bits={before.hadamard_bits(bit_shift)} "
-                f"before {before} -> after {after}"
-            )
+        if not self.use_shuffle and self.exchange_chunk_size is None:
+            for stage, bit_shift in enumerate(self.bit_shifts):
+                before = self.bit_orders[stage]
+                after = self.bit_orders[stage + 1]
+                lines.append(
+                    f"  stage {stage} bit_shift={bit_shift} "
+                    f"hadamard_bits={before.hadamard_bits(bit_shift)} "
+                    f"before {before} -> after {after}"
+                )
         return "\n".join(lines)
 
     def __repr__(self) -> str:
@@ -464,6 +568,8 @@ class HadamardTransformPlan:
             f"threads_per_transform={self.threads_per_transform}, "
             f"rows_per_block={self.rows_per_block}, "
             f"copy_vecsize={self.copy_vecsize}, "
+            f"persistent={self.persistent}, "
+            f"exchange_chunk_size={self.exchange_chunk_size}, "
             f"use_tail_direct_store={self.use_tail_direct_store}, "
             f"exchange_uses_syncwarp={self.exchange_uses_syncwarp})"
         )
@@ -558,6 +664,12 @@ def exchange(
     sync_fn,
     bit_shift: int | None = None,  # if None, shift all value bits, i.e. log2(ept)
 ) -> cute.Tensor:  # (ept,)
+    """Full-row SMEM exchange: rotate `bit_shift` thread bits into per-thread registers.
+
+    Writes all `threads_per_transform * ept` fp32 values to swizzled SMEM and
+    reads back a rotated view so the next stage's local `_hadamard_thread_col`
+    operates on the newly imported logical bits without warp shuffles.
+    """
     ept = cute.size(vals)
     log_ept = int(math.log2(ept))
     if const_expr(bit_shift is None):
@@ -605,6 +717,74 @@ def exchange(
     return cute.composition(vals_exchanged, cute.make_layout((ept, 1)))
 
 
+@cute.jit
+def _hadamard_cross_warp_chunked(
+    vals: cute.Tensor,  # (ept, 1) compact fp32 rmem
+    smem: cute.Tensor,  # backing fp32 smem, size threads_per_transform * chunk_size
+    tidx: Int32,
+    threads_per_transform: cutlass.Constexpr[int],
+    chunk_size: cutlass.Constexpr[int],
+) -> None:
+    """Apply the Hadamard transform across the warp-id bits using bounded SMEM.
+
+    Assumes the per-thread value bits and within-warp lane bits have already
+    been transformed. Processes `chunk_size` elements per thread at a time by
+    transposing `(warp, lane_lo)` <-> `(lane_lo, warp)` in swizzled SMEM,
+    running `_hadamard_warp` across the transposed warp bits, and transposing
+    back in place. Each SMEM slot is touched by only one thread between
+    barriers, so only 2 CTA barriers per chunk are needed with zero extra
+    register allocation.
+    """
+    ept = cute.size(vals)
+    assert const_expr(ept % chunk_size == 0)
+    num_chunks = const_expr(ept // chunk_size)
+    warp_size = const_expr(cute.arch.WARP_SIZE)
+    log_warp_size = const_expr(_log2_exact(warp_size, "warp_size"))
+    assert const_expr(threads_per_transform > warp_size)
+    num_warps = const_expr(threads_per_transform // warp_size)
+    log_num_warps = const_expr(_log2_exact(num_warps, "num_warps"))
+    assert const_expr(num_warps <= warp_size)
+    lanes_per_group = const_expr(warp_size // num_warps)
+
+    vec = const_expr(min(4, chunk_size))
+    log_vec = const_expr(_log2_exact(vec, "vec"))
+    num_vecs = const_expr(chunk_size // vec)
+
+    # Same XOR bank-swizzle idea as `exchange()`: keep the `log_vec` vector bits
+    # untouched (`STS.128`/`LDS.128` when vec=4) and XOR `B` bits of the outer
+    # transposed axis (`mode3`) into the bank-group bits `[log_vec..4]`. Here
+    # `S = log_warp_size` (5) rather than `exchange()`'s `bit_shift - log_vec`
+    # because `(mode1, lane_hi)` occupies all 5 warp bits above `vec` instead of
+    # sharing them with `radix`. That makes `bits[log_vec..4] = (lane_hi, mode1 ^ mode3)`
+    # identical for `s_store` `(lane_lo, warp)` and `s_trans` `(warp, lane_lo)`:
+    # with `warp` constant across a warp and `lane` sweeping `0..31`, every
+    # `(32 // vec)`-lane phase hits all 32 4B banks with 0 conflicts.
+    swizzle_bits = const_expr(min(log_warp_size - log_vec, log_num_warps))
+    swizzle = cute.make_swizzle(swizzle_bits, log_vec, log_warp_size)
+    smem_base = cute.make_layout((vec, num_warps, lanes_per_group, num_warps, num_vecs))
+    smem_layout = cute.make_composed_layout(swizzle, 0, smem_base)
+    smem_view = cute.make_tensor(smem.iterator, smem_layout)
+
+    lane = tidx & const_expr(warp_size - 1)
+    warp = tidx >> log_warp_size
+    lane_lo = lane & const_expr(num_warps - 1)
+    lane_hi = 0 if const_expr(lanes_per_group == 1) else (lane >> log_num_warps)
+
+    s_store = smem_view[None, lane_lo, lane_hi, warp, None]  # (vec, num_vecs)
+    s_trans = smem_view[None, warp, lane_hi, lane_lo, None]  # (vec, num_vecs)
+
+    vals_chunked = cute.composition(vals, cute.make_layout((vec, num_vecs, num_chunks)))
+    for chunk_idx in cutlass.range_constexpr(num_chunks):
+        x_chunk = vals_chunked[None, None, chunk_idx]
+        cute.autovec_copy(x_chunk, s_store)
+        cute.arch.barrier()
+        cute.autovec_copy(s_trans, x_chunk)
+        _hadamard_warp(cute.coalesce(x_chunk), tidx, log_width=log_num_warps)
+        cute.autovec_copy(x_chunk, s_trans)
+        cute.arch.barrier()
+        cute.autovec_copy(s_store, x_chunk)
+
+
 # ─── Kernel object ──────────────────────────────────────────────────────────
 
 
@@ -618,11 +798,16 @@ class HadamardTransform:
         ept: int | None = None,
         rows_per_block: int | None = None,
         persistent: bool = False,
+        exchange_chunk_size: int | None = None,
     ):
-        self.plan = HadamardTransformPlan(dtype, N, ept=ept, rows_per_block=rows_per_block)
-        self.persistent = persistent
-        self.async_load = persistent
-        self.use_shuffle = N <= 128  # slightly faster to use shuffles than smem for small N
+        self.plan = HadamardTransformPlan(
+            dtype,
+            N,
+            ept=ept,
+            rows_per_block=rows_per_block,
+            persistent=persistent,
+            exchange_chunk_size=exchange_chunk_size,
+        )
         # print(self.plan)  # Uncomment to see the generated schedule and bit orders.
 
     @cute.jit
@@ -666,7 +851,7 @@ class HadamardTransform:
         num_blocks_m = cute.ceil_div(mX.shape[0], plan.rows_per_block)
         # Persistent mode assumes this kernel is used only for shapes with occupancy 1 CTA/SM.
         # Therefore one persistent CTA per SM is enough; do not query full occupancy here.
-        grid_x = cutlass.min(num_blocks_m, num_sms) if const_expr(self.persistent) else num_blocks_m
+        grid_x = cutlass.min(num_blocks_m, num_sms) if const_expr(plan.persistent) else num_blocks_m
         self.kernel(mX, mO, scale, tiler_mn, tiled_copy, tail_store_copy, tail_store_layout).launch(
             grid=[grid_x, 1, 1],
             block=[plan.threads_per_transform, plan.rows_per_block, 1],
@@ -703,7 +888,7 @@ class HadamardTransform:
         tXrX = cute.make_rmem_tensor_like(tXgX[..., 0])
         tXrO = cute.make_rmem_tensor_like(tXgO[..., 0])
         tXsX = None
-        if const_expr(self.async_load):
+        if const_expr(plan.async_load):
             sX = smem.allocate_tensor(
                 plan.dtype, cute.make_ordered_layout(tiler_mn, order=(1, 0)), byte_alignment=16
             )
@@ -715,10 +900,11 @@ class HadamardTransform:
         copy = partial(copy_utils.copy, pred=tXpX)
 
         s_exchange_layout = cute.make_ordered_layout(
-            (plan.threads_per_transform * plan.ept, plan.rows_per_block), order=(0, 1)
+            (plan.threads_per_transform * plan.exchange_elems_per_thread, plan.rows_per_block),
+            order=(0, 1),
         )
         s_exchange = None
-        if const_expr(not self.use_shuffle):
+        if const_expr(not plan.use_shuffle):
             s_exchange = smem.allocate_tensor(Float32, s_exchange_layout, byte_alignment=16)
             s_exchange = s_exchange[None, row_in_cta]
         sync_fn = (
@@ -726,19 +912,19 @@ class HadamardTransform:
         )
 
         nblocks_m = cute.ceil_div(num_rows, plan.rows_per_block)
-        num_cta = cute.arch.grid_dim()[0] if const_expr(self.persistent) else nblocks_m
-        if const_expr(self.async_load):
+        num_cta = cute.arch.grid_dim()[0] if const_expr(plan.persistent) else nblocks_m
+        if const_expr(plan.async_load):
             if block_row < nblocks_m:
                 copy(tXgX[..., block_row], tXsX, is_async=True)
                 cute.arch.cp_async_commit_group()
         num_iter = (
-            1 if const_expr(not self.persistent) else cute.ceil_div(nblocks_m - block_row, num_cta)
+            1 if const_expr(not plan.persistent) else cute.ceil_div(nblocks_m - block_row, num_cta)
         )
-        for i in cutlass.range(num_iter, unroll=2 if const_expr(self.persistent) else 1):
+        for i in cutlass.range(num_iter, unroll=2 if const_expr(plan.persistent) else 1):
             row_block = block_row + i * num_cta
             row = row_block * plan.rows_per_block + row_in_cta
             row_is_valid = True if const_expr(tiler_mn[0] == 1) else row < num_rows
-            if const_expr(self.async_load):
+            if const_expr(plan.async_load):
                 cute.arch.cp_async_wait_group(0)
                 cute.autovec_copy(tXsX, tXrX)
                 next_row_block = row_block + num_cta
@@ -754,9 +940,20 @@ class HadamardTransform:
             x_flat = cute.composition(tXrX, cute.make_layout((cute.size(tXrX), 1)))
             x_vals = x_flat.to(Float32)
 
-            if const_expr(self.use_shuffle):
+            if const_expr(plan.use_shuffle):
                 _hadamard_thread_col(x_vals)
                 _hadamard_warp(x_vals, tidx, log_width=plan.log_threads_per_transform)
+            elif const_expr(plan.exchange_chunk_size is not None):
+                log_warp_size = const_expr(_log2_exact(cute.arch.WARP_SIZE, "warp_size"))
+                _hadamard_thread_col(x_vals)
+                _hadamard_warp(x_vals, tidx, log_width=log_warp_size)
+                _hadamard_cross_warp_chunked(
+                    x_vals,
+                    s_exchange,
+                    tidx,
+                    plan.threads_per_transform,
+                    plan.exchange_chunk_size,
+                )
             else:
                 for stage in cutlass.range_constexpr(plan.stages):
                     bit_shift = const_expr(plan.bit_shifts[stage])
@@ -764,14 +961,14 @@ class HadamardTransform:
                     x_vals = cute.composition(x_vals, cute.make_layout((radix, plan.ept // radix)))
                     _hadamard_thread_col(x_vals)
                     if const_expr(stage < plan.stages - 1 or not plan.use_tail_direct_store):
-                        if const_expr(stage > 0 or self.persistent):
+                        if const_expr(stage > 0 or plan.persistent):
                             # Before reusing the exchange buffer, wait for the previous
                             # exchange loads to finish.  Warp-local exchange plans use a
                             # warp fence; cross-warp plans use a CTA barrier.
                             sync_fn()
                         x_vals = exchange(x_vals, s_exchange, tidx, sync_fn, bit_shift=bit_shift)
 
-            if const_expr(not self.use_shuffle and plan.use_tail_direct_store):
+            if const_expr(plan.use_tail_direct_store):
                 tail_size = const_expr(1 << plan.tail_bit_shift)
                 rest_size = const_expr(plan.ept // (tail_size * plan.copy_vecsize))
                 x_store = cute.composition(
@@ -801,13 +998,18 @@ class HadamardTransform:
 
     @staticmethod
     @jit_cache
-    def compile(dtype, N, persistent: bool = False):
+    def compile(dtype, N, persistent: bool = False, exchange_chunk_size: int | None = None):
         batch_sym = cute.sym_int()
         div = math.gcd(N, 128 // dtype.width)
         x_cute = fake_tensor(dtype, (batch_sym, N), div)
         out_cute = fake_tensor(dtype, (batch_sym, N), div)
         return cute.compile(
-            HadamardTransform(dtype, N, persistent=persistent),
+            HadamardTransform(
+                dtype,
+                N,
+                persistent=persistent,
+                exchange_chunk_size=exchange_chunk_size,
+            ),
             x_cute,
             out_cute,
             Float32(0.0),
@@ -836,8 +1038,10 @@ def _hadamard_transform_fwd(x: Tensor, out: Tensor, scale: float) -> None:
     N = x.size(1)
     assert 2 <= N <= _MAX_N, f"Hadamard transform supports last dimension in [2, {_MAX_N}]"
     dtype = torch2cute_dtype_map[x.dtype]
-    persistent = _should_use_persistent(x, N)
-    compiled = HadamardTransform.compile(dtype, N, persistent)
+    major, minor = get_device_capacity(x.device)
+    smem_capacity = cutlass.memory.get_smem_capacity_in_bytes(f"sm_{major}{minor}")
+    persistent, exchange_chunk_size = _select_smem_schedule(dtype, N, smem_capacity)
+    compiled = HadamardTransform.compile(dtype, N, persistent, exchange_chunk_size)
     num_sms = _get_num_sms(x.device) if persistent else 0
     compiled(x, out, scale, num_sms)
 
