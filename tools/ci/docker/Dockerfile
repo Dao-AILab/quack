@@ -9,23 +9,7 @@
 # Build-time helpers, bind-mounted into the RUN steps below; never part of the image.
 FROM scratch AS helpers
 COPY --chmod=755 tools/ci/docker/mkstub.sh /mkstub
-COPY --chmod=755 <<'BASH' /strip-elf
-#!/bin/bash
-# strip-elf PATH...: drop debug symbols from every shared object under each
-# directory and from each named binary. Paths that do not exist are skipped.
-set -euo pipefail
-for path in "$@"; do
-    if [ -d "$path" ]; then
-        find -H "$path" -type f \( -name '*.so' -o -name '*.so.*' \) -print0
-    elif [ -f "$path" ]; then
-        printf '%s\0' "$path"
-    fi
-done | xargs -0 -r -P"$(nproc)" -n 16 sh -c '
-    for f in "$@"; do
-        strip --strip-unneeded "$f" 2>/dev/null || true
-    done
-' _
-BASH
+COPY --chmod=755 tools/docker/strip-elf.sh /strip-elf
 
 FROM ubuntu:24.04
 
@@ -108,7 +92,12 @@ RUN --mount=type=bind,from=helpers,source=/strip-elf,target=/usr/local/bin/strip
     rm -rf nvidia_cutlass_dsl/cu12 \
            nvidia_cutlass_dsl/dsl_packages/cutlass/_mlir/_mlir_libs/_cutlass_ir.cu12.* \
            nvidia_cutlass_dsl/dsl_packages/cutlass/_mlir/_mlir_libs/_cutlass_ir_version_cu12.py && \
-    strip-elf "$PWD/nvidia_cutlass_dsl" "$PWD"/numpy* "$PWD/tvm_ffi"
+    strip-elf "$PWD/nvidia_cutlass_dsl" "$PWD"/numpy* "$PWD/tvm_ffi" && \
+    python3 -m pip check && \
+    python3 -c 'import cutlass.cute, pytest, xdist' && \
+    if [ "$(uname -m)" = aarch64 ]; then \
+        python3 -c 'import torch; assert "sm_110" in torch._C._cuda_getArchFlags().split(), "torch lacks Thor kernels"'; \
+    fi
 
 # Enroot/Pyxis (and Docker's nvidia runtime) only inject the GPU driver into
 # images that ask for it; Apptainer's --nv ignores these.

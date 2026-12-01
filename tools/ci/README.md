@@ -97,7 +97,7 @@ pod restarting kills the listener; restart it on the login node with
 `bash ~/actions-runner-quack/start.sh`. The action also supports an Apptainer
 SIF on runners without Slurm or a configured Docker backend.
 
-A second listener, `acth100-2` in `~/actions-runner-quack-2`, lets both legs
+A second listener in `~/actions-runner-quack-2` lets both legs
 (or two runs) go at once; its `.env` sets `CI_WORK_DIR=~/quack-ci-2`, so it has
 its own image copy and `container-home`. Restart both listeners after a login
 pod restart. The kernel `.o` cache is not per runner: all Slurm runners of the
@@ -202,6 +202,34 @@ git push
 ```
 
 All three backends fetch the new image on the next run.
+
+### ARM64 images for Jetson Thor
+
+Both recipes accept `ARCH=arm64`. They publish **separate tags**:
+`tridao/quack-kernels:cu13.2-DATE-arm64` and `tridao/quack-kernels-dev:DATE-arm64`.
+The default is still amd64; building for Thor does not change existing runners' images.
+
+Any x86 host with Docker Buildx can build them; no GPU is needed. Run the following
+from the checkout, with Docker Hub push credentials. The `docker-container` builder
+supplies QEMU for ARM64 `RUN` steps on x86; no privileged host binfmt installation
+is needed.
+
+```bash
+export BUILDX_BUILDER=thor-$$ ARCH=arm64 DATE=$(date +%y.%m.%d)
+docker buildx create --driver docker-container --name "$BUILDX_BUILDER"
+tools/ci/docker/build.sh --push && tools/dev/docker/build.sh --push
+docker buildx rm "$BUILDX_BUILDER"
+```
+
+Cross-building checks CPU-side imports, not GPU execution. On the Thor runner,
+check that the host driver can load the image's CUDA code and run a numerical test
+(Thor's Docker exposes the GPU through CDI; `--gpus` fails there):
+
+```bash
+docker run --rm --device nvidia.com/gpu=all -v "$PWD:/src:ro" -w /src \
+  "tridao/quack-kernels:cu13.2-${DATE}-arm64" \
+  python3 -m pytest -xq tests/test_rmsnorm.py::test_rmsnorm_forward_backward -k 'False-199-1024'
+```
 
 ## Manual / local SIF testing (off-CI)
 
