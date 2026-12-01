@@ -31,7 +31,7 @@ def output(**fields):
 
 
 def state_files(run):
-    # gpubox 0.2.3: only the manifest and this run's SSH identity/host pins travel.
+    # Only the manifest and this run's SSH identity/host pins travel.
     keys = Path("keys") / run
     return [Path("run.json"), *(keys / f for f in ("id_ed25519", "id_ed25519.pub", "known_hosts"))]
 

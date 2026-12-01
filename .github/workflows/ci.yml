@@ -169,8 +169,7 @@ jobs:
         with:
           sparse-checkout: .github/vast
           persist-credentials: false
-      # Includes the Vast create-throttle fix; return to a release pin once published.
-      - run: python3 -m pip install 'gpubox @ git+https://github.com/tridao/gpubox.git@ed3d48f4937a61bc29c64daa60927151d2921486'
+      - run: python3 -m pip install gpubox==0.2.4
       - if: env.REUSE == 'true'
         run: python3 -m pip install cryptography
       - if: env.REUSE == 'true'
