@@ -240,7 +240,8 @@ jobs:
           if [[ $REUSE == true ]]; then
             export HOME="$work/home" XDG_CACHE_HOME="$work/home/.cache" TMPDIR="$work/tmp"
             export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-            mkdir -p "$HOME" "$TMPDIR"
+            # PyTorch disables CUDA kernel caching if XDG_CACHE_HOME doesn't exist.
+            mkdir -p "$XDG_CACHE_HOME/torch/kernels" "$TMPDIR"
             python3 -m venv --system-site-packages --without-pip "$work/venv"
             source "$work/venv/bin/activate"
           fi
