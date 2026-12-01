@@ -1,7 +1,7 @@
 # QuACK CI
 
-CI runs on self-hosted H100s (sm90 and an sm120-override leg) and on Vast
-(B200 and RTX 5090). All use the same pinned Docker Hub image.
+CI runs on self-hosted H100s (sm90 and an sm120-override leg), Jetson Thor
+(sm110), and on Vast (B200 and RTX 5090). Thor uses a separate ARM64 image pin.
 Triggered on every push to `main` and on PRs.
 
 ## Files
@@ -19,6 +19,7 @@ Triggered on every push to `main` and on PRs.
 | Docker image (latest) | Notes |
 |------------------------|-------|
 | `tridao/quack-kernels:cu13.2-DATE` | PyTorch 2.15 cu132 wheels, cute-dsl[cu13] |
+| `tridao/quack-kernels:cu13.2-DATE-arm64` | ARM64 CI image for Thor (`IMAGE_CU132_THOR`) |
 
 The image is CUDA 13 only and bundles no forward-compatibility libcuda, so a
 runner's driver must itself support CUDA 13. The `cu13.2` tag names torch's wheel
@@ -35,6 +36,7 @@ The Dockerfile no longer builds a CUDA 12 image, and `ci.yml` no longer runs
 |-----|----------------|-------|
 | h100 | (none, sm90) | ✓ |
 | h100 | sm120 | ✓ |
+| Jetson Thor | (none, real sm110) | ✓ |
 | 1× B200 (2× fallback, Vast) | (none, real sm100) | ✓ |
 | 2× RTX 5090 (Vast) | (none, real sm120) | ✓ |
 
@@ -45,8 +47,8 @@ but compiles and executes on H100 hardware.
 
 | PR source | `pull_request` (PR workflow) | `pull_request_target` (base workflow) |
 |-----------|------------------------------|--------------------------------------|
-| Same repo | Hosted lint, H100 | Vast B200 and 5090 |
-| Fork | Hosted lint | H100, Vast B200 and 5090 |
+| Same repo | Hosted lint, H100, Thor | Vast B200 and 5090 |
+| Fork | Hosted lint | H100, Thor, Vast B200 and 5090 |
 
 All Vast PR jobs require `gpu-ci` approval. Their controller runs `main`'s
 workflow; only the rental fetches the PR head SHA. For self-hosted fork tests,
@@ -55,6 +57,20 @@ the listener, without persisting checkout credentials. The two events have
 separate concurrency groups so a new revision supersedes each independently.
 
 ## Runners
+
+### Jetson Thor
+
+`quack-thor` listens on the office devkit as the non-sudo `ci` user. Route to
+`[self-hosted, jetson-thor]`, just as H100 jobs use `[self-hosted, h100]`. The job uses the
+runner's rootless Docker socket, GPU 0 via NVIDIA CDI, and `IMAGE_CU132_THOR`
+from `ci.yml`. The single GPU shares system RAM: check `MemAvailable` when
+`nvidia-smi` reports `[N/A]`, and cap the container at 100 GiB. Thor runs the
+same full pytest command as the H100s but allows 55 minutes in the container
+for GPU selection, setup and tests (a cold single-GPU run took 27m27s).
+
+The H100 PR approval rule also applies to Thor. Review the checkout, including
+local actions, before approving: it can run code on the host as `ci` and modify
+Docker images or the persistent kernel cache used by subsequent `main` jobs.
 
 ### B200 and RTX 5090 on Vast
 
@@ -189,10 +205,17 @@ Three steps:
 # unattended variant: DOCKERHUB_TOKEN=hub_xxx ./tools/ci/docker/build.sh --image --push
 ```
 
+Thor's ARM64 image has its own pin, so the two dates may differ. A dependency
+change still needs both images published before either pin moves. Build the
+ARM64 one with `ARCH=arm64` (see [ARM64 images for Jetson Thor](#arm64-images-for-jetson-thor))
+and test the pushed tag on Thor before bumping `IMAGE_CU132_THOR`: an ARM64
+build alone does not test the Jetson driver or execute an SM110 kernel.
+
 ```yaml
-# 2. Bump IMAGE_CU132 in .github/workflows/ci.yml:
+# 2. Bump the corresponding pin(s) in .github/workflows/ci.yml:
 env:
   IMAGE_CU132: tridao/quack-kernels:cu13.2-NEW_DATE
+  IMAGE_CU132_THOR: tridao/quack-kernels:cu13.2-NEW_DATE-arm64
 ```
 
 ```bash

@@ -19,6 +19,7 @@ permissions:
 env:
   # Bump this when pushing a new image; CI prunes tags unused for a week.
   IMAGE_CU132: tridao/quack-kernels:cu13.2-26.11.28
+  IMAGE_CU132_THOR: tridao/quack-kernels:cu13.2-26.12.01-arm64
 
 jobs:
   lint:
@@ -85,10 +86,11 @@ jobs:
         include:
           - { gpu: h100, cuda: cu132 }
           - { gpu: h100, cuda: cu132, arch: '120' }
+          - { gpu: jetson-thor, cuda: cu132 }
     runs-on: [self-hosted, '${{ matrix.gpu }}']
     name: test (${{ matrix.gpu }}${{ matrix.arch && format(' / sm{0}', matrix.arch) || '' }} / ${{ matrix.cuda }})
     # Allow time for allocation and image setup. Slurm and Docker also enforce
-    # a 30-minute limit on the run itself, independent of the Actions listener.
+    # an independent run limit (30 minutes by default, 55 on Thor).
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
@@ -97,10 +99,19 @@ jobs:
           persist-credentials: false
           # Only the approved fork GPU job may check out a fork SHA in a target run.
           allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository }}
+      - name: Configure Thor GPU, memory and runtime limits
+        if: matrix.gpu == 'jetson-thor'
+        run: |
+          {
+            echo 'QUACK_CI_DOCKER_GPUS=0'
+            echo 'QUACK_CI_DOCKER_MEMORY=100g'
+            echo 'QUACK_CI_DOCKER_TIMEOUT=55m'
+            echo 'QUACK_CI_UNIFIED_MEMORY=1'
+          } >> "$GITHUB_ENV"
       - uses: ./.github/actions/gpu-test
         with:
           cuda: ${{ matrix.cuda }}
-          image: ${{ env.IMAGE_CU132 }}
+          image: ${{ matrix.gpu == 'jetson-thor' && env.IMAGE_CU132_THOR || env.IMAGE_CU132 }}
           arch: ${{ matrix.arch }}
 
   test-vast:

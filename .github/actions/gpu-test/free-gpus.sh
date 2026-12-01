@@ -6,8 +6,16 @@ if ! [[ "$GPU_WAIT_SECONDS" =~ ^[0-9]+$ && "$GPU_POLL_SECONDS" =~ ^[1-9][0-9]*$ 
 fi
 deadline=$((SECONDS + GPU_WAIT_SECONDS))
 while :; do
+    # Thor shares system RAM and reports [N/A] for free VRAM. Don't let awk
+    # compare that string lexically to a number and accept a busy machine.
+    shared_mib=0
+    if [[ ${QUACK_CI_UNIFIED_MEMORY:-0} == 1 ]]; then
+        shared_mib=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
+    fi
     FREE_GPUS=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits |
-        awk -F', ' '$2 >= 50000 {print $1}' | paste -sd,) || FREE_GPUS=''
+        awk -F', ' -v shared="$shared_mib" '
+            ($2 ~ /^[0-9]+$/ && $2+0 >= 50000) || ($2 == "[N/A]" && shared+0 >= 50000) {print $1}
+        ' | paste -sd,) || FREE_GPUS=''
     [[ -z "$FREE_GPUS" ]] || break
     if (( SECONDS >= deadline )); then
         echo "::error::No GPUs with >= 50GB free after ${GPU_WAIT_SECONDS}s"

@@ -286,10 +286,10 @@ runs:
           job="quack-job-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trap 'docker rm -f "$job" >/dev/null 2>&1 || true' EXIT
           docker run --rm --init --name "$job" --hostname quack-job --cap-drop ALL \
-            --security-opt no-new-privileges --shm-size 16g --memory 200g "${devices[@]}" \
+            --security-opt no-new-privileges --shm-size 16g --memory "${QUACK_CI_DOCKER_MEMORY:-200g}" "${devices[@]}" \
             -v "$PWD:$PWD" -w "$PWD" -v quack-ci-cache:/ci-home -e HOME=/ci-home \
-            -e PYTHONNOUSERSITE=1 -e GPU_WAIT_SECONDS -e GPU_POLL_SECONDS \
-            "$IMAGE" timeout --verbose --kill-after=60s 30m \
+            -e PYTHONNOUSERSITE=1 -e GPU_WAIT_SECONDS -e GPU_POLL_SECONDS -e QUACK_CI_UNIFIED_MEMORY \
+            "$IMAGE" timeout --verbose --kill-after=60s "${QUACK_CI_DOCKER_TIMEOUT:-30m}" \
             bash -ec 'source .github/actions/gpu-test/free-gpus.sh; exec bash -ec "$1"' _ "$INNER"
         else
           source .github/actions/gpu-test/free-gpus.sh
