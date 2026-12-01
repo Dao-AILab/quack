@@ -53,10 +53,20 @@ but compiles and executes on H100 hardware.
 All Vast PR jobs require `vast-pr` approval. Their controller runs `main`'s
 workflow; only the rental fetches the PR head SHA. Self-hosted fork and
 non-maintainer PR jobs use the separate, secret-free `gpu-ci` environment. For
-self-hosted fork tests, the approved target job explicitly opts in to checking
-out the fork SHA on the listener, without persisting checkout credentials. The
-two events have separate concurrency groups so a new revision supersedes each
-independently.
+self-hosted fork tests under `pull_request_target`, the approved target job
+checks out `main`'s CI harness (`.github/actions/gpu-test` and
+`tools/docker/sqsh.env`) into `_ci/`, checks out the fork SHA into `repo/`
+(without persisting checkout credentials), mounts `repo/` read-only into the
+container (copying it without `.git` into container-local `/tmp`), and uses
+disposable container-local home/cache directories rather than persistent caches.
+Because the self-hosted runners are repo-level on a public repository, a fork
+PR can still propose `.github/workflows/` edits on `pull_request` that target
+self-hosted labels without declaring `gpu-ci`. Keep the repository's fork
+workflow approval policy set to **Require approval for all outside
+collaborators** (`all_external_contributors`), and always check
+`.github/workflows/` before clicking "Approve and run", in addition to
+reviewing diffs before approving `gpu-ci`. The two events have separate
+concurrency groups so a new revision supersedes each independently.
 
 ## Runners
 
@@ -70,9 +80,14 @@ from `ci.yml`. The single GPU shares system RAM: check `MemAvailable` when
 same full pytest command as the H100s but allows 55 minutes in the container
 for GPU selection, setup and tests (a cold single-GPU run took 27m27s).
 
-The H100 PR approval rule also applies to Thor. Review the checkout, including
-local actions, before approving: it can run code on the host as `ci` and modify
-Docker images or the persistent kernel cache used by subsequent `main` jobs.
+The H100 PR approval rule also applies to Thor. For fork PRs under
+`pull_request_target`, `main`'s harness runs on the host and mounts only
+`repo/` (read-only) and the read-only harness helpers into the container, with
+disposable container-local home/cache storage (the persistent `quack-ci-cache`
+volume is mounted only for `main` and same-repo PRs). Same-repo PRs run their
+own workflow/action on the host as `ci` and share `quack-ci-cache`. Still
+review diffs (and `.github/workflows/` before approving a fork workflow run)
+before approving.
 
 ### B200 and RTX 5090 on Vast
 
@@ -140,15 +155,21 @@ the `.o` files are shared: tuning results are written without those locks, by
 renaming over existing files. Every H100 runner must run the same image and GPU
 type, since the cache key does not include the physical GPU.
 
-The listener runs as a cluster user on the login node, and a job's checkout
-(including this action) executes there before any container starts. The test
-container gets only the checkout, `$CI_WORK_DIR/container-home` and the kernel
-cache, not that user's home, but this is not a sandbox for untrusted code: keep
-PR runs behind the `gpu-ci` environment approval and read a fork's diff before
-approving. The only exception is a same-repo PR whose author and original CI
-trigger are both on the maintainer allowlist (`tridao`, `drisspg`). An approved
-PR can also write kernel objects into the shared cache that later runs of `main`
-load, on either runner.
+The listener runs as a cluster user on the login node. For fork PRs
+(`pull_request_target`), `main`'s sparse-checked-out harness (`_ci/`) runs on
+the login node, exports only an allowlist of env vars via `srun --export`, and
+requests only the fork checkout (`repo/` at `/ci-src:ro`, with
+`--no-container-mount-home`) in the Slurm container, using disposable `/tmp`
+storage for home and kernel cache instead of `$CI_WORK_DIR/container-home` and
+`~/quack-ci-kernel-cache` (note that site-configured Enroot mounts are still
+controlled by the cluster). `main` and same-repo PRs mount those persistent
+directories (and same-repo PRs run their own workflow/action on the login
+node). The backend is explicit (`slurm`, never falling back to Apptainer), and
+container stdout is wrapped in a random `stop-commands` marker. Still keep PR
+runs behind `gpu-ci` approval (and check `.github/workflows/` before approving
+fork workflow runs) — Slurm containers are not a full security sandbox. The
+only `gpu-ci` exception is a same-repo PR whose author and original CI trigger
+are both on the maintainer allowlist (`tridao`, `drisspg`).
 
 **TODO: Enable distributed GEMM coverage in CI.** The slim image stubs NCCL,
 and each xdist worker sees only one GPU. Replace the stub with NCCL and run
@@ -198,8 +219,9 @@ On Docker, the listener records last use per CI image tag under
 the same repository after seven idle days, never the current tag, listener
 image, or cache volume.
 
-`tools/docker/sqsh.env` sets zstd level 3 and 1 MiB blocks for CI cache misses
-and manual `--sqsh` / `--sif` builds. Existing cached images are not repacked.
+`tools/docker/sqsh.env` sets zstd level 3 and 1 MiB blocks for Slurm CI cache
+misses and manual `--sqsh` / `--sif` builds (Apptainer CI pulls do not source
+it). Existing cached images are not repacked.
 
 ## Cutting a new image
 

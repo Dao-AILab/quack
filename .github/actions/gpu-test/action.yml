@@ -3,6 +3,11 @@ description: >-
   Fetch the image from Docker Hub (cached by tag), compile and run tests — through
   Slurm/Pyxis, rootless Docker, or Apptainer
 inputs:
+  backend:
+    description: >-
+      Explicit container launcher backend: slurm, docker, or apptainer. Fails
+      closed if the requested backend is unavailable rather than falling back.
+    required: true
   cuda:
     description: >-
       Image variant label (cu132). Names the job and suffixes the per-leg cache
@@ -38,6 +43,20 @@ inputs:
       need most of its memory.
     required: false
     default: '4'
+  workdir:
+    description: >-
+      Path to the repository checkout to mount read-only and copy into the
+      container for testing. Defaults to the current directory so callers can
+      keep the host-side harness checked out separately from untrusted PR code.
+    required: false
+    default: '.'
+  isolated:
+    description: >-
+      When true, do not mount persistent container-home or kernel cache
+      directories/volumes (use disposable container-local /tmp storage instead)
+      and refuse the Apptainer backend. Use for fork PRs.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -45,43 +64,67 @@ runs:
     - name: Fetch image (cached) and prune stale variants
       shell: bash
       env:
+        ACTION_PATH: ${{ github.action_path }}
+        BACKEND: ${{ inputs.backend }}
+        ISOLATED: ${{ inputs.isolated }}
         IMAGE: ${{ inputs.image }}
       run: |
-        if [[ ${QUACK_CI_DOCKER_GPUS+x} ]]; then
-          if ! [[ "$QUACK_CI_DOCKER_GPUS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
-            echo '::error::QUACK_CI_DOCKER_GPUS must be a comma-separated list of GPU indices (e.g. 0,1,2,3)'
-            exit 2
-          fi
-          # Docker caches pulls, but image creation time isn't last CI use.
-          # Track just the tags this listener uses; never prune the whole daemon.
-          repo=${IMAGE%:*}
-          tag=${IMAGE##*:}
-          stamps="$HOME/.cache/quack-ci/docker-images/$repo"
-          mkdir -p "$stamps"
-          docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE"
-          touch "$stamps/$tag"
-          while IFS= read -r stale; do
-            if docker image rm "$repo:$stale"; then rm -- "$stamps/$stale"; fi
-          done < <(find "$stamps" -maxdepth 1 -type f ! -name "$tag" -mtime +6 -printf '%f\n')
-          echo 'QUACK_CI_MODE=docker' >> "$GITHUB_ENV"
-          exit 0
+        if [[ "$ISOLATED" != true && "$ISOLATED" != false ]]; then
+          echo "::error::isolated must be 'true' or 'false' (got '$ISOLATED')"
+          exit 2
         fi
+        case "$BACKEND" in
+          docker)
+            if ! [[ "${QUACK_CI_DOCKER_GPUS:-}" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+              echo '::error::QUACK_CI_DOCKER_GPUS must be a comma-separated list of GPU indices (e.g. 0,1,2,3)'
+              exit 2
+            fi
+            # Docker caches pulls, but image creation time isn't last CI use.
+            # Track just the tags this listener uses; never prune the whole daemon.
+            repo=${IMAGE%:*}
+            tag=${IMAGE##*:}
+            stamps="$HOME/.cache/quack-ci/docker-images/$repo"
+            mkdir -p "$stamps"
+            docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE"
+            touch "$stamps/$tag"
+            while IFS= read -r stale; do
+              if docker image rm "$repo:$stale"; then rm -- "$stamps/$stale"; fi
+            done < <(find "$stamps" -maxdepth 1 -type f ! -name "$tag" -mtime +6 -printf '%f\n')
+            echo 'QUACK_CI_MODE=docker' >> "$GITHUB_ENV"
+            exit 0
+            ;;
+          slurm)
+            # Fail closed if Slurm/Pyxis is unavailable rather than falling back
+            # to Apptainer (which binds host $HOME and env by default).
+            # (grep without -q: it must read all of srun's output, or srun dies of
+            # SIGPIPE and pipefail turns a match into "no Pyxis".)
+            if ! (command -v srun >/dev/null 2>&1 && srun --help 2>&1 | grep -- '--container-image' >/dev/null); then
+              echo '::error::Slurm/Pyxis backend requested but srun --container-image is unavailable'
+              exit 2
+            fi
+            MODE=slurm; EXT=sqsh
+            ;;
+          apptainer)
+            if [[ "$ISOLATED" = true ]]; then
+              echo '::error::Refusing to run an isolated job on the Apptainer backend'
+              exit 2
+            fi
+            if ! command -v apptainer >/dev/null 2>&1; then
+              echo '::error::Apptainer backend requested but apptainer is unavailable'
+              exit 2
+            fi
+            MODE=apptainer; EXT=sif
+            ;;
+          *)
+            echo "::error::Unsupported backend '$BACKEND' (expected slurm, docker, or apptainer)"
+            exit 2
+            ;;
+        esac
         WORK_DIR="${CI_WORK_DIR:-$HOME}"
         mkdir -p "$WORK_DIR"
 
-        # Slurm clusters with Pyxis run the image through
-        # `srun --container-image` from an Enroot SquashFS, which must sit on
-        # storage every node sees. Otherwise fall back to an Apptainer SIF.
-        # (grep without -q: it must read all of srun's output, or srun dies of
-        # SIGPIPE and pipefail turns a match into "no Pyxis".)
-        if command -v srun >/dev/null 2>&1 && srun --help 2>&1 | grep -- '--container-image' >/dev/null; then
-          MODE=slurm; EXT=sqsh
-        else
-          MODE=apptainer; EXT=sif
-        fi
-
         ACTIVE_IMAGE="$IMAGE"
-        ACTIVE_FILE="$WORK_DIR/$(echo "$IMAGE" | tr '/: ' '---').$EXT"
+        ACTIVE_FILE="$WORK_DIR/$(echo "$IMAGE" | tr -- '/: ' '---').$EXT"
 
         # One fetch at a time per image: runners sharing $WORK_DIR would otherwise
         # race on the same download. Re-check under the lock, pull to a unique
@@ -100,7 +143,7 @@ runs:
           if [ "$MODE" = slurm ]; then
             # Download + mksquashfs is CPU-heavy: run it as a job, not on the
             # login node the runner lives on.
-            source tools/docker/sqsh.env
+            source "$ACTION_PATH/../../../tools/docker/sqsh.env"
             srun --job-name=quack-ci-import --cpus-per-task=8 --mem=16G --time=30 \
               enroot import --output "$TMP_FILE" "docker://$ACTIVE_IMAGE"
           else
@@ -114,7 +157,7 @@ runs:
 
         # Keep other tags for a week after last use. Check age under the fetch
         # lock so pruning can't race a runner refreshing an old tag for a queued job.
-        REPO_SLUG=$(echo "${IMAGE%%:*}" | tr '/ ' '--')
+        REPO_SLUG=$(echo "${IMAGE%%:*}" | tr -- '/ ' '--')
         for file in "$WORK_DIR/$REPO_SLUG-"*."$EXT"; do
           [[ -f "$file" && "$file" != "$ACTIVE_FILE" ]] || continue
           (
@@ -126,20 +169,25 @@ runs:
 
         echo "QUACK_IMAGE_FILE=$ACTIVE_FILE" >> "$GITHUB_ENV"
         echo "QUACK_CI_MODE=$MODE" >> "$GITHUB_ENV"
-        echo "QUACK_CI_HOME=$WORK_DIR/container-home" >> "$GITHUB_ENV"
-        # Slurm runners of one account share the kernel (.o) cache, whatever
-        # their CI_WORK_DIR, so a leg is warm whichever runner takes it.
-        # Concurrent runs are safe, of the same or different code: entries
-        # live under a fingerprint of the quack sources and are written
-        # atomically under a per-key flock (coherent across nodes on shared
-        # storage). Inductor/Triton caches are per run (see INNER below).
-        if [ "$MODE" = slurm ]; then
-          echo "QUACK_CI_KERNEL_CACHE=${CI_KERNEL_CACHE_DIR:-$HOME/quack-ci-kernel-cache}" >> "$GITHUB_ENV"
+        if [ "$ISOLATED" != true ]; then
+          echo "QUACK_CI_HOME=$WORK_DIR/container-home" >> "$GITHUB_ENV"
+          # Slurm runners of one account share the kernel (.o) cache, whatever
+          # their CI_WORK_DIR, so a leg is warm whichever runner takes it.
+          # Concurrent runs are safe, of the same or different code: entries
+          # live under a fingerprint of the quack sources and are written
+          # atomically under a per-key flock (coherent across nodes on shared
+          # storage). Inductor/Triton caches are per run (see INNER below).
+          if [ "$MODE" = slurm ]; then
+            echo "QUACK_CI_KERNEL_CACHE=${CI_KERNEL_CACHE_DIR:-$HOME/quack-ci-kernel-cache}" >> "$GITHUB_ENV"
+          fi
         fi
 
     - name: Compile and run tests
       shell: bash
       env:
+        ACTION_PATH: ${{ github.action_path }}
+        ISOLATED: ${{ inputs.isolated }}
+        WORKDIR: ${{ inputs.workdir }}
         ARCH: ${{ inputs.arch }}
         CUDA: ${{ inputs.cuda }}
         IMAGE: ${{ inputs.image }}
@@ -147,8 +195,51 @@ runs:
         GPU_POLL_SECONDS: ${{ inputs.gpu_poll_seconds }}
         SLURM_GPUS: ${{ inputs.slurm_gpus }}
       run: |
+        if [[ "$ISOLATED" != true && "$ISOLATED" != false ]]; then
+          echo "::error::isolated must be 'true' or 'false' (got '$ISOLATED')"
+          exit 2
+        fi
+        if ! [[ "$CUDA" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+          echo "::error::Invalid cuda label: $CUDA"
+          exit 2
+        fi
+        if [[ -n "$ARCH" ]] && ! [[ "$ARCH" =~ ^[0-9]+$ ]]; then
+          echo "::error::Invalid arch override: $ARCH"
+          exit 2
+        fi
+        WS_REAL=$(realpath -- "$GITHUB_WORKSPACE")
+        SRC_DIR=$(realpath -- "${WORKDIR:-.}")
+        ACTION_REAL=$(realpath -- "$ACTION_PATH")
+        if [[ ! -d "$SRC_DIR" || ( "$SRC_DIR" != "$WS_REAL" && "$SRC_DIR" != "$WS_REAL"/* ) ]]; then
+          echo "::error::workdir must resolve to a directory inside GITHUB_WORKSPACE: ${WORKDIR:-.}"
+          exit 2
+        fi
+        if [[ ! -d "$ACTION_REAL" || "$ACTION_REAL" != "$WS_REAL"/* ]]; then
+          echo "::error::action path must resolve inside GITHUB_WORKSPACE: $ACTION_PATH"
+          exit 2
+        fi
+        if [[ "$SRC_DIR" == *[,:]* || "$ACTION_REAL" == *[,:]* ]]; then
+          echo "::error::Mount paths must not contain ',' or ':'"
+          exit 2
+        fi
+
         # The script that runs inside the container, shared by all launchers.
+        # The host checkout is mounted read-only at /ci-src and copied into a
+        # disposable container-local directory without .git so test code can
+        # never modify host Git config/hooks on persistent self-hosted runners.
         INNER="
+          set -o pipefail &&
+          RUN_CACHE=\$(mktemp -d /tmp/quack-ci-run.XXXXXX) &&
+          WORK_SRC=\$RUN_CACHE/src &&
+          mkdir -p \"\$WORK_SRC\" &&
+          trap 'rm -rf \"\$RUN_CACHE\"' EXIT &&
+          tar -C /ci-src --exclude=./.git -cf - . | tar -C \"\$WORK_SRC\" --no-same-owner -xf - &&
+          cd \"\$WORK_SRC\" &&
+          if [ '$ISOLATED' = true ]; then
+            export HOME=\$RUN_CACHE/home &&
+            export QUACK_CI_KERNEL_CACHE=\$RUN_CACHE/kernel-cache &&
+            mkdir -p \"\$HOME\" \"\$QUACK_CI_KERNEL_CACHE\"
+          fi &&
           # Editable-install over the container's baked-in quack so any code
           # that reads install metadata (importlib.metadata.version, etc.) sees
           # the PR's version, not the image's snapshot.
@@ -186,8 +277,6 @@ runs:
           # mktemp rather than a fixed path: apptainer binds the host /tmp,
           # which other legs on that host share.
           KERNEL_CACHE=\${QUACK_CI_KERNEL_CACHE:-\$HOME} &&
-          RUN_CACHE=\$(mktemp -d /tmp/quack-ci-run.XXXXXX) &&
-          trap 'rm -rf \"\$RUN_CACHE\"' EXIT &&
           export TORCHINDUCTOR_COMPILE_THREADS=1 &&
           export TORCHINDUCTOR_CACHE_DIR=\$RUN_CACHE/inductor TRITON_CACHE_DIR=\$RUN_CACHE/triton &&
           export QUACK_AUTOTUNE_CACHE_DIR=\$RUN_CACHE/autotune &&
@@ -249,6 +338,17 @@ runs:
           CUDA_VISIBLE_DEVICES=\$FREE_GPUS pytest tests/ -n \$NUM_GPUS --dist worksteal --max-worker-restart \$NUM_GPUS --async-compile=\$((8 * NUM_GPUS)) --async-compile-strict
         "
 
+        # Container stdout is PR-controlled; prevent it from issuing Actions
+        # workflow commands (e.g. ::add-mask::, ::error::).
+        STOP_MARKER=$(cat /proc/sys/kernel/random/uuid)
+        DOCKER_JOB=""
+        cleanup() {
+          if [[ -n "$DOCKER_JOB" ]]; then
+            docker rm -f "$DOCKER_JOB" >/dev/null 2>&1 || true
+          fi
+          echo "::$STOP_MARKER::"
+        }
+
         if [ "$QUACK_CI_MODE" = slurm ]; then
           if ! [[ "$SLURM_GPUS" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::slurm_gpus must be a positive integer"
@@ -259,21 +359,36 @@ runs:
           # GPU, 8 CPUs each. Enroot only injects the driver into images that
           # ask for it, hence NVIDIA_VISIBLE_DEVICES (the image sets it too).
           #
-          # The runner account's real home is NOT mounted: the tests run code
-          # from the checkout, and that home holds the runner's credentials. The
-          # container sees only the checkout, a dedicated directory that serves
-          # as its HOME, and the kernel cache shared by the account's Slurm
-          # runners. Both paths reach the container in the job's environment
-          # (srun exports it), not spliced into shell source.
-          mkdir -p "$QUACK_CI_HOME" "$QUACK_CI_KERNEL_CACHE"
+          # The runner account's real home is NOT mounted, and the checkout is
+          # mounted read-only at /ci-src. Trusted runs also mount a dedicated
+          # container-home and the shared Slurm kernel cache; isolated (fork)
+          # runs request only /ci-src:ro and use disposable /tmp storage. Only
+          # an explicit allowlist of env vars is exported via srun --export.
+          if [ "$ISOLATED" = true ]; then
+            SLURM_MOUNTS="$SRC_DIR:/ci-src:ro"
+            SLURM_EXPORTS="NVIDIA_VISIBLE_DEVICES,NVIDIA_DRIVER_CAPABILITIES"
+            SLURM_HOME_EXPORT=""
+          else
+            if [[ "$QUACK_CI_HOME" == *[,:]* || "$QUACK_CI_KERNEL_CACHE" == *[,:]* ]]; then
+              echo "::error::Slurm mount paths must not contain ',' or ':'"
+              exit 2
+            fi
+            mkdir -p "$QUACK_CI_HOME" "$QUACK_CI_KERNEL_CACHE"
+            SLURM_MOUNTS="$SRC_DIR:/ci-src:ro,$QUACK_CI_HOME:$QUACK_CI_HOME,$QUACK_CI_KERNEL_CACHE:$QUACK_CI_KERNEL_CACHE"
+            SLURM_EXPORTS="NVIDIA_VISIBLE_DEVICES,NVIDIA_DRIVER_CAPABILITIES,QUACK_CI_HOME,QUACK_CI_KERNEL_CACHE"
+            SLURM_HOME_EXPORT='export HOME="$QUACK_CI_HOME"'
+          fi
+          echo "::stop-commands::$STOP_MARKER"
+          trap cleanup EXIT
           NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility \
           srun --job-name="quack-ci-$CUDA${ARCH:+-sm$ARCH}" --nodes=1 \
+            --export="$SLURM_EXPORTS" \
             --gres="gpu:$SLURM_GPUS" --cpus-per-task=$(( 8 * SLURM_GPUS )) --time=30 \
             --container-image="$QUACK_IMAGE_FILE" --container-writable \
             --no-container-mount-home \
-            --container-mounts="$PWD:$PWD,$QUACK_CI_HOME:$QUACK_CI_HOME,$QUACK_CI_KERNEL_CACHE:$QUACK_CI_KERNEL_CACHE" \
-            --container-workdir="$PWD" bash -c "
-            export HOME=\"\$QUACK_CI_HOME\"
+            --container-mounts="$SLURM_MOUNTS" \
+            --container-workdir=/tmp bash -c "
+            $SLURM_HOME_EXPORT
             export PYTHONNOUSERSITE=1 FREE_GPUS=\$CUDA_VISIBLE_DEVICES
             export NUM_GPUS=\$(tr ',' '\n' <<< \"\$FREE_GPUS\" | wc -l)
             $INNER"
@@ -281,24 +396,46 @@ runs:
           IFS=, read -ra gpus <<< "$QUACK_CI_DOCKER_GPUS"
           devices=()
           for gpu in "${gpus[@]}"; do devices+=(--device "nvidia.com/gpu=$gpu"); done
-          # Only the checkout and a cache volume cross into the test container.
-          # The listener has the CI user's rootless socket; the tests do not.
-          job="quack-job-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker rm -f "$job" >/dev/null 2>&1 || true' EXIT
-          docker run --rm --init --name "$job" --hostname quack-job --cap-drop ALL \
+          # Only the read-only checkout, read-only harness helpers, and (for
+          # trusted runs) the cache volume cross into the test container. Use
+          # --mount type=bind so a missing source path fails instead of silently
+          # creating an empty directory on the daemon host. The listener has the
+          # CI user's rootless socket; the tests do not.
+          docker_mounts=(
+            --mount "type=bind,source=$SRC_DIR,target=/ci-src,readonly"
+            --mount "type=bind,source=$ACTION_REAL,target=/ci-action,readonly"
+          )
+          if [ "$ISOLATED" != true ]; then
+            docker_mounts+=(--mount "type=volume,source=quack-ci-cache,target=/ci-home" -e HOME=/ci-home)
+          fi
+          DOCKER_JOB="quack-job-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "::stop-commands::$STOP_MARKER"
+          trap cleanup EXIT
+          docker run --rm --init --name "$DOCKER_JOB" --hostname quack-job --cap-drop ALL \
             --security-opt no-new-privileges --shm-size 16g --memory "${QUACK_CI_DOCKER_MEMORY:-200g}" "${devices[@]}" \
-            -v "$PWD:$PWD" -w "$PWD" -v quack-ci-cache:/ci-home -e HOME=/ci-home \
+            "${docker_mounts[@]}" -w /tmp \
             -e PYTHONNOUSERSITE=1 -e GPU_WAIT_SECONDS -e GPU_POLL_SECONDS -e QUACK_CI_UNIFIED_MEMORY \
             "$IMAGE" timeout --verbose --kill-after=60s "${QUACK_CI_DOCKER_TIMEOUT:-30m}" \
-            bash -ec 'source .github/actions/gpu-test/free-gpus.sh; exec bash -ec "$1"' _ "$INNER"
-        else
-          source .github/actions/gpu-test/free-gpus.sh
-          # PYTHONNOUSERSITE=1 — apptainer bind-mounts $HOME by default, so without
-          # this Python inside the SIF picks up packages from the runner user's
-          # ~/.local/lib/python3.12/site-packages, shadowing the SIF's copies.
+            bash -ec 'source /ci-action/free-gpus.sh; exec bash -ec "$1"' _ "$INNER"
+        elif [ "$QUACK_CI_MODE" = apptainer ]; then
+          if [ "$ISOLATED" = true ]; then
+            echo "::error::Refusing to run an isolated job on the Apptainer backend"
+            exit 2
+          fi
+          source "$ACTION_REAL/free-gpus.sh"
+          echo "::stop-commands::$STOP_MARKER"
+          trap cleanup EXIT
+          # Trusted-only backend: Apptainer binds host $HOME/cwd by default, so
+          # /ci-src:ro does not isolate host paths here. PYTHONNOUSERSITE=1 stops
+          # Python inside the SIF from shadowing packages with ~/.local.
           apptainer exec --nv --writable-tmpfs \
+            --bind "$SRC_DIR:/ci-src:ro" \
+            --pwd /tmp \
             --env PYTHONNOUSERSITE=1 \
             --env FREE_GPUS="$FREE_GPUS" \
             --env NUM_GPUS="$NUM_GPUS" \
             "$QUACK_IMAGE_FILE" bash -c "$INNER"
+        else
+          echo "::error::Unexpected QUACK_CI_MODE: ${QUACK_CI_MODE:-<unset>}"
+          exit 2
         fi

@@ -65,6 +65,7 @@ jobs:
               - 'quack/**'
               - 'tests/**'
               - '.github/**'
+              - 'tools/docker/sqsh.env'
               - 'pyproject.toml'
 
   test:
@@ -84,18 +85,32 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { gpu: h100, cuda: cu132 }
-          - { gpu: h100, cuda: cu132, arch: '120' }
-          - { gpu: jetson-thor, cuda: cu132 }
+          - { gpu: h100, backend: slurm, cuda: cu132 }
+          - { gpu: h100, backend: slurm, cuda: cu132, arch: '120' }
+          - { gpu: jetson-thor, backend: docker, cuda: cu132 }
     runs-on: [self-hosted, '${{ matrix.gpu }}']
     name: test (${{ matrix.gpu }}${{ matrix.arch && format(' / sm{0}', matrix.arch) || '' }} / ${{ matrix.cuda }})
     # Allow time for allocation and image setup. Slurm and Docker also enforce
     # an independent run limit (30 minutes by default, 55 on Thor).
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v7
+      - name: Check out CI harness
+        uses: actions/checkout@v7
+        with:
+          # On pull_request_target, omit ref so main's trusted harness runs on the host.
+          # On push and same-repo pull_request, match the commit under test.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
+          path: _ci
+          sparse-checkout: |
+            .github/actions/gpu-test
+            tools/docker/sqsh.env
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Check out code under test
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: repo
           persist-credentials: false
           # Only the approved fork GPU job may check out a fork SHA in a target run.
           allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository }}
@@ -108,11 +123,14 @@ jobs:
             echo 'QUACK_CI_DOCKER_TIMEOUT=55m'
             echo 'QUACK_CI_UNIFIED_MEMORY=1'
           } >> "$GITHUB_ENV"
-      - uses: ./.github/actions/gpu-test
+      - uses: ./_ci/.github/actions/gpu-test
         with:
+          backend: ${{ matrix.backend }}
           cuda: ${{ matrix.cuda }}
           image: ${{ matrix.gpu == 'jetson-thor' && env.IMAGE_CU132_THOR || env.IMAGE_CU132 }}
           arch: ${{ matrix.arch }}
+          workdir: repo
+          isolated: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository }}
 
   test-vast:
     needs: changes
