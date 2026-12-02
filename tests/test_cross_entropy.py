@@ -460,17 +460,19 @@ def test_cross_entropy_strided_target_logit():
     torch.testing.assert_close(loss, loss_ref, atol=1e-4, rtol=1e-4)
 
 
-def test_cross_entropy_weighted_lse_partial():
+@pytest.mark.parametrize("use_compile", [False, True])
+def test_cross_entropy_weighted_lse_partial(use_compile):
     """Weighted partial-LSE cross entropy: weight length is vocab size V, not lse_partial width."""
     device = "cuda"
     torch.random.manual_seed(0)
     M, V, num_chunks = 17, 1024, 8
     x = (0.1 * torch.randn(M, V, device=device, dtype=torch.bfloat16)).requires_grad_(True)
     target = torch.randint(0, V, (M,), device=device, dtype=torch.int64)
-    weight = torch.rand(V, device=device, dtype=torch.float32) + 0.1
+    weight = (torch.rand(2 * V, device=device, dtype=torch.float32) + 0.1)[::2]
     with torch.no_grad():
         lse_partial = x.view(M, num_chunks, V // num_chunks).float().logsumexp(dim=-1)
-    loss = cross_entropy(x, target, lse_partial=lse_partial, weight=weight, reduction="none")
+    function = torch.compile(cross_entropy, fullgraph=True) if use_compile else cross_entropy
+    loss = function(x, target, lse_partial=lse_partial, weight=weight, reduction="none")
     dloss = torch.randn_like(loss)
     (dx,) = torch.autograd.grad(loss, x, grad_outputs=dloss)
 
@@ -480,7 +482,13 @@ def test_cross_entropy_weighted_lse_partial():
     torch.testing.assert_close(loss, loss_ref, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(dx, dx_ref.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
 
-    # Mismatched weight lengths must be rejected on host instead of indexing OOB in kernel.
+
+def test_cross_entropy_weight_length_validation():
+    # Reject mismatched weight lengths on host instead of indexing OOB in kernel.
+    device = "cuda"
+    target = torch.zeros(4, device=device, dtype=torch.int64)
+    x = torch.zeros(4, 16, device=device)
+    lse_partial = x.reshape(4, 2, 8).logsumexp(dim=-1)
     with pytest.raises(AssertionError, match="weight length"):
         cross_entropy_fwd(
             torch.randn(4, 8, device=device, dtype=torch.float32),
@@ -492,7 +500,7 @@ def test_cross_entropy_weighted_lse_partial():
             lse_partial,
             target,
             target_logit=x,
-            weight=torch.ones(num_chunks, device=device, dtype=torch.float32),
+            weight=torch.ones(2, device=device, dtype=torch.float32),
         )
     with pytest.raises(AssertionError, match="weight length"):
         cross_entropy_bwd(
@@ -503,7 +511,10 @@ def test_cross_entropy_weighted_lse_partial():
             weight=torch.ones(3, device=device, dtype=torch.float32),
         )
 
+
+def test_cross_entropy_neginf_lse():
     # Non-online path (return_dx=True) with all -inf row must produce -inf LSE, not NaN.
+    device = "cuda"
     x_neginf = torch.full((2, 8), float("-inf"), device=device, dtype=torch.float32)
     t_neginf = torch.zeros(2, device=device, dtype=torch.int64)
     _, lse_neginf, dx_neginf = cross_entropy_fwd(
@@ -513,13 +524,13 @@ def test_cross_entropy_weighted_lse_partial():
     assert not torch.isnan(dx_neginf).any()
 
 
-def test_cross_entropy_wide_nonround_padded_cta():
-    """Regression: wide non-round N=131076 bf16 leaves the last cluster CTA entirely OOB;
+@pytest.mark.parametrize("N", [131076, 150000])
+def test_cross_entropy_wide_nonround_padded_cta(N):
+    """Wide non-round N leaves the last cluster CTA entirely OOB;
     online_softmax_reduce must not produce NaN."""
     from quack.cute_dsl_utils import max_cluster_size
 
     props = torch.cuda.get_device_properties()
-    N = 131076
     dtype = torch.bfloat16
     row_smem_per_cta = N * dtype.itemsize // max_cluster_size(props.major)
     if row_smem_per_cta > props.shared_memory_per_block_optin:

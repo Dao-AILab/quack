@@ -188,12 +188,26 @@ def test_softmax_strided_and_unaligned(input_dtype, layout):
         torch.testing.assert_close(dx_buf, dx_ref.to(input_dtype), atol=atol, rtol=rtol)
 
 
-def test_softmax_wide_nonround_padded_cta():
-    """Regression: wide non-round N (e.g. 131076 bf16, vec=4, c=16, tpr=256 -> tile_N=9216)
-    leaves the trailing cluster CTA entirely OOB; online_softmax_reduce must contribute
-    zero mass instead of exp(-inf - -inf) = NaN."""
+@pytest.mark.parametrize("N,dtype", [(4096, torch.float32), (32768, torch.bfloat16)])
+def test_softmax_neginf_mask(N, dtype):
+    # Leave whole warps (and, for the wide row, CTAs) at -inf. Their maxima
+    # must not poison the sum or replace a legitimate negative row maximum.
+    x = torch.full((3, N), -torch.inf, dtype=dtype, device="cuda")
+    kept = -200 - torch.arange(8, device="cuda", dtype=dtype)
+    x[0, :8] = kept
+    x[1, -8:] = kept
+    # The third row is fully masked: torch returns NaNs only for that row.
+    ref = F.softmax(x.float(), dim=-1).to(dtype)
+    torch.testing.assert_close(
+        softmax_fwd(x), ref, atol=0, rtol=TOLERANCES[dtype][1], equal_nan=True
+    )
+
+
+@pytest.mark.parametrize("N", [131076, 151936])
+def test_softmax_wide_nonround_padded_cta(N):
+    """A trailing CTA containing only padding must contribute zero mass at both
+    vec=4 (131076) and vec=8 (151936, Qwen vocabulary size)."""
     props = torch.cuda.get_device_properties()
-    N = 131076
     dtype = torch.bfloat16
     row_smem_per_cta = N * dtype.itemsize // max_cluster_size(props.major)
     if 2 * row_smem_per_cta > props.shared_memory_per_block_optin:
