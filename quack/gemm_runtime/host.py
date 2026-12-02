@@ -531,13 +531,15 @@ def _resolve_concat_layout(
     blockscaled: bool = False,
     has_ag: bool = False,
     swap_ab: bool = False,
+    device_capacity_major: int = 0,
 ) -> tuple[tuple[str, int], ...]:
     """Validate ``concat_layout`` keys and resolve each active operand to its
     explicit kernel mode index ``(slot_name, mode)``.
 
     Single source of truth for per-operand concat legality: raises ``ValueError``
     for unknown keys, odd extents, contiguous explicit modes, ragged varlen
-    dimensions, blockscaled A/B, quantized outputs, or AllGather-sharded A.
+    dimensions, blockscaled A (and blockscaled B off SM100/SM110), quantized
+    outputs, or AllGather-sharded A.
     Active keys whose tensor is ``None`` (e.g. ``"C"`` under ``add_to_output``)
     are omitted.
     """
@@ -576,7 +578,9 @@ def _resolve_concat_layout(
             tensor, mode = main_slots[key]
             if tensor is None:
                 continue
-            if blockscaled and key in ("A", "B"):
+            # Blockscaled B in [gate; up] order needs its SFB in interleaved row
+            # order (quack.blockscaled.interleave_gated_scale); verified on SM100.
+            if blockscaled and (key == "A" or device_capacity_major not in (10, 11)):
                 raise ValueError(f"blockscaled GEMM does not support concat_layout on {key!r}")
             if key == "out" and "D" in quantized_outs:
                 raise ValueError("quantized output does not support concat_layout on 'out'")
@@ -769,6 +773,7 @@ def build_gemm_epi_plan(
         blockscaled=sf_dtype is not None,
         has_ag=has_ag,
         swap_ab=swap_ab,
+        device_capacity_major=device_capacity[0],
     )
     resolved_concat_map = dict(resolved_concat)
     tile_in_names = (("C",) if C is not None else ()) + tuple(
