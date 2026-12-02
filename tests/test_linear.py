@@ -848,6 +848,7 @@ def test_rms_final_reduce_strided(M, full_N, col_start, col_end, input_dtype):
     eps = 1e-6
     backing = torch.randn((M, full_N), device="cuda", dtype=input_dtype).abs() + 0.1
     x = backing[:, col_start:col_end]
+    assert x.stride() == (full_N, 1)
     rstd = rms_final_reduce(x, scale=scale, eps=eps)
     rstd_ref = torch.rsqrt(x.float().sum(dim=-1) * scale + eps)
     torch.testing.assert_close(rstd, rstd_ref, atol=1e-5, rtol=1e-5)
@@ -916,18 +917,10 @@ def test_rms_final_reduce_edge_cases():
 
 
 @pytest.mark.parametrize("batch", [None, 3])
-def test_gemm_rms_eager_strided_sink_slice(monkeypatch, tmp_path, batch):
-    """Regression: eager gemm_rms with N=384 and tile_n in {128, 256} allocates a
-    3-column worst-case sink buffer, then slices [..., :2] (stride (..., 3, 1))
-    when tile_n=256 wins. _rms_finalize flattens that view to (B*M, 2) with
-    stride (3, 1) and passes it to rms_final_reduce, which previously crashed
-    TVM-FFI stride divisibility."""
-    import math as _math
-
-    import quack.gemm_interface as gi
+def test_gemm_rms_eager_tune_and_replay(monkeypatch, tmp_path, batch):
+    """Both the initial tuning call and the cached launch must use the current inputs."""
     import quack.gemm_runtime.autotune as epi_autotune
-    from quack.cute_dsl_utils import get_device_capacity
-    from quack.gemm_config import GemmConfig
+    from quack.epilogue.library import sq_reduce_mod
 
     cap = get_device_capacity(torch.device("cuda"))[0]
     monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
@@ -939,46 +932,26 @@ def test_gemm_rms_eager_strided_sink_slice(monkeypatch, tmp_path, batch):
         epi_autotune, "_config_space", lambda mod, device, transform_a=None: [cfg_128, cfg_256]
     )
     monkeypatch.setattr(epi_autotune, "_MOD_TUNERS", {})
-    # Deterministically select cfg_256 (n_tiles=2) while preserving real failure
-    # detection (never turn an inf/failed bench into a finite timing).
-    orig_bench = epi_autotune.Autotuner._bench
-
-    def fake_bench(self, *args, config, **meta):
-        res = orig_bench(self, *args, config=config, **meta)
-        if not all(_math.isfinite(v) for v in res):
-            return res
-        t = 1.0 if config.kwargs["config"].tile_n == 256 else 2.0
-        return [t, t, t]
-
-    monkeypatch.setattr(epi_autotune.Autotuner, "_bench", fake_bench)
-
-    seen_partials = []
-    orig_reduce = gi.rms_final_reduce
-
-    def spy_reduce(x, scale, eps=1e-6):
-        seen_partials.append((tuple(x.shape), tuple(x.stride())))
-        return orig_reduce(x, scale, eps=eps)
-
-    monkeypatch.setattr(gi, "rms_final_reduce", spy_reduce)
+    # Keep the reduced tuning space and its launch recipe local to this test attempt.
+    mod = sq_reduce_mod()
+    monkeypatch.setattr(mod, "_sink_shape_cache", {})
+    monkeypatch.setattr(mod, "_call_cache", {})
 
     torch.manual_seed(0)
     M, N, K = 17, 384, 256
     lead = (M,) if batch is None else (batch, M)
     b_shape = (K, N) if batch is None else (batch, K, N)
-    A = torch.randn((*lead, K), device="cuda", dtype=torch.bfloat16) / (K**0.5)
-    B = torch.randn(b_shape, device="cuda", dtype=torch.bfloat16) / (K**0.5)
-    w = torch.randn(N, device="cuda", dtype=torch.bfloat16)
-    out, rstd = gemm_rms(A, B, norm_weight=w, tuned=True)
-    # Prove the test actually exercised the strided (stride(0)=3, N=2) sink slice.
-    assert seen_partials == [((M if batch is None else batch * M, 2), (3, 1))]
-    out_ref_fp32, rstd_ref_fp32 = gemm_rms_ref(A.float(), B.float(), norm_weight=w.float())
-    out_ref_pt, rstd_ref_pt = gemm_rms_ref(A, B, norm_weight=w)
-    assert (out - out_ref_fp32).abs().max().item() <= 2 * (
-        out_ref_pt - out_ref_fp32
-    ).abs().max().item() + 1e-3
-    assert (rstd - rstd_ref_fp32).abs().max().item() <= 2 * (
-        rstd_ref_pt - rstd_ref_fp32
-    ).abs().max().item() + 1e-3
+    # Same metadata, fresh operands. Change the scale so stale partial sums are obvious in rstd.
+    for scale in (1.0, 2.0):
+        A = torch.randn((*lead, K), device="cuda", dtype=torch.bfloat16) * (scale / K**0.5)
+        B = torch.randn(b_shape, device="cuda", dtype=torch.bfloat16) / (K**0.5)
+        w = torch.randn(N, device="cuda", dtype=torch.bfloat16)
+        out, rstd = gemm_rms(A, B, norm_weight=w, tuned=True)
+        refs = gemm_rms_ref(A.float(), B.float(), norm_weight=w.float())
+        baselines = gemm_rms_ref(A, B, norm_weight=w)
+        for actual, ref, baseline in zip((out, rstd), refs, baselines):
+            atol = 2 * (baseline - ref).abs().max().item() + 1e-3
+            torch.testing.assert_close(actual.float(), ref, rtol=0, atol=atol)
 
 
 @pytest.mark.parametrize("use_compile", [False, True])
