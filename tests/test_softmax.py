@@ -203,6 +203,21 @@ def test_softmax_neginf_mask(N, dtype):
     )
 
 
+@pytest.mark.parametrize("fill", [-1e10, "min"])
+@pytest.mark.parametrize("N,dtype", [(4096, torch.float32), (32768, torch.bfloat16)])
+def test_softmax_large_finite_mask(N, dtype, fill):
+    # Masks filled with a large finite value instead of -inf (masked_fill(-1e10),
+    # finfo.min). Rows 0-1 keep 8 logits; row 2 is all fill, which torch maps to
+    # the uniform distribution.
+    fill = torch.finfo(dtype).min if fill == "min" else fill
+    x = torch.full((3, N), fill, dtype=dtype, device="cuda")
+    kept = -200 - torch.arange(8, device="cuda", dtype=dtype)
+    x[0, :8] = kept
+    x[1, -8:] = kept
+    ref = F.softmax(x.float(), dim=-1).to(dtype)
+    torch.testing.assert_close(softmax_fwd(x), ref, atol=0, rtol=TOLERANCES[dtype][1])
+
+
 @pytest.mark.parametrize("N", [131076, 151936])
 def test_softmax_wide_nonround_padded_cta(N):
     """A trailing CTA containing only padding must contribute zero mass at both

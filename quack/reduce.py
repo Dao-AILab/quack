@@ -284,9 +284,11 @@ def online_softmax_reduce(
     log2_e = math.log2(math.e)
     # Guard all-masked / empty-CTA warps where max_x == -inf: subtracting -inf
     # from -inf would produce NaN and poison the block/cluster reduction.
-    # Scale before subtracting so the per-element op compiles to a single FFMA.
+    # Subtract before scaling: the FFMA form x * log2_e - max_x * log2_e rounds
+    # max_x * log2_e, an error that grows with |max_x| (up to 2^9 for a -1e10 mask
+    # fill), so exp2 of a masked warp overflows to inf and inf * 0 = NaN.
     max_x_safe = Float32(0.0) if max_x == -Float32.inf else max_x
-    exp_x = cute.math.exp2(x * log2_e - (max_x_safe * log2_e), fastmath=True)
+    exp_x = cute.math.exp2((x - max_x_safe) * log2_e, fastmath=True)
     sum_exp_x = cute.arch.warp_reduction(
         exp_x.reduce(cute.ReductionOp.ADD, init_val=0.0, reduction_profile=0),
         operator.add,
