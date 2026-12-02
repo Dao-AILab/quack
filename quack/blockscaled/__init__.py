@@ -32,6 +32,7 @@ from quack.blockscaled.operand import (  # noqa: F401
     mma_kind_for_pair,
 )
 from quack.blockscaled.quantize import (  # noqa: F401
+    interleave_gated_scale,
     nvfp4_per_tensor_scale,
     to_blocked,
     to_mx,
