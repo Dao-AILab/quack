@@ -862,8 +862,10 @@ def test_epilogue_from_class_rejects_local_class():
 
 
 def test_epimod_asymmetric_5d_6d_sf():
+    from quack.cute_dsl_utils import get_compile_target_capacity
+
     cap = get_device_capacity(torch.device("cuda"))[0]
-    if cap not in (10, 11, 12):
+    if cap not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
         pytest.skip("SM100/SM120 blockscaled")
     from quack.blockscaled.operand import BlockScaledFormat, BlockScaledOperand
     from quack.blockscaled.utils import blockscaled_quantize
@@ -1209,7 +1211,7 @@ def test_functional_custom_ops_and_fakes(monkeypatch):
 
 
 @pytest.mark.long_running
-def test_astra_delta_regressions():
+def test_gemm_interface_edge_regressions():
     from quack.epilogue.library import gated_quant_mod
     from quack.gemm_config import SplitKMode
     from quack.gemm_interface import gemm_add_inplace, gemm_add_ref, gemm_ref
@@ -1396,9 +1398,15 @@ def test_astra_delta_regressions():
     )
     torch.testing.assert_close(
         gemm_add_ref(A_cs, B_cs, C_2d, bias=bias_1xN),
-        (A_cs.float() @ B_cs.float() + C_2d.float()).to(torch.bfloat16) + bias_1xN,
-        atol=1e-3,
-        rtol=1e-3,
+        torch.addmm(C_2d, A_cs, B_cs) + bias_1xN,
+        atol=0,
+        rtol=0,
+    )
+    torch.testing.assert_close(
+        gemm_add_ref(A_cs.float(), B_cs.float(), C_2d.float(), bias=bias_1xN.float()),
+        A_cs.float() @ B_cs.float() + C_2d.float() + bias_1xN.float(),
+        atol=1e-4,
+        rtol=1e-4,
     )
 
     # Missing coverage #1: AOT functionalization of e8m0 write through a slice view (SM100+/SM120+)
@@ -1899,6 +1907,16 @@ def test_plain_gemm_swap_ab_trace(batched):
         ref_bf16 = gemm_add_ref(A, B, C, bias=bias.to(A.dtype), alpha=0.5, beta=0.25)
         _assert_close_vs_fp32(out, ref_fp32, ref_bf16, eps=1e-3)
 
+    # Size-1 N regression: B=(..., K, 1) and C/D=(..., M, 1) have stride(-1) == stride(-2) == 1;
+    # dim -2 is the non-trivial contiguous dim, so trace-time swap_ab must not force div-by-8 on it.
+    A1 = torch.zeros((1, 168, 8) if batched else (168, 8), device="cuda", dtype=torch.float16)
+    A1[..., :, 0] = torch.arange(168, device="cuda", dtype=torch.float16) / 1000
+    B1 = torch.zeros((1, 8, 1) if batched else (8, 1), device="cuda", dtype=torch.float16)
+    B1[..., 0, 0] = 1
+    C1 = torch.zeros((1, 168, 1) if batched else (168, 1), device="cuda", dtype=torch.float16)
+    out1 = gemm_add(A1, B1, C1, beta=0.0, config=cfg, tuned=False)
+    torch.testing.assert_close(out1.float(), A1.float() @ B1.float(), atol=0, rtol=0)
+
 
 def test_transform_a_split_k_and_compile_string_format():
     """W4 PackedWeight supports split_k in gemm() / EpiMod.__call__ (both explicit
@@ -1944,8 +1962,8 @@ def test_transform_a_split_k_and_compile_string_format():
     _assert_close_vs_fp32(comp, ref_fp32, ref_bf16, eps=1e-2)
 
 
-def test_review_edge_cases_fp4_splitk_k0_and_compile():
-    """Regressions from review:
+def test_fp4_splitk_k0_and_compile_edge_cases():
+    """Regressions for fp4 split-K, K=0 edge cases, and compile split-K sync:
     1. alloc_split_k_kernel_buffers sizes packed fp4 D in logical N (before transpose).
     2. gemm_dact(K=0, dx_out=PreAct) preserves PreAct for postact; m-major (2M, N) PreAct packs M.
     3. K=0 fused stores pack torch.float4_e2m1fn_x2 nibbles rather than failing .to(fp4).

@@ -159,7 +159,7 @@ def _staged_split_k_workspace(D: torch.Tensor, split_k: int) -> torch.Tensor:
     there, not into the GEMM.
     """
     num_l, len_m, len_n = D.shape
-    if D.stride(-1) == 1:  # n-major
+    if _last_dim_contiguous(D):  # n-major
         n_pad = (len_n + 3) // 4 * 4
         return torch.empty((num_l * split_k, len_m, n_pad), dtype=torch.float32, device=D.device)[
             ..., :len_n
@@ -228,11 +228,11 @@ def _reduce_staged_split_k(
         rowvec_v = rowvec_v.unsqueeze(0).expand(D.shape[0], -1)
     if colvec_v is not None and colvec_v.ndim == 1:
         colvec_v = colvec_v.unsqueeze(0).expand(D.shape[0], -1)
-    if D.stride(-1) != 1:
+    if not _last_dim_contiguous(D):
         ws_v, out_v = ws_v.transpose(1, 2), out_v.transpose(1, 2)
         c_v = c_v.transpose(1, 2) if c_v is not None else None
         rowvec_v, colvec_v = colvec_v, rowvec_v
-    if c_v is not None and c_v.stride(-1) != 1:
+    if c_v is not None and not _last_dim_contiguous(c_v):
         # The reduce kernel requires C contiguous along out's contiguous dim; a C
         # whose majorness differs from D's (legal in the GEMM epilogue, which
         # tracks c_major independently) is materialized once here.
@@ -493,8 +493,23 @@ class GemmEpiPlan(NamedTuple):
     clone_aliased_c: bool = False
 
 
+def _last_dim_contiguous(t) -> bool:
+    """Is dim -1 the true contiguous (leading) matrix dimension of ``t``?
+
+    When ``shape[-1] == 1`` and ``shape[-2] > 1`` with ``stride(-2) == 1``,
+    PyTorch assigns stride 1 to both dims, but dim -2 is the non-trivial
+    contiguous dimension (treating dim -1 as leading would require dim -2's
+    stride == 1 to satisfy 16-byte TMA divisibility).
+    """
+    if t.stride(-1) != 1:
+        return False
+    if t.shape[-1] == 1 and t.shape[-2] > 1 and t.stride(-2) == 1:
+        return False
+    return True
+
+
 def _get_major(t, m_label, n_label):
-    return n_label if t.stride(-1) == 1 else m_label
+    return n_label if _last_dim_contiguous(t) else m_label
 
 
 def build_gemm_epi_plan(
@@ -573,7 +588,7 @@ def build_gemm_epi_plan(
     if b_kn:
         # Majors are logical (n, k) labels: with B stored (k, n), a contiguous
         # last dim means n-major.
-        b_major = "n" if B.stride(-1) == 1 else "k"
+        b_major = "n" if _last_dim_contiguous(B) else "k"
     d_major = _get_major(D, "m", "n") if D is not None else None
     c_major = _get_major(C, "m", "n") if C is not None else None
     if swap_ab:
@@ -582,9 +597,9 @@ def build_gemm_epi_plan(
         # flips vs the standard derivation. B-slot = caller A (m, k) is already
         # kernel-ordered (n_k, k). D/C cross caller-oriented, so their kernel
         # labels flip like A's.
-        a_major = "m" if A.stride(-1) == 1 else "k"
-        d_major = ("m" if D.stride(-1) == 1 else "n") if D is not None else None
-        c_major = ("m" if C.stride(-1) == 1 else "n") if C is not None else None
+        a_major = "m" if _last_dim_contiguous(A) else "k"
+        d_major = ("m" if _last_dim_contiguous(D) else "n") if D is not None else None
+        c_major = ("m" if _last_dim_contiguous(C) else "n") if C is not None else None
     if owned_fmt is not None:
         # The ctor a_dtype is the MMA compute dtype the format decodes to,
         # decoupled from the blob's storage dtype.
