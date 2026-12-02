@@ -46,34 +46,25 @@ def test_workers(runs, leg, n, monkeypatch):
     box.start.return_value.wait.assert_called_once_with()
 
 
-@pytest.mark.parametrize("rc", [0, 1, 2, 41, 75, 124, 255])
-def test_ambiguous_launch_recovers_original_result(runs, rc):
+@pytest.mark.parametrize("rc", [41, 75, 124, 255])
+def test_remote_exit_does_not_buy_a_replacement(runs, rc):
     old, _, outputs = runs
     box = old.box()
-    box.start.side_effect = gpubox.BoxLost("lost launch acknowledgment")
-    box.job.return_value.wait.return_value = rc
+    box.start.return_value.wait.return_value = rc
     assert ci.main() == (1 if rc == 41 else rc)
     box.start.assert_called_once()
-    box.job.assert_called_once_with(box.start.call_args.kwargs["job_id"])
-    box.job.return_value.wait.assert_called_once_with()
     assert outputs.read_text() == ("pytest_failed=true\n" if rc == 41 else "")
     old.down.assert_not_called()
     ci.rent.rent_from_env.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "failure", ["missing_after_launch", "offline_after_launch", "disconnected_during_wait"]
-)
+@pytest.mark.parametrize("failure", ["start", "wait"])
 @pytest.mark.parametrize("rc", [0, 41])
 def test_replace(runs, failure, rc):
     old, new, outputs = runs
     box = old.box()
-    if failure == "disconnected_during_wait":
-        box.start.return_value.wait.side_effect = gpubox.BoxLost("box gone")
-    else:
-        box.start.side_effect = gpubox.BoxLost("no acknowledgment")
-        err = gpubox.NoSuchJob if failure == "missing_after_launch" else gpubox.BoxLost
-        box.job.return_value.wait.side_effect = err("could not recover job")
+    operation = box.start if failure == "start" else box.start.return_value.wait
+    operation.side_effect = gpubox.BoxLost("box gone")
     new.box().start.return_value.wait.return_value = rc
     assert ci.main() == (1 if rc == 41 else rc)
     ci.rent.rent_from_env.assert_called_once_with(replacement=True)

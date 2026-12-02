@@ -20,7 +20,7 @@ env:
   # Bump this when pushing a new image; CI prunes tags unused for a week.
   IMAGE_CU132: tridao/quack-kernels:cu13.2-26.11.28
   IMAGE_CU132_THOR: tridao/quack-kernels:cu13.2-26.12.01-arm64
-  GPUBOX_VERSION: '0.2.5'
+  GPUBOX_VERSION: '0.2.6'
 
 jobs:
   lint:
