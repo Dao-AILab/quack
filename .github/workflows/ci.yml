@@ -160,13 +160,14 @@ jobs:
       actions: read
       contents: read
     environment: ${{ github.event_name == 'push' && 'vast-main' || 'vast-pr' }}
-    # Leave time for down even if a lost SSH connection exhausts the test step.
-    timeout-minutes: ${{ matrix.leg == 'rtx5090' && 85 || 75 }}
+    # Admission + bounded test/replacement step, with time left for cleanup.
+    timeout-minutes: ${{ matrix.leg == 'rtx5090' && 140 || 130 }}
     env:
       GPUBOX_ACCOUNT_ID: ${{ vars.GPUBOX_ACCOUNT_ID }}
       REUSE: ${{ github.event_name == 'push' && vars.VAST_MAIN_REUSE == 'true' }}
       LEG: ${{ matrix.leg }}
       RENTAL_CONFIG: ${{ toJSON(matrix) }}
+      VAST_TEST_MINUTES: '100'
     steps:
       # On pull_request_target github.sha is the trusted base commit, not the PR head.
       - uses: actions/checkout@v7
@@ -196,7 +197,8 @@ jobs:
           python3 .github/vast/rent.py
       - name: Fetch the exact commit and test it on the rental
         id: test
-        timeout-minutes: 45
+        # Two 40-minute suites at most, plus reconnect, teardown and one admission.
+        timeout-minutes: ${{ fromJSON(env.VAST_TEST_MINUTES) }}
         env:
           VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
@@ -207,47 +209,7 @@ jobs:
           marker=$(uuidgen)
           echo "::stop-commands::$marker"
           trap 'echo "::$marker::"' EXIT
-          rc=0
-          # A single 5090 has only 32 GB. Use the actual rental size, including on handoff.
-          export PYTEST_WORKERS=2
-          if [[ $LEG == rtx5090 ]]; then
-            PYTEST_WORKERS=$(jq -er '.meta.num_gpus' .gpubox/run.json)
-          fi
-          gpubox run --env REPO_URL --env SHA --env COMPILE_JOBS --env PYTEST_WORKERS --env REUSE --timeout-min 40 --script /dev/stdin <<'REMOTE' || rc=$?
-          set -euo pipefail
-          work=$(mktemp -d)
-          trap 'rm -rf -- "$work"' EXIT
-          # Keep TMPDIR outside the checkout: nested pytest sessions must not
-          # discover this repository's pyproject.toml and change their node IDs.
-          git init -q "$work/repo"
-          cd "$work/repo"
-          git fetch --no-tags --depth=1 "$REPO_URL" "$SHA"
-          git checkout -q --detach FETCH_HEAD
-          test "$(git rev-parse HEAD)" = "$SHA"
-          export PYTHONNOUSERSITE=1 TORCHINDUCTOR_COMPILE_THREADS=1 TRITON_DEFAULT_FP_FUSION=1
-          if [[ $REUSE == true ]]; then
-            export HOME="$work/home" XDG_CACHE_HOME="$work/home/.cache" TMPDIR="$work/tmp"
-            export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
-            # PyTorch disables CUDA kernel caching if XDG_CACHE_HOME doesn't exist.
-            mkdir -p "$XDG_CACHE_HOME/torch/kernels" "$TMPDIR"
-            python3 -m venv --system-site-packages --without-pip "$work/venv"
-            source "$work/venv/bin/activate"
-          fi
-          python3 -m pip install --break-system-packages --no-deps --no-build-isolation -q -e .
-          python3 -m pip check
-          python3 -m pytest tests/ -n "$PYTEST_WORKERS" --dist worksteal --max-worker-restart 2 \
-            --async-compile="$COMPILE_JOBS" --async-compile-strict || {
-              rc=$?
-              # Distinguish pytest's TESTS_FAILED (1) from setup/transport errors.
-              if [[ $rc == 1 ]]; then exit 41; fi
-              exit "$rc"
-            }
-          REMOTE
-          if [[ $rc == 41 ]]; then
-            echo 'pytest_failed=true' >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-          exit "$rc"
+          python3 .github/vast/run_tests.py
       - name: Offer the rental to the next queued main job
         id: offer
         if: ${{ !cancelled() && env.REUSE == 'true' && (steps.test.outcome == 'success' || steps.test.outputs.pytest_failed == 'true') }}
@@ -257,7 +219,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HANDOFF_KEY: ${{ secrets.VAST_HANDOFF_KEY }}
           VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
-          COMPILE_JOBS: ${{ steps.up.outputs.compile_jobs }}
+          COMPILE_JOBS: ${{ steps.test.outputs.compile_jobs || steps.up.outputs.compile_jobs }}
           PYTEST_FAILED: ${{ steps.test.outputs.pytest_failed }}
         run: python3 .github/vast/handoff.py offer
       - name: Save encrypted handoff (short lease)
@@ -272,5 +234,5 @@ jobs:
         if: always() && steps.up.outputs.run_id != '' && steps.save.outcome != 'success'
         env:
           VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
-          RUN_ID: ${{ steps.up.outputs.run_id }}
+          RUN_ID: ${{ steps.test.outputs.run_id || steps.up.outputs.run_id }}
         run: gpubox down --run-id "$RUN_ID"

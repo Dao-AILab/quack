@@ -1,10 +1,8 @@
 """Exercise the actual workflow matrix offline; no provider credentials or GPUs needed."""
 
 import json
-import os
 from pathlib import Path
 import signal
-import subprocess
 from unittest.mock import Mock
 
 import gpubox
@@ -130,25 +128,14 @@ def test_sigterm_interrupts_up(provider, monkeypatch):
     assert outputs.read_text() == "run_id=open-run\n"
 
 
-@pytest.mark.parametrize("leg,n", CASES)
-def test_workflow_workers(tmp_path, leg, n):
-    # The same manifest is present after cold start and handoff. Run the controller
-    # shell with a stand-in for gpubox; do not execute the remote script or run pytest.
-    (tmp_path / ".gpubox").mkdir()
-    (tmp_path / ".gpubox/run.json").write_text(json.dumps({"meta": {"num_gpus": n}}))
-    cli = tmp_path / "gpubox"
-    cli.write_text("""#!/bin/bash
-set -eu
-[[ " $* " == *" --env PYTEST_WORKERS "* ]]
-grep -Fq -- '-n "$PYTEST_WORKERS"' <<< "$(cat)"
-echo "$PYTEST_WORKERS" > workers
-""")
-    cli.chmod(0o700)
-    script = next(step["run"] for step in JOB["steps"] if step.get("id") == "test")
-    subprocess.run(
-        ["bash", "-e", "-c", script],
-        cwd=tmp_path,
-        check=True,
-        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "LEG": leg},
-    )
-    assert int((tmp_path / "workers").read_text()) == (2 if leg == "b200" else n)
+@pytest.mark.parametrize("leg,jobs", [("rtx5090", 8), ("b200", 24)])
+def test_replacement_budget(provider, leg, jobs):
+    calls, outputs = provider
+    calls.up.side_effect = lambda *a, on_run_id, **kw: on_run_id("replacement")
+    assert rent.rent(CONFIG[leg], "image", "ci", replacement=True) == jobs
+    calls.up.assert_called_once()
+    spec, policy = calls.up.call_args.args[0], calls.up.call_args.kwargs["policy"]
+    assert spec.num_gpus == policy.max_live == policy.attempts == 1
+    assert policy.overall_timeout == 450 and spec.ttl_min == 55
+    assert spec.max_dph_per_gpu == CONFIG[leg]["max_dph"]
+    assert outputs.read_text() == f"run_id=replacement\ncompile_jobs={jobs}\n"
