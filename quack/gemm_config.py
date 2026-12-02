@@ -267,8 +267,9 @@ def get_all_configs(
     """Return autotuning configs for all supported device capabilities.
 
     Each GemmConfig is tagged with its target device_capacity, so the caller can
-    filter at runtime based on the actual device. This avoids querying the device
-    (and initializing a CUDA context) at import time.
+    filter at runtime by comparing ``config_capacity`` of the tag and of the
+    actual device. This avoids querying the device (and initializing a CUDA
+    context) at import time.
     """
     return (
         _get_sm80_configs()
@@ -276,6 +277,15 @@ def get_all_configs(
         + _get_sm100_configs(epilogue)
         + _get_sm120_configs(epilogue, tune_coop)
     )
+
+
+def config_capacity(device_capacity: int) -> int:
+    """The config family of a device_capacity (a GPU's major arch or a config tag).
+
+    Thor (SM110) runs the SM100 kernel, so it shares the SM100 configs: configs
+    tagged 10 or 11 run on either.
+    """
+    return 10 if device_capacity == 11 else device_capacity
 
 
 def default_config(device) -> GemmConfig:

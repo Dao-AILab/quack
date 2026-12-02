@@ -22,7 +22,7 @@ from quack.dsl import cute_op
 from quack.reduce import row_reduce, online_softmax_reduce
 from quack.reduction_base import ReductionBase
 from quack.cache import jit_cache
-from quack.cute_dsl_utils import torch2cute_dtype_map
+from quack.cute_dsl_utils import max_cluster_size, torch2cute_dtype_map
 from cutlass.base_dsl.enums import Arch
 
 
@@ -51,8 +51,7 @@ class CrossEntropy(ReductionBase):
         if arch < Arch.sm_90:
             self.cluster_n = 1
             return
-        # SM12x supports cluster up to 8
-        max_cluster = 8 if arch.major == 12 else 16
+        max_cluster = max_cluster_size(arch.major)
         N = self.N
         if arch.major == 12 and const_expr(self.dtype.width >= 32):
             # SM12x 99 KB SMEM: fp32 needs tighter clustering (same limits as fp16)

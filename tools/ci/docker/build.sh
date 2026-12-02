@@ -26,8 +26,15 @@
 #
 # DATE (YY.MM.DD) defaults to today; override it when the image was built or
 # pushed on an earlier day.
+# Set ARCH=arm64 to target linux/arm64 and publish a separate -arm64 tag.
 set -e
 
+ARCH=${ARCH:-amd64}
+case "$ARCH" in
+    amd64) arch_suffix= ;;
+    arm64) arch_suffix=-arm64 ;;
+    *) echo "Unsupported ARCH: $ARCH" >&2; exit 1 ;;
+esac
 DATE="${DATE:-$(date +%y.%m.%d)}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null)"; then
@@ -61,13 +68,13 @@ fi
 
 run_variant() {
     local tag=$1 torch_cuda=$2
-    local image="quack-kernels:${tag}-${DATE}"
-    local remote_image="${REGISTRY_REPO}:${tag}-${DATE}"
+    local image="quack-kernels:${tag}-${DATE}${arch_suffix}"
+    local remote_image="${REGISTRY_REPO}:${tag}-${DATE}${arch_suffix}"
 
     if [ "$DO_IMAGE" = 1 ]; then
         echo "=== Building $image (torch $torch_cuda) ==="
-        docker build \
-            --platform linux/amd64 \
+        docker buildx build --load \
+            --platform "linux/$ARCH" \
             --build-arg "TORCH_CUDA=$torch_cuda" \
             -t "$image" \
             -f "$SCRIPT_DIR/Dockerfile" \
@@ -80,7 +87,7 @@ run_variant() {
         # always re-pushes gzip). Reuses BuildKit's cache when --image ran first.
         echo "=== Pushing $remote_image (OCI zstd level $ZSTD_LEVEL) ==="
         docker buildx build \
-            --platform linux/amd64 \
+            --platform "linux/$ARCH" \
             --build-arg "TORCH_CUDA=$torch_cuda" \
             --output "type=image,name=${remote_image},push=true,oci-mediatypes=true,compression=zstd,compression-level=${ZSTD_LEVEL},force-compression=true" \
             -f "$SCRIPT_DIR/Dockerfile" \
@@ -95,7 +102,7 @@ run_variant() {
         local sqsh_dir="${SQSH_DIR:-${CI_WORK_DIR:-$HOME}}"
         local slug
         slug=$(echo "$remote_image" | tr '/: ' '---')
-        build_sqsh "$image" "$remote_image" "$sqsh_dir/$slug.sqsh"
+        build_sqsh "$image" "$remote_image" "$sqsh_dir/$slug.sqsh" "$ARCH"
     fi
 }
 

@@ -1,7 +1,7 @@
 # QuACK CI
 
-CI runs on self-hosted H100s (sm90 and an sm120-override leg) and on Vast
-(B200 and RTX 5090). All use the same pinned Docker Hub image.
+CI runs on self-hosted H100s (sm90 and an sm120-override leg), Jetson Thor
+(sm110), and on Vast (B200 and RTX 5090). Thor uses a separate ARM64 image pin.
 Triggered on every push to `main` and on PRs.
 
 ## Files
@@ -12,13 +12,14 @@ Triggered on every push to `main` and on PRs.
 | `tools/ci/docker/build.sh` | `--image` / `--push` / `--sif` / `--sqsh`: build and publish the Docker image, or convert it for Apptainer or Enroot |
 | `.github/workflows/ci.yml` | push and PR triggers, lint, change detection, GPU matrix, and **the pinned image tag** |
 | `.github/workflows/vast-reaper.yml` | scheduled cleanup for both Vast legs |
-| `.github/actions/gpu-test/action.yml` | composite action — fetches the image (sqsh or SIF), runs single-pass pytest |
+| `.github/actions/gpu-test/action.yml` | composite action — fetches the image (Docker, sqsh, or SIF), runs single-pass pytest |
 
 ## Image
 
 | Docker image (latest) | Notes |
 |------------------------|-------|
 | `tridao/quack-kernels:cu13.2-DATE` | PyTorch 2.15 cu132 wheels, cute-dsl[cu13] |
+| `tridao/quack-kernels:cu13.2-DATE-arm64` | ARM64 CI image for Thor (`IMAGE_CU132_THOR`) |
 
 The image is CUDA 13 only and bundles no forward-compatibility libcuda, so a
 runner's driver must itself support CUDA 13. The `cu13.2` tag names torch's wheel
@@ -35,8 +36,9 @@ The Dockerfile no longer builds a CUDA 12 image, and `ci.yml` no longer runs
 |-----|----------------|-------|
 | h100 | (none, sm90) | ✓ |
 | h100 | sm120 | ✓ |
+| Jetson Thor | (none, real sm110) | ✓ |
 | 1× B200 (2× fallback, Vast) | (none, real sm100) | ✓ |
-| 2× RTX 5090 (Vast) | (none, real sm120) | ✓ |
+| 2× RTX 5090 (4× then 1× fallback, Vast) | (none, real sm120) | ✓ |
 
 The h100/sm120 job selects QuACK's SM120 implementations with `QUACK_ARCH=120`
 but compiles and executes on H100 hardware.
@@ -45,42 +47,109 @@ but compiles and executes on H100 hardware.
 
 | PR source | `pull_request` (PR workflow) | `pull_request_target` (base workflow) |
 |-----------|------------------------------|--------------------------------------|
-| Same repo | Hosted lint, H100 | Vast B200 and 5090 |
-| Fork | Hosted lint | H100, Vast B200 and 5090 |
+| Same repo | Hosted lint and offline Vast controller tests, H100, Thor | Vast B200 and 5090 |
+| Fork | Hosted lint and offline Vast controller tests | H100, Thor, Vast B200 and 5090 |
 
-All Vast PR jobs require `gpu-ci` approval. Their controller runs `main`'s
-workflow; only the rental fetches the PR head SHA. For self-hosted fork tests,
-the approved target job explicitly opts in to checking out the fork SHA on
-the listener, without persisting checkout credentials. The two events have
-separate concurrency groups so a new revision supersedes each independently.
+All Vast PR jobs require `vast-pr` approval. Their controller runs `main`'s
+workflow; only the rental fetches the PR head SHA. Self-hosted fork and
+non-maintainer PR jobs use the separate, secret-free `gpu-ci` environment. For
+self-hosted fork tests under `pull_request_target`, the approved target job
+checks out `main`'s CI harness (`.github/actions/gpu-test` and
+`tools/docker/sqsh.env`) into `_ci/`, checks out the fork SHA into `repo/`
+(without persisting checkout credentials), mounts `repo/` read-only into the
+container (copying it without `.git` into container-local `/tmp`), and uses
+disposable container-local home/cache directories rather than persistent caches.
+Because the self-hosted runners are repo-level on a public repository, a fork
+PR can still propose `.github/workflows/` edits on `pull_request` that target
+self-hosted labels without declaring `gpu-ci`. Keep the repository's fork
+workflow approval policy set to **Require approval for all outside
+collaborators** (`all_external_contributors`), and always check
+`.github/workflows/` before clicking "Approve and run", in addition to
+reviewing diffs before approving `gpu-ci`. The two events have separate
+concurrency groups so a new revision supersedes each independently.
 
 ## Runners
+
+### Jetson Thor
+
+`quack-thor` listens on the office devkit as the non-sudo `ci` user. Route to
+`[self-hosted, jetson-thor]`, just as H100 jobs use `[self-hosted, h100]`. The job uses the
+runner's rootless Docker socket, GPU 0 via NVIDIA CDI, and `IMAGE_CU132_THOR`
+from `ci.yml`. The single GPU shares system RAM: check `MemAvailable` when
+`nvidia-smi` reports `[N/A]`, and cap the container at 100 GiB. Thor runs the
+same full pytest command as the H100s but allows 55 minutes in the container
+for GPU selection, setup and tests (a cold single-GPU run took 27m27s).
+
+The H100 PR approval rule also applies to Thor. For fork PRs under
+`pull_request_target`, `main`'s harness runs on the host and mounts only
+`repo/` (read-only) and the read-only harness helpers into the container, with
+disposable container-local home/cache storage (the persistent `quack-ci-cache`
+volume is mounted only for `main` and same-repo PRs). Same-repo PRs run their
+own workflow/action on the host as `ci` and share `quack-ci-cache`. Still
+review diffs (and `.github/workflows/` before approving a fork workflow run)
+before approving.
 
 ### B200 and RTX 5090 on Vast
 
 `test-vast` in `ci.yml` runs two independent jobs on GitHub-hosted Ubuntu;
-neither rental is a registered GitHub runner. The B200 job prefers one GPU;
-if the offer search finds no single B200, it requests two on one host instead.
-The cap is $12/GPU-hour ($24/hour for the pair). The 5090 job always requests two at
-up to $0.85/GPU-hour. Each uses
-gpubox's default spare: when offers are available it races two hosts, keeps
-one healthy box, and destroys the loser. The GitHub controller does not check out the PR.
-`gpubox run` passes the public repo URL and exact SHA to the rental, which
-fetches that commit and runs the full suite with one worker per GPU. The
-rental SSH key stays on the controller. Neither the kernel cache nor machine
-failure history is persisted between CI jobs.
+neither rental is a registered GitHub runner. Each size below is a single host.
 
-**One-time setup:** put a scoped `VASTAI_API_KEY` environment secret in `gpu-ci`
-(required reviewers; all Vast PR jobs) and `vast-main` (main branch only;
-pushes and reaper). Prefer a CI-only Vast account; `quack-ci` is a cleanup
-namespace, not an access restriction. Set `GPUBOX_ACCOUNT_ID` as a GitHub
-variable to make gpubox reject a key for the wrong account. The key needs
-offer search, instance read/write, and user read for the account check.
-Never forward it to the rental. `gpu-ci` is shared with self-hosted tests;
-review same-repo workflow changes that request that environment before
-approving it. GitHub environment secrets aren't restricted to a named job.
+| Leg | Sizes in preference order | Shared acquisition deadline | Price cap | Pytest workers / total compile workers (in order) |
+| --- | --- | --- | --- | --- |
+| B200 | 1× → 2× | 15 min | $12/GPU-hour | 2 / 24 → 2 / 16 |
+| RTX 5090 | 2× → 4× → 1× | 22½ min | $0.85/GPU-hour | 2 / 16 → 4 / 32 → 1 / 8 |
 
-`down` runs even after failed tests or provisioning. If the controller dies,
+If no box passes admission (including no matching offers), `rent.py` confirms
+cleanup before trying the next size. Config errors and unconfirmed cleanup stop
+the job. Unused time carries forward; CI won't start another rental without a
+full startup window plus cleanup reserve. The 2× B200 and 4× 5090 sizes run
+without a spare; smaller sizes can race two hosts. This caps simultaneous
+rentals at two B200 GPUs ($24/hour) or four 5090 GPUs ($3.40/hour).
+
+The controller checks out the trusted `.github/vast` helpers, never the PR head.
+`gpubox run` passes the public repo URL and exact SHA to the rental, which fetches
+that commit and runs the full suite. Worker counts follow the actual rental,
+including after handoff. Only a single B200 shares its GPU between workers. The
+rental SSH key never goes to the test process. On reusable rentals each checkout
+gets its own work directory, Python environment, home and temporary/cache directories.
+
+**Optional reuse on main:** generate a Fernet key
+(`python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`), put it in
+the **`vast-main` environment only** as `VAST_HANDOFF_KEY`, then set the
+**repository variable** `VAST_MAIN_REUSE=true`. Unset the variable to roll back.
+No additional service or always-on runner is required. PR jobs never participate.
+
+GitHub queues main jobs per GPU leg (`queue: max`), rather than canceling intermediate
+pushes. If another job is pending when pytest passes (or when pytest reports
+failed tests and a fresh CUDA process verifies a small computation on every rented GPU),
+the controller shortens its lease to four minutes and saves **only authenticated
+ciphertext** in the Actions cache, addressed to the pending job's unique check ID.
+Treat the cache as public: fork jobs can read default-branch caches. The payload
+binds the recipient, repo, image and matrix config, and expires after four minutes.
+On receipt, `gpubox renew` checks SSH and renews the lease before running the new SHA.
+Test failures still mark their commit red. No queue, cancellation, setup or infrastructure
+failure, or failed CUDA check: destroy as usual. A lost cache,
+canceled recipient, or config change costs at most the short remaining lease under
+normal cleanup; the next job rents normally. Reuse trades parallelism for fewer
+allocations: main bursts queue behind one box per leg.
+
+**One-time setup:** put a scoped `VASTAI_API_KEY` environment secret in `vast-pr`
+(required reviewers + selected branch `main` only; all Vast PR jobs) and
+`vast-main` (selected branch `main` only; pushes and reaper). Pre-create both
+environments before referencing them from a workflow — an auto-created
+environment starts without protection rules. Prefer a CI-only Vast account;
+`quack-ci` is a cleanup namespace, not an access restriction. Set
+`GPUBOX_ACCOUNT_ID` as a GitHub variable to make gpubox reject a key for the
+wrong account. The key needs offer search, instance read/write, and user read
+for the account check. Never forward it to the rental. Keep `gpu-ci`
+secret-free (self-hosted PR approval only) and do not set `VASTAI_API_KEY` at
+the repo/org level: ordinary `pull_request` runs evaluate environment branch
+policies against `refs/pull/N/merge` (rejected by the `main`-only rule), while
+`pull_request_target` runs `main`'s workflow on `refs/heads/main` and waits for
+`vast-pr` approval. The branch rule restricts refs rather than workflow names,
+so any workflow merged to `main` can still reference `vast-main`/`vast-pr`.
+
+Outside a successful handoff, `down` runs even after failed tests or provisioning. If the controller dies,
 the Vast box has a 65-minute self-destruct timer. If the image never starts,
 that timer cannot run: `.github/workflows/vast-reaper.yml` independently
 destroys expired `quack-ci` rentals every half hour. To inspect without
@@ -89,18 +158,22 @@ destroying anything, run `gpubox reap --provider vast --namespace quack-ci`.
 ### H100 listeners
 
 The `h100` runner lives on the cluster login node in
-`~/actions-runner-quack`; `gpu-test` detects Slurm + Pyxis there and runs each
-job as `srun --gres=gpu:4 --container-image=<sqsh>` on a compute node, so the
-login node only hosts the listener. The image is imported once per tag into
-`$CI_WORK_DIR` (`~/quack-ci`, shared storage) as an Enroot SquashFS. The login
-pod restarting kills the listener; restart it on the login node with
-`bash ~/actions-runner-quack/start.sh`. The action also supports an Apptainer
-SIF on runners without Slurm or a configured Docker backend.
+`~/actions-runner-quack`; `gpu-test` uses the explicit `slurm` backend
+(Slurm + Pyxis) there and runs each job as `srun --gres=gpu:4 --container-image=<sqsh>`
+on a compute node, so the login node only hosts the listener. The image is
+imported once per tag into `$CI_WORK_DIR` (`~/quack-ci`, shared storage) as an
+Enroot SquashFS. The action also supports an explicit `apptainer` backend for
+trusted runs (refused for isolated fork runs).
 
-A second listener, `acth100-2` in `~/actions-runner-quack-2`, lets both legs
+A second listener in `~/actions-runner-quack-2` lets both legs
 (or two runs) go at once; its `.env` sets `CI_WORK_DIR=~/quack-ci-2`, so it has
-its own image copy and `container-home`. Restart both listeners after a login
-pod restart. The kernel `.o` cache is not per runner: all Slurm runners of the
+its own image copy and `container-home`. A login pod restart kills both
+listeners. A login hook starts them again on the runner owner's next
+interactive SSH login; to restart them without one, run
+`bash ~/actions-runner-quack/start.sh` and `bash ~/actions-runner-quack-2/start.sh`
+on the login node.
+
+The kernel `.o` cache is not per runner: all Slurm runners of the
 account share `~/quack-ci-kernel-cache` (set `CI_KERNEL_CACHE_DIR` in a runner's
 `.env` to move it), so a leg is warm on whichever runner takes it. Concurrent
 runs, of the same or different code, are safe there: entries live under a
@@ -110,15 +183,21 @@ the `.o` files are shared: tuning results are written without those locks, by
 renaming over existing files. Every H100 runner must run the same image and GPU
 type, since the cache key does not include the physical GPU.
 
-The listener runs as a cluster user on the login node, and a job's checkout
-(including this action) executes there before any container starts. The test
-container gets only the checkout, `$CI_WORK_DIR/container-home` and the kernel
-cache, not that user's home, but this is not a sandbox for untrusted code: keep
-PR runs behind the `gpu-ci` environment approval and read a fork's diff before
-approving. The only exception is a same-repo PR whose author and original CI
-trigger are both on the maintainer allowlist (`tridao`, `drisspg`). An approved
-PR can also write kernel objects into the shared cache that later runs of `main`
-load, on either runner.
+The listener runs as a cluster user on the login node. For fork PRs
+(`pull_request_target`), `main`'s sparse-checked-out harness (`_ci/`) runs on
+the login node, exports only an allowlist of env vars via `srun --export`, and
+requests only the fork checkout (`repo/` at `/ci-src:ro`, with
+`--no-container-mount-home`) in the Slurm container, using disposable `/tmp`
+storage for home and kernel cache instead of `$CI_WORK_DIR/container-home` and
+`~/quack-ci-kernel-cache` (note that site-configured Enroot mounts are still
+controlled by the cluster). `main` and same-repo PRs mount those persistent
+directories (and same-repo PRs run their own workflow/action on the login
+node). The backend is explicit (`slurm`, never falling back to Apptainer), and
+container stdout is wrapped in a random `stop-commands` marker. Still keep PR
+runs behind `gpu-ci` approval (and check `.github/workflows/` before approving
+fork workflow runs) — Slurm containers are not a full security sandbox. The
+only `gpu-ci` exception is a same-repo PR whose author and original CI trigger
+are both on the maintainer allowlist (`tridao`, `drisspg`).
 
 **TODO: Enable distributed GEMM coverage in CI.** The slim image stubs NCCL,
 and each xdist worker sees only one GPU. Replace the stub with NCCL and run
@@ -168,8 +247,9 @@ On Docker, the listener records last use per CI image tag under
 the same repository after seven idle days, never the current tag, listener
 image, or cache volume.
 
-`tools/docker/sqsh.env` sets zstd level 3 and 1 MiB blocks for CI cache misses
-and manual `--sqsh` / `--sif` builds. Existing cached images are not repacked.
+`tools/docker/sqsh.env` sets zstd level 3 and 1 MiB blocks for Slurm CI cache
+misses and manual `--sqsh` / `--sif` builds (Apptainer CI pulls do not source
+it). Existing cached images are not repacked.
 
 ## Cutting a new image
 
@@ -189,10 +269,17 @@ Three steps:
 # unattended variant: DOCKERHUB_TOKEN=hub_xxx ./tools/ci/docker/build.sh --image --push
 ```
 
+Thor's ARM64 image has its own pin, so the two dates may differ. A dependency
+change still needs both images published before either pin moves. Build the
+ARM64 one with `ARCH=arm64` (see [ARM64 images for Jetson Thor](#arm64-images-for-jetson-thor))
+and test the pushed tag on Thor before bumping `IMAGE_CU132_THOR`: an ARM64
+build alone does not test the Jetson driver or execute an SM110 kernel.
+
 ```yaml
-# 2. Bump IMAGE_CU132 in .github/workflows/ci.yml:
+# 2. Bump the corresponding pin(s) in .github/workflows/ci.yml:
 env:
   IMAGE_CU132: tridao/quack-kernels:cu13.2-NEW_DATE
+  IMAGE_CU132_THOR: tridao/quack-kernels:cu13.2-NEW_DATE-arm64
 ```
 
 ```bash
@@ -202,6 +289,34 @@ git push
 ```
 
 All three backends fetch the new image on the next run.
+
+### ARM64 images for Jetson Thor
+
+Both recipes accept `ARCH=arm64`. They publish **separate tags**:
+`tridao/quack-kernels:cu13.2-DATE-arm64` and `tridao/quack-kernels-dev:DATE-arm64`.
+The default is still amd64; building for Thor does not change existing runners' images.
+
+Any x86 host with Docker Buildx can build them; no GPU is needed. Run the following
+from the checkout, with Docker Hub push credentials. The `docker-container` builder
+supplies QEMU for ARM64 `RUN` steps on x86; no privileged host binfmt installation
+is needed.
+
+```bash
+export BUILDX_BUILDER=thor-$$ ARCH=arm64 DATE=$(date +%y.%m.%d)
+docker buildx create --driver docker-container --name "$BUILDX_BUILDER"
+tools/ci/docker/build.sh --push && tools/dev/docker/build.sh --push
+docker buildx rm "$BUILDX_BUILDER"
+```
+
+Cross-building checks CPU-side imports, not GPU execution. On the Thor runner,
+check that the host driver can load the image's CUDA code and run a numerical test
+(Thor's Docker exposes the GPU through CDI; `--gpus` fails there):
+
+```bash
+docker run --rm --device nvidia.com/gpu=all -v "$PWD:/src:ro" -w /src \
+  "tridao/quack-kernels:cu13.2-${DATE}-arm64" \
+  python3 -m pytest -xq tests/test_rmsnorm.py::test_rmsnorm_forward_backward -k 'False-199-1024'
+```
 
 ## Manual / local SIF testing (off-CI)
 

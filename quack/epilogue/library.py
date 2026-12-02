@@ -70,6 +70,12 @@ def scaled_residual(acc, c, alpha):
     return {"D": acc * alpha + c}
 
 
+@gemm_epilogue(ops={"sa": ColVecLoad("sa"), "sb": RowVecLoad("sb")})
+def scaled_mm(acc, sa, sb):
+    """Rowwise FP8 GEMM: sa scales each row of A, sb each column of B."""
+    return {"D": acc * sa * sb}
+
+
 @gemm_epilogue()
 def linear_epi(acc, c, alpha, beta, bias_n, bias_m):
     """The default (linear) epilogue as a mod: alpha*acc + beta*C + rowvec + colvec."""

@@ -19,6 +19,8 @@ permissions:
 env:
   # Bump this when pushing a new image; CI prunes tags unused for a week.
   IMAGE_CU132: tridao/quack-kernels:cu13.2-26.11.28
+  IMAGE_CU132_THOR: tridao/quack-kernels:cu13.2-26.12.01-arm64
+  GPUBOX_VERSION: '0.2.4'
 
 jobs:
   lint:
@@ -40,9 +42,13 @@ jobs:
         run: ruff check quack/ tests/
       - name: Ruff format
         run: ruff format --check quack/ tests/
+      - name: Test Vast acquisition and handoff (offline, no rental credentials)
+        run: |
+          python3 -m pip install "gpubox==$GPUBOX_VERSION" cryptography pytest pyyaml
+          python3 -m pytest -q .github/vast
 
   changes:
-    # The fork's pull_request run is lint-only; its target run handles GPU CI.
+    # Fork pull_request runs only the hosted checks; its target run handles GPU CI.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     permissions:
@@ -56,6 +62,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: dorny/paths-filter@v4
         id: filter
         with:
@@ -64,6 +71,7 @@ jobs:
               - 'quack/**'
               - 'tests/**'
               - '.github/**'
+              - 'tools/docker/sqsh.env'
               - 'pyproject.toml'
 
   test:
@@ -83,25 +91,52 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { gpu: h100, cuda: cu132 }
-          - { gpu: h100, cuda: cu132, arch: '120' }
+          - { gpu: h100, backend: slurm, cuda: cu132 }
+          - { gpu: h100, backend: slurm, cuda: cu132, arch: '120' }
+          - { gpu: jetson-thor, backend: docker, cuda: cu132 }
     runs-on: [self-hosted, '${{ matrix.gpu }}']
     name: test (${{ matrix.gpu }}${{ matrix.arch && format(' / sm{0}', matrix.arch) || '' }} / ${{ matrix.cuda }})
     # Allow time for allocation and image setup. Slurm and Docker also enforce
-    # a 30-minute limit on the run itself, independent of the Actions listener.
+    # an independent run limit (30 minutes by default, 55 on Thor).
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v7
+      - name: Check out CI harness
+        uses: actions/checkout@v7
+        with:
+          # On pull_request_target, omit ref so main's trusted harness runs on the host.
+          # On push and same-repo pull_request, match the commit under test.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
+          path: _ci
+          sparse-checkout: |
+            .github/actions/gpu-test
+            tools/docker/sqsh.env
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Check out code under test
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: repo
           persist-credentials: false
           # Only the approved fork GPU job may check out a fork SHA in a target run.
           allow-unsafe-pr-checkout: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository }}
-      - uses: ./.github/actions/gpu-test
+      - name: Configure Thor GPU, memory and runtime limits
+        if: matrix.gpu == 'jetson-thor'
+        run: |
+          {
+            echo 'QUACK_CI_DOCKER_GPUS=0'
+            echo 'QUACK_CI_DOCKER_MEMORY=100g'
+            echo 'QUACK_CI_DOCKER_TIMEOUT=55m'
+            echo 'QUACK_CI_UNIFIED_MEMORY=1'
+          } >> "$GITHUB_ENV"
+      - uses: ./_ci/.github/actions/gpu-test
         with:
+          backend: ${{ matrix.backend }}
           cuda: ${{ matrix.cuda }}
-          image: ${{ env.IMAGE_CU132 }}
+          image: ${{ matrix.gpu == 'jetson-thor' && env.IMAGE_CU132_THOR || env.IMAGE_CU132 }}
           arch: ${{ matrix.arch }}
+          workdir: repo
+          isolated: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository }}
 
   test-vast:
     needs: changes
@@ -113,74 +148,128 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { leg: rtx5090, gpu: 'RTX 5090', num_gpus: 2, capability: '12.0', min_vram_mib: 30000, max_dph: 0.85 }
-          - { leg: b200, gpu: B200, num_gpus: 1, capability: '10.0', min_vram_mib: 175000, max_dph: 12 }
+          - { leg: rtx5090, gpu: 'RTX 5090', gpu_counts: [2, 4, 1], capability: '12.0', min_vram_mib: 30000, max_dph: 0.85 }
+          - { leg: b200, gpu: B200, gpu_counts: [1, 2], capability: '10.0', min_vram_mib: 175000, max_dph: 12 }
     name: test (${{ matrix.leg }} / cu132)
     runs-on: ubuntu-24.04
-    permissions: {}
-    environment: ${{ github.event_name == 'push' && 'vast-main' || 'gpu-ci' }}
+    # One main job owns each leg; don't supersede intermediate commits in a burst.
+    concurrency:
+      group: vast-${{ matrix.leg }}-${{ github.event_name == 'push' && vars.VAST_MAIN_REUSE == 'true' && 'main' || github.run_id }}
+      queue: max
+    permissions:
+      actions: read
+      contents: read
+    environment: ${{ github.event_name == 'push' && 'vast-main' || 'vast-pr' }}
     # Leave time for down even if a lost SSH connection exhausts the test step.
-    timeout-minutes: 75
+    timeout-minutes: ${{ matrix.leg == 'rtx5090' && 85 || 75 }}
     env:
       GPUBOX_ACCOUNT_ID: ${{ vars.GPUBOX_ACCOUNT_ID }}
+      REUSE: ${{ github.event_name == 'push' && vars.VAST_MAIN_REUSE == 'true' }}
+      LEG: ${{ matrix.leg }}
+      RENTAL_CONFIG: ${{ toJSON(matrix) }}
     steps:
-      # Never check out the code under test on the controller that holds the key.
-      - run: python3 -m pip install gpubox==0.2.3
-      - name: Rent one box (race the default spare)
+      # On pull_request_target github.sha is the trusted base commit, not the PR head.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/vast
+          persist-credentials: false
+      - run: python3 -m pip install "gpubox==$GPUBOX_VERSION"
+      - if: env.REUSE == 'true'
+        run: python3 -m pip install cryptography
+      - if: env.REUSE == 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: rental.fernet
+          key: vast-v1-${{ matrix.leg }}-${{ job.check_run_id }}
+      - name: Claim or rent a healthy box in GPU count preference order
         id: up
-        timeout-minutes: 17
+        timeout-minutes: ${{ matrix.leg == 'rtx5090' && 25 || 17 }}
         env:
           VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
-          LEG: ${{ matrix.leg }}
-          GPU: ${{ matrix.gpu }}
-          NUM_GPUS: ${{ matrix.num_gpus }}
-          CAPABILITY: ${{ matrix.capability }}
-          MIN_VRAM_MIB: ${{ matrix.min_vram_mib }}
-          MAX_DPH: ${{ matrix.max_dph }}
+          HANDOFF_KEY: ${{ github.event_name == 'push' && secrets.VAST_HANDOFF_KEY || '' }}
+          JOB_ID: ${{ job.check_run_id }}
         run: |
-          filters=(--provider vast --gpu "$GPU" --max-dph-per-gpu "$MAX_DPH" --ttl-min 65
-                   --min-cuda 13.2 --capability "$CAPABILITY" --min-vram-mib "$MIN_VRAM_MIB"
-                   --min-ram-gb 64 --must-reach https://github.com/)
-          if [[ $LEG == b200 ]]; then
-            # gpubox 0.2.3 search exits zero even for an empty offer list.
-            offers=$(gpubox search "${filters[@]}" --num-gpus "$NUM_GPUS")
-            if [[ $offers == '0 host(s) '* ]]; then
-              echo 'No single-B200 offers; requesting a two-B200 box.'
-              NUM_GPUS=2
-            fi
+          if [[ $REUSE == true && -f rental.fernet ]] && python3 .github/vast/handoff.py claim; then
+            exit 0
           fi
-          echo "num_gpus=$NUM_GPUS" >> "$GITHUB_OUTPUT"
-          gpubox up "${filters[@]}" --num-gpus "$NUM_GPUS" --image "$IMAGE_CU132" \
-            --namespace quack-ci --name "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$LEG" --overall-timeout 900
+          python3 .github/vast/rent.py
       - name: Fetch the exact commit and test it on the rental
+        id: test
         timeout-minutes: 45
         env:
           VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          NUM_GPUS: ${{ steps.up.outputs.num_gpus }}
+          COMPILE_JOBS: ${{ steps.up.outputs.compile_jobs }}
         run: |
           # Remote stdout is PR-controlled; it must not issue Actions workflow commands.
           marker=$(uuidgen)
           echo "::stop-commands::$marker"
           trap 'echo "::$marker::"' EXIT
-          gpubox run --env REPO_URL --env SHA --env NUM_GPUS --timeout-min 40 --script /dev/stdin <<'REMOTE'
+          rc=0
+          # A single 5090 has only 32 GB. Use the actual rental size, including on handoff.
+          export PYTEST_WORKERS=2
+          if [[ $LEG == rtx5090 ]]; then
+            PYTEST_WORKERS=$(jq -er '.meta.num_gpus' .gpubox/run.json)
+          fi
+          gpubox run --env REPO_URL --env SHA --env COMPILE_JOBS --env PYTEST_WORKERS --env REUSE --timeout-min 40 --script /dev/stdin <<'REMOTE' || rc=$?
           set -euo pipefail
           work=$(mktemp -d)
-          cd "$work"
-          git init -q
+          trap 'rm -rf -- "$work"' EXIT
+          # Keep TMPDIR outside the checkout: nested pytest sessions must not
+          # discover this repository's pyproject.toml and change their node IDs.
+          git init -q "$work/repo"
+          cd "$work/repo"
           git fetch --no-tags --depth=1 "$REPO_URL" "$SHA"
           git checkout -q --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$SHA"
           export PYTHONNOUSERSITE=1 TORCHINDUCTOR_COMPILE_THREADS=1 TRITON_DEFAULT_FP_FUSION=1
+          if [[ $REUSE == true ]]; then
+            export HOME="$work/home" XDG_CACHE_HOME="$work/home/.cache" TMPDIR="$work/tmp"
+            export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+            # PyTorch disables CUDA kernel caching if XDG_CACHE_HOME doesn't exist.
+            mkdir -p "$XDG_CACHE_HOME/torch/kernels" "$TMPDIR"
+            python3 -m venv --system-site-packages --without-pip "$work/venv"
+            source "$work/venv/bin/activate"
+          fi
           python3 -m pip install --break-system-packages --no-deps --no-build-isolation -q -e .
           python3 -m pip check
-          # Disposable, exclusive GPUs: one worker per GPU, no cache prune or free-GPU polling.
-          python3 -m pytest tests/ -n "$NUM_GPUS" --dist worksteal --max-worker-restart "$NUM_GPUS" \
-            --async-compile="$((8 * NUM_GPUS))" --async-compile-strict
+          python3 -m pytest tests/ -n "$PYTEST_WORKERS" --dist worksteal --max-worker-restart 2 \
+            --async-compile="$COMPILE_JOBS" --async-compile-strict || {
+              rc=$?
+              # Distinguish pytest's TESTS_FAILED (1) from setup/transport errors.
+              if [[ $rc == 1 ]]; then exit 41; fi
+              exit "$rc"
+            }
           REMOTE
+          if [[ $rc == 41 ]]; then
+            echo 'pytest_failed=true' >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          exit "$rc"
+      - name: Offer the rental to the next queued main job
+        id: offer
+        if: ${{ !cancelled() && env.REUSE == 'true' && (steps.test.outcome == 'success' || steps.test.outputs.pytest_failed == 'true') }}
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HANDOFF_KEY: ${{ secrets.VAST_HANDOFF_KEY }}
+          VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
+          COMPILE_JOBS: ${{ steps.up.outputs.compile_jobs }}
+          PYTEST_FAILED: ${{ steps.test.outputs.pytest_failed }}
+        run: python3 .github/vast/handoff.py offer
+      - name: Save encrypted handoff (short lease)
+        id: save
+        if: ${{ !cancelled() && steps.offer.outputs.next_job != '' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: rental.fernet
+          key: vast-v1-${{ matrix.leg }}-${{ steps.offer.outputs.next_job }}
       - name: Destroy the rental, including any unfinished race
-        if: always() && steps.up.outputs.run_id != ''
+        if: always() && steps.up.outputs.run_id != '' && steps.save.outcome != 'success'
         env:
           VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
           RUN_ID: ${{ steps.up.outputs.run_id }}

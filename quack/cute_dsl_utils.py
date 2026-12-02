@@ -105,6 +105,30 @@ def get_max_active_clusters(
     return cutlass.utils.HardwareInfo(device_id).get_max_active_clusters(cluster_size=cluster_size)
 
 
+def max_cluster_size(arch_major: int) -> int:
+    """Largest CTA cluster (in CTAs) that GPUs of this major arch can launch.
+
+    SM90 and SM10x (H100, B200/B300) launch up to 16 CTAs with the non-portable
+    cluster opt-in. Thor (SM110) and SM12x stop at the portable 8: a 16-CTA
+    launch fails with cudaErrorInvalidClusterSize even with
+    cudaFuncAttributeNonPortableClusterSizeAllowed. SM8x has no clusters.
+    """
+    if arch_major < 9:
+        return 1
+    return 16 if arch_major in (9, 10) else 8
+
+
+def max_full_gpu_cluster_size(arch_major: int) -> int:
+    """Largest cluster size whose clusters still spread over (nearly) every SM.
+
+    All CTAs of a cluster run in one GPC. Thor (SM110) has a single GPC with 8
+    SMs, so 8-CTA clusters only ever run on 8 of its 20 SMs, while 4-CTA
+    clusters reach all of them (measured with %smid). Elsewhere this is
+    max_cluster_size.
+    """
+    return 4 if arch_major == 11 else max_cluster_size(arch_major)
+
+
 def _parse_arch_str(arch_str: str) -> Tuple[int, int]:
     """Parse arch string (e.g. 'sm_90', 'sm90', '90', 'sm_100a') to (major, minor) tuple."""
     match = re.match(r"^(?:sm_?)?(\d+)(\d)([af]?)$", arch_str.strip(), re.IGNORECASE)

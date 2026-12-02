@@ -21,8 +21,15 @@
 #
 # DATE (YY.MM.DD) defaults to today; override it when the image was built or
 # pushed on an earlier day.
+# Set ARCH=arm64 to target linux/arm64 and publish a separate -arm64 tag.
 set -e
 
+ARCH=${ARCH:-amd64}
+case "$ARCH" in
+    amd64) arch_suffix= ;;
+    arm64) arch_suffix=-arm64 ;;
+    *) echo "Unsupported ARCH: $ARCH" >&2; exit 1 ;;
+esac
 DATE="${DATE:-$(date +%y.%m.%d)}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null)"; then
@@ -33,7 +40,8 @@ fi
 
 DOCKERHUB_USER="${DOCKERHUB_USER:-tridao}"
 REGISTRY_REPO="${REGISTRY_REPO:-${DOCKERHUB_USER}/quack-kernels-dev}"
-IMAGE="${REGISTRY_REPO}:${DATE}"
+tag="${DATE}${arch_suffix}"
+IMAGE="${REGISTRY_REPO}:${tag}"
 ZSTD_LEVEL="${ZSTD_LEVEL:-9}"
 
 DO_IMAGE=0
@@ -57,7 +65,7 @@ fi
 
 if [ "$DO_IMAGE" = 1 ]; then
     echo "=== Building $IMAGE ==="
-    docker build --platform linux/amd64 -f "$SCRIPT_DIR/Dockerfile" -t "$IMAGE" "$REPO_ROOT"
+    docker buildx build --load --platform "linux/$ARCH" -f "$SCRIPT_DIR/Dockerfile" -t "$IMAGE" "$REPO_ROOT"
     echo "Done: $IMAGE"
 fi
 
@@ -70,7 +78,7 @@ if [ "$DO_PUSH" = 1 ]; then
     # always re-pushes gzip). Reuses BuildKit's cache when --image ran first.
     echo "=== Pushing $IMAGE (OCI zstd level $ZSTD_LEVEL) ==="
     docker buildx build \
-        --platform linux/amd64 \
+        --platform "linux/$ARCH" \
         --output "type=image,name=${IMAGE},push=true,oci-mediatypes=true,compression=zstd,compression-level=${ZSTD_LEVEL},force-compression=true" \
         -f "$SCRIPT_DIR/Dockerfile" \
         "$REPO_ROOT"
@@ -78,7 +86,7 @@ fi
 
 if [ "$DO_SIF" = 1 ]; then
     source "$REPO_ROOT/tools/docker/sqsh.env"
-    SIF="${SIF_DIR:-$HOME}/kernel-dev-${DATE}.sif"
+    SIF="${SIF_DIR:-$HOME}/kernel-dev-${tag}.sif"
     SOURCE="docker://$IMAGE"
     if command -v docker >/dev/null 2>&1 && docker image inspect "$IMAGE" >/dev/null 2>&1; then
         SOURCE="docker-daemon://$IMAGE"
@@ -100,5 +108,5 @@ fi
 
 if [ "$DO_SQSH" = 1 ]; then
     source "$REPO_ROOT/tools/docker/build_sqsh.sh"
-    build_sqsh "$IMAGE" "$IMAGE" "${SQSH_DIR:-$HOME}/kernel-dev-${DATE}.sqsh"
+    build_sqsh "$IMAGE" "$IMAGE" "${SQSH_DIR:-$HOME}/kernel-dev-${tag}.sqsh" "$ARCH"
 fi

@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# General amd64 CUDA/PyTorch kernel-development image.
+# General amd64/arm64 CUDA/PyTorch kernel-development image.
 #
 # Design notes:
 # - Use Ubuntu as the final stage rather than nvidia/cuda:*-(base|devel). The
@@ -20,8 +20,9 @@
 # Build (needs RUN heredocs, cache and bind mounts: BuildKit, i.e. docker buildx,
 # or Podman/Buildah. The legacy docker builder cannot):
 #   tools/dev/docker/build.sh [--image] [--push] [--sif] [--sqsh]
-#   (tags tridao/quack-kernels-dev:YY.MM.DD; the script itself calls docker)
-# or by hand:
+#   (tags tridao/quack-kernels-dev:YY.MM.DD; ARCH=arm64 builds linux/arm64 and
+#   tags YY.MM.DD-arm64; the script itself calls docker)
+# or by hand (--platform linux/arm64 for ARM64):
 #   docker build --platform linux/amd64 -f tools/dev/docker/Dockerfile -t kernel-dev:cu135 .
 #   podman build --format docker --platform linux/amd64 -f tools/dev/docker/Dockerfile -t kernel-dev:cu135 .
 # Keep --format docker: in the default OCI format, Podman before 6.0 ignores SHELL,
@@ -35,25 +36,7 @@ ARG BASE_IMAGE=ubuntu:24.04
 
 # Build-time helpers, bind-mounted into the RUN steps below; never part of the image.
 FROM scratch AS helpers
-COPY --chmod=755 <<'BASH' /strip-elf
-#!/bin/bash
-# strip-elf PATH...: drop debug symbols from every shared object under each
-# directory and from each named binary. Paths that do not exist are skipped.
-set -euo pipefail
-for path in "$@"; do
-    if [ -d "$path" ]; then
-        find -H "$path" -type f \( -name '*.so' -o -name '*.so.*' \) -print0
-    elif [ -f "$path" ]; then
-        printf '%s\0' "$path"
-    fi
-done | xargs -0 -r -P"$(nproc)" -n 16 bash -c '
-    for elf in "$@"; do
-        if file "$elf" | grep -q "ELF.*not stripped"; then
-            strip --strip-unneeded "$elf" || true
-        fi
-    done
-' _
-BASH
+COPY --chmod=755 tools/docker/strip-elf.sh /strip-elf
 
 FROM ${BASE_IMAGE} AS base
 
@@ -79,6 +62,7 @@ ENV LANG=C.UTF-8 \
 # the stage: every ARG in scope is part of the cache key of all later RUNs, so
 # a Python pin declared up here would rebuild this multi-GB layer on each bump.
 ARG DEBIAN_FRONTEND=noninteractive
+ARG TARGETARCH
 ARG PYTHON_VERSION=3.12
 ARG CUDA_APT_SUFFIX=13-5
 
@@ -94,8 +78,14 @@ RUN --mount=type=bind,from=helpers,source=/strip-elf,target=/usr/local/bin/strip
 set -euo pipefail
 apt-get update
 apt-get install -y --no-install-recommends ca-certificates curl gnupg
+# CUDA repo and the native Nsight directories; everything else in them is cross-arch.
+case "$TARGETARCH" in
+    amd64) cuda_repo=x86_64 ncu_target=linux-desktop-glibc_2_11_3-x64 nsys_arch=linux-x64 ;;
+    arm64) cuda_repo=sbsa ncu_target=linux-desktop-t210-a64 nsys_arch=linux-armv8 ;;
+    *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;;
+esac
 curl -fsSL -o /tmp/cuda-keyring.deb \
-    https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+    "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/${cuda_repo}/cuda-keyring_1.1-1_all.deb"
 dpkg -i /tmp/cuda-keyring.deb
 apt-get update
 apt-get install -y --no-install-recommends \
@@ -150,21 +140,21 @@ rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
 rm -rf \
         /opt/nvidia/nsight-compute/*/docs \
         /opt/nvidia/nsight-compute/*/host \
-        /opt/nvidia/nsight-compute/*/target/linux-desktop-t210-a64 \
-        /opt/nvidia/nsight-compute/*/target/linux-desktop-glibc_2_11_3-x86 \
         /opt/nvidia/nsight-compute/*/extras/python \
         /opt/nvidia/nsight-compute/*/extras/samples \
         /opt/nvidia/nsight-systems/*/documentation \
-        /opt/nvidia/nsight-systems/*/host-linux-x64 \
-        /opt/nvidia/nsight-systems/*/target-linux-x64/samples \
+        /opt/nvidia/nsight-systems/*/host-${nsys_arch} \
+        /opt/nvidia/nsight-systems/*/target-*/samples \
         /usr/local/cuda/compute-sanitizer/docs \
         /usr/local/cuda/extras/CUPTI/doc \
         /usr/local/cuda/extras/CUPTI/samples
+find /opt/nvidia/nsight-compute/*/target -mindepth 1 -maxdepth 1 \
+    ! -name "$ncu_target" -exec rm -rf {} +
 # nvprune (47 MB, prunes fat objects and static libraries) is left out for size.
 rm -f \
-        /usr/local/cuda/targets/x86_64-linux/lib/libcupti_static.a \
-        /usr/local/cuda/targets/x86_64-linux/lib/libnvperf_host_static.a \
-        /usr/local/cuda/targets/x86_64-linux/lib/libnvptxcompiler_static.a \
+        /usr/local/cuda/lib64/libcupti_static.a \
+        /usr/local/cuda/lib64/libnvperf_host_static.a \
+        /usr/local/cuda/lib64/libnvptxcompiler_static.a \
         /usr/local/cuda/bin/nvprune
 # cuda-gdb ships one TUI build per Python version; keep the one for this image's Python.
 find /usr/local/cuda/bin/ -name 'cuda-gdb-python3.*-tui' \
@@ -173,13 +163,16 @@ find /usr /opt/nvidia -type d -name __pycache__ -prune -exec rm -rf {} +
 strip-elf /usr/local/cuda /opt/nvidia \
     /usr/local/cuda/bin/cuda-gdb-minimal \
     /usr/local/cuda/bin/cuda-gdb-python${PYTHON_VERSION}-tui \
-    /opt/nvidia/nsight-systems/*/target-linux-x64/plugins/efa_metrics/nic_sampler
+    /opt/nvidia/nsight-systems/*/target-*/plugins/efa_metrics/nic_sampler
 # Preserve every path; coalesce identical large files only within this package.
 hardlink -t -s 4MiB /opt/nvidia/nsight-systems
 echo '/usr/local/cuda/nvvm/lib64' > /etc/ld.so.conf.d/010-cuda-nvvm.conf
 ldconfig
 rm -f /tmp/cuda-keyring.deb /usr/local/bin/nsys-ui /usr/local/cuda/bin/ncu-ui
 rm -rf /var/lib/apt/lists/*
+# The profiler CLIs must survive the cleanup above (no GPU needed for --version).
+/usr/local/cuda/bin/ncu --version >/dev/null
+/usr/local/cuda/bin/nsys --version >/dev/null
 BASH
 
 ENV PATH=/usr/local/cuda/bin:${PATH}
@@ -229,6 +222,7 @@ uv pip install --system --index-url "https://download.pytorch.org/whl/${TORCH_CU
 uv pip install --system "nvidia-cudnn-cu13==${CUDNN_VERSION}" "nvidia-cublas==${CUBLAS_VERSION}"
 python${PYTHON_VERSION} - <<'PY'
 from importlib.metadata import distribution, version
+import platform
 import re
 
 torch = distribution("torch")
@@ -241,6 +235,20 @@ for name in ("nvidia-cudnn-cu13", "nvidia-cublas"):
     )
     assert count == 1, f"expected one torch pin for {name}, found {count}"
 meta.write_text(text)
+
+# The 0.8.1 aarch64 wheel's filename is correct, but its internal WHEEL tag
+# says manylinux2014_sbsa (not a Python platform). Verify the ELF machine
+# before correcting the tag so `uv pip check` can validate the installation.
+cusparselt = distribution("nvidia-cusparselt-cu13")
+wheel, = (f.locate() for f in cusparselt.files if f.match("*.dist-info/WHEEL"))
+tag = "Tag: py3-none-manylinux2014_sbsa\n"
+text = wheel.read_text()
+if tag in text:
+    assert platform.machine() == "aarch64" and cusparselt.version == "0.8.1"
+    with cusparselt.locate_file("nvidia/cusparselt/lib/libcusparseLt.so.0").open("rb") as lib:
+        header = lib.read(20)
+    assert header[:6] == b"\x7fELF\x02\x01" and int.from_bytes(header[18:20], "little") == 183
+    wheel.write_text(text.replace(tag, "Tag: py3-none-manylinux2014_aarch64\n"))
 PY
 
 uv pip install --system \
@@ -300,12 +308,16 @@ done
 # Query the loaded library, not just its wheel metadata. No GPU required.
 python${PYTHON_VERSION} - <<'PY'
 import os
+import platform
 import torch
 
 major, minor, patch, *_ = map(int, os.environ["CUDNN_VERSION"].split("."))
 expected = major * 10000 + minor * 100 + patch
 loaded = torch.backends.cudnn.version()
 assert loaded == expected, f"torch loaded cuDNN {loaded}, expected {expected}"
+if platform.machine() == "aarch64":
+    # Unlike torch.cuda.get_arch_list(), this build-time query needs no GPU.
+    assert "sm_110" in torch._C._cuda_getArchFlags().split(), "torch lacks Thor kernels"
 PY
 
 # Bake bytecode for the imports nearly every session starts with (about 41 MB).
@@ -318,7 +330,7 @@ BASH
 # resolve dependencies; gh's only one is git, installed by the system layer.
 ARG GH_VERSION=2.105.0
 RUN curl -fsSL -o /tmp/gh.deb \
-        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.deb" && \
+        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${TARGETARCH}.deb" && \
     dpkg -i /tmp/gh.deb && rm /tmp/gh.deb
 
 RUN mkdir -p /workspace && chmod 0777 /workspace

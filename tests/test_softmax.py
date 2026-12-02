@@ -4,7 +4,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-
+from quack.cute_dsl_utils import max_cluster_size
 from quack.softmax import softmax, softmax_fwd, softmax_bwd
 
 
@@ -32,12 +32,15 @@ TOLERANCES = {
 # @pytest.mark.parametrize("M", [1])
 def test_softmax(M, N, input_dtype, use_compile):
     """Test Softmax forward and backward passes against reference implementation."""
-    major, _ = torch.cuda.get_device_capability()
-    if major == 12:
-        # SM12x 99 KB SMEM: bwd stores 2 tensors; fp32 exceeds at N > 64K, fp16/bf16 at N > 128K
-        smem_n_limit = 65536 if input_dtype == torch.float32 else 131072
-        if N > smem_n_limit:
-            pytest.skip("SM12x: exceeds 99 KB SMEM")
+    # The fwd stages the x row in SMEM and the bwd the y and dy rows, split over at most
+    # max_cluster_size CTAs. Shapes that don't fit even at the max cluster size are
+    # skipped: e.g. the bwd for fp32 N > 64K and fp16/bf16 N > 128K on SM12x (99 KB,
+    # cluster <= 8), and for fp32 N > 128K on SM110 (227 KB, cluster <= 8).
+    props = torch.cuda.get_device_properties()
+    row_smem_per_cta = N * input_dtype.itemsize // max_cluster_size(props.major)
+    if row_smem_per_cta > props.shared_memory_per_block_optin:
+        pytest.skip(f"sm_{props.major}x: fwd exceeds SMEM even at the max cluster size")
+    skip_bwd = 2 * row_smem_per_cta > props.shared_memory_per_block_optin
     device = "cuda"
     atol, rtol = TOLERANCES[input_dtype]
     function = torch.compile(softmax, fullgraph=True) if use_compile else softmax
@@ -51,20 +54,23 @@ def test_softmax(M, N, input_dtype, use_compile):
     # numerical / property assertions.
     out = function(x)
     out_ref = F.softmax(x_ref, dim=-1)
-    dy = torch.randn_like(out)
-    torch.cuda.synchronize()  # without sync, torch.autograd gets wrong results
-    (dx,) = torch.autograd.grad(out, x, grad_outputs=dy)
-    (dx_ref,) = torch.autograd.grad(out_ref, x_ref, grad_outputs=dy)
+    if not skip_bwd:
+        dy = torch.randn_like(out)
+        torch.cuda.synchronize()  # without sync, torch.autograd gets wrong results
+        (dx,) = torch.autograd.grad(out, x, grad_outputs=dy)
+        (dx_ref,) = torch.autograd.grad(out_ref, x_ref, grad_outputs=dy)
 
     assert out.shape == x.shape
     assert out.dtype == input_dtype
-    assert dx.shape == dy.shape
-    assert dx.dtype == input_dtype
     torch.testing.assert_close(out, out_ref, atol=atol, rtol=rtol)
     sums = torch.sum(out, dim=-1)
     torch.testing.assert_close(sums, torch.ones_like(sums), atol=1e-4, rtol=1e-4)
     assert (out >= 0).all()
     assert (out <= 1).all()
+    if skip_bwd:
+        return
+    assert dx.shape == dy.shape
+    assert dx.dtype == input_dtype
     torch.testing.assert_close(dx, dx_ref, atol=atol, rtol=rtol)
 
 

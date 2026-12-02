@@ -14,7 +14,7 @@ jobs:
     environment: vast-main
     timeout-minutes: 5
     steps:
-      - run: python3 -m pip install gpubox==0.2.3
+      - run: python3 -m pip install gpubox==0.2.4
       - env:
           VASTAI_API_KEY: ${{ secrets.VASTAI_API_KEY }}
           GPUBOX_ACCOUNT_ID: ${{ vars.GPUBOX_ACCOUNT_ID }}
