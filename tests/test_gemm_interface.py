@@ -2143,3 +2143,119 @@ def test_fp4_splitk_k0_and_compile_edge_cases():
     _, post_fw = gemm_act(A_fw, B_fw, activation="silu", config=cfg_sk2, tuned=False)
     ref_fw = F.silu(A_fw.float() @ B_fw.float())
     _assert_close_vs_fp32(post_fw, ref_fw, F.silu(A_fw @ B_fw), eps=1e-3)
+
+
+def test_call_cache_keys_pinned_config_by_value(monkeypatch):
+    """Regression test for issue #262: eager _call_cache must key pinned GemmConfig
+    by value, not id(). Equal fresh configs share one entry, and a different config
+    allocated at a freed config's address launches its own kernel plan."""
+    import gc
+    import quack.epilogue.frontend as epi_frontend
+    import quack.gemm as gemm_mod
+    import quack.gemm_interface as gi
+    import quack.gemm_runtime.host as gemm_host
+    from quack.epilogue.library import identity_epi
+    from quack.gemm_runtime.host import BoundedPlanCache
+
+    dev = torch.device("cuda")
+    cap = get_device_capacity(dev)[0]
+    torch.manual_seed(262)
+    M, N, K = 256, 384, 256
+    A = torch.randn((M, K), device=dev, dtype=torch.bfloat16) / math.sqrt(K)
+    B = torch.randn((K, N), device=dev, dtype=torch.bfloat16) / math.sqrt(K)
+    ref_fp32 = A.float() @ B.float()
+    ref_bf16 = A @ B
+
+    def mk(tile_n: int) -> GemmConfig:
+        return GemmConfig(
+            tile_m=128,
+            tile_n=tile_n,
+            cluster_m=1,
+            cluster_n=1,
+            pingpong=False,
+            is_dynamic_persistent=False,
+            device_capacity=cap,
+        )
+
+    launched_plans = []
+    orig_run = gemm_host.run_gemm_epi_plan
+
+    def spy_run(plan, *args, **kwargs):
+        launched_plans.append(plan)
+        return orig_run(plan, *args, **kwargs)
+
+    for mod_ns in (gemm_host, gemm_mod, epi_frontend, gi):
+        monkeypatch.setattr(mod_ns, "run_gemm_epi_plan", spy_run)
+
+    epi_cache = BoundedPlanCache()
+    default_cache = BoundedPlanCache()
+    monkeypatch.setattr(identity_epi, "_call_cache", epi_cache)
+    monkeypatch.setattr(gi._DEFAULT_GEMM_MOD, "_call_cache", default_cache)
+
+    cases = [
+        (
+            "identity_epi",
+            epi_cache,
+            lambda cfg, out: identity_epi(A, B, out={"D": out}, tuned=False, config=cfg)["D"],
+        ),
+        (
+            "gemm",
+            default_cache,
+            lambda cfg, out: gemm(A, B, out=out, tuned=False, config=cfg),
+        ),
+    ]
+
+    for label, cache, run_fn in cases:
+        out = torch.empty((M, N), device=dev, dtype=A.dtype)
+
+        # 1. Populate with a temporary 128x192 config, verify equal fresh instance
+        #    shares the exact same cache entry (different id(), same value).
+        tmp = mk(192)
+        freed_id = id(tmp)
+        launched_plans.clear()
+        res = run_fn(tmp, out)
+        _assert_close_vs_fp32(res, ref_fp32, ref_bf16, eps=1e-3)
+        plan_192 = launched_plans[-1]
+        assert plan_192.tile_N == 192, f"{label}: expected tile_N=192, got {plan_192.tile_N}"
+        assert len(cache) == 1
+
+        same_val = mk(192)
+        assert same_val == tmp and id(same_val) != freed_id
+        launched_plans.clear()
+        res_same = run_fn(same_val, out)
+        _assert_close_vs_fp32(res_same, ref_fp32, ref_bf16, eps=1e-3)
+        assert len(cache) == 1, f"{label}: equal GemmConfig must share one _call_cache entry"
+        assert launched_plans[-1] is plan_192
+
+        # 2. Key holds the GemmConfig by value, not its id(). Delete tmp and try
+        #    to reclaim its address with a different config (under id()-keying,
+        #    tmp is freed immediately and CPython reuses freed_id within dozens
+        #    of allocations; under value-keying, the cache pins tmp and freed_id
+        #    cannot be reused while cached).
+        assert all(freed_id not in k and same_val in k for k in cache), (
+            f"{label}: expected GemmConfig value (not id()) in _call_cache key"
+        )
+        del tmp
+        gc.collect()
+        hold, reused = [], None
+        for _ in range(4_000):
+            c = mk(128)
+            if id(c) == freed_id:
+                reused = c
+                break
+            hold.append(c)
+
+        # 3. Calling with the different config (on the reused address if freed)
+        #    must dispatch a 128x128 plan rather than hitting the 128x192 entry.
+        cfg_128 = reused if reused is not None else mk(128)
+        launched_plans.clear()
+        res_128 = run_fn(cfg_128, out)
+        _assert_close_vs_fp32(res_128, ref_fp32, ref_bf16, eps=1e-3)
+        plan_128 = launched_plans[-1]
+        assert plan_128.tile_N == 128, (
+            f"{label}: stale _call_cache hit on reused id(): "
+            f"expected tile_N=128, got {plan_128.tile_N}"
+        )
+        assert plan_128.compiled_fn is not plan_192.compiled_fn
+        assert len(cache) == 2
+        del hold
