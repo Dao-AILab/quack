@@ -830,6 +830,157 @@ def test_rms_final_reduce(M, N, input_dtype):
     assert (rstd - rstd_ref).abs().max() < 1e-5
 
 
+@pytest.mark.parametrize("input_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "M, full_N, col_start, col_end",
+    [
+        (17, 3, 0, 2),  # stride(0)=3 not divisible by gcd(2, max_vec)=2 (gemm_rms N=384 sink slice)
+        (1, 3, 0, 2),  # M=1 with non-divisible stride(0)
+        (17, 4, 1, 3),  # stride(0)=4 divisible by 2, but base ptr shifted by 1 elem
+        (17, 6, 2, 6),  # stride(0)=6 and base ptr shifted by 2 elems -> vecsize=2
+        (17, 5, 1, 5),  # stride(0)=5 odd, N=4, shifted base ptr -> vecsize=1
+    ],
+)
+def test_rms_final_reduce_strided(M, full_N, col_start, col_end, input_dtype):
+    """Strided/sliced views must derive vecsize from actual stride & pointer alignment."""
+    torch.random.manual_seed(0)
+    scale = 1.0 / 384
+    eps = 1e-6
+    backing = torch.randn((M, full_N), device="cuda", dtype=input_dtype).abs() + 0.1
+    x = backing[:, col_start:col_end]
+    rstd = rms_final_reduce(x, scale=scale, eps=eps)
+    rstd_ref = torch.rsqrt(x.float().sum(dim=-1) * scale + eps)
+    torch.testing.assert_close(rstd, rstd_ref, atol=1e-5, rtol=1e-5)
+
+    # Non-last-dim-contiguous (transposed) input must also succeed and match numerically.
+    k = col_end - col_start
+    if M > 1:
+        x_t = (torch.randn((k, M), device="cuda", dtype=input_dtype).abs() + 0.1).T
+        assert x_t.stride(1) == M
+        rstd_t = rms_final_reduce(x_t, scale=scale, eps=eps)
+        rstd_t_ref = torch.rsqrt(x_t.float().sum(dim=-1) * scale + eps)
+        torch.testing.assert_close(rstd_t, rstd_t_ref, atol=1e-5, rtol=1e-5)
+
+
+def test_rms_final_reduce_edge_cases():
+    """Empty M/N shapes and invalid dtype/output-stride checks."""
+    eps = 1e-6
+    rstd_empty_m = rms_final_reduce(torch.empty((0, 2), device="cuda", dtype=torch.float32), 1.0)
+    assert rstd_empty_m.shape == (0,) and rstd_empty_m.dtype == torch.float32
+
+    rstd_empty_n = rms_final_reduce(
+        torch.empty((5, 0), device="cuda", dtype=torch.float32), 1.0, eps=eps
+    )
+    torch.testing.assert_close(
+        rstd_empty_n, torch.full((5,), eps**-0.5, device="cuda", dtype=torch.float32)
+    )
+    rstd_zero_eps = rms_final_reduce(
+        torch.empty((3, 0), device="cuda", dtype=torch.float32), 1.0, eps=0.0
+    )
+    assert torch.isinf(rstd_zero_eps).all() and (rstd_zero_eps > 0).all()
+    rstd_neg_eps = rms_final_reduce(
+        torch.empty((3, 0), device="cuda", dtype=torch.float32), 1.0, eps=-1.0
+    )
+    assert torch.isnan(rstd_neg_eps).all()
+
+    with pytest.raises(TypeError, match="rms_final_reduce supports"):
+        rms_final_reduce(torch.zeros((4, 2), device="cuda", dtype=torch.int32), 1.0)
+
+    from quack.compile_utils import tensor_align_elems
+    from quack.rms_final_reduce import _rms_final_reduce_out
+
+    with pytest.raises(ValueError, match="contiguous"):
+        _rms_final_reduce_out(
+            torch.ones((4, 2), device="cuda", dtype=torch.float32),
+            torch.empty(8, device="cuda", dtype=torch.float32)[::2],
+            1.0,
+            eps,
+        )
+
+    # Odd element_size must never overclaim pointer alignment (e.g. 3B elems at ptr=48).
+    class _OddElemTensor:
+        ndim = 1
+        shape = (10,)
+
+        def element_size(self):
+            return 3
+
+        def data_ptr(self):
+            return 48
+
+        def stride(self):
+            return (1,)
+
+    div = tensor_align_elems(_OddElemTensor())
+    assert 48 % (div * 3) == 0 and div >= 1
+
+
+@pytest.mark.parametrize("batch", [None, 3])
+def test_gemm_rms_eager_strided_sink_slice(monkeypatch, tmp_path, batch):
+    """Regression: eager gemm_rms with N=384 and tile_n in {128, 256} allocates a
+    3-column worst-case sink buffer, then slices [..., :2] (stride (..., 3, 1))
+    when tile_n=256 wins. _rms_finalize flattens that view to (B*M, 2) with
+    stride (3, 1) and passes it to rms_final_reduce, which previously crashed
+    TVM-FFI stride divisibility."""
+    import math as _math
+
+    import quack.gemm_interface as gi
+    import quack.gemm_runtime.autotune as epi_autotune
+    from quack.cute_dsl_utils import get_device_capacity
+    from quack.gemm_config import GemmConfig
+
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    cfg_128 = GemmConfig(tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, device_capacity=cap)
+    cfg_256 = GemmConfig(
+        tile_m=128, tile_n=256, cluster_m=1, cluster_n=1, pingpong=False, device_capacity=cap
+    )
+    monkeypatch.setattr(
+        epi_autotune, "_config_space", lambda mod, device, transform_a=None: [cfg_128, cfg_256]
+    )
+    monkeypatch.setattr(epi_autotune, "_MOD_TUNERS", {})
+    # Deterministically select cfg_256 (n_tiles=2) while preserving real failure
+    # detection (never turn an inf/failed bench into a finite timing).
+    orig_bench = epi_autotune.Autotuner._bench
+
+    def fake_bench(self, *args, config, **meta):
+        res = orig_bench(self, *args, config=config, **meta)
+        if not all(_math.isfinite(v) for v in res):
+            return res
+        t = 1.0 if config.kwargs["config"].tile_n == 256 else 2.0
+        return [t, t, t]
+
+    monkeypatch.setattr(epi_autotune.Autotuner, "_bench", fake_bench)
+
+    seen_partials = []
+    orig_reduce = gi.rms_final_reduce
+
+    def spy_reduce(x, scale, eps=1e-6):
+        seen_partials.append((tuple(x.shape), tuple(x.stride())))
+        return orig_reduce(x, scale, eps=eps)
+
+    monkeypatch.setattr(gi, "rms_final_reduce", spy_reduce)
+
+    torch.manual_seed(0)
+    M, N, K = 17, 384, 256
+    lead = (M,) if batch is None else (batch, M)
+    b_shape = (K, N) if batch is None else (batch, K, N)
+    A = torch.randn((*lead, K), device="cuda", dtype=torch.bfloat16) / (K**0.5)
+    B = torch.randn(b_shape, device="cuda", dtype=torch.bfloat16) / (K**0.5)
+    w = torch.randn(N, device="cuda", dtype=torch.bfloat16)
+    out, rstd = gemm_rms(A, B, norm_weight=w, tuned=True)
+    # Prove the test actually exercised the strided (stride(0)=3, N=2) sink slice.
+    assert seen_partials == [((M if batch is None else batch * M, 2), (3, 1))]
+    out_ref_fp32, rstd_ref_fp32 = gemm_rms_ref(A.float(), B.float(), norm_weight=w.float())
+    out_ref_pt, rstd_ref_pt = gemm_rms_ref(A, B, norm_weight=w)
+    assert (out - out_ref_fp32).abs().max().item() <= 2 * (
+        out_ref_pt - out_ref_fp32
+    ).abs().max().item() + 1e-3
+    assert (rstd - rstd_ref_fp32).abs().max().item() <= 2 * (
+        rstd_ref_pt - rstd_ref_fp32
+    ).abs().max().item() + 1e-3
+
+
 @pytest.mark.parametrize("use_compile", [False, True])
 @pytest.mark.parametrize("premult_dtype", [None, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("has_norm_weight", [False, True])

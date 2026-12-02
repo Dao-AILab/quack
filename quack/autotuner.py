@@ -114,6 +114,7 @@ class Autotuner:
         prune_configs_by: Optional[Dict] = None,
         do_bench=None,
         cache_results=False,
+        extra_key_fn=None,
     ):
         """
         :param prune_configs_by: a dict of functions that are used to prune configs, fields:
@@ -127,9 +128,13 @@ class Autotuner:
             self.configs = configs
         signature = inspect.signature(fn)
         self.keys = key
+        self.extra_key_fn = extra_key_fn
         self.cache: Dict[Tuple, AutotuneConfig] = {}
         self.arg_names = list(signature.parameters.keys())
         self._arg_name_set = frozenset(self.arg_names)
+        self._key_positions = [
+            (k, self.arg_names.index(k) if k in self.arg_names else -1) for k in self.keys
+        ]
         self.cache_results = (
             cache_results or os.getenv(f"{PACKAGE_NAME.upper()}_CACHE_AUTOTUNING", None) == "1"
         )
@@ -311,7 +316,12 @@ class Autotuner:
             # list). Plain-value tuples; stringified only when persisted to
             # the disk cache (see check_disk_cache / cache.put). The merged
             # named-args view is materialized only on a miss, for pruning.
-            key = [kwargs[k] for k in self.keys if k in kwargs]
+            key = []
+            for k, pos in self._key_positions:
+                if k in kwargs:
+                    key.append(kwargs[k])
+                elif 0 <= pos < len(args):
+                    key.append(args[pos])
             arg_names = self.arg_names
             arg_name_set = self._arg_name_set
             # Stamp compute capability once on the first CUDA tensor across
@@ -340,6 +350,8 @@ class Autotuner:
                     key.append(tuple(arg.shape))
                     key.append(tuple([s if s < 2 else 2 for s in arg.stride()]))
                     key.append(arg.dtype)
+            if self.extra_key_fn is not None:
+                key.append(self.extra_key_fn(dict(zip(arg_names, args)) | kwargs))
             key = tuple(key)
             if key not in self.cache:
                 self.nargs = dict(zip(self.arg_names, args))
@@ -570,7 +582,13 @@ class AutotuneConfig:
 
 
 def autotune(
-    configs, key=None, prune_configs_by=None, restore_value=None, do_bench=None, cache_results=True
+    configs,
+    key=None,
+    prune_configs_by=None,
+    restore_value=None,
+    do_bench=None,
+    cache_results=True,
+    extra_key_fn=None,
 ):
     f"""
     Decorator for auto-tuning a function function.
@@ -609,6 +627,7 @@ def autotune(
             prune_configs_by=prune_configs_by,
             do_bench=do_bench,
             cache_results=cache_results,
+            extra_key_fn=extra_key_fn,
         )
 
     return decorator

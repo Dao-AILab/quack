@@ -385,3 +385,157 @@ def test_cross_entropy_bwd_stride0_dloss():
     loss_ref = F.cross_entropy(x_ref, target, reduction="none")
     (dx_ref,) = torch.autograd.grad(loss_ref, x_ref, grad_outputs=torch.ones_like(loss_ref))
     torch.testing.assert_close(dx, dx_ref.to(torch.bfloat16), atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("input_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("layout", ["stride_only", "ptr_shifted", "transposed", "odd_n"])
+def test_cross_entropy_strided_and_unaligned(input_dtype, layout):
+    """Cross entropy fwd (with and without fused dx) and bwd must derive alignment from
+    actual strides/pointers and support odd N bf16 without 16-bit cp.async."""
+    from quack.cross_entropy import cross_entropy_bwd_out, cross_entropy_fwd_out
+
+    device = "cuda"
+    atol, rtol = (1e-4, 1e-4) if input_dtype == torch.float32 else (2e-2, 2e-2)
+    torch.random.manual_seed(0)
+    M = 17
+    if layout == "stride_only":
+        backing = 0.1 * torch.randn(M, 5, device=device, dtype=input_dtype)
+        x = backing[:, :4]
+        assert x.data_ptr() % 16 == 0 and x.stride() == (5, 1)
+    elif layout == "ptr_shifted":
+        backing = 0.1 * torch.randn(M, 8, device=device, dtype=input_dtype)
+        x = backing[:, 1:5]
+        assert x.stride() == (8, 1) and x.data_ptr() % 16 != 0
+    elif layout == "transposed":
+        x = (0.1 * torch.randn(4, M, device=device, dtype=input_dtype)).t()
+        assert x.stride() == (1, 17)
+    elif layout == "odd_n":
+        x = 0.1 * torch.randn(M, 5, device=device, dtype=input_dtype)
+
+    N = x.size(1)
+    target = torch.randint(0, N, (M * 2,), device=device, dtype=torch.int64)[::2]
+    weight = (torch.rand(N * 2, device=device, dtype=torch.float32) + 0.1)[::2]
+
+    # Autograd fwd + bwd path.
+    x_leaf = x.detach().requires_grad_(True)
+    x_ref = x.detach().float().requires_grad_(True)
+    loss = cross_entropy(x_leaf, target, weight=weight, reduction="none")
+    loss_ref = F.cross_entropy(x_ref, target, weight=weight, reduction="none")
+    dloss = torch.randn_like(loss)
+    (dx,) = torch.autograd.grad(loss, x_leaf, grad_outputs=dloss)
+    (dx_ref,) = torch.autograd.grad(loss_ref, x_ref, grad_outputs=dloss, retain_graph=True)
+    torch.testing.assert_close(loss, loss_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(dx, dx_ref.to(input_dtype), atol=atol, rtol=rtol)
+
+    # Fused fwd+dx path with strided dx output buffer.
+    loss_out = torch.empty(M, device=device, dtype=torch.float32)
+    lse_out = torch.empty(M, device=device, dtype=torch.float32)
+    dx_out = torch.empty(M, N + 1, device=device, dtype=input_dtype)[:, :N]
+    cross_entropy_fwd_out(x, target, None, loss_out, lse_out, dx_out, weight)
+    (dx_unit_ref,) = torch.autograd.grad(loss_ref, x_ref, grad_outputs=torch.ones_like(loss_ref))
+    torch.testing.assert_close(loss_out, loss_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(dx_out, dx_unit_ref.to(input_dtype), atol=atol, rtol=rtol)
+
+    # Direct bwd_out with strided dx buffer.
+    dx_bwd_out = torch.empty(M, N + 1, device=device, dtype=input_dtype)[:, :N]
+    cross_entropy_bwd_out(x, target, dloss, lse_out, dx_bwd_out, weight)
+    torch.testing.assert_close(dx_bwd_out, dx_ref.to(input_dtype), atol=atol, rtol=rtol)
+
+
+def test_cross_entropy_strided_target_logit():
+    """2D target_logit with K != N and non-divisible row stride must not inherit x's div."""
+    device = "cuda"
+    torch.random.manual_seed(0)
+    M, N, K = 17, 16, 11
+    x = 0.1 * torch.randn(M, N, device=device, dtype=torch.float32)
+    tl_backing = 0.1 * torch.randn(M, 13, device=device, dtype=torch.float32)
+    target_logit = tl_backing[:, :K]
+    assert target_logit.stride() == (13, 1)
+    target = torch.randint(0, K, (M,), device=device, dtype=torch.int64)
+    loss, lse = cross_entropy_fwd(x, target, target_logit=target_logit, return_lse=True)
+    lse_ref = torch.logsumexp(x.float(), dim=-1)
+    gathered = target_logit.float().gather(1, target.unsqueeze(1)).squeeze(1)
+    loss_ref = lse_ref - gathered
+    torch.testing.assert_close(lse, lse_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(loss, loss_ref, atol=1e-4, rtol=1e-4)
+
+
+def test_cross_entropy_weighted_lse_partial():
+    """Weighted partial-LSE cross entropy: weight length is vocab size V, not lse_partial width."""
+    device = "cuda"
+    torch.random.manual_seed(0)
+    M, V, num_chunks = 17, 1024, 8
+    x = (0.1 * torch.randn(M, V, device=device, dtype=torch.bfloat16)).requires_grad_(True)
+    target = torch.randint(0, V, (M,), device=device, dtype=torch.int64)
+    weight = torch.rand(V, device=device, dtype=torch.float32) + 0.1
+    with torch.no_grad():
+        lse_partial = x.view(M, num_chunks, V // num_chunks).float().logsumexp(dim=-1)
+    loss = cross_entropy(x, target, lse_partial=lse_partial, weight=weight, reduction="none")
+    dloss = torch.randn_like(loss)
+    (dx,) = torch.autograd.grad(loss, x, grad_outputs=dloss)
+
+    x_ref = x.detach().float().requires_grad_(True)
+    loss_ref = F.cross_entropy(x_ref, target, weight=weight, reduction="none")
+    (dx_ref,) = torch.autograd.grad(loss_ref, x_ref, grad_outputs=dloss)
+    torch.testing.assert_close(loss, loss_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(dx, dx_ref.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
+
+    # Mismatched weight lengths must be rejected on host instead of indexing OOB in kernel.
+    with pytest.raises(AssertionError, match="weight length"):
+        cross_entropy_fwd(
+            torch.randn(4, 8, device=device, dtype=torch.float32),
+            torch.zeros(4, device=device, dtype=torch.int64),
+            weight=torch.ones(3, device=device, dtype=torch.float32),
+        )
+    with pytest.raises(AssertionError, match="weight length"):
+        cross_entropy_fwd(
+            lse_partial,
+            target,
+            target_logit=x,
+            weight=torch.ones(num_chunks, device=device, dtype=torch.float32),
+        )
+    with pytest.raises(AssertionError, match="weight length"):
+        cross_entropy_bwd(
+            torch.randn(4, 8, device=device, dtype=torch.float32),
+            torch.zeros(4, device=device, dtype=torch.int64),
+            torch.ones(4, device=device, dtype=torch.float32),
+            torch.zeros(4, device=device, dtype=torch.float32),
+            weight=torch.ones(3, device=device, dtype=torch.float32),
+        )
+
+    # Non-online path (return_dx=True) with all -inf row must produce -inf LSE, not NaN.
+    x_neginf = torch.full((2, 8), float("-inf"), device=device, dtype=torch.float32)
+    t_neginf = torch.zeros(2, device=device, dtype=torch.int64)
+    _, lse_neginf, dx_neginf = cross_entropy_fwd(
+        x_neginf, t_neginf, return_lse=True, return_dx=True
+    )
+    assert torch.isneginf(lse_neginf).all() and not torch.isnan(lse_neginf).any()
+    assert not torch.isnan(dx_neginf).any()
+
+
+def test_cross_entropy_wide_nonround_padded_cta():
+    """Regression: wide non-round N=131076 bf16 leaves the last cluster CTA entirely OOB;
+    online_softmax_reduce must not produce NaN."""
+    from quack.cute_dsl_utils import max_cluster_size
+
+    props = torch.cuda.get_device_properties()
+    N = 131076
+    dtype = torch.bfloat16
+    row_smem_per_cta = N * dtype.itemsize // max_cluster_size(props.major)
+    if row_smem_per_cta > props.shared_memory_per_block_optin:
+        pytest.skip(f"sm_{props.major}x: exceeds SMEM")
+    device = "cuda"
+    M = 4
+    torch.random.manual_seed(0)
+    x = (0.1 * torch.randn(M, N, device=device, dtype=dtype)).requires_grad_(True)
+    target = torch.randint(0, N, (M,), device=device, dtype=torch.int64)
+    loss = cross_entropy(x, target, reduction="none")
+    dloss = torch.randn_like(loss)
+    (dx,) = torch.autograd.grad(loss, x, grad_outputs=dloss)
+
+    x_ref = x.detach().float().requires_grad_(True)
+    loss_ref = F.cross_entropy(x_ref, target, reduction="none")
+    (dx_ref,) = torch.autograd.grad(loss_ref, x_ref, grad_outputs=dloss)
+    assert torch.isfinite(loss).all() and torch.isfinite(dx).all()
+    torch.testing.assert_close(loss, loss_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(dx, dx_ref.to(dtype), atol=1e-4, rtol=1e-4)

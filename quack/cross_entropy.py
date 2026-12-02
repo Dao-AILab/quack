@@ -17,7 +17,12 @@ from cutlass import Int32, Int64, Float32, Boolean, const_expr
 import quack.utils as utils
 import quack.copy_utils as copy_utils
 import quack.layout_utils as layout_utils
-from quack.compile_utils import make_fake_tensor as fake_tensor
+from quack.compile_utils import (
+    common_vecsize,
+    ensure_last_dim_contiguous,
+    make_fake_tensor as fake_tensor,
+    validate_writable_output,
+)
 from quack.dsl import cute_op
 from quack.reduce import row_reduce, online_softmax_reduce
 from quack.reduction_base import ReductionBase
@@ -27,7 +32,13 @@ from cutlass.base_dsl.enums import Arch
 
 
 class CrossEntropy(ReductionBase):
-    def __init__(self, dtype: Type[cutlass.Numeric], N: int, online_softmax: bool = True):
+    def __init__(
+        self,
+        dtype: Type[cutlass.Numeric],
+        N: int,
+        online_softmax: bool = True,
+        vecsize: Optional[int] = None,
+    ):
         self.online_softmax = online_softmax
         # 2 stages: 1 for max, 1 for sum
         super().__init__(
@@ -37,6 +48,7 @@ class CrossEntropy(ReductionBase):
             reduction_dtype=Float32 if not self.online_softmax else Int64,
         )
         self.reload_from = None if N <= 16384 or self.online_softmax else "smem"
+        self._vecsize = vecsize
 
     def _threads_per_row(self):
         N = self.N
@@ -88,7 +100,12 @@ class CrossEntropy(ReductionBase):
         largest_dtype_width = const_expr(mX.element_type.width)
         if const_expr(mdX is not None):
             largest_dtype_width = const_expr(max(largest_dtype_width, mdX.element_type.width))
-        vecsize = math.gcd(self.N, 128 // largest_dtype_width)
+        vecsize = const_expr(
+            self._vecsize
+            if self._vecsize is not None
+            else math.gcd(self.N, 128 // largest_dtype_width)
+        )
+        self._cap_cluster_n(vecsize)
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
         num_threads = tiled_copy.size
         self.kernel(
@@ -103,6 +120,7 @@ class CrossEntropy(ReductionBase):
             tiler_mn,
             tiled_copy,
             threads_per_row,
+            vecsize,
         ).launch(
             grid=[cute.ceil_div(mX.shape[0], tiler_mn[0]), self.cluster_n, 1],
             block=[num_threads, 1, 1],
@@ -124,6 +142,7 @@ class CrossEntropy(ReductionBase):
         tiler_mn: cute.Shape,
         tiled_copy: cute.TiledCopy,
         threads_per_row: cutlass.Constexpr[int],
+        vecsize: cutlass.Constexpr[int],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -170,10 +189,12 @@ class CrossEntropy(ReductionBase):
             else:
                 target_weight = 1.0
 
+        use_async = const_expr(vecsize * mX.element_type.width >= 32)
         if row < shape[0]:
-            copy(tXgX, tXsX, is_async=True)
-        cute.arch.cp_async_commit_group()
-        cute.arch.cp_async_wait_group(0)
+            copy(tXgX, tXsX, is_async=use_async)
+        if const_expr(use_async):
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
         # Fill OOB values with -inf
         if const_expr(not is_even_N):
             utils.fill_oob(tXsX, tXpX, -tXsX.element_type.inf)
@@ -204,8 +225,9 @@ class CrossEntropy(ReductionBase):
                 cute.autovec_copy(tXsX, tXrX)
                 x = tXrX.load().to(Float32)
             log2_e = math.log2(math.e)
-            # This would use ffma instead of fadd then fmul
-            exp_x = cute.math.exp2(x * log2_e - (max_x * log2_e), fastmath=False)
+            max_x_safe = Float32(0.0) if max_x == -Float32.inf else max_x
+            # This uses FFMA instead of FADD then FMUL
+            exp_x = cute.math.exp2(x * log2_e - (max_x_safe * log2_e), fastmath=False)
             denom = row_reduce(
                 exp_x,
                 cute.ReductionOp.ADD,
@@ -275,27 +297,39 @@ class CrossEntropy(ReductionBase):
         has_dx,
         weight_dtype,
         target_logit_ndim,
+        vecsize=None,
     ):
         batch_sym = cute.sym_int()
-        div = math.gcd(128 // dtype.width, N)
+        div = math.gcd(128 // dtype.width, N) if vecsize is None else vecsize
         x_cute = fake_tensor(dtype, (batch_sym, N), div)
         dx_cute = fake_tensor(dtype, (batch_sym, N), div) if has_dx else None
         target_cute = fake_tensor(target_dtype, (batch_sym,))
         if target_logit_dtype is not None:
+            # target_logit is only scalar-indexed (mTargetLogit[row, target] or [row]),
+            # so it needs no vector divisibility or stride-1 constraint.
             if target_logit_ndim == 2:
                 target_logit_cute = fake_tensor(
-                    target_logit_dtype, (batch_sym, cute.sym_int()), div
+                    target_logit_dtype,
+                    (batch_sym, cute.sym_int()),
+                    divisibility=1,
+                    leading_dim=None,
                 )
             else:
-                target_logit_cute = fake_tensor(target_logit_dtype, (batch_sym,))
+                target_logit_cute = fake_tensor(
+                    target_logit_dtype, (batch_sym,), divisibility=1, leading_dim=None
+                )
         else:
             target_logit_cute = None
         loss_cute = fake_tensor(Float32, (batch_sym,))
         lse_cute = fake_tensor(Float32, (batch_sym,)) if has_lse else None
-        weight_cute = fake_tensor(weight_dtype, (N,)) if weight_dtype is not None else None
+        # weight is indexed by class target (which may span target_logit's width K != N
+        # in partial-LSE mode), so its length is dynamic rather than tied to N.
+        weight_cute = (
+            fake_tensor(weight_dtype, (cute.sym_int(),)) if weight_dtype is not None else None
+        )
         # If there's dx, it's faster to not use online softmax since we want the exp(x - max)
         return cute.compile(
-            CrossEntropy(dtype, N, online_softmax=not has_dx),
+            CrossEntropy(dtype, N, online_softmax=not has_dx, vecsize=div),
             x_cute,
             target_cute,
             target_logit_cute,
@@ -345,6 +379,24 @@ def cross_entropy_fwd_out(
     if x.size(0) == 0:
         return
     N = x.size(1)
+    assert N > 0, "Input N must be positive"
+    if weight is not None:
+        assert weight.dim() == 1, "weight must be 1D"
+        if target_logit is None:
+            assert weight.size(0) == N, f"weight length {weight.size(0)} must match N={N}"
+        elif target_logit.ndim == 2:
+            assert weight.size(0) == target_logit.size(1), (
+                f"weight length {weight.size(0)} must match "
+                f"target_logit.size(1)={target_logit.size(1)}"
+            )
+    validate_writable_output(loss, "loss")
+    if lse is not None:
+        validate_writable_output(lse, "lse")
+    if dx is not None:
+        validate_writable_output(dx, "dx")
+    x = ensure_last_dim_contiguous(x)
+    target = ensure_last_dim_contiguous(target)
+    weight = ensure_last_dim_contiguous(weight)
     dtype = torch2cute_dtype_map[x.dtype]
     target_dtype = torch2cute_dtype_map[target.dtype]
     target_logit_dtype = (
@@ -352,6 +404,7 @@ def cross_entropy_fwd_out(
     )
     target_logit_ndim = target_logit.ndim if target_logit is not None else None
     weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
+    vecsize = common_vecsize(N, x, dx)
     CrossEntropy.compile(
         dtype,
         target_dtype,
@@ -361,6 +414,7 @@ def cross_entropy_fwd_out(
         dx is not None,
         weight_dtype,
         target_logit_ndim,
+        vecsize,
     )(x, target, target_logit, loss, lse, dx, weight, Int32(ignore_index))
 
 
@@ -378,7 +432,11 @@ def cross_entropy_fwd(
     device = x.device
     loss = torch.empty(M, device=device, dtype=torch.float32)
     lse = torch.empty(M, device=device, dtype=torch.float32) if return_lse else None
-    dx = (torch.empty_like(x) if not inplace_backward else x) if return_dx else None
+    dx = (
+        (torch.empty(x.shape, dtype=x.dtype, device=device) if not inplace_backward else x)
+        if return_dx
+        else None
+    )
     cross_entropy_fwd_out(x, target, target_logit, loss, lse, dx, weight, ignore_index)
     if return_lse and return_dx:
         return loss, lse, dx
@@ -391,10 +449,10 @@ def cross_entropy_fwd(
 
 
 class CrossEntropyBackward:
-    def __init__(self, dtype: Type[cutlass.Numeric], N: int):
+    def __init__(self, dtype: Type[cutlass.Numeric], N: int, vecsize: Optional[int] = None):
         self.dtype = dtype
         self.N = N
-        self.vecsize = 128 // dtype.width
+        self._vecsize = vecsize
 
     def _threads_per_row(self):
         N = min(self.N, 16384)  # We split by blocks of 16k
@@ -431,7 +489,11 @@ class CrossEntropyBackward:
         assert mX.element_type == self.dtype
         assert mdX.element_type == self.dtype
         # e.g. if self.N isn't divisible by 8 for bf16, we might use 64 bits (4 elements) copy
-        vecsize = math.gcd(self.N, 128 // self.dtype.width)
+        vecsize = const_expr(
+            self._vecsize
+            if self._vecsize is not None
+            else math.gcd(self.N, 128 // self.dtype.width)
+        )
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
         num_threads = tiled_copy.size
         # (M,) -> (M, N) with stride 0 in the N dimension
@@ -450,6 +512,7 @@ class CrossEntropyBackward:
             tiler_mn,
             tiled_copy,
             threads_per_row,
+            vecsize,
         ).launch(
             grid=[
                 cute.ceil_div(mX.shape[0], tiler_mn[0]),
@@ -474,6 +537,7 @@ class CrossEntropyBackward:
         tiler_mn: cute.Shape,
         tiled_copy: cute.TiledCopy,
         threads_per_row: cutlass.Constexpr[int],
+        vecsize: cutlass.Constexpr[int],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, bidy, _ = cute.arch.block_idx()
@@ -514,10 +578,12 @@ class CrossEntropyBackward:
             else:
                 target_weight = 1.0
 
+        use_async = const_expr(vecsize * mX.element_type.width >= 32)
         if row < shape[0]:
-            copy(tXgX, tXsX, is_async=True)
-        cute.arch.cp_async_commit_group()
-        cute.arch.cp_async_wait_group(0)
+            copy(tXgX, tXsX, is_async=use_async)
+        if const_expr(use_async):
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
         if const_expr(not is_even_N):
             utils.fill_oob(tXsX, tXpX, -tXsX.element_type.inf)
         cute.autovec_copy(tXsX, tXrX)
@@ -547,18 +613,21 @@ class CrossEntropyBackward:
 
     @staticmethod
     @jit_cache
-    def compile(dtype, target_dtype, N, weight_dtype):
+    def compile(dtype, target_dtype, N, weight_dtype, vecsize=None):
         batch_sym = cute.sym_int()
-        div = math.gcd(128 // dtype.width, N)
-        x_cute, dx_cute = [fake_tensor(dtype, (batch_sym, N), div)] * 2
+        div = math.gcd(128 // dtype.width, N) if vecsize is None else vecsize
+        x_cute = fake_tensor(dtype, (batch_sym, N), div)
+        dx_cute = fake_tensor(dtype, (batch_sym, N), div)
         target_cute = fake_tensor(target_dtype, (batch_sym,))
         dloss_cute = cute.runtime.make_fake_tensor(
             Float32, (batch_sym,), stride=(cute.sym_int64(),)
         )
         lse_cute = fake_tensor(Float32, (batch_sym,))
-        weight_cute = fake_tensor(weight_dtype, (N,)) if weight_dtype is not None else None
+        weight_cute = (
+            fake_tensor(weight_dtype, (cute.sym_int(),)) if weight_dtype is not None else None
+        )
         return cute.compile(
-            CrossEntropyBackward(dtype, N),
+            CrossEntropyBackward(dtype, N, vecsize=div),
             x_cute,
             target_cute,
             dloss_cute,
@@ -607,10 +676,20 @@ def _cross_entropy_backward(
     if x.size(0) == 0:
         return
     N = x.size(1)
+    assert N > 0, "Input N must be positive"
+    if weight is not None:
+        assert weight.dim() == 1, "weight must be 1D"
+        assert weight.size(0) == N, f"weight length {weight.size(0)} must match N={N}"
+    validate_writable_output(dx, "dx")
+    x = ensure_last_dim_contiguous(x)
+    target = ensure_last_dim_contiguous(target)
+    lse = ensure_last_dim_contiguous(lse)
+    weight = ensure_last_dim_contiguous(weight)
     dtype = torch2cute_dtype_map[x.dtype]
     target_dtype = torch2cute_dtype_map[target.dtype]
     weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
-    CrossEntropyBackward.compile(dtype, target_dtype, N, weight_dtype)(
+    vecsize = common_vecsize(N, x, dx)
+    CrossEntropyBackward.compile(dtype, target_dtype, N, weight_dtype, vecsize)(
         x, target, dloss, dx, lse, weight, Int32(ignore_index)
     )
 
@@ -649,7 +728,7 @@ def cross_entropy_bwd(
             ignore_index=ignore_index,
         )
     else:
-        dx = torch.empty_like(x)
+        dx = torch.empty(x.shape, dtype=x.dtype, device=x.device)
         cross_entropy_bwd_out(
             x=x,
             target=target,

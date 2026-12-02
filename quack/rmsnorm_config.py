@@ -267,10 +267,18 @@ class RmsNormBwdConfig:
     # of smem footprint.
     smem_stages: int = 2
 
-    def uses_tma(self, N: int, dtype_width: int, dout_width: int, per_head: bool) -> bool:
-        # TMA requires the global row stride (N * element_bytes) to be 16-byte aligned.
+    def uses_tma(
+        self,
+        N: int,
+        dtype_width: int,
+        dout_width: int,
+        per_head: bool,
+        tma_aligned: bool = True,
+    ) -> bool:
+        # TMA requires 16-byte alignment on row width, base pointers, and row strides.
         return (
             self.use_tma
+            and tma_aligned
             and not per_head
             and (N * dtype_width // 8) % 16 == 0
             and (N * dout_width // 8) % 16 == 0
@@ -286,6 +294,7 @@ class RmsNormBwdConfig:
         arch_major: int,
         per_head: bool = False,
         is_layernorm: bool = False,
+        tma_aligned: bool = True,
     ) -> int:
         """Dynamic bytes per CTA, in RMSNormBackward.kernel's allocation order."""
         # ReductionBase caps the cluster to nonempty tiles, then rounds each tile
@@ -295,7 +304,7 @@ class RmsNormBwdConfig:
         quantum = row_quantum * cluster_n
         tile_n = (N + quantum - 1) // quantum * row_quantum
         tile_elems = self.num_threads // self.threads_per_row * tile_n
-        use_tma = self.uses_tma(N, dtype_width, dout_width, per_head)
+        use_tma = self.uses_tma(N, dtype_width, dout_width, per_head, tma_aligned=tma_aligned)
         align = 128 if use_tma else 16
         # The cluster reduction pipeline's two full/empty barrier pairs are
         # in the reserved partition, before the aligned X and dO data buffers.
@@ -321,6 +330,7 @@ class RmsNormBwdConfig:
         vecsize: Optional[int] = None,
         per_head: bool = False,
         is_layernorm: bool = False,
+        tma_aligned: bool = True,
     ) -> "RmsNormBwdConfig":
         """Pick a launch config from the hand-tuned analytical heuristic.
 
@@ -351,6 +361,7 @@ class RmsNormBwdConfig:
                 per_head=per_head,
                 is_layernorm=is_layernorm,
                 capacity=capacity,
+                tma_aligned=tma_aligned,
             )
         return _select_sm80_bwd_config(
             N,
@@ -375,11 +386,17 @@ def resolve_rmsnorm_bwd_config(
     T_hint: int = 0,
     num_acc: int = 1,
     config: Optional[RmsNormBwdConfig] = None,
+    tma_aligned: bool = True,
 ) -> RmsNormBwdConfig:
     """Resolve the heuristic config (if None) and reject configs that exceed CTA smem."""
     if vecsize is None:
         vecsize = math.gcd(N, 128 // max(dtype_width, dout_width))
-    layout = dict(vecsize=vecsize, per_head=per_head, is_layernorm=is_layernorm)
+    layout = dict(
+        vecsize=vecsize,
+        per_head=per_head,
+        is_layernorm=is_layernorm,
+        tma_aligned=tma_aligned,
+    )
     if config is None:
         config = RmsNormBwdConfig.from_analytical_heuristic(
             N, dtype_width, dout_width, T_hint=T_hint, num_acc=num_acc, **layout
@@ -432,6 +449,7 @@ def _fit_bwd_smem(
     per_head: bool,
     is_layernorm: bool,
     capacity: Optional[int],
+    tma_aligned: bool = True,
 ) -> RmsNormBwdConfig:
     """Fit ``(cluster_n, smem_stages)`` under ``capacity`` while keeping derived flags in sync.
 
@@ -458,6 +476,7 @@ def _fit_bwd_smem(
             arch_major=arch_major,
             per_head=per_head,
             is_layernorm=is_layernorm,
+            tma_aligned=tma_aligned,
         )
         useful_max_cluster = max(1, (N // vecsize) // threads_per_row)
 
@@ -547,6 +566,7 @@ def _select_sm90_plus_bwd_config(
     per_head: bool = False,
     is_layernorm: bool = False,
     capacity: Optional[int] = None,
+    tma_aligned: bool = True,
 ) -> RmsNormBwdConfig:
     """Unified launch heuristic for RMSNorm/LayerNorm bwd on SM90, SM100/103, and SM120.
 
@@ -698,6 +718,7 @@ def _select_sm90_plus_bwd_config(
         per_head,
         is_layernorm,
         capacity,
+        tma_aligned=tma_aligned,
     )
 
 
@@ -915,6 +936,65 @@ def get_all_bwd_configs() -> List[RmsNormBwdConfig]:
     return configs
 
 
+def _rmsnorm_fwd_vecsize(kwargs: dict) -> int:
+    from quack.compile_utils import tensor_align_elems
+
+    x = kwargs["x"]
+    N = int(x.size(-1))
+    return math.gcd(
+        N,
+        *(
+            tensor_align_elems(t)
+            if (t.shape[-1] <= 1 or t.stride(-1) == 1)
+            else max(16 // t.element_size(), 1)
+            for name in ("x", "weight", "bias", "residual", "out", "residual_out")
+            if (t := kwargs.get(name)) is not None
+        ),
+    )
+
+
+def rmsnorm_fwd_tuning_key(named_args: dict) -> tuple:
+    """Alignment portion of the rmsnorm_fwd_tuned autotune cache key."""
+    return (_rmsnorm_fwd_vecsize(named_args),)
+
+
+def _rmsnorm_bwd_alignment(kwargs: dict) -> tuple[int, bool]:
+    from quack.compile_utils import tensor_align_elems
+
+    x = kwargs["x"]
+    dout = kwargs.get("dout")
+    N = int(x.size(-1))
+    x_bytes = x.element_size()
+    dout_bytes = dout.element_size() if dout is not None else x_bytes
+    vecsize = math.gcd(
+        N,
+        *(
+            tensor_align_elems(t)
+            if (t.shape[-1] <= 1 or t.stride(-1) == 1)
+            else max(16 // t.element_size(), 1)
+            for name in ("x", "weight", "dout", "dx", "dresidual_out", "dresidual")
+            if (t := kwargs.get(name)) is not None
+        ),
+    )
+    for name in ("dw_partial", "db_partial"):
+        if (t := kwargs.get(name)) is not None and (t.shape[-1] <= 1 or t.stride(-1) == 1):
+            t_align = tensor_align_elems(t)
+            if t_align < 4:
+                vecsize = math.gcd(vecsize, t_align)
+    x_tma_ok = (x.shape[-1] > 1 and x.stride(-1) != 1) or tensor_align_elems(x) * x_bytes == 16
+    dout_tma_ok = (
+        dout is None
+        or (dout.shape[-1] > 1 and dout.stride(-1) != 1)
+        or tensor_align_elems(dout) * dout_bytes == 16
+    )
+    return vecsize, (x_tma_ok and dout_tma_ok)
+
+
+def rmsnorm_bwd_tuning_key(named_args: dict) -> tuple:
+    """Alignment portion of the rmsnorm_bwd_tuned autotune cache key."""
+    return _rmsnorm_bwd_alignment(named_args)
+
+
 def prune_invalid_rmsnorm_fwd_configs(configs, named_args: dict, **kwargs):
     """Select forward autotune candidates for this row from the device-specific grid.
 
@@ -931,12 +1011,7 @@ def prune_invalid_rmsnorm_fwd_configs(configs, named_args: dict, **kwargs):
     N = int(x.size(-1))
     x_width = x.element_size() * 8
     res_width = residual.element_size() * 8 if residual is not None else 0
-    largest_bytes = max(
-        t.element_size()
-        for name in ("x", "weight", "bias", "residual", "out", "residual_out")
-        if (t := kwargs.get(name)) is not None
-    )
-    vecsize = math.gcd(N, 16 // largest_bytes)
+    vecsize = _rmsnorm_fwd_vecsize(kwargs)
     arch_major = _detect_arch_major()
     capacity = _max_dynamic_smem_bytes()
     heuristic = _select_fwd_config(
@@ -998,12 +1073,7 @@ def prune_invalid_rmsnorm_bwd_configs(configs, named_args: dict, **kwargs):
     is_layernorm = bool(kwargs.get("is_layernorm", False))
     x_bytes = x.element_size()
     dout_bytes = dout.element_size() if dout is not None else x_bytes
-    largest_bytes = max(
-        t.element_size()
-        for name in ("x", "weight", "dout", "dx", "dresidual_out", "dresidual")
-        if (t := kwargs.get(name)) is not None
-    )
-    vecsize = math.gcd(N, 16 // largest_bytes)
+    vecsize, tma_aligned = _rmsnorm_bwd_alignment(kwargs)
     arch_major = _detect_arch_major()
     capacity = _max_dynamic_smem_bytes()
     smallest_overflow = None
@@ -1012,7 +1082,9 @@ def prune_invalid_rmsnorm_bwd_configs(configs, named_args: dict, **kwargs):
         c = ac.kwargs["config"]
         if c.threads_per_row * c.cluster_n > N:
             continue
-        if c.use_tma and not c.uses_tma(N, x_bytes * 8, dout_bytes * 8, per_head):
+        if c.use_tma and not c.uses_tma(
+            N, x_bytes * 8, dout_bytes * 8, per_head, tma_aligned=tma_aligned
+        ):
             continue
         if capacity:
             needed = c.smem_bytes(
@@ -1023,12 +1095,42 @@ def prune_invalid_rmsnorm_bwd_configs(configs, named_args: dict, **kwargs):
                 arch_major=arch_major,
                 per_head=per_head,
                 is_layernorm=is_layernorm,
+                tma_aligned=tma_aligned,
             )
             if needed > capacity:
                 if smallest_overflow is None or needed < smallest_overflow:
                     smallest_overflow = needed
                 continue
         pruned.append(ac)
+    if not pruned and smallest_overflow is None:
+        # Narrow rows (N < 64) drop every sweep candidate (tpr >= 64 > N); fall back to
+        # the analytical narrow-row heuristic so rmsnorm_bwd_tuned still launches cleanly.
+        from quack.autotuner import AutotuneConfig
+
+        heuristic = RmsNormBwdConfig.from_analytical_heuristic(
+            N,
+            x_bytes * 8,
+            dout_bytes * 8,
+            arch_major=arch_major,
+            vecsize=vecsize,
+            per_head=per_head,
+            is_layernorm=is_layernorm,
+            tma_aligned=tma_aligned,
+        )
+        needed = heuristic.smem_bytes(
+            N,
+            x_bytes * 8,
+            dout_bytes * 8,
+            vecsize=vecsize,
+            arch_major=arch_major,
+            per_head=per_head,
+            is_layernorm=is_layernorm,
+            tma_aligned=tma_aligned,
+        )
+        if not capacity or needed <= capacity:
+            pruned.append(AutotuneConfig(config=heuristic))
+        else:
+            smallest_overflow = needed
     if not pruned and smallest_overflow is not None:
         from quack.cute_dsl_utils import get_device_capacity
 
