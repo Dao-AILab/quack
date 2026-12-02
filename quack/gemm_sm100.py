@@ -767,15 +767,22 @@ class GemmSm100(GemmTmaBase):
         varlen_k: bool,
         cluster_shape_mnk,
         cluster_layout_vmnk,
+        *,
+        fallback=False,
     ):
         """One set of G2S TMA atoms + coordinate tensors for A/B (and SFA/SFB
         when blockscaled), built for ONE cluster shape: the multicast op choice
         and the box split (num_multicast) are baked into each atom, so a mixed
         preferred/fallback launch needs one set per shape (the kernel picks per
         copy at runtime where they differ)."""
-        tma_atom_a, tma_tensor_a = None, mA  # cp.async gather takes the original A
+        # A/SFA multicast along N; B/SFB along M. Don't pass or prefetch a
+        # second descriptor when its multicast peers are unchanged. The MMA
+        # group size is the same in both shapes, including for the SFB pair.
+        need_a = not fallback or cluster_shape_mnk[1] != self.cluster_shape_mnk[1]
+        need_b = not fallback or cluster_shape_mnk[0] != self.cluster_shape_mnk[0]
+        tma_atom_a, tma_tensor_a = None, mA if not fallback else None
         a_op = sm100_utils.cluster_shape_to_tma_atom_A(cluster_shape_mnk, self.tiled_mma.thr_id)
-        if const_expr(not self.gather_A):
+        if const_expr(need_a and not self.gather_A):
             # varlen_m + an active M-fold reduce sink: rag A (2-extra-dim
             # wraparound; loads can't ptr_shift) so rows past the sequence end
             # zero-fill instead of reading the next sequence — restores the
@@ -803,7 +810,7 @@ class GemmSm100(GemmTmaBase):
                     else (cutlass.TFloat32 if mA.element_type is Float32 else None)
                 ),
             )
-        elif const_expr(self.use_tma_gather):
+        elif const_expr(need_a and self.use_tma_gather):
             # Single-instruction gather4 TMA atom (4 gathered rows x contiguous atom).
             # varlen_m (K-major): (4, atom_K), gather M rows with stride (1, 0)
             # varlen_k (M-major): (atom_M, 4), gather K cols with stride (0, 1)
@@ -831,24 +838,26 @@ class GemmSm100(GemmTmaBase):
                 gmem_coord_tensor=gI,
                 internal_type=(cutlass.TFloat32 if mA.element_type is Float32 else None),
             )
-        b_op = sm100_utils.cluster_shape_to_tma_atom_B(cluster_shape_mnk, self.tiled_mma.thr_id)
-        tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
-            b_op,
-            copy_utils.create_ragged_tensor_for_tma(mB, ragged_dim=1) if varlen_k else mB,
-            b_smem_layout,
-            self.mma_tiler,
-            self.tiled_mma,
-            cluster_layout_vmnk.shape,
-            internal_type=(
-                cutlass.Uint8
-                if const_expr(self.b_unpack)
-                else (cutlass.TFloat32 if mB.element_type is Float32 else None)
-            ),
-        )
+        tma_atom_b, tma_tensor_b = None, None
+        if const_expr(need_b):
+            b_op = sm100_utils.cluster_shape_to_tma_atom_B(cluster_shape_mnk, self.tiled_mma.thr_id)
+            tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
+                b_op,
+                copy_utils.create_ragged_tensor_for_tma(mB, ragged_dim=1) if varlen_k else mB,
+                b_smem_layout,
+                self.mma_tiler,
+                self.tiled_mma,
+                cluster_layout_vmnk.shape,
+                internal_type=(
+                    cutlass.Uint8
+                    if const_expr(self.b_unpack)
+                    else (cutlass.TFloat32 if mB.element_type is Float32 else None)
+                ),
+            )
 
         tma_atom_sfa, tma_tensor_sfa = None, None
         tma_atom_sfb, tma_tensor_sfb = None, None
-        if const_expr(self.blockscaled):
+        if const_expr(need_a and self.blockscaled):
             # Setup TMA load for SFA (same M-semantics as A: mcast across N)
             sfa_smem_layout = cute.slice_(self.sfa_smem_layout_staged, (None, None, None, 0))
             tma_atom_sfa, tma_tensor_sfa = cute.nvgpu.make_tiled_tma_atom_A(
@@ -860,6 +869,7 @@ class GemmSm100(GemmTmaBase):
                 cluster_layout_vmnk.shape,
                 internal_type=cutlass.Int16,
             )
+        if const_expr(need_b and self.blockscaled):
             # Setup TMA load for SFB.
             # Built directly on the logical (N, K, L) SF layout with a 2-D
             # (round_up(tile_n, 128), tile_k) CTA tiler — no dummy TiledMMA_SF
@@ -1042,7 +1052,8 @@ class GemmSm100(GemmTmaBase):
         # One set of load atoms per cluster shape under a mixed launch (see
         # _make_load_tma_atoms_and_tensors); mirrors CUTLASS C++ tma_load_a /
         # tma_load_a_fallback.
-        load_tma = self._make_load_tma_atoms_and_tensors(
+        make_load_tma = partial(
+            self._make_load_tma_atoms_and_tensors,
             mA,
             mB,
             mSFA,
@@ -1054,34 +1065,12 @@ class GemmSm100(GemmTmaBase):
             varlen_args,
             varlen_m,
             varlen_k,
-            self.cluster_shape_mnk,
-            self.cluster_layout_vmnk,
         )
-        (
-            tma_atom_a,
-            tma_tensor_a,
-            tma_atom_b,
-            tma_tensor_b,
-            tma_atom_sfa,
-            tma_tensor_sfa,
-            tma_atom_sfb,
-            tma_tensor_sfb,
-        ) = load_tma
+        load_tma = make_load_tma(self.cluster_shape_mnk, self.cluster_layout_vmnk)
         fallback_load_tma = None
         if const_expr(self.fallback_cluster_shape_mnk is not None):
-            fallback_load_tma = self._make_load_tma_atoms_and_tensors(
-                mA,
-                mB,
-                mSFA,
-                mSFB,
-                a_smem_layout,
-                b_smem_layout,
-                sfb_smem_layout,
-                epilogue_args,
-                varlen_m,
-                varlen_k,
-                self.fallback_cluster_shape_mnk,
-                self.fallback_cluster_layout_vmnk,
+            fallback_load_tma = make_load_tma(
+                self.fallback_cluster_shape_mnk, self.fallback_cluster_layout_vmnk, fallback=True
             )
         # Transaction bytes are counted with the GMEM dtype: for unpack operands
         # the layout is byte-domain (cosize == smem footprint bytes) but TMA
@@ -1215,14 +1204,7 @@ class GemmSm100(GemmTmaBase):
             launch_cluster, fallback_cluster = fallback_cluster, None
         self.kernel(
             self.tiled_mma,
-            tma_atom_a,
-            tma_tensor_a,
-            tma_atom_b,
-            tma_tensor_b,
-            tma_atom_sfa,
-            tma_tensor_sfa,
-            tma_atom_sfb,
-            tma_tensor_sfb,
+            *load_tma,
             tma_atom_d,
             tma_tensor_d,
             tma_atom_c,
@@ -1487,20 +1469,13 @@ class GemmSm100(GemmTmaBase):
             geo = self._load_mcast_geometry(
                 cluster_layout_vmnk, self.cluster_shape_mnk, cta_rank_in_cluster
             )
-            fb_geo, a_differs, b_differs, sfb_differs = None, False, False, False
+            fb_geo = None
             if const_expr(mixed):
                 fb_geo = self._load_mcast_geometry(
                     fallback_cluster_layout_vmnk,
                     self.fallback_cluster_shape_mnk,
                     cta_rank_in_cluster,
                 )
-                a_differs = cute.size(cluster_layout_vmnk.shape[2]) != cute.size(
-                    fallback_cluster_layout_vmnk.shape[2]
-                )
-                b_differs = cute.size(cluster_layout_vmnk.shape[1]) != cute.size(
-                    fallback_cluster_layout_vmnk.shape[1]
-                )
-                sfb_differs = self.cluster_shape_mnk[0] != self.fallback_cluster_shape_mnk[0]
             # Persistent tile scheduling loop
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
@@ -1563,7 +1538,6 @@ class GemmSm100(GemmTmaBase):
                     mma_tile_coord_mnl,
                     thr_mma,
                     (sA, sB, sSFA, sSFB_tma),
-                    want=(not self.gather_A, True, self.blockscaled, self.blockscaled),
                 )
                 prefetch_A = None
                 if const_expr(self.gather_A):
@@ -1598,12 +1572,6 @@ class GemmSm100(GemmTmaBase):
                         mma_tile_coord_mnl,
                         thr_mma,
                         (sA, sB, sSFA, sSFB_tma),
-                        want=(
-                            a_differs and not self.gather_A,
-                            b_differs,
-                            a_differs and self.blockscaled,
-                            sfb_differs and self.blockscaled,
-                        ),
                     )
                     copy_A = _select_copy_fn(is_pref, copy_A, fb_copy_A)
                     copy_B = _select_copy_fn(is_pref, copy_B, fb_copy_B)
@@ -2231,18 +2199,14 @@ class GemmSm100(GemmTmaBase):
         mma_tile_coord_mnl: tuple,
         thr_mma,
         smem_tensors: tuple,
-        *,
-        want: Tuple[bool, bool, bool, bool],
     ):
         """Per-work-tile gmem tiling, TMA partition and copy fns for ONE load-atom set
-        (preferred or fallback). ``want`` skips operands: A under gather_A, and the
-        operands whose fallback atom is equivalent to the preferred one."""
+        (preferred or fallback). An absent fallback atom reuses the preferred copy."""
         tma_atom_a, mA_mkl, tma_atom_b, mB_nkl = ab_atoms_tensors
         tma_atom_sfa, mSFA_mkl, tma_atom_sfb, mSFB_nkl = sf_atoms_tensors
         sA, sB, sSFA, sSFB_tma = smem_tensors
-        want_a, want_b, want_sfa, want_sfb = want
         copy_A, copy_B, copy_SFA, copy_SFB = None, None, None, None
-        if const_expr(want_a):
+        if const_expr(tma_atom_a is not None and not self.gather_A):
             # (bM, bK, RestK)
             gA_mk = cute.local_tile(
                 varlen_manager.offset_batch_A(mA_mkl, batch_idx),
@@ -2258,7 +2222,7 @@ class GemmSm100(GemmTmaBase):
                 dst_tensor=sA,
                 mcast_mask=geo.a_mcast_mask,
             )
-        if const_expr(want_b):
+        if const_expr(tma_atom_b is not None):
             # (bN, bK, RestK)
             gB_nk = cute.local_tile(
                 varlen_manager.offset_batch_B(mB_nkl, batch_idx),
@@ -2274,7 +2238,7 @@ class GemmSm100(GemmTmaBase):
                 dst_tensor=sB,
                 mcast_mask=geo.b_mcast_mask,
             )
-        if const_expr(want_sfa):
+        if const_expr(tma_atom_sfa is not None):
             # (bM, bK): SFA uses the tile-aligned per-batch offset (padded SF
             # layout), not the A-data offset — allows varlen_m seqlens that
             # aren't multiples of 128.
@@ -2292,7 +2256,7 @@ class GemmSm100(GemmTmaBase):
                 filter_zeros=True,
                 mcast_mask=geo.sfa_mcast_mask,
             )
-        if const_expr(want_sfb):
+        if const_expr(tma_atom_sfb is not None):
             # (bN_sf, bK, RestK)
             # Trick 1 (TMA whole-atom offset): shift mSFB's outer 128-N
             # atom mode to pid_n*tile_n//128, then tile a round_up(tile_n, 128)
