@@ -601,8 +601,10 @@ def _select_sm90_plus_bwd_config(
       ``dw``/``db`` accumulators:
       - single/2-CTA wide rows (``row_bytes > 16 KB``);
       - clustered tiles with ``>= 16K`` elems/CTA (e.g. bf16 128K on SM120 cn=8),
-        or ``>= 8K`` elems/CTA with ``num_acc >= 2`` (fixes bf16 64K LN on SM120
-        and bf16 128K LN on SM90/SM100);
+        ``> 8K`` elems/CTA on SM100 (RMSNorm 128K < N < 256K at c16: 128
+        threads spill, 1.3-15x slower on B200), or ``>= 8K`` elems/CTA with
+        ``num_acc >= 2`` (fixes bf16 64K LN on SM120 and bf16 128K LN on
+        SM90/SM100);
       - single-CTA ``row_bytes >= 16 KB`` (e.g. bf16 8K) with ``num_acc >= 2``
         on SM90/SM120 (on SM100, ``128/c1/T/sm/sm`` beats ``256/c1/T/sm/-`` by
         ~1.3x at bf16 8K LN).
@@ -656,9 +658,16 @@ def _select_sm90_plus_bwd_config(
         cluster_n = 1
 
     tile_n_est = N // min(cluster_n, max_cluster)
+    # SM100: past 64 elems/thread at 128 threads (> 8K elems/CTA, i.e. RMSNorm
+    # 128K < N < 256K at c16) the tile spills; 256 threads is 1.3-15x faster.
+    sm100_wide_tile = arch_major == 10 and tile_n_est > 8192
     if (
         (row_bytes > 16 * 1024 and cluster_n <= 2)
-        or (cluster_n >= 2 and tile_n_est >= 8192 and (tile_n_est >= 16384 or num_acc >= 2))
+        or (
+            cluster_n >= 2
+            and tile_n_est >= 8192
+            and (tile_n_est >= 16384 or sm100_wide_tile or num_acc >= 2)
+        )
         or (cluster_n == 1 and row_bytes >= 16 * 1024 and num_acc >= 2 and arch_major != 10)
     ):
         num_threads, threads_per_row = 256, 256

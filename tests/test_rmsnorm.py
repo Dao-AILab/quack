@@ -1005,6 +1005,32 @@ def test_rmsnorm_bwd_tuned_requires_config():
         rmsnorm_bwd_tuned.fn(x, weight, dout, rstd, dx)
 
 
+def test_rmsnorm_bwd_config_sm100_wide_cluster_tiles():
+    """SM100 RMSNorm bwd at 128K < N < 256K (8K-16K elems/CTA at cluster 16) must use
+    256 threads: with 128 threads the tile spills and runs 1.3-15x slower on B200.
+    """
+    for dw, dout_w in ((16, 16), (32, 32), (16, 32), (32, 16)):
+        for N in (139264, 163840, 196608, 229376, 245760):
+            cfg = RmsNormBwdConfig.from_analytical_heuristic(N, dw, dout_w, arch_major=10)
+            assert cfg.cluster_n == 16 and cfg.threads_per_row == 256, (N, dw, dout_w, cfg)
+            # LayerNorm already switched at 8K elems/CTA; other archs are unchanged.
+            ln = RmsNormBwdConfig.from_analytical_heuristic(
+                N, dw, dout_w, arch_major=10, num_acc=2, is_layernorm=True
+            )
+            assert ln.threads_per_row == 256, (N, dw, dout_w, ln)
+            sm90 = RmsNormBwdConfig.from_analytical_heuristic(N, dw, dout_w, arch_major=9)
+            assert sm90.threads_per_row == 128, (N, dw, dout_w, sm90)
+    # Boundaries keep their configs: 8K elems/CTA stays at 128 threads, 16K at 256.
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(131072, 16, 16, arch_major=10).threads_per_row
+        == 128
+    )
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(262144, 16, 16, arch_major=10).threads_per_row
+        == 256
+    )
+
+
 def test_rmsnorm_bwd_config_sm120_smem_budget():
     """Regression test: SM120 heuristic must stay within 99 KB dynamic smem and max_cluster=8,
     while SM100 (227 KB) and SM90 keep their separate arch ladders.
@@ -1361,6 +1387,8 @@ def test_rmsnorm_smem_bytes_matches_compiled_kernel(kind, N, dtype, res_dtype, i
         (199, 16384, torch.bfloat16),  # row_bytes=32 KB
         (1024, 65536, torch.float32),  # SM120 single-stage fallback, multi-iter persistent loop
         (1024, 131072, torch.bfloat16),  # SM120 single-stage fallback, multi-iter persistent loop
+        (256, 196608, torch.bfloat16),  # SM100 c16 with 12K elems/CTA: 256 threads
+        (256, 180224, torch.float32),  # SM100 c16 with 11K elems/CTA: 256 threads
     ],
 )
 def test_rmsnorm_layernorm_bwd_smem_boundary_shapes(M, N, dtype):
