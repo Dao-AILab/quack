@@ -2662,8 +2662,13 @@ def test_concat_layout_generalized():
         ref_acc = acc_init.float() + torch.cat([ref_raw_nb[::2], ref_raw_nb[1::2]], dim=0)
         _assert_close_vs_fp32(acc_bs, ref_acc, ref_acc.to(torch.bfloat16), eps=2e-3)
 
+        # Blockscaled concat on B is allowed on SM100/SM110 (interleaved SFB, see
+        # test_gemm_blockscaled_gated_concat.py); A is rejected everywhere.
         with pytest.raises(ValueError, match="blockscaled GEMM does not support concat_layout"):
-            gemm(A_bs, B_bs, concat_layout=("B",), tuned=False)
+            gemm(A_bs, B_bs, concat_layout=("A",), tuned=False)
+        if cap not in (10, 11):
+            with pytest.raises(ValueError, match="blockscaled GEMM does not support concat_layout"):
+                gemm(A_bs, B_bs, concat_layout=("B",), tuned=False)
 
         # 4b. Quantized output (SFD and out_transposed) with concat on B/bias (SwiGLU fwd)
         out_q = gemm(
