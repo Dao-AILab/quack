@@ -19,6 +19,7 @@ import functools
 import inspect
 import os
 import re
+import sys
 import time
 import traceback
 import warnings
@@ -364,6 +365,64 @@ def _warnings_of(item):
     return catch_warnings_for_item(item.config, item.ihook, "runtest", item)
 
 
+def _dynamo_frame_state() -> tuple[tuple[tuple[int, int], ...], tuple[int, ...]] | None:
+    """Snapshot of TorchDynamo compile counts and seen code objects.
+
+    Tracked via ``convert_frame.FRAME_COMPILE_COUNTER`` (which increments on
+    both initial compiles and guard-miss recompilations, unlike
+    ``FRAME_COUNTER`` / ``input_codes`` which only change on a code object's
+    first compile, and unlike ``utils.counters["frames"]["total"]`` which
+    stays 0 under some backends) plus live ``id(code)`` values from
+    ``input_codes.seen`` (which catch a mid-test ``torch._dynamo.reset()``
+    followed by compiling another function with the same compile count).
+    Returns ``((), ())`` without importing ``torch._dynamo`` when unused, or
+    ``None`` if Dynamo is loaded without the expected internals (fail-closed:
+    caller resets on deferral).
+    """
+    if "torch._dynamo" not in sys.modules:
+        return ((), ())
+    cf = sys.modules.get("torch._dynamo.convert_frame")
+    if cf is None or not hasattr(cf, "FRAME_COMPILE_COUNTER") or not hasattr(cf, "input_codes"):
+        return None
+    counts = tuple(sorted(cf.FRAME_COMPILE_COUNTER.items()))
+    code_ids = tuple(id(code) for ref in cf.input_codes.seen if (code := ref()) is not None)
+    return (counts, code_ids)
+
+
+def _reset_dynamo_if_traced(
+    before: tuple[tuple[tuple[int, int], ...], tuple[int, ...]] | None,
+) -> None:
+    """Clear TorchDynamo code caches when a deferred attempt compiled any frame.
+
+    ``torch.compile`` attaches compiled graphs to each function's ``__code__``
+    object (CPython ``co_extra``). When a test defers on ``CompilePending``
+    after tracing a local function, pytest re-runs the test from the top with
+    fresh fixtures and cleared caches, but Python reuses the same ``__code__``
+    object. Without clearing code caches, the retry hits the aborted attempt's
+    cached Dynamo frames without re-tracing — e.g. on a cold cache,
+    ``test_m_bins_configurability_and_dynamic_compile`` deferred once on
+    ``M=17`` after tracing bucket ``m_b=32`` and again on ``M=200`` after
+    tracing ``m_b=128, 512`` (two distinct ``rms_final_reduce`` tile counts),
+    so Attempt 3 cleared ``_COMPILE_TUNE_CACHE``, hit all three cached Dynamo
+    frames without calling ``_resolve_config_flat``, and failed with an empty
+    cache. The same leak affects any deferred ``torch.compile`` test that
+    asserts on compile counters or traces against monkeypatched state.
+
+    ``torch._dynamo.reset_code_caches()`` clears in-memory ``co_extra`` frame
+    caches and ``code_context`` while keeping unrelated process state
+    (``callback_handler``, cudagraph trees, ``torch._dynamo.config``, and
+    Inductor's on-disk cache) intact. Gating on ``_dynamo_frame_state()``
+    leaves unrelated Dynamo caches warm across eager-only deferrals and never
+    imports ``torch._dynamo`` when unused.
+    """
+    after = _dynamo_frame_state()
+    if after is not None and after == before:
+        return
+    dynamo = sys.modules.get("torch._dynamo")
+    if dynamo is not None:
+        dynamo.reset_code_caches()
+
+
 def _stopped(session) -> bool:
     """A test stopped the session: -x, --maxfail (under xdist, the master's)."""
     return bool(session.shouldfail or session.shouldstop)
@@ -420,6 +479,8 @@ class _DeferAndRetry:
         force_sync = self.wedged or self.attempts[item] > _MAX_ATTEMPTS
         self.predicted_next, self.last_run = nextitem, item
         item._quack_pending_sha = None
+        dynamo_before = _dynamo_frame_state()
+        sections_before = len(item._report_sections)
         with suppress_pool() if force_sync else nullcontext():
             reports = runtestprotocol(item, nextitem=nextitem, log=False)
         pending_sha = item._quack_pending_sha
@@ -436,6 +497,11 @@ class _DeferAndRetry:
             failed_teardown = [r for r in reports if r.when == "teardown" and r.failed]
             if failed_teardown:
                 self._log(item, failed_teardown)
+            # Captured stdout/stderr/log sections accumulate on item across
+            # runtestprotocol calls; drop only this discarded attempt's suffix
+            # so sections attached earlier by collection/protocol hooks survive.
+            del item._report_sections[sections_before:]
+            _reset_dynamo_if_traced(dynamo_before)
             return True
         fallbacks = self.fallbacks.pop(item)
         awaited = self.awaited.pop(item, [])

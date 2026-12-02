@@ -1349,3 +1349,157 @@ def test_workers_learn_the_dist_mode():
     )
     pytest_configure_node(node)
     assert node.workerinput == {"dist": "worksteal"}
+
+
+_DYNAMO_DEFER_CONFTEST_SRC = textwrap.dedent(
+    """
+    pytest_plugins = ["quack.testing.pytest_plugin"]
+
+
+    def pytest_configure(config):
+        from quack.cache import async_compile as ac
+
+        poll = ac.CompilePool.poll
+
+        def fake_poll(self, sha):
+            if sha.startswith("fake_dynamo_"):
+                return "ready", None
+            return poll(self, sha)
+
+        ac.CompilePool.poll = fake_poll
+
+
+    def pytest_collection_modifyitems(items):
+        for item in items:
+            if item.name == "test_report_sections_trim_only_aborted_attempt":
+                item._report_sections.append(("collection", "persistent", "keep-me"))
+    """
+)
+
+_DYNAMO_DEFER_TEST_SRC = textwrap.dedent(
+    """
+    import pytest
+    import torch
+    import torch._dynamo.testing
+
+    from quack.cache.async_compile import CompilePending
+
+    _trace_cache = {}
+    _first_attempts = 0
+    _cb_hits = []
+    torch._dynamo.callback.callback_handler.register_start_callback(
+        lambda _: _cb_hits.append(1)
+    )
+
+
+    @torch._dynamo.assume_constant_result
+    def _trace_time_lookup(tag: int) -> int:
+        _trace_cache[tag] = tag * 2
+        return _trace_cache[tag]
+
+
+    def test_compiled_fn_retraces_after_deferral():
+        global _first_attempts
+        _first_attempts += 1
+        _trace_cache.clear()
+
+        def f(x):
+            return x + _trace_time_lookup(1)
+
+        compiled = torch.compile(f, backend="eager", fullgraph=True)
+        out = compiled(torch.ones(4))
+        assert torch.equal(out, torch.full((4,), 3.0))
+        if _first_attempts == 1:
+            # Deferred AFTER Dynamo cached f.__code__ in co_extra.
+            raise CompilePending("fake_dynamo_1", "fake.compile")
+        # The retry cleared _trace_cache and must trace f again rather than
+        # hitting the aborted attempt's Dynamo frame cache.
+        assert _trace_cache == {1: 2}
+        assert _first_attempts == 2
+
+
+    _recomp_attempts = {}
+
+
+    def _primed_fn(x):
+        return x + _trace_time_lookup(int(x.shape[0]))
+
+
+    @pytest.mark.parametrize("n", [1, 2])
+    def test_guard_miss_recompile_retraces_after_deferral(n):
+        \"\"\"Already-seen code object recompiles on a guard miss (n=2 after n=1
+        primed it), then defers: FRAME_COMPILE_COUNTER catches it even though
+        FRAME_COUNTER and input_codes do not change.\"\"\"
+        _recomp_attempts[n] = _recomp_attempts.get(n, 0) + 1
+        _trace_cache.clear()
+        compiled = torch.compile(_primed_fn, backend="eager", fullgraph=True, dynamic=False)
+        out = compiled(torch.ones(n))
+        assert torch.equal(out, torch.full((n,), float(1 + 2 * n)))
+        if n == 2 and _recomp_attempts[n] == 1:
+            raise CompilePending("fake_dynamo_recomp", "fake.compile")
+        assert _trace_cache == {n: 2 * n}
+        assert _recomp_attempts[n] == (2 if n == 2 else 1)
+
+
+    def test_dynamo_callbacks_survive_code_cache_reset():
+        assert len(_cb_hits) >= 3
+
+
+    _unrelated_cnt = torch._dynamo.testing.CompileCounter()
+
+
+    @torch.compile(backend=_unrelated_cnt, fullgraph=True)
+    def _unrelated_compiled(x):
+        return x * 3
+
+
+    def test_prime_unrelated_dynamo_cache():
+        assert torch.equal(_unrelated_compiled(torch.ones(4)), torch.full((4,), 3.0))
+        assert _unrelated_cnt.frame_count == 1
+
+
+    _non_dynamo_attempts = 0
+
+
+    def test_non_dynamo_deferral_does_not_reset_unrelated_cache():
+        global _non_dynamo_attempts
+        _non_dynamo_attempts += 1
+        if _non_dynamo_attempts == 1:
+            raise CompilePending("fake_dynamo_2", "fake.compile")
+        assert _non_dynamo_attempts == 2
+
+
+    def test_unrelated_cache_still_warm():
+        assert torch.equal(_unrelated_compiled(torch.ones(4)), torch.full((4,), 3.0))
+        assert _unrelated_cnt.frame_count == 1
+
+
+    _section_attempts = 0
+
+
+    def test_report_sections_trim_only_aborted_attempt(request):
+        global _section_attempts
+        _section_attempts += 1
+        print(f"attempt-{_section_attempts}")
+        if _section_attempts == 1:
+            raise CompilePending("fake_dynamo_3", "fake.compile")
+        sections = request.node._report_sections
+        assert ("collection", "persistent", "keep-me") in sections
+        assert not any("attempt-1" in content for _, _, content in sections)
+    """
+)
+
+
+def test_deferred_retry_resets_dynamo_frame_cache(tmp_path):
+    """A deferred attempt that entered TorchDynamo must clear Dynamo code caches
+    before the retry runs, so the retry does not hit stale ``co_extra`` frames
+    on either first compile or a guard-miss recompile of already-primed code.
+    Unrelated callbacks survive ``reset_code_caches()``, non-Dynamo deferrals
+    leave unrelated Dynamo caches warm, and section trimming drops only the
+    aborted attempt's suffix."""
+    (tmp_path / "conftest.py").write_text(_DYNAMO_DEFER_CONFTEST_SRC)
+    (tmp_path / "test_dynamo_defer.py").write_text(_DYNAMO_DEFER_TEST_SRC)
+    rc, out = _inner_pytest(tmp_path, "test_dynamo_defer.py")
+    assert rc == 0, out
+    assert "8 passed" in out, out
+    assert "4 test deferrals" in out, out

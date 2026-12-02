@@ -419,6 +419,7 @@ def test_m_bins_configurability_and_dynamic_compile(monkeypatch, tmp_path):
         epi_autotune, "_config_space", lambda mod, device, transform_a=None: small_cfgs
     )
     monkeypatch.setattr(epi_autotune, "_MOD_TUNERS", {})
+    torch._dynamo.reset()
     torch_op_mod._COMPILE_TUNE_CACHE.clear()
 
     torch.manual_seed(11)
@@ -428,7 +429,7 @@ def test_m_bins_configurability_and_dynamic_compile(monkeypatch, tmp_path):
     B2 = torch.randn(N, N, device="cuda", dtype=dtype) / math.sqrt(N)
     w = torch.randn(N, device="cuda", dtype=dtype)
 
-    # tuned=True exercises _resolve_sink_config_flat + _cold_resolve_sink_config
+    # tuned=True exercises _resolve_config_flat + _cold_resolve_config
     def fused_rms_mlp(x):
         h, rstd = gemm_rms(x, B1, norm_weight=w, tuned=True, m_bins=(32, 128, 512))
         _, out = gemm_norm_act(
@@ -450,16 +451,29 @@ def test_m_bins_configurability_and_dynamic_compile(monkeypatch, tmp_path):
             rstd_ref = torch.rsqrt(raw.square().mean(dim=-1) + 1e-6)
             h_ref = raw * w.float()
             ref_fp32 = F.silu((h_ref @ B2.float()) * rstd_ref[:, None])
-            _assert_close_vs_fp32(out_c, ref_fp32, out_e, eps=2e-3)
+            raw_pt = x @ B1
+            rstd_pt = torch.rsqrt(raw_pt.float().square().mean(dim=-1) + 1e-6)
+            h_pt = (raw_pt.float() * w.float()).to(dtype)
+            ref_pt = F.silu((h_pt @ B2).float() * rstd_pt[:, None]).to(dtype)
+            _assert_close_vs_fp32(out_c, ref_fp32, ref_pt, eps=2e-3)
+            _assert_close_vs_fp32(out_e, ref_fp32, ref_pt, eps=2e-3)
     fallback_warns = [
-        w for w in caught_warns if "trace-time epilogue autotune failed" in str(w.message)
+        w for w in caught_warns if "trace-time autotuning fell back" in str(w.message)
     ]
     assert not fallback_warns, f"unexpected autotune fallback warning: {fallback_warns}"
-    assert len(torch_op_mod._COMPILE_TUNE_CACHE) >= 3
+    from quack.epilogue.library import norm_act_mod, sq_reduce_mod
+
+    expected_buckets = {
+        (mod.semantic_digest, m_b)
+        for mod in (sq_reduce_mod(has_aux=False), norm_act_mod("silu", gated=False))
+        for m_b in (32, 128, 512)
+    }
+    actual_buckets = {(k[0], k[3]) for k in torch_op_mod._COMPILE_TUNE_CACHE}
+    assert actual_buckets == expected_buckets
 
     # Verify bucketed autotuning reuses one bucket tune across M=17 and M=29
     # (including 2-D A with a 2-D (1, N) bias, 3-D (L=3) A with both 2-D (3, N)
-    # and 1-D (N,) bias, and fp8 operands in _cold_resolve_sink_config)
+    # and 1-D (N,) bias, and fp8 operands in _cold_resolve_config)
     _COMPILE_TUNE_CACHE.clear()
     bias_2d = torch.randn(1, N, device="cuda", dtype=dtype) * 0.1
     for M in (17, 29):
@@ -486,7 +500,7 @@ def test_m_bins_configurability_and_dynamic_compile(monkeypatch, tmp_path):
     )
     assert len(_COMPILE_TUNE_CACHE) == 3
 
-    # fp8 sink autotuning under torch.compile (_cold_resolve_sink_config fp8 randn)
+    # fp8 sink autotuning under torch.compile (_cold_resolve_config fp8 randn)
     x_fp8 = (torch.randn(128, K, device="cuda") / math.sqrt(K)).to(torch.float8_e4m3fn)
     b_fp8 = ((torch.randn(N, K, device="cuda") / math.sqrt(K)).to(torch.float8_e4m3fn)).mT
 
@@ -497,7 +511,7 @@ def test_m_bins_configurability_and_dynamic_compile(monkeypatch, tmp_path):
     with warnings.catch_warnings(record=True) as caught_fp8:
         warnings.simplefilter("always")
         h_fp8, rstd_fp8 = fp8_rms_fn(x_fp8)
-    assert not [w for w in caught_fp8 if "trace-time epilogue autotune failed" in str(w.message)]
+    assert not [w for w in caught_fp8 if "trace-time autotuning fell back" in str(w.message)]
     raw_fp8 = x_fp8.float() @ b_fp8.float()
     torch.testing.assert_close(h_fp8.float(), raw_fp8, atol=5e-2, rtol=5e-2)
     torch.testing.assert_close(
