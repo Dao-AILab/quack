@@ -66,6 +66,14 @@ def cluster_idx_from_block_idx(
 
 
 @cute.jit
+def cluster_tile_offset(
+    block_mn: cute.Coord, cluster_shape_mnk: cutlass.Constexpr[cute.Shape], *, loc=None, ip=None
+) -> Tuple[Int32, Int32]:
+    """Offset of an initial or stolen CTA inside the *preferred* cluster footprint."""
+    return tuple(Int32(Uint32(b) % s) for b, s in zip(block_mn, cluster_shape_mnk[:2]))
+
+
+@cute.jit
 def get_raster_order_from_option(
     raster_order_option: RasterOrderOption, problem_shape_ncluster_mn: cute.Shape, group_size: Int32
 ) -> RasterOrder:
@@ -522,12 +530,21 @@ class TileScheduler:
 
     @cute.jit
     def _cluster_id_to_cta_id(
-        self, cid_m: Int32, cid_n: Int32, *, block_zero_only: bool = False, loc=None, ip=None
+        self,
+        cid_m: Int32,
+        cid_n: Int32,
+        rem_mn: Optional[Tuple[Int32, Int32]] = None,
+        *,
+        block_zero_only: bool = False,
+        loc=None,
+        ip=None,
     ) -> Tuple[Int32, Int32]:
         if const_expr(
             block_zero_only or cute.size(self.params.cluster_shape_mnk, loc=loc, ip=ip) == 1
         ):
             bidx_in_cluster = (Int32(0), Int32(0))
+        elif const_expr(rem_mn is not None):
+            bidx_in_cluster = rem_mn
         else:
             # Get the pid from cluster id
             bidx_in_cluster = cute.arch.block_in_cluster_idx()
@@ -541,6 +558,7 @@ class TileScheduler:
         work_idx: Int32,
         bidz: Optional[Int32] = None,
         is_valid: Optional[Boolean] = None,
+        rem_mn: Optional[Tuple[Int32, Int32]] = None,
         *,
         block_zero_only: bool = False,
         loc=None,
@@ -612,7 +630,7 @@ class TileScheduler:
             if const_expr(params.ag is not None):
                 cid_m = cid_m + ag_shard * params.ag.nclusters_m_per_shard
             pid_m, pid_n = self._cluster_id_to_cta_id(
-                cid_m, cid_n, block_zero_only=block_zero_only, loc=loc, ip=ip
+                cid_m, cid_n, rem_mn, block_zero_only=block_zero_only, loc=loc, ip=ip
             )
             if const_expr(params.num_split_k == 1):
                 batch_idx = (
@@ -722,13 +740,22 @@ class TileScheduler:
         # needs the slot; freeing it here lets the scheduler warp recycle the stage
         # for the next query while this warp runs the (possibly expensive, e.g.
         # varlen scan) delinearization.
+        # The grant names the *first* CTA of a runtime-sized cluster. All its CTAs
+        # lie in one preferred footprint, but the grant need not start at offset 0.
+        vx, vy = Int32(bidx), Int32(bidy)
+        if const_expr(cute.size(params.cluster_shape_mnk) > 1):
+            bidx_in_cluster = cute.arch.block_in_cluster_idx()
+            vx, vy = vx + bidx_in_cluster[0], vy + bidx_in_cluster[1]
         cluster_idx = (
             Int32(Uint32(bidx) // params.cluster_shape_mnk[0]),
             Int32(Uint32(bidy) // params.cluster_shape_mnk[1]),
             Int32(Uint32(bidz) // params.cluster_shape_mnk[2]),
         )
+        rem_mn = cluster_tile_offset((vx, vy), params.cluster_shape_mnk, loc=loc, ip=ip)
         work_idx, batch_idx = self._cluster_idx_to_work_idx_batch(params, cluster_idx)
-        ret = self._delinearize_work_idx(work_idx, batch_idx, Boolean(valid), loc=loc, ip=ip)
+        ret = self._delinearize_work_idx(
+            work_idx, batch_idx, Boolean(valid), rem_mn, loc=loc, ip=ip
+        )
         if Boolean(valid):
             # Track the last GRANTED work index only (bidx of an invalid
             # response is garbage; trusting it fed the drain a bogus
@@ -757,7 +784,15 @@ class TileScheduler:
         self._scheduler_pipeline.producer_acquire(pipeline_state_producer)
         mbar_ptr = self._scheduler_pipeline.producer_get_barrier(pipeline_state_producer)
         lane_idx = cute.arch.lane_idx()
-        if lane_idx < cute.size(params.cluster_shape_mnk):
+        # Arm one full barrier per CTA of the ACTUAL cluster. Under a mixed
+        # preferred/fallback launch this cluster may be fallback-shaped, and
+        # params.cluster_shape_mnk is the (larger) preferred shape — arming a
+        # rank beyond the actual cluster is a mapa to a nonexistent CTA (UB).
+        if const_expr(cute.size(params.cluster_shape_mnk) == 1):
+            num_cluster_ctas = Int32(1)
+        else:
+            num_cluster_ctas = cute.arch.cluster_size()
+        if lane_idx < num_cluster_ctas:
             # Arm each CTA's full barrier: fused arrive (count 1, matching the
             # producer group) + expect_tx(16) for the multicast response.
             cute.arch.mbarrier_arrive_and_expect_tx(mbar_ptr, SCHED_SLOT_BYTES, lane_idx)
@@ -844,6 +879,12 @@ class TileScheduler:
         ):
             params = self.params
             grid_total = Int32(Uint32(cute.arch.grid_dim()[0]) // params.cluster_shape_mnk[0])
+            # Budget is in PREFERRED-cluster work-id units. Only preferred-shaped
+            # clusters drain: gemm_sm100 compiles this call out of the fallback
+            # branch, because a fallback grid with several rows breaks the
+            # monotonicity argument below (ids regress at row crossings) and a
+            # drain there could cancel REAL pending clusters. Fallback retirees
+            # skip the drain; excess phantoms launch as cheap empty waves.
             # Remaining tail <= total work indices - the phantom index we drew.
             # Zero budget unless this cluster retired on a DECODED phantom:
             # retiring on an invalid response says NOTHING about the pool
@@ -882,7 +923,10 @@ class TileScheduler:
                     k = budget  # pool empty: done
 
     def initial_work_tile_info(self, *, loc=None, ip=None) -> WorkTileInfo:
-        return self._delinearize_work_idx(self._current_work_idx, loc=loc, ip=ip)
+        rem_mn = None
+        if const_expr(self.params.persistence_mode == PersistenceMode.CLC):
+            rem_mn = cluster_tile_offset(cute.arch.block_idx()[:2], self.params.cluster_shape_mnk)
+        return self._delinearize_work_idx(self._current_work_idx, rem_mn=rem_mn, loc=loc, ip=ip)
 
     @cute.jit
     def _fetch_next_work_idx(self, *, loc=None, ip=None) -> Int32:
@@ -1205,6 +1249,7 @@ class TriangularTileScheduler(TileScheduler):
         work_idx: Int32,
         bidz: Optional[Int32] = None,
         is_valid: Optional[Boolean] = None,
+        rem_mn: Optional[Tuple[Int32, Int32]] = None,
         *,
         block_zero_only: bool = False,
         loc=None,
@@ -1234,7 +1279,7 @@ class TriangularTileScheduler(TileScheduler):
                 cluster_id_in_problem = Int32(cluster_id_in_problem)  # divmod returns IntValue
             cid_m, cid_n = self._swizzle_cta(cluster_id_in_problem, loc=loc, ip=ip)
             pid_m, pid_n = self._cluster_id_to_cta_id(
-                cid_m, cid_n, block_zero_only=block_zero_only, loc=loc, ip=ip
+                cid_m, cid_n, rem_mn, block_zero_only=block_zero_only, loc=loc, ip=ip
             )
             batch_idx = bidz_
         tile_coord_mnkl = (pid_m, pid_n, None, batch_idx)
@@ -1441,6 +1486,7 @@ class VarlenMTileScheduler(TileScheduler):
         work_idx: Int32,
         bidz: Optional[Int32] = None,  # not used
         is_valid_: Optional[Boolean] = None,
+        rem_mn: Optional[Tuple[Int32, Int32]] = None,
         *,
         block_zero_only: bool = False,
         loc=None,
@@ -1482,6 +1528,11 @@ class VarlenMTileScheduler(TileScheduler):
         )
         if is_valid:
             if need_scan:
+                # Fallback grants can cross a raster row and go backwards. Don't
+                # resume a forward-only batch scan past the requested work id.
+                if next_tile_idx < problems_end_tile:
+                    batch_idx = Int32(0)
+                    problems_end_tile = Int32(0)
                 while problems_end_tile <= next_tile_idx:
                     num_clusters_m = self._get_num_m_blocks(
                         lane_idx, bidb_start=batch_idx, block_size=block_size
@@ -1532,7 +1583,7 @@ class VarlenMTileScheduler(TileScheduler):
             cluster_id_in_problem = next_tile_idx - num_work_idx_before_cur_batch
             cid_m, cid_n = self._swizzle_cta(cluster_id_in_problem, num_clusters_m, loc=loc, ip=ip)
         pid_m, pid_n = self._cluster_id_to_cta_id(
-            cid_m, cid_n, block_zero_only=block_zero_only, loc=loc, ip=ip
+            cid_m, cid_n, rem_mn, block_zero_only=block_zero_only, loc=loc, ip=ip
         )
         tile_coord_mnkl = (pid_m, pid_n, None, batch_idx)
         self._current_batch_idx = batch_idx
