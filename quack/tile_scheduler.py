@@ -723,7 +723,6 @@ class TileScheduler:
         into this CTA's smem slot (completing the local full barrier), so each warp
         decodes the response and computes the swizzle itself instead of reading
         coordinates decoded once by the scheduler warp."""
-        params = self.params
         iket.range_push("fetch_wait")
         self._scheduler_pipeline.consumer_wait(self._pipeline_state)
         iket.range_pop()
@@ -740,6 +739,13 @@ class TileScheduler:
         # needs the slot; freeing it here lets the scheduler warp recycle the stage
         # for the next query while this warp runs the (possibly expensive, e.g.
         # varlen scan) delinearization.
+        ret = self._decode_clc_grant(bidx, bidy, bidz, valid, loc=loc, ip=ip)
+        iket.range_pop()
+        return ret
+
+    @cute.jit
+    def _decode_clc_grant(self, bidx, bidy, bidz, valid, *, loc=None, ip=None) -> WorkTileInfo:
+        params = self.params
         # The grant names the *first* CTA of a runtime-sized cluster. All its CTAs
         # lie in one preferred footprint, but the grant need not start at offset 0.
         vx, vy = Int32(bidx), Int32(bidy)
@@ -769,7 +775,6 @@ class TileScheduler:
                 # INVALID response does NOT: try_cancel fails spuriously
                 # under contention long before the pool is empty.
                 self._phantom_retire = Int32(1)
-        iket.range_pop()
         return ret
 
     @cute.jit

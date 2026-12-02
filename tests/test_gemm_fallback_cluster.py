@@ -32,12 +32,20 @@ import math
 import pytest
 import torch
 
-from cutlass import BFloat16, Float32
+import cutlass
+import cutlass.cute as cute
+from cutlass import BFloat16, Float32, Int32
+from cutlass.cute.runtime import from_dlpack
 
 import quack.gemm as gemm_module
 from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
 from quack.gemm import gemm as quack_gemm
 from quack.gemm_sm100 import GemmSm100
+from quack.tile_scheduler import (
+    RasterOrderOption,
+    VarlenMTileScheduler,
+    VarlenMTileSchedulerArguments,
+)
 
 requires_sm100 = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -115,6 +123,55 @@ def test_fallback_cluster_defaults():
     assert mk((128, 128), (1, 1, 1)).fallback_cluster_shape_mnk is None  # equal
     clc_off = mk((256, 128), (4, 2, 1), use_clc_persistence=False)
     assert clc_off.fallback_cluster_shape_mnk is None
+
+
+@cute.kernel
+def _decode_grants(params: VarlenMTileScheduler.Params, out: cute.Tensor):
+    sched = VarlenMTileScheduler.create(params)
+    for i in cutlass.range_constexpr(2):
+        # Two grants to a 2x1 cluster, both starting in the middle of a 4x2
+        # footprint. The second is behind the first in the varlen batch scan.
+        x, y = ((22, 1), (6, 0))[i]
+        tile = sched._decode_clc_grant(Int32(x), Int32(y), Int32(0), Int32(1))
+        m, n, _, batch = tile.tile_idx
+        if cute.arch.lane_idx() == 0:
+            rank = cute.arch.block_idx_in_cluster()
+            out[i, rank, 0] = m
+            out[i, rank, 1] = n
+            out[i, rank, 2] = batch
+            out[i, rank, 3] = Int32(tile.is_valid_tile)
+
+
+@cute.jit
+def _launch_decode_grants(cu: cute.Tensor, out: cute.Tensor):
+    # NONE builds the same preferred-footprint decode without a CLC response ring.
+    params = VarlenMTileScheduler.to_underlying_arguments(
+        VarlenMTileSchedulerArguments(
+            (None, 2, 3), Int32(23), cu, RasterOrderOption.AlongN, Int32(1), (1, 1), (4, 2, 1)
+        )
+    )
+    _decode_grants(params, out).launch(grid=(2, 1, 1), block=(32, 1, 1), cluster=(2, 1, 1))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (9, 10, 11),
+    reason="requires a 2-CTA cluster",
+)
+def test_fallback_grant_decode():
+    """Test the production decoder on real CTA ranks, without depending on hardware steals."""
+    # Three batches of 8, 11, 4 M tiles -> 2, 3, 1 preferred M clusters.
+    cu = torch.tensor([0, 8, 19, 23], dtype=torch.int32, device="cuda")
+    out = torch.full((2, 2, 4), -1, dtype=torch.int32, device="cuda")
+    _launch_decode_grants(from_dlpack(cu), from_dlpack(out))
+    torch.testing.assert_close(
+        out,
+        out.new_tensor(
+            [
+                [[2, 1, 2, 1], [3, 1, 2, 1]],  # preferred cluster 5: first in batch 2
+                [[6, 0, 0, 1], [7, 0, 0, 1]],  # preferred cluster 1: second in batch 0
+            ]
+        ),
+    )
 
 
 @requires_sm100
