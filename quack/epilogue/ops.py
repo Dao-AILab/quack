@@ -616,7 +616,7 @@ class Scalar(EpiOp):
             return dtype(0)
         from cutlass.cute.runtime import make_ptr
 
-        return make_ptr(dtype, 0, cute.AddressSpace.gmem, assumed_align=4)
+        return make_ptr(dtype, 0, cutlass.AddressSpace.gmem, assumed_align=4)
 
     def host_call_arg(self, value, key):
         mode, dtype = self._decode_host_key(key)

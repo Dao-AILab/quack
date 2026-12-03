@@ -46,7 +46,7 @@ from quack.rmsnorm_config import (
     rmsnorm_bwd_tuning_key,
     rmsnorm_fwd_tuning_key,
 )
-from cutlass.base_dsl.enums import Arch
+from cutlass import Arch
 
 
 def _bucket_T_hint(T_hint: int) -> int:

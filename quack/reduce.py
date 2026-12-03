@@ -6,8 +6,7 @@ from typing import Callable, Optional
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Float32, Boolean, const_expr
-from cutlass.base_dsl.enums import Arch
+from cutlass import Arch, Int32, Int64, Float32, Boolean, const_expr
 from cutlass.experimental import primitives as prims
 
 import quack.utils as utils

@@ -7,8 +7,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils
 
-from cutlass import Int32, Int16, Uint32, Boolean, const_expr
-from cutlass.base_dsl.enums import Arch
+from cutlass import Arch, Int32, Int16, Uint32, Boolean, const_expr
 from cutlass.block import block_copy
 from cutlass.cute.nvgpu import cpasync, tcgen05, warp
 from cutlass.cute.nvgpu.tcgen05.mma import CtaGroup  # noqa
@@ -130,7 +129,7 @@ def cvt_copy(
     ip=None,
     **kwargs,
 ) -> None:
-    assert isinstance(src.iterator, cute.Pointer) and src.memspace == cute.AddressSpace.rmem
+    assert isinstance(src.iterator, cute.Pointer) and src.memspace == cutlass.AddressSpace.rmem
     if const_expr(src.element_type != dst.element_type):
         src = src.to(dst.element_type, loc=loc, ip=ip)
     if const_expr(retile):
@@ -195,7 +194,7 @@ def cvt_copy_pair_xor_sts32(
     """
     from cutlass.cute.tensor import TensorSSA
 
-    assert isinstance(src.iterator, cute.Pointer) and src.memspace == cute.AddressSpace.rmem
+    assert isinstance(src.iterator, cute.Pointer) and src.memspace == cutlass.AddressSpace.rmem
     if const_expr(src.element_type != dst.element_type):
         src = src.to(dst.element_type, loc=loc, ip=ip)
     assert const_expr(dst.element_type.width == 32)
@@ -230,7 +229,7 @@ def sr_cvt_copy(
     ip=None,
 ) -> None:
     """Like cvt_copy but uses stochastic rounding for FP32 -> BF16/FP16 conversion."""
-    assert isinstance(src.iterator, cute.Pointer) and src.memspace == cute.AddressSpace.rmem
+    assert isinstance(src.iterator, cute.Pointer) and src.memspace == cutlass.AddressSpace.rmem
     from quack.rounding import convert_f32_to_bf16_sr, convert_f32_to_f16_sr
     from cutlass.cute.tensor import TensorSSA
 
@@ -1052,11 +1051,11 @@ def cpasync_bulk_get_copy_fn(
 ) -> Callable:
     src_is_smem = const_expr(
         isinstance(src_tensor.iterator, cute.Pointer)
-        and src_tensor.memspace == cute.AddressSpace.smem
+        and src_tensor.memspace == cutlass.AddressSpace.smem
     )
     dst_is_smem = const_expr(
         isinstance(dst_tensor.iterator, cute.Pointer)
-        and dst_tensor.memspace == cute.AddressSpace.smem
+        and dst_tensor.memspace == cutlass.AddressSpace.smem
     )
     if const_expr(reduction_kind is not None):
         assert src_is_smem and not dst_is_smem, "cp.reduce.async.bulk only supports SMEM -> GMEM"
@@ -1128,11 +1127,11 @@ def cpasync_bulk_get_store_or_add_fn(
     assert not single_stage, "store-or-add helper only supports staged SMEM -> GMEM tensors"
     src_is_smem = const_expr(
         isinstance(src_tensor.iterator, cute.Pointer)
-        and src_tensor.memspace == cute.AddressSpace.smem
+        and src_tensor.memspace == cutlass.AddressSpace.smem
     )
     dst_is_smem = const_expr(
         isinstance(dst_tensor.iterator, cute.Pointer)
-        and dst_tensor.memspace == cute.AddressSpace.smem
+        and dst_tensor.memspace == cutlass.AddressSpace.smem
     )
     assert src_is_smem and not dst_is_smem, "store-or-add helper only supports SMEM -> GMEM"
     group_rank_src = const_expr(cute.rank(src_tensor))
@@ -1196,7 +1195,7 @@ def tma_get_copy_fn(
 ) -> Callable:
     src_is_smem = const_expr(
         isinstance(src_tensor.iterator, cute.Pointer)
-        and src_tensor.memspace == cute.AddressSpace.smem
+        and src_tensor.memspace == cutlass.AddressSpace.smem
     )
     smem_tensor, gmem_tensor = (src_tensor, dst_tensor) if src_is_smem else (dst_tensor, src_tensor)
     group_rank_smem = const_expr(cute.rank(smem_tensor) - (1 if not single_stage else 0))
@@ -1243,7 +1242,7 @@ def tma_get_block_copy_fn(
 ) -> Callable:
     src_is_smem = const_expr(
         isinstance(src_tensor.iterator, cute.Pointer)
-        and src_tensor.memspace == cute.AddressSpace.smem
+        and src_tensor.memspace == cutlass.AddressSpace.smem
     )
     if const_expr(tma_multicast is not None and "use_2cta_mma_inst" not in tma_multicast):
         op = atom.op if const_expr(hasattr(atom, "op")) else atom
@@ -1563,10 +1562,10 @@ def gather_k_get_copy_fn(
     limit_k: Int32,
 ) -> Callable:
     gAIdx, sAIdx = None, None
-    if const_expr(gsAIdx.memspace == cute.AddressSpace.gmem):
+    if const_expr(gsAIdx.memspace == cutlass.AddressSpace.gmem):
         gAIdx = gsAIdx
     else:
-        assert gsAIdx.memspace == cute.AddressSpace.smem
+        assert gsAIdx.memspace == cutlass.AddressSpace.smem
         sAIdx = gsAIdx
     tile_shape_mk = (cute.size(sA, mode=[0]), cute.size(sA, mode=[1]))
     # (atom_v, CPY_M, 1, STAGE)

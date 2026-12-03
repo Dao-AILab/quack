@@ -5,6 +5,7 @@ from functools import partial
 
 import torch
 
+import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Float32, Float4E2M1FN
 from cutlass.cute.runtime import make_ptr
@@ -259,7 +260,9 @@ def make_fake_scheduler_args(has_semaphore, has_batch_idx_permute, l_sym, has_ag
         max_active_clusters=Int32(1),
         max_swizzle_size=Int32(8),
         tile_count_semaphore=(
-            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4) if has_semaphore else None
+            make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=4)
+            if has_semaphore
+            else None
         ),
         ag=(
             AgSchedulerArguments(

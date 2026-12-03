@@ -159,7 +159,12 @@ class F16Lanes(F2):
 def pexp(v):
     """Tuple-polymorphic exp: packed f32x2 on pairs, fastmath scalar otherwise."""
     if isinstance(v, tuple):
-        return F2(*cute.arch.exp_packed_f32x2(v))
+        log2_e = Float32(1.4426950408889634)
+        b0, b1 = cute.arch.mul_packed_f32x2(v, (log2_e, log2_e))
+        return F2(
+            cute.math.exp2(b0, approx=True, ftz=True),
+            cute.math.exp2(b1, approx=True, ftz=True),
+        )
     return cute.math.exp(v, fastmath=True)
 
 

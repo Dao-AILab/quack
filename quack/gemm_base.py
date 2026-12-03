@@ -1042,7 +1042,7 @@ class GemmTmaBase(GemmBase):
 
     def _make_gmem_tiled_copy_A(self, dtype, major_mode, num_threads, copy_bits=128):
         atom_async_copy = cute.make_copy_atom(
-            cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+            cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL),
             dtype,
             num_bits_per_copy=copy_bits,
         )
