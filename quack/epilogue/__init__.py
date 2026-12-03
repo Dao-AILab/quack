@@ -31,7 +31,17 @@ from quack.epilogue.math import (  # noqa: F401
     unpack,
 )
 
-_FRONTEND = ("EpiMod", "EpiPlan", "StaticEpi", "epilogue_from_class", "gemm_epilogue")
+_FRONTEND = (
+    "ColVec",
+    "EpiMod",
+    "EpiPlan",
+    "RowVec",
+    "Scalar",
+    "StaticEpi",
+    "Tile",
+    "epilogue_from_class",
+    "gemm_epilogue",
+)
 
 __all__ = [*_FRONTEND, "F2", "F16Lanes", "Pair", "pack", "pexp", "pexp2", "unpack"]
 

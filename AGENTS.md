@@ -49,9 +49,9 @@ Key rules:
 
 **Reduction kernels** (`rmsnorm.py`, `softmax.py`, `cross_entropy.py`) inherit from `ReductionBase` in `reduction_base.py`. They share a pattern: configure cluster size, get tiled copies, allocate reduction buffers with mbarriers, then launch a `@cute.kernel`.
 
-**GEMM** has a multi-layer design:
-- `gemm.py` — public API, validates inputs, selects SM version, caches compiled kernels
-- `gemm_interface.py` — unified interface across SM versions
+**GEMM** has a multi-layer design (see `docs/gemm_interface_design.md`):
+- `gemm.py` — low-level explicit-tile GEMM dispatch backed by `gemm_runtime/host.py`
+- `gemm_interface.py` — unified public PyTorch interface across SM versions
 - `gemm_sm90.py` / `gemm_sm100.py` — SM-specific implementations
 - `quack/epilogue/` — fused epilogues: `ops.py` (EpiOp vocabulary) → `mixin.py`
   (ComposableEpiMixin) → `frontend.py`/`visit.py` (`@gemm_epilogue` fn authoring +

@@ -624,6 +624,12 @@ def test_w4_epi_mod_torch_compile():
     def f_str(act, blob, sf_blob, bias):
         return _bias_w4c(act, blob, transform_a="int4", transform_sf=sf_blob, bias=bias)["D"]
 
-    # Dynamo re-wraps the in-trace NotImplementedError (fullgraph), message intact
-    with pytest.raises(Exception, match="digest-carrying"):
-        torch.compile(f_str, fullgraph=True, dynamic=False)(act, blob, sf_blob, bias)
+    # Bare format name resolves to the module-level DecodeFormat mod before compile_call.
+    comp_str = torch.compile(f_str, fullgraph=True, dynamic=False)(act, blob, sf_blob, bias)
+    assert torch.equal(comp_str, eager), "w4 bare string format under compile != eager"
+
+    def f_bad_str(act, blob, sf_blob, bias):
+        return _bias_w4c(act, blob, transform_a="no_such_fmt", transform_sf=sf_blob, bias=bias)["D"]
+
+    with pytest.raises(Exception, match="unknown W4 format"):
+        torch.compile(f_bad_str, fullgraph=True, dynamic=False)(act, blob, sf_blob, bias)

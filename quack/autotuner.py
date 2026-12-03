@@ -14,11 +14,12 @@ from pathlib import Path
 from functools import cached_property, partial
 from typing import Dict, Tuple, List, Optional, Any
 from quack.bench.bench_utils import (
-    _bench_cuda_graph_l2_rotate,
-    _clone_l2_rotate_inputs,
-    _pick_l2_rotate_count,
+    bench_cuda_graph_l2_rotate,
+    clone_l2_rotate_inputs,
     gpu_thermal_warmup,
+    pick_l2_rotate_count,
 )
+from quack.cute_dsl_utils import get_device_capacity
 
 import torch
 from torch import Tensor
@@ -113,6 +114,7 @@ class Autotuner:
         prune_configs_by: Optional[Dict] = None,
         do_bench=None,
         cache_results=False,
+        extra_key_fn=None,
     ):
         """
         :param prune_configs_by: a dict of functions that are used to prune configs, fields:
@@ -126,9 +128,13 @@ class Autotuner:
             self.configs = configs
         signature = inspect.signature(fn)
         self.keys = key
+        self.extra_key_fn = extra_key_fn
         self.cache: Dict[Tuple, AutotuneConfig] = {}
         self.arg_names = list(signature.parameters.keys())
         self._arg_name_set = frozenset(self.arg_names)
+        self._key_positions = [
+            (k, self.arg_names.index(k) if k in self.arg_names else -1) for k in self.keys
+        ]
         self.cache_results = (
             cache_results or os.getenv(f"{PACKAGE_NAME.upper()}_CACHE_AUTOTUNING", None) == "1"
         )
@@ -212,7 +218,7 @@ class Autotuner:
 
         if use_l2_cold:
             try:
-                return _bench_cuda_graph_l2_rotate(
+                return bench_cuda_graph_l2_rotate(
                     self.fn,
                     l2_cold_arg_sets,
                     l2_cold_kwarg_sets,
@@ -310,10 +316,25 @@ class Autotuner:
             # list). Plain-value tuples; stringified only when persisted to
             # the disk cache (see check_disk_cache / cache.put). The merged
             # named-args view is materialized only on a miss, for pruning.
-            key = [kwargs[k] for k in self.keys if k in kwargs]
+            key = []
+            for k, pos in self._key_positions:
+                if k in kwargs:
+                    key.append(kwargs[k])
+                elif 0 <= pos < len(args):
+                    key.append(args[pos])
+            arg_names = self.arg_names
             arg_name_set = self._arg_name_set
-            for arg in args:
+            # Stamp compute capability once on the first CUDA tensor across
+            # args/kwargs (callers may pass all tensors as kwargs): self.cache
+            # is probed before prune_configs and disk caches can be shared across
+            # GPUs, while guarding with dev_added keeps this hot loop cheap.
+            dev_added = False
+            for idx, arg in enumerate(args):
                 if isinstance(arg, Tensor):
+                    if not dev_added and arg.is_cuda:
+                        key.append(get_device_capacity(arg.device))
+                        dev_added = True
+                    key.append(arg_names[idx] if idx < len(arg_names) else idx)
                     # tuple(arg.shape), not arg.shape: torch.Size would change the
                     # str() of the key and invalidate on-disk autotune caches.
                     key.append(tuple(arg.shape))
@@ -322,9 +343,15 @@ class Autotuner:
                     key.append(arg.dtype)
             for name, arg in kwargs.items():
                 if isinstance(arg, Tensor) and name in arg_name_set:
+                    if not dev_added and arg.is_cuda:
+                        key.append(get_device_capacity(arg.device))
+                        dev_added = True
+                    key.append(name)
                     key.append(tuple(arg.shape))
                     key.append(tuple([s if s < 2 else 2 for s in arg.stride()]))
                     key.append(arg.dtype)
+            if self.extra_key_fn is not None:
+                key.append(self.extra_key_fn(dict(zip(arg_names, args)) | kwargs))
             key = tuple(key)
             if key not in self.cache:
                 self.nargs = dict(zip(self.arg_names, args))
@@ -363,6 +390,7 @@ class Autotuner:
                     has_hooks = self.pre_hook is not None or self.post_hook is not None
                     timings = {}
                     _MAX_ATTEMPTS = 20
+                    oom_cpu_backups = []
                     try:
                         _gpu_warmup()
                         # Pre-allocate cloned (args, kwargs) sets once per
@@ -372,17 +400,36 @@ class Autotuner:
                         # fallback in _bench).
                         if self._do_bench is None and not has_hooks:
                             try:
-                                n_buffers = _pick_l2_rotate_count(args, kwargs, max_buffers=16)
-                                arg_sets, kwarg_sets = _clone_l2_rotate_inputs(
+                                n_buffers = pick_l2_rotate_count(args, kwargs, max_buffers=16)
+                                arg_sets, kwarg_sets = clone_l2_rotate_inputs(
                                     args, kwargs, n_buffers
                                 )
                                 self._l2_cold_arg_sets = arg_sets
                                 self._l2_cold_kwarg_sets = kwarg_sets
                             except (RuntimeError, MemoryError):
-                                # Cloning failed (likely OOM at extreme N);
-                                # legacy do_bench path will be used by _bench.
+                                # Cloning OOM'd at extreme sizes, so _bench falls back
+                                # to do_bench directly on the caller's live tensors.
+                                # Snapshot writable outputs (out / D) into CPU host RAM
+                                # (zero extra GPU memory) via UntypedStorage and restore
+                                # in finally: repeated in-place bench runs (add_to_output
+                                # / C is D) would otherwise corrupt live contents; using
+                                # UntypedStorage handles arbitrary views without bumping
+                                # autograd version counters, and seen_ptrs avoids copying
+                                # aliased storage twice.
                                 self._l2_cold_arg_sets = None
                                 self._l2_cold_kwarg_sets = None
+                                seen_ptrs = set()
+                                named_call = dict(zip(self.arg_names, args)) | kwargs
+                                for out_k in ("out", "D"):
+                                    t = named_call.get(out_k)
+                                    if isinstance(t, Tensor) and t.is_cuda:
+                                        st = t.untyped_storage()
+                                        ptr = st.data_ptr()
+                                        if ptr and ptr not in seen_ptrs and st.nbytes() > 0:
+                                            seen_ptrs.add(ptr)
+                                            cpu_st = torch.UntypedStorage(st.nbytes())
+                                            cpu_st.copy_(st, non_blocking=False)
+                                            oom_cpu_backups.append((st, cpu_st))
                         else:
                             self._l2_cold_arg_sets = None
                             self._l2_cold_kwarg_sets = None
@@ -433,6 +480,8 @@ class Autotuner:
                         # user's subsequent .fn(...) call has full HBM.
                         self._l2_cold_arg_sets = None
                         self._l2_cold_kwarg_sets = None
+                        for st, cpu_st in oom_cpu_backups:
+                            st.copy_(cpu_st, non_blocking=False)
                     bench_end = time.time()
                     if verbose:
                         for config, time_ in timings.items():
@@ -533,7 +582,13 @@ class AutotuneConfig:
 
 
 def autotune(
-    configs, key=None, prune_configs_by=None, restore_value=None, do_bench=None, cache_results=True
+    configs,
+    key=None,
+    prune_configs_by=None,
+    restore_value=None,
+    do_bench=None,
+    cache_results=True,
+    extra_key_fn=None,
 ):
     f"""
     Decorator for auto-tuning a function function.
@@ -572,6 +627,7 @@ def autotune(
             prune_configs_by=prune_configs_by,
             do_bench=do_bench,
             cache_results=cache_results,
+            extra_key_fn=extra_key_fn,
         )
 
     return decorator

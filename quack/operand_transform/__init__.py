@@ -31,7 +31,7 @@ from quack.operand_transform.transform import (  # noqa: F401
 )
 
 _FRONTEND = ("ATransformMod", "FnFormat", "PackedInput", "a_transform", "dropout_a")
-_HOST = ("transform_a_operand",)
+_HOST = ("PackedWeight", "TransformedOperand", "transform_a_operand")
 
 __all__ = [
     "AuxKTileStrip",

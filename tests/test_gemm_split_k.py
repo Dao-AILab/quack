@@ -586,3 +586,115 @@ def test_gemm_split_k_odd_epi_subtile_count():
     for _ in range(DETERMINISM_RUNS):
         D2 = run(torch.empty_like(D_base), split_k=split_k, split_k_mode=SplitKMode.SERIAL)
         assert torch.equal(D, D2), "split_k result is not bitwise deterministic"
+
+
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "case",
+    ["n_not_div4", "stride_only", "ptr_shifted", "m_major_c", "strided_rowvec_colvec", "empty"],
+)
+def test_split_k_reduce_strided_and_unaligned(out_dtype, case):
+    """Direct split_k_reduce must derive alignment from actual ws/out/C/rowvec pointers
+    and strides, handle M-major C without TVM-FFI stride errors, and handle empty tensors."""
+    from quack.split_k_reduce import split_k_reduce
+
+    device = "cuda"
+    torch.manual_seed(0)
+    L, split_k = 2, 3
+
+    if case == "empty":
+        ws = torch.empty(L * split_k, 0, 8, device=device, dtype=torch.float32)
+        out = torch.empty(L, 0, 8, device=device, dtype=out_dtype)
+        split_k_reduce(ws, out, split_k)
+        assert out.numel() == 0
+        return
+
+    M = 17
+    if case == "n_not_div4":
+        N = 6
+        ws = torch.randn(L * split_k, M, N, device=device, dtype=torch.float32)
+        out = torch.randn(L, M, N, device=device, dtype=out_dtype)
+        C = torch.randn(L, M, N, device=device, dtype=out_dtype)
+        rv = torch.randn(L, N, device=device, dtype=torch.float32)
+        cv = torch.randn(L, M, device=device, dtype=torch.float32)
+    elif case == "stride_only":
+        N = 4
+        ws = torch.randn(L * split_k, M, 5, device=device, dtype=torch.float32)[:, :, :N]
+        out = torch.randn(L, M, 5, device=device, dtype=out_dtype)[:, :, :N]
+        C = torch.randn(L, M, 5, device=device, dtype=out_dtype)[:, :, :N]
+        rv = torch.randn(L, 5, device=device, dtype=torch.float32)[:, :N]
+        cv = torch.randn(L, M + 1, device=device, dtype=torch.float32)[:, :M]
+        assert out.stride(-2) == 5 and out.data_ptr() % 16 == 0
+    elif case == "ptr_shifted":
+        N = 4
+        ws = torch.randn(L * split_k, M, 8, device=device, dtype=torch.float32)[:, :, 1 : 1 + N]
+        out = torch.randn(L, M, 8, device=device, dtype=out_dtype)[:, :, 1 : 1 + N]
+        C = torch.randn(L, M, 8, device=device, dtype=out_dtype)[:, :, 1 : 1 + N]
+        rv = torch.randn(L, 8, device=device, dtype=torch.float32)[:, 1 : 1 + N]
+        cv = torch.randn(L, M, device=device, dtype=torch.float32)
+        assert out.data_ptr() % 16 != 0
+    elif case == "m_major_c":
+        N = 12
+        ws = torch.randn(L * split_k, M, N, device=device, dtype=torch.float32)
+        out = torch.randn(L, M, N, device=device, dtype=out_dtype)
+        C = torch.randn(L, N, M, device=device, dtype=out_dtype).mT
+        assert C.stride(-1) != 1
+        rv = torch.randn(L, N, device=device, dtype=torch.float32)
+        cv = torch.randn(L, M, device=device, dtype=torch.float32)
+    elif case == "strided_rowvec_colvec":
+        N = 8
+        ws = torch.randn(L * split_k, M, N, device=device, dtype=torch.float32)
+        out = torch.randn(L, M, N, device=device, dtype=out_dtype)
+        C = torch.randn(L, M, N, device=device, dtype=out_dtype)
+        rv = torch.randn(L, N * 2, device=device, dtype=torch.float32)[:, ::2]
+        cv = torch.randn(L, M * 2, device=device, dtype=torch.float32)[:, ::2]
+        assert rv.stride(-1) == 2 and cv.stride(-1) == 2
+
+    out_init = out.clone()
+    alpha, beta = 0.5, 2.0
+    split_k_reduce(
+        ws,
+        out,
+        split_k,
+        alpha=alpha,
+        beta=beta,
+        C=C,
+        rowvec_bias=rv,
+        colvec_bias=cv,
+        add_to_output=True,
+    )
+    ws_sum = ws.view(L, split_k, M, N).sum(dim=1)
+    ref = (
+        alpha * ws_sum
+        + beta * C.float()
+        + rv[:, None, :].float()
+        + cv[:, :, None].float()
+        + out_init.float()
+    ).to(out_dtype)
+    atol = 1e-4 if out_dtype == torch.float32 else 2e-2
+    rtol = 1e-4 if out_dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
+
+
+def test_split_k_reduce_singleton_and_noncontiguous_outputs():
+    """Singleton N output view must work; non-unit last-dim output stride must be rejected."""
+    from quack.split_k_reduce import split_k_reduce
+
+    device = "cuda"
+    L, M, split_k = 2, 7, 3
+    torch.manual_seed(0)
+    ws = torch.randn(L * split_k, M, 1, device=device, dtype=torch.float32)
+    out_singleton = torch.empty(L, 1, M, device=device, dtype=torch.float32).transpose(1, 2)
+    assert out_singleton.shape == (L, M, 1) and out_singleton.stride() == (M, 1, M)
+    split_k_reduce(ws, out_singleton, split_k)
+    torch.testing.assert_close(
+        out_singleton, ws.view(L, split_k, M, 1).sum(dim=1), atol=1e-4, rtol=1e-4
+    )
+
+    bad_out = torch.empty(L, 4, M, device=device, dtype=torch.float32).transpose(1, 2)
+    with pytest.raises(ValueError, match="contiguous"):
+        split_k_reduce(
+            torch.randn(L * split_k, M, 4, device=device, dtype=torch.float32),
+            bad_out,
+            split_k,
+        )

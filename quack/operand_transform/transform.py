@@ -174,9 +174,23 @@ class AuxKTileStrip(AuxOperandA):
 
     def make_tma(self, mAux):
         gemm = self.gemm
-        sf_smem_layout = cute.make_ordered_layout((self.sf_bytes, self._tm64()), order=(0, 1))
+        tm64 = self._tm64()
+        if const_expr(not (cute.rank(mAux) == 5 and mAux.leading_dim == 0)):
+            elem_bytes = mAux.element_type.width // 8
+            g, kt = mAux.shape[0], mAux.shape[1]
+            gt = g // tm64
+            g_stride = mAux.stride[0] * elem_bytes
+            kt_stride = mAux.stride[1] * elem_bytes
+            mAux = cute.make_tensor(
+                cute.recast_ptr(mAux.iterator, dtype=cutlass.Uint8),
+                cute.make_layout(
+                    (self.sf_bytes, tm64, gt, kt, 1),
+                    stride=(1, g_stride, tm64 * g_stride, kt_stride, gt * tm64 * g_stride),
+                ),
+            )
+        sf_smem_layout = cute.make_ordered_layout((self.sf_bytes, tm64), order=(0, 1))
         return gemm._make_tma_atoms_and_tensors(
-            mAux, sf_smem_layout, (self.sf_bytes, self._tm64()), gemm.cluster_shape_mnk[1]
+            mAux, sf_smem_layout, (self.sf_bytes, tm64), gemm.cluster_shape_mnk[1]
         )
 
     def gmem_slice(self, mAux, tile_coord_mnkl, batch_idx):
@@ -311,15 +325,29 @@ class TransformAW4(TransformA):
         )
 
     def make_a_tma(self, mA):
-        """mA is the blob (256, 2*nw, tm64, Gt, Kt, L); one (256, 2*nw, tm64)
-        box per k-tile."""
+        """mA is the repacked blob — either raw (g, kt, ...) or pre-viewed
+        (256, 2*nw, tm64, Gt, Kt, L); one (256, 2*nw, tm64) box per k-tile."""
         gemm = self.gemm
         tm64 = gemm.cta_tile_shape_mnk[0] // 64
+        wpt = 2 * self._nw
+        if const_expr(not (cute.rank(mA) == 6 and mA.leading_dim == 0)):
+            elem_bytes = mA.element_type.width // 8
+            g, kt = mA.shape[0], mA.shape[1]
+            gt = g // tm64
+            g_stride = mA.stride[0] * elem_bytes
+            kt_stride = mA.stride[1] * elem_bytes
+            mA = cute.make_tensor(
+                cute.recast_ptr(mA.iterator, dtype=cutlass.Uint8),
+                cute.make_layout(
+                    (256, wpt, tm64, gt, kt, 1),
+                    stride=(1, 256, g_stride, tm64 * g_stride, kt_stride, gt * tm64 * g_stride),
+                ),
+            )
         araw_smem_layout = cute.slice_(gemm.a_smem_layout_staged, (None, None, None, 0))
         return gemm._make_tma_atoms_and_tensors(
             mA,
             araw_smem_layout,
-            (256, 2 * self._nw, tm64),
+            (256, wpt, tm64),
             gemm.cluster_shape_mnk[1],
         )
 

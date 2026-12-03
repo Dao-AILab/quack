@@ -1529,3 +1529,350 @@ def test_rmsnorm_bwd_through_pool(through_pool):
     dx_ref, dw_ref = rmsnorm_bwd_ref(x, w, dout, rstd, eps=1e-6)
     torch.testing.assert_close(dx, dx_ref, atol=TOLERANCES[dtype], rtol=1e-3)
     torch.testing.assert_close(dw, dw_ref, atol=5e-6 * (M**0.5), rtol=1e-3)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("is_layernorm", [False, True])
+@pytest.mark.parametrize("layout", ["stride_only", "ptr_shifted", "transposed", "odd_n"])
+def test_rmsnorm_strided_and_unaligned(dtype, is_layernorm, layout):
+    """RMSNorm and LayerNorm fwd/bwd must derive alignment from actual strides/pointers
+    and handle vecsize * width < 32 bits (odd N bf16) with explicit OOB zero-fill."""
+    from quack.rmsnorm import layernorm_bwd, layernorm_fwd, layernorm_mean_ref, layernorm_rstd_ref
+
+    device = "cuda"
+    atol = TOLERANCES[dtype]
+    torch.random.manual_seed(0)
+    M = 17
+    if layout == "stride_only":
+        x = torch.randn(M, 5, device=device, dtype=dtype)[:, :4]
+        assert x.data_ptr() % 16 == 0 and x.stride() == (5, 1)
+    elif layout == "ptr_shifted":
+        x = torch.randn(M, 8, device=device, dtype=dtype)[:, 1:5]
+        assert x.stride() == (8, 1) and x.data_ptr() % 16 != 0
+    elif layout == "transposed":
+        x = torch.randn(4, M, device=device, dtype=dtype).t()
+        assert x.stride() == (1, 17)
+    elif layout == "odd_n":
+        x = torch.randn(M, 5, device=device, dtype=dtype)
+
+    N = x.size(1)
+    w = torch.randn(N + 2, device=device, dtype=torch.float32)[1 : N + 1]
+    b = torch.randn(N + 2, device=device, dtype=torch.float32)[1 : N + 1]
+    dout = torch.randn(M, N + 1, device=device, dtype=dtype)[:, :N]
+
+    if is_layernorm:
+        out, rstd, mean = layernorm_fwd(x, w, bias=b, eps=1e-6, return_rstd=True, return_mean=True)
+        dx, dw, db = layernorm_bwd(x, w, dout, rstd, mean, has_bias=True)
+        x_ref = x.detach().float().requires_grad_(True)
+        w_ref = w.detach().float().requires_grad_(True)
+        b_ref = b.detach().float().requires_grad_(True)
+        out_ref = torch.nn.functional.layer_norm(x_ref, (N,), w_ref, b_ref, eps=1e-6)
+        out_ref.backward(dout.float())
+        torch.testing.assert_close(out, out_ref.to(dtype), atol=atol, rtol=1e-3)
+        torch.testing.assert_close(rstd, layernorm_rstd_ref(x, eps=1e-6), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(mean, layernorm_mean_ref(x), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(dx, x_ref.grad.to(dtype), atol=atol, rtol=2e-2)
+        torch.testing.assert_close(dw, w_ref.grad, atol=5e-4, rtol=1e-3)
+        torch.testing.assert_close(db, b_ref.grad, atol=5e-4, rtol=1e-3)
+    else:
+        res = torch.randn(M, N + 1, device=device, dtype=dtype)[:, :N]
+        x_leaf = x.detach().requires_grad_(True)
+        w_leaf = w.detach().requires_grad_(True)
+        res_leaf = res.detach().requires_grad_(True)
+        out = rmsnorm(x_leaf, w_leaf, residual=res_leaf, eps=1e-6)
+        out.backward(dout)
+
+        x_ref = x.detach().float().requires_grad_(True)
+        w_ref = w.detach().float().requires_grad_(True)
+        res_ref = res.detach().float().requires_grad_(True)
+        h_ref = x_ref + res_ref
+        rstd_ref = torch.rsqrt(h_ref.square().mean(dim=-1, keepdim=True) + 1e-6)
+        out_ref = h_ref * rstd_ref * w_ref
+        out_ref.backward(dout.float())
+
+        torch.testing.assert_close(out, out_ref.to(dtype), atol=atol, rtol=1e-3)
+        torch.testing.assert_close(x_leaf.grad, x_ref.grad.to(dtype), atol=atol, rtol=2e-2)
+        torch.testing.assert_close(res_leaf.grad, res_ref.grad.to(dtype), atol=atol, rtol=2e-2)
+        w_atol = 5e-4 if dtype == torch.float32 else 5e-2
+        torch.testing.assert_close(w_leaf.grad, w_ref.grad, atol=w_atol, rtol=1e-2)
+        # Also verify tight agreement against the bf16-saved residual_out backward reference.
+        h_saved = (x.float() + res.float()).to(dtype).float()
+        rstd_saved = torch.rsqrt(
+            (x.float() + res.float()).square().mean(dim=-1, keepdim=True) + 1e-6
+        )
+        dw_saved_ref = (dout.float() * h_saved * rstd_saved).sum(dim=0)
+        torch.testing.assert_close(w_leaf.grad, dw_saved_ref, atol=5e-4, rtol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "case", ["x_strided", "x_ptr_shifted", "dres_strided", "per_head", "dw_partial_strided"]
+)
+def test_rmsnorm_bwd_strided_tma_and_partial_alignment(case):
+    """TMA must be disabled when x/dout row stride or base pointer is not 16B-aligned
+    even when N*bytes % 16 == 0, and misaligned dresidual_out/per-head/dw_partial must work."""
+    from quack.rmsnorm import _rmsnorm_bwd, get_sm_count
+
+    _device_capacity_or_skip()
+    device = "cuda"
+    dtype = torch.bfloat16
+    atol = TOLERANCES[dtype]
+    torch.random.manual_seed(0)
+
+    if case == "per_head":
+        M, H, N = 8, 4, 64
+        x = (
+            torch.randn(M, H, N + 1, device=device, dtype=dtype)[..., :N]
+            .detach()
+            .requires_grad_(True)
+        )
+        w = (
+            torch.randn(H, N + 1, device=device, dtype=torch.float32)[..., :N]
+            .detach()
+            .requires_grad_(True)
+        )
+        dout = torch.randn(M, H, N + 1, device=device, dtype=dtype)[..., :N]
+        out = rmsnorm(x, w, eps=1e-6)
+        out.backward(dout)
+        x_ref = x.detach().float().requires_grad_(True)
+        w_ref = w.detach().float().requires_grad_(True)
+        out_ref = x_ref * torch.rsqrt(x_ref.square().mean(dim=-1, keepdim=True) + 1e-6) * w_ref
+        out_ref.backward(dout.float())
+        torch.testing.assert_close(out, out_ref.to(dtype), atol=atol, rtol=1e-3)
+        torch.testing.assert_close(x.grad, x_ref.grad.to(dtype), atol=atol, rtol=2e-2)
+        torch.testing.assert_close(w.grad, w_ref.grad, atol=5e-4, rtol=1e-3)
+        return
+
+    if case == "dw_partial_strided":
+        M, N = 17, 24
+        x = torch.randn(M, N, device=device, dtype=dtype)
+        w = torch.randn(N, device=device, dtype=dtype)
+        dout = torch.randn(M, N, device=device, dtype=dtype)
+        rstd = torch.rsqrt(x.float().square().mean(dim=-1) + 1e-6)
+        sm_count = get_sm_count(N, x.device)
+        dx = torch.empty(M, N, device=device, dtype=dtype)
+        dw_partial = torch.empty(sm_count, N + 1, device=device, dtype=torch.float32)[:, :N]
+        assert dw_partial.stride() == (N + 1, 1)
+        _rmsnorm_bwd(x, w, dout, rstd, dx, dw_partial, None, None, None, sm_count)
+        dx_ref, dw_ref = rmsnorm_bwd_ref(x, w, dout, rstd, eps=1e-6)
+        torch.testing.assert_close(dx, dx_ref, atol=atol, rtol=2e-2)
+        torch.testing.assert_close(dw_partial.sum(dim=0).to(dtype), dw_ref, atol=atol, rtol=2e-2)
+        return
+
+    # N=4096 bf16 (8192 B % 16 == 0): heuristic enables TMA on SM90+ when aligned.
+    M, N = 17, 4096
+    w = torch.randn(N, device=device, dtype=torch.float32)
+    dout = torch.randn(M, N, device=device, dtype=dtype)
+    dres_out = None
+    if case == "x_strided":
+        x = torch.randn(M, N + 1, device=device, dtype=dtype)[:, :N]
+        assert x.stride() == (N + 1, 1)
+    elif case == "x_ptr_shifted":
+        x = torch.randn(M, N + 8, device=device, dtype=dtype)[:, 1 : N + 1]
+        assert x.stride() == (N + 8, 1) and x.data_ptr() % 16 != 0
+    elif case == "dres_strided":
+        x = torch.randn(M, N, device=device, dtype=dtype)
+        dres_out = torch.randn(M, N + 1, device=device, dtype=dtype)[:, :N]
+        assert dres_out.stride() == (N + 1, 1)
+
+    rstd = torch.rsqrt(x.float().square().mean(dim=-1) + 1e-6)
+    dx, dw, _, _ = rmsnorm_bwd(x, w, dout, rstd, dresidual_out=dres_out)
+    dx_ref, dw_ref = rmsnorm_bwd_ref(x, w, dout, rstd, eps=1e-6)
+    if dres_out is not None:
+        dx_ref = (dx_ref.float() + dres_out.float()).to(dtype)
+    torch.testing.assert_close(dx, dx_ref, atol=atol, rtol=2e-2)
+    torch.testing.assert_close(dw, dw_ref, atol=5e-4, rtol=1e-3)
+
+
+@pytest.mark.parametrize(
+    "x_dtype,dout_dtype",
+    [
+        (torch.bfloat16, torch.float32),
+        (torch.float32, torch.bfloat16),
+        (torch.bfloat16, torch.bfloat16),
+    ],
+)
+def test_rmsnorm_bwd_multiwave_mixed_sync_async_and_shifted_db(x_dtype, dout_dtype):
+    """Exercise RMSNormBackward main-loop OOB fill over multiple waves (sm_count=1, M=17),
+    3 smem stages, padded N=133, mixed sync/async x & dout copies, and shifted dw/db_partial."""
+    _device_capacity_or_skip()
+    device = "cuda"
+    M, N = 17, 133
+    torch.random.manual_seed(0)
+    x = torch.randn(M, N + 1, device=device, dtype=x_dtype)[:, :N]
+    dout = torch.randn(M, N + 1, device=device, dtype=dout_dtype)[:, :N]
+    w = torch.randn(N, device=device, dtype=torch.float32)
+    b = torch.randn(N, device=device, dtype=torch.float32)
+    mean = x.float().mean(dim=-1)
+    rstd = torch.rsqrt(((x.float() - mean.unsqueeze(1)) ** 2).mean(dim=-1) + 1e-6)
+    dx = torch.empty(M, N + 1, device=device, dtype=x_dtype)[:, :N]
+    # sm_count=1 forces 17/2 = 9 waves through the main-loop prefetch and OOB fill.
+    dw_partial = torch.empty(1, N + 2, device=device, dtype=torch.float32)[:, 1 : N + 1]
+    db_partial = torch.empty(1, N + 2, device=device, dtype=torch.float32)[:, 1 : N + 1]
+    assert dw_partial.data_ptr() % 16 != 0 and db_partial.data_ptr() % 16 != 0
+    cfg = RmsNormBwdConfig(
+        num_threads=128,
+        threads_per_row=64,
+        cluster_n=1,
+        reload_wdy=None,
+        reload_x=None,
+        use_tma=False,
+        smem_stages=3,
+    )
+    rmsnorm_bwd_tuned.fn(
+        x,
+        w,
+        dout,
+        rstd,
+        dx,
+        dw_partial=dw_partial,
+        db_partial=db_partial,
+        sm_count=1,
+        has_dw_partial=True,
+        has_db_partial=True,
+        mean=mean,
+        is_layernorm=True,
+        config=cfg,
+    )
+    x_ref = x.detach().float().requires_grad_(True)
+    w_ref = w.detach().float().requires_grad_(True)
+    b_ref = b.detach().float().requires_grad_(True)
+    out_ref = torch.nn.functional.layer_norm(x_ref, (N,), w_ref, b_ref, eps=1e-6)
+    out_ref.backward(dout.float())
+    atol = max(TOLERANCES[x_dtype], TOLERANCES[dout_dtype])
+    torch.testing.assert_close(dx, x_ref.grad.to(x_dtype), atol=atol, rtol=2e-2)
+    torch.testing.assert_close(dw_partial.sum(dim=0), w_ref.grad, atol=5e-3, rtol=2e-2)
+    torch.testing.assert_close(db_partial.sum(dim=0), b_ref.grad, atol=5e-3, rtol=2e-2)
+
+
+def test_rmsnorm_alignment_tuning_key_empty_and_overlap_edges():
+    """Verify: (1) alignment-sensitive autotune keys distinguish aligned vs shifted views
+    that have different smem footprints; (2) empty M=0 bwd zeros dw/db_partial;
+    (3) M>0,N=0 fwd raises; (4) overlapping outputs raise and singleton last-dim works."""
+    from quack.rmsnorm import _rmsnorm_bwd, _rmsnorm_fwd
+    from quack.rmsnorm_config import prune_invalid_rmsnorm_bwd_configs, rmsnorm_bwd_tuning_key
+
+    _device_capacity_or_skip()
+    device = "cuda"
+    # Concrete H100 smem divergence case: N=4616 bf16, nt=256/tpr=64/c1/3 stages/no TMA
+    # uses 224320 B at vec=1 (fits 232448 B) vs 245824 B at vec=8 (overflows).
+    M, N = 8, 4616
+    backing = torch.randn(M, N + 8, device=device, dtype=torch.bfloat16)
+    x_aligned = backing[:, :N]
+    x_shifted = backing[:, 1 : N + 1]
+    assert x_aligned.stride() == x_shifted.stride()
+    dout_aligned = torch.randn(M, N, device=device, dtype=torch.bfloat16)
+    dx_aligned = torch.empty(M, N, device=device, dtype=torch.bfloat16)
+    k_aligned = rmsnorm_bwd_tuning_key(dict(x=x_aligned, dout=dout_aligned, dx=dx_aligned))
+    k_shifted = rmsnorm_bwd_tuning_key(dict(x=x_shifted, dout=dout_aligned, dx=dx_aligned))
+    assert k_aligned != k_shifted
+    assert k_aligned == (8, True) and k_shifted == (1, False)
+
+    edge_cfg = AutotuneConfig(config=RmsNormBwdConfig(256, 64, 1, None, None, False, smem_stages=3))
+    major = _device_capacity_or_skip()
+    if major in (9, 10):
+        assert (
+            len(
+                prune_invalid_rmsnorm_bwd_configs(
+                    [edge_cfg], dict(x=x_shifted, dout=dout_aligned, dx=dx_aligned)
+                )
+            )
+            == 1
+        )
+        with pytest.raises(ValueError, match="dynamic shared memory"):
+            prune_invalid_rmsnorm_bwd_configs(
+                [edge_cfg], dict(x=x_aligned, dout=dout_aligned, dx=dx_aligned)
+            )
+
+    # Empty M=0 bwd must zero non-empty dw_partial / db_partial through both direct and tuned paths.
+    dw_p = torch.full((4, 16), 99.0, device=device, dtype=torch.float32)
+    db_p = torch.full((4, 16), 99.0, device=device, dtype=torch.float32)
+    _rmsnorm_bwd(
+        torch.empty(0, 16, device=device, dtype=torch.float32),
+        torch.ones(16, device=device, dtype=torch.float32),
+        torch.empty(0, 16, device=device, dtype=torch.float32),
+        torch.empty(0, device=device, dtype=torch.float32),
+        torch.empty(0, 16, device=device, dtype=torch.float32),
+        dw_p,
+        db_p,
+        sm_count=4,
+    )
+    assert torch.all(dw_p == 0) and torch.all(db_p == 0)
+
+    dw_p2 = torch.full((4, 16), 77.0, device=device, dtype=torch.float32)
+    db_p2 = torch.full((4, 16), 77.0, device=device, dtype=torch.float32)
+    rmsnorm_bwd_tuned(
+        torch.empty(0, 16, device=device, dtype=torch.float32),
+        torch.ones(16, device=device, dtype=torch.float32),
+        torch.empty(0, 16, device=device, dtype=torch.float32),
+        torch.empty(0, device=device, dtype=torch.float32),
+        torch.empty(0, 16, device=device, dtype=torch.float32),
+        dw_partial=dw_p2,
+        db_partial=db_p2,
+        sm_count=4,
+        has_dw_partial=True,
+        has_db_partial=True,
+    )
+    assert torch.all(dw_p2 == 0) and torch.all(db_p2 == 0)
+
+    # reload_from="gmem" with M=1, N=128, nt=128/tpr=64 (tail CTA has row >= M) must not read OOB.
+    x_tail = torch.randn(1, 128, device=device, dtype=torch.float32)
+    w_tail = torch.randn(128, device=device, dtype=torch.float32)
+    out_tail = torch.empty_like(x_tail)
+    rstd_tail = torch.empty(1, device=device, dtype=torch.float32)
+    mean_tail = torch.empty(1, device=device, dtype=torch.float32)
+    rmsnorm_fwd_tuned.fn(
+        x_tail,
+        w_tail,
+        out_tail,
+        rstd=rstd_tail,
+        mean=mean_tail,
+        eps=1e-6,
+        is_layernorm=True,
+        config=RmsNormFwdConfig(128, 64, 1, "gmem", False),
+    )
+    torch.testing.assert_close(
+        out_tail,
+        torch.nn.functional.layer_norm(x_tail, (128,), w_tail, None, eps=1e-6),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+    # Autotuner must distinguish declared scalar keys passed positionally (not just as kwargs).
+    from quack.autotuner import Autotuner
+
+    calls = []
+
+    def _dummy(a, flag=False, config=None):
+        calls.append((flag, config))
+
+    tuner = Autotuner(
+        _dummy,
+        key=["flag"],
+        configs=[AutotuneConfig(config=0), AutotuneConfig(config=1)],
+        do_bench=lambda fn, quantiles=None: (fn(), [1.0, 1.0, 1.0])[1],
+        cache_results=False,
+    )
+    t_small = torch.empty(4, 4, device=device)
+    tuner(t_small, False)
+    tuner(t_small, True)
+    assert len(tuner.cache) == 2
+
+    # M>0, N=0 fwd must raise rather than leave rstd/mean uninitialized.
+    with pytest.raises(ValueError, match="N > 0"):
+        _rmsnorm_fwd(
+            torch.empty(4, 0, device=device, dtype=torch.float32),
+            None,
+            torch.empty(4, 0, device=device, dtype=torch.float32),
+            rstd=torch.empty(4, device=device, dtype=torch.float32),
+        )
+
+    # Non-unit last-dim output stride must be rejected; singleton last-dim view must work.
+    bad_out = torch.empty(4, 4, device=device, dtype=torch.float32).t()
+    with pytest.raises(ValueError, match="contiguous"):
+        _rmsnorm_fwd(torch.randn(4, 4, device=device, dtype=torch.float32), None, bad_out)
+
+    x1 = torch.randn(7, 1, device=device, dtype=torch.float32)
+    out1 = torch.empty(1, 7, device=device, dtype=torch.float32).t()
+    assert out1.shape == (7, 1) and out1.stride() == (1, 7)
+    _rmsnorm_fwd(x1, None, out1, eps=1e-6)
+    torch.testing.assert_close(out1, rmsnorm_ref(x1, eps=1e-6), atol=1e-4, rtol=1e-4)

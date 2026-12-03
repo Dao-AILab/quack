@@ -17,7 +17,7 @@ except ImportError:
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Float16, BFloat16, Float32, Float8E4M3FN, Float8E5M2
+from cutlass import Int32, Int64, Float16, BFloat16, Float32
 from cutlass.base_dsl.tvm_ffi_builder import spec
 from cutlass.cutlass_dsl import NumericMeta
 from cutlass.cute.nvgpu import tcgen05
@@ -43,26 +43,35 @@ load_cubin_module_data_og = cutlass.base_dsl.runtime.cuda.load_cubin_module_data
 cute_compile_og = cute.compile
 
 
-# Patch TVM-FFI converter to handle Constexpr type annotations as compile-time constants.
-# Fields annotated with cutlass.Constexpr[T] are emitted as ConstNone (not runtime args).
-# At call time, pass None for these fields; the compile-time value is baked in.
+# Patch the TVM-FFI converter for NamedTuple arguments. It honors Constexpr only on dataclass
+# fields (as a literal, checked against the value passed at call time). Here:
+# - A NamedTuple field annotated cutlass.Constexpr[T] is emitted as ConstNone, not as a runtime
+#   arg: the compile-time value is baked in, and the caller passes None for it.
+# - A NamedTuple passed to a parameter annotated `tuple` (a kernel's EpilogueArguments class is
+#   minted per epilogue) is converted with its own field annotations, not as a plain tuple.
+# The converter recurses through this module global, so the patch also sees nested fields.
+# Keyword-only arguments (is_constexpr, adapted, ...) are the converter's own: forward them.
 import cutlass.cute._tvm_ffi_args_spec_converter as _converter_module  # noqa
 
 _original_convert_single_arg = _converter_module._convert_single_arg
 
 
-def _patched_convert_single_arg(arg, arg_name, arg_type, ctx):
-    if arg_type is not None and get_origin(arg_type) is cutlass.Constexpr:
+def _patched_convert_single_arg(arg, arg_name, arg_type, ctx, **kwargs):
+    # is_constexpr=True: the converter already treats this as a constexpr (a dataclass field,
+    # whose value is passed at call time and checked against the baked one).
+    if (
+        not kwargs.get("is_constexpr")
+        and arg_type is not None
+        and get_origin(arg_type) is cutlass.Constexpr
+    ):
         return spec.ConstNone(arg_name)
-    # If arg is a NamedTuple but arg_type doesn't have _fields (e.g. annotated as tuple),
-    # redirect so the converter uses the NamedTuple's own type hints.
     if (
         isinstance(arg, tuple)
         and hasattr(type(arg), "_fields")
         and (arg_type is None or not hasattr(arg_type, "_fields"))
     ):
-        return _original_convert_single_arg(arg, arg_name, type(arg), ctx)
-    return _original_convert_single_arg(arg, arg_name, arg_type, ctx)
+        arg_type = type(arg)
+    return _original_convert_single_arg(arg, arg_name, arg_type, ctx, **kwargs)
 
 
 _converter_module._convert_single_arg = _patched_convert_single_arg
@@ -70,10 +79,12 @@ _converter_module._convert_single_arg = _patched_convert_single_arg
 
 torch2cute_dtype_map = {
     torch.uint8: cutlass.Uint8,
+    torch.int8: cutlass.Int8,
+    torch.uint16: cutlass.Uint16,
+    torch.int16: cutlass.Int16,
+    torch.uint32: cutlass.Uint32,
     # Packed fp4: dlpack presents the logical (doubled) K extent to the DSL.
     torch.float4_e2m1fn_x2: cutlass.Float4E2M1FN,
-    torch.float8_e4m3fn: Float8E4M3FN,
-    torch.float8_e5m2: Float8E5M2,
     torch.float8_e4m3fn: cutlass.Float8E4M3FN,
     torch.float8_e5m2: cutlass.Float8E5M2,
     torch.float8_e8m0fnu: cutlass.Float8E8M0FNU,

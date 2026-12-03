@@ -573,9 +573,3 @@ def bench_candidates_interleaved(
                 samples.pop(cfg, None)
                 active.remove(cfg)
     return {cfg: statistics.median(v) for cfg, v in samples.items() if v}, errors, l2_cold
-
-
-# Backwards-compatible private aliases (used by quack.autotuner).
-_bench_cuda_graph_l2_rotate = bench_cuda_graph_l2_rotate
-_clone_l2_rotate_inputs = clone_l2_rotate_inputs
-_pick_l2_rotate_count = pick_l2_rotate_count

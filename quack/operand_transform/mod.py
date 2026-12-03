@@ -56,16 +56,18 @@ class TransformModBase(GemmMod):
         """Cheap plan-cache identity (the digest is precomputed)."""
         return ("mod", self.semantic_digest)
 
-    def config_ok(self, cfg):
-        """Cheap autotune prune: can this GemmConfig possibly run this
-        transform? Geometry/kernel asserts still guard correctness (a
-        mispruned config fails host validation and benches as inf) — this
-        only avoids wasted compile attempts."""
+    def config_ok(self, cfg, device_capacity=None):
+        """Cheap autotune prune and legality check: can this GemmConfig run
+        this transform on ``device_capacity``?"""
+        if device_capacity is not None and device_capacity not in (9, 12):
+            return False  # A-operand transforms are SM90/SM120 only
         if cfg.swap_ab:
             return False  # transform_a + swap_ab is rejected at the call
         fmt = self.owned_fmt
         if fmt is None:
             return True
+        if device_capacity == 12 and getattr(fmt, "promote", False):
+            return False  # SM120 does not implement the W4A8 promote seam (int4sm)
         return (
             not cfg.pingpong
             and cfg.cluster_m == 1
@@ -73,10 +75,10 @@ class TransformModBase(GemmMod):
             and cfg.tile_k in (None, fmt.tile_k)
         )
 
-    def default_config(self, A, B):
+    def default_config(self, A, B, m_act=None):
         """Transform-specific default GemmConfig, or None for the caller's
         per-arch default. Layout-owning formats get the measured W4
-        coverage rule."""
+        coverage rule (including ``split_k``)."""
         fmt = self.owned_fmt
         if fmt is None:
             return None
@@ -84,16 +86,18 @@ class TransformModBase(GemmMod):
         from quack.gemm_config import GemmConfig
         from quack.operand_transform.host import pick_w4_cfg, pick_w4a8_cfg
 
+        m_val = A.shape[-2] if m_act is None else m_act
+        cap = get_device_capacity(A.device)[0]
         if fmt.promote:
-            tm, tn, _sk = pick_w4a8_cfg(A.shape[-2], self.padded_n(B))
+            tm, tn, sk = pick_w4a8_cfg(m_val, self.padded_n(B))
         else:
             # W4 runs atom_n == 1 on every arch (SM120's (4,1,1)/(8,1,1)
             # decode layouts included): tile_n floor is the 16-wide warp span
-            tm, tn, _sk = pick_w4_cfg(
-                A.shape[-2],
+            tm, tn, sk = pick_w4_cfg(
+                m_val,
                 self.padded_n(B),
                 A.shape[-1] // fmt.tile_k,
-                sm120=get_device_capacity(A.device)[0] == 12,
+                sm120=cap == 12,
                 device=A.device,
             )
         return GemmConfig(
@@ -101,8 +105,10 @@ class TransformModBase(GemmMod):
             tile_n=tn,
             cluster_m=1,
             cluster_n=1,
+            split_k=sk,
             pingpong=False,
             is_dynamic_persistent=False,
+            device_capacity=cap,
         )
 
     def padded_n(self, B):
@@ -135,8 +141,11 @@ class TransformModBase(GemmMod):
         # Layout-owning: caller A = activations, caller B = the repacked blob.
         from quack.operand_transform.host import w4_operand_views
 
-        if A.ndim != 2 or A.stride(-1) != 1:
-            raise ValueError("layout-owning transform_a: activations are (m, k), k-major")
+        div_a = 16 // A.element_size()
+        if A.ndim != 2 or A.stride(-1) != 1 or (A.shape[0] > 1 and A.stride(0) % div_a != 0):
+            raise ValueError(
+                "layout-owning transform_a: activations are (m, k), k-major with 16B-aligned row stride"
+            )
         if tile_k is not None and tile_k != fmt.tile_k:
             raise ValueError(f"format {fmt.name!r} requires tile_K={fmt.tile_k}")
         if B.shape[1] * fmt.tile_k != A.shape[-1]:
@@ -149,7 +158,7 @@ class TransformModBase(GemmMod):
                 f"padded N ({n_full}) must be divisible by tile_M ({tile_m}): the blob's"
                 " gmem view tiles kernel-M in whole CTA tiles"
             )
-        bundle = w4_operand_views(fmt, B, transform_sf, tile_m)
+        bundle = w4_operand_views(fmt, B, transform_sf)
         return ResolvedOperands(bundle, A, A, tile_k=fmt.tile_k, n_gemm=n_full)
 
     def bundle(self, A, operand_values, tile_m, tile_k):
@@ -173,17 +182,27 @@ class TransformModBase(GemmMod):
         )
 
     def compile_dims(self, bundle):
-        """(n_full, k) static problem geometry from a layout-owning bundle's
-        blob view (256, wpt, tm64, Gt, Kt, 1); None for value transforms
-        (their dims are symbolic)."""
+        """Static problem + raw-tensor layout key from a layout-owning bundle;
+        None for value transforms (their dims are symbolic)."""
         fmt = self.owned_fmt
         if fmt is None:
             return None
-        blob = bundle.blob
-        return (blob.shape[2] * blob.shape[3] * 64, blob.shape[4] * fmt.tile_k)
+        from quack.cute_dsl_utils import torch2cute_dtype_map
 
-    def fake_operands(self, n_full, k, tile_m):
+        blob, sf = bundle.blob, bundle.sf
+        n_full = blob.shape[0] * 64
+        k = blob.shape[1] * fmt.tile_k
+        blob_spec = (torch2cute_dtype_map[blob.dtype], tuple(blob.shape), tuple(blob.stride()))
+        sf_spec = (
+            None
+            if sf is None
+            else (torch2cute_dtype_map[sf.dtype], tuple(sf.shape), tuple(sf.stride()))
+        )
+        return (n_full, k, blob_spec, sf_spec)
+
+    def fake_operands(self, compile_dims, tile_m=None):
         """Trace-time fake bundle for a layout-owning transform."""
         from quack.operand_transform.host import w4_fake_operands
 
-        return w4_fake_operands(self.owned_fmt, n_full, k, tile_m)
+        n_full, k, blob_spec, sf_spec = compile_dims
+        return w4_fake_operands(self.owned_fmt, n_full, k, blob_spec, sf_spec)

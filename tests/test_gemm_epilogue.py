@@ -95,10 +95,18 @@ def test_rowwise_fp8_scaled_mm():
     sa = torch.rand(m, device="cuda") + 0.5
     sb = torch.rand(n, device="cuda") + 0.5
 
-    out = scaled_mm(a, w.T, sa=sa[None, :], sb=sb[None, :], out_dtype=torch.bfloat16, tuned=False)
     # Dequantize the actual FP8 operands before the reference matmul.
     ref = (a.float() * sa[:, None]) @ (w.float() * sb[:, None]).T
-    torch.testing.assert_close(out["D"], ref.bfloat16(), atol=1e-3, rtol=8e-3)
+    for sa_arg, sb_arg in ((sa, sb), (sa[None, :], sb[None, :])):
+        out = scaled_mm(a, w.T, sa=sa_arg, sb=sb_arg, out_dtype=torch.bfloat16, tuned=False)
+        torch.testing.assert_close(out["D"], ref.bfloat16(), atol=1e-3, rtol=8e-3)
+    out_c = torch.compile(
+        lambda x, wt, s_a, s_b: scaled_mm(
+            x, wt, sa=s_a, sb=s_b, out_dtype=torch.bfloat16, tuned=False
+        )["D"],
+        fullgraph=True,
+    )(a, w.T, sa, sb)
+    torch.testing.assert_close(out_c, ref.bfloat16(), atol=1e-3, rtol=8e-3)
 
 
 def _cache_config_epi_fn(acc):

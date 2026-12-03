@@ -131,3 +131,118 @@ def test_softmax_bwd_empty():
     y = torch.empty(0, N, device="cuda", dtype=torch.bfloat16)
     dx = softmax_bwd(dy, y)
     assert dx.shape == dy.shape and dx.numel() == 0
+
+
+@pytest.mark.parametrize("input_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "layout", ["stride_only", "ptr_shifted", "transposed", "odd_n", "wide_strided"]
+)
+def test_softmax_strided_and_unaligned(input_dtype, layout):
+    """Softmax fwd and bwd must derive vectorization from actual stride/pointer alignment
+    and fall back cleanly when vecsize * width < 32 bits (no 16-bit cp.async)."""
+    from quack.softmax import _softmax_backward, _softmax_fwd
+
+    device = "cuda"
+    atol, rtol = TOLERANCES[input_dtype]
+    torch.random.manual_seed(0)
+    M = 17
+    if layout == "stride_only":
+        backing = 0.1 * torch.randn(M, 5, device=device, dtype=input_dtype)
+        x = backing[:, :4]
+        assert x.data_ptr() % 16 == 0 and x.stride() == (5, 1)
+    elif layout == "ptr_shifted":
+        backing = 0.1 * torch.randn(M, 8, device=device, dtype=input_dtype)
+        x = backing[:, 1:5]
+        assert x.stride() == (8, 1) and x.data_ptr() % 16 != 0
+    elif layout == "transposed":
+        x = (0.1 * torch.randn(4, M, device=device, dtype=input_dtype)).t()
+        assert x.stride() == (1, 17)
+    elif layout == "odd_n":
+        x = 0.1 * torch.randn(M, 5, device=device, dtype=input_dtype)
+    elif layout == "wide_strided":
+        backing = 0.1 * torch.randn(M, 257, device=device, dtype=input_dtype)
+        x = backing[:, :256]
+        assert x.stride() == (257, 1)
+
+    x_leaf = x.detach().requires_grad_(True)
+    x_ref = x.detach().float().requires_grad_(True)
+    out = softmax(x_leaf)
+    out_ref = F.softmax(x_ref, dim=-1)
+    # Also feed a strided upstream gradient dy.
+    N = x.size(1)
+    dy_backing = torch.randn(M, N + 1, device=device, dtype=input_dtype)
+    dy = dy_backing[:, :N]
+    (dx,) = torch.autograd.grad(out, x_leaf, grad_outputs=dy)
+    (dx_ref,) = torch.autograd.grad(out_ref, x_ref, grad_outputs=dy.float())
+
+    torch.testing.assert_close(out, out_ref.to(input_dtype), atol=atol, rtol=rtol)
+    torch.testing.assert_close(dx, dx_ref.to(input_dtype), atol=atol, rtol=rtol)
+
+    # Also exercise caller-supplied strided output buffers directly.
+    if layout in ("stride_only", "ptr_shifted"):
+        out_buf = torch.empty(M, N + 1, device=device, dtype=input_dtype)[:, :N]
+        dx_buf = torch.empty(M, N + 1, device=device, dtype=input_dtype)[:, :N]
+        _softmax_fwd(x, out_buf)
+        _softmax_backward(dy, out_buf, dx_buf)
+        torch.testing.assert_close(out_buf, out_ref.to(input_dtype), atol=atol, rtol=rtol)
+        torch.testing.assert_close(dx_buf, dx_ref.to(input_dtype), atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("N,dtype", [(4096, torch.float32), (32768, torch.bfloat16)])
+def test_softmax_neginf_mask(N, dtype):
+    # Leave whole warps (and, for the wide row, CTAs) at -inf. Their maxima
+    # must not poison the sum or replace a legitimate negative row maximum.
+    x = torch.full((3, N), -torch.inf, dtype=dtype, device="cuda")
+    kept = -200 - torch.arange(8, device="cuda", dtype=dtype)
+    x[0, :8] = kept
+    x[1, -8:] = kept
+    # The third row is fully masked: torch returns NaNs only for that row.
+    ref = F.softmax(x.float(), dim=-1).to(dtype)
+    torch.testing.assert_close(
+        softmax_fwd(x), ref, atol=0, rtol=TOLERANCES[dtype][1], equal_nan=True
+    )
+
+
+@pytest.mark.parametrize("N", [131076, 151936])
+def test_softmax_wide_nonround_padded_cta(N):
+    """A trailing CTA containing only padding must contribute zero mass at both
+    vec=4 (131076) and vec=8 (151936, Qwen vocabulary size)."""
+    props = torch.cuda.get_device_properties()
+    dtype = torch.bfloat16
+    row_smem_per_cta = N * dtype.itemsize // max_cluster_size(props.major)
+    if 2 * row_smem_per_cta > props.shared_memory_per_block_optin:
+        pytest.skip(f"sm_{props.major}x: exceeds SMEM")
+    device = "cuda"
+    M = 4
+    atol, rtol = TOLERANCES[dtype]
+    torch.random.manual_seed(0)
+    x = (0.1 * torch.randn(M, N, device=device, dtype=dtype)).requires_grad_(True)
+    x_ref = x.detach().float().requires_grad_(True)
+    out = softmax(x)
+    out_ref = F.softmax(x_ref, dim=-1)
+    dy = torch.randn_like(out)
+    (dx,) = torch.autograd.grad(out, x, grad_outputs=dy)
+    (dx_ref,) = torch.autograd.grad(out_ref, x_ref, grad_outputs=dy.float())
+    assert torch.isfinite(out).all() and torch.isfinite(dx).all()
+    torch.testing.assert_close(
+        out.float().sum(dim=-1), torch.ones(M, device=device), atol=1e-2, rtol=1e-2
+    )
+    torch.testing.assert_close(out, out_ref.to(dtype), atol=1e-6, rtol=2e-2)
+    torch.testing.assert_close(dx, dx_ref.to(dtype), atol=1e-6, rtol=2e-2)
+
+
+def test_softmax_singleton_and_noncontiguous_outputs():
+    """Singleton last-dim output views must work; non-unit last-dim output stride must fail."""
+    from quack.softmax import _softmax_fwd
+
+    device = "cuda"
+    M = 7
+    x = torch.randn(M, 1, device=device, dtype=torch.float32)
+    out_singleton = torch.empty(1, M, device=device, dtype=torch.float32).t()
+    assert out_singleton.shape == (M, 1) and out_singleton.stride() == (1, M)
+    _softmax_fwd(x, out_singleton)
+    torch.testing.assert_close(out_singleton, torch.ones_like(out_singleton))
+
+    bad_out = torch.empty(4, M, device=device, dtype=torch.float32).t()
+    with pytest.raises(ValueError, match="contiguous"):
+        _softmax_fwd(torch.randn(M, 4, device=device, dtype=torch.float32), bad_out)
