@@ -93,6 +93,7 @@ jobs:
         include:
           - { gpu: h100, backend: slurm, cuda: cu132 }
           - { gpu: h100, backend: slurm, cuda: cu132, arch: '120' }
+          - { gpu: b200, backend: docker, cuda: cu132 }
           - { gpu: jetson-thor, backend: docker, cuda: cu132 }
     runs-on: [self-hosted, '${{ matrix.gpu }}']
     name: test (${{ matrix.gpu }}${{ matrix.arch && format(' / sm{0}', matrix.arch) || '' }} / ${{ matrix.cuda }})
@@ -149,7 +150,7 @@ jobs:
       matrix:
         include:
           - { leg: rtx5090, gpu: 'RTX 5090', gpu_counts: [2, 4, 1], capability: '12.0', min_vram_mib: 30000, max_dph: 0.85 }
-          - { leg: b200, gpu: B200, gpu_counts: [1, 2], capability: '10.0', min_vram_mib: 175000, max_dph: 12 }
+          # B200 rentals are paused while the self-hosted b200 leg above is active.
     name: test (${{ matrix.leg }} / cu132)
     runs-on: ubuntu-24.04
     # One main job owns each leg; don't supersede intermediate commits in a burst.

@@ -16,6 +16,18 @@ import rent
 WORKFLOW = Path(__file__).resolve().parents[1] / "workflows/ci.yml"
 JOB = yaml.safe_load(WORKFLOW.read_text())["jobs"]["test-vast"]
 CONFIG = {c["leg"]: c for c in JOB["strategy"]["matrix"]["include"]}
+# Keep the dormant B200 acquisition/replacement paths tested without scheduling rentals.
+CONFIG.setdefault(
+    "b200",
+    dict(
+        leg="b200",
+        gpu="B200",
+        gpu_counts=[1, 2],
+        capability="10.0",
+        min_vram_mib=175000,
+        max_dph=12,
+    ),
+)
 SIZES = {"b200": [1, 2], "rtx5090": [2, 4, 1]}
 CASES = [(leg, n) for leg, sizes in SIZES.items() for n in sizes]
 
