@@ -1768,8 +1768,11 @@ class EpiMod(GemmMod):
             return result
 
         # ── Eager warm fast path: one metadata key -> captured launch recipe.
+        # concat_layout is part of the key: its handling is baked into the
+        # plan (run_gemm_epi_plan reads it from there), and b_kn, its only
+        # per-call effect here, is recorded in the entry.
         ck = None
-        if concat_layout is None and not needs_transform_operands:
+        if not needs_transform_operands:
             all_ops_map = self._all_ops_map
             packed_parity = (
                 (
@@ -1826,6 +1829,7 @@ class EpiMod(GemmMod):
                 add_to_output,
                 split_k,
                 int(SplitKMode.SERIAL if split_k == 1 else split_k_mode),
+                tuple(sorted(concat_layout)) if concat_layout else (),
             )
             entry = self._call_cache.get(ck)
             if entry is not None:

@@ -2273,3 +2273,45 @@ def test_call_cache_keys_pinned_config_by_value(monkeypatch):
         assert plan_128.compiled_fn is not plan_192.compiled_fn
         assert len(cache) == 2
         del hold
+
+
+@pytest.mark.parametrize("tuned", [False, True])
+def test_call_cache_concat_layout_warm_replay(monkeypatch, tuned):
+    """A warm concat_layout call replays from the eager _call_cache (no EpiMod.gemm
+    re-resolve), stays correct, and does not alias the same tensors without concat."""
+    import quack.epilogue.frontend as epi_frontend
+    from quack.gemm_interface import gemm_act_ref
+
+    torch.manual_seed(263)
+    M, N, K = 256, 512, 256
+    A = torch.randn((M, K), device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    B = torch.randn((K, N), device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    resolves = []
+    orig_gemm = epi_frontend.EpiMod.gemm
+
+    def spy_gemm(self, *args, **kwargs):
+        resolves.append(kwargs.get("concat_layout"))
+        return orig_gemm(self, *args, **kwargs)
+
+    monkeypatch.setattr(epi_frontend.EpiMod, "gemm", spy_gemm)
+    cfg = None
+    if not tuned:
+        cap = get_device_capacity(torch.device("cuda"))[0]
+        cfg = GemmConfig(
+            tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, pingpong=False,
+            is_dynamic_persistent=False, device_capacity=cap,
+        )  # fmt: skip
+    for concat in (("B",), None, ("B",)):
+        _, ref32 = gemm_act_ref(
+            A.float(), B.float(), activation="swiglu", store_preact=False, concat_layout=concat
+        )
+        _, ref16 = gemm_act_ref(A, B, activation="swiglu", store_preact=False, concat_layout=concat)
+        for i in range(3):
+            resolves.clear()
+            _, post = gemm_act(
+                A, B, activation="swiglu", store_preact=False, concat_layout=concat,
+                tuned=tuned, config=cfg,
+            )  # fmt: skip
+            _assert_close_vs_fp32(post, ref32.to(post.dtype), ref16, eps=1e-3)
+            if i > 0:
+                assert resolves == [], f"concat={concat}: warm call re-resolved {resolves}"
