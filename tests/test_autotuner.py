@@ -188,3 +188,40 @@ def test_autotuning_does_not_pollute_selective_checkpoint_cache():
     torch.testing.assert_close(actual, expected)
     for actual_grad, expected_grad in zip(actual_grads, expected_grads):
         torch.testing.assert_close(actual_grad, expected_grad)
+
+
+@pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="needs a GPU")
+def test_bench_capture_tolerates_cuda_calls_from_another_thread():
+    """Autotuning can start inside a training loop whose DataLoader pin-memory thread keeps
+    making CUDA calls. The timing graph capture must not make those calls fail."""
+    import threading
+
+    import torch
+
+    from quack.bench.bench_utils import bench_cuda_graph_l2_rotate
+
+    x = torch.randn(4096, 4096, device="cuda")
+    arg_sets, kwarg_sets = [(x.clone(),) for _ in range(4)], [{} for _ in range(4)]
+    errors, stop = [], threading.Event()
+
+    def pin_and_copy():
+        side = torch.cuda.Stream()
+        try:
+            while not stop.is_set():
+                host = torch.empty(1 << 20, dtype=torch.uint8).pin_memory()
+                with torch.cuda.stream(side):
+                    host.to("cuda", non_blocking=True)
+                side.synchronize()
+        except Exception as e:  # reported by the main thread below
+            errors.append(e)
+
+    worker = threading.Thread(target=pin_and_copy)
+    worker.start()
+    try:
+        for _ in range(5):
+            ms = bench_cuda_graph_l2_rotate(lambda a: a.mul_(1.0), arg_sets, kwarg_sets)
+    finally:
+        stop.set()
+        worker.join()
+    assert not errors, f"the side thread failed during graph capture: {errors[0]}"
+    assert ms > 0

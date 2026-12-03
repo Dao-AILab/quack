@@ -270,8 +270,12 @@ def bench_cuda_graph_l2_rotate(
     # Capture graph. Retain returned outputs across one full rotation of
     # ``n_sets`` launches so allocating ops (e.g. ``out = torch.empty_like(x)``)
     # receive distinct addresses per slot instead of reusing one L2-hot buffer.
+    # "thread_local" restricts only this thread while capturing. The default "global" mode
+    # makes CUDA calls from every other thread fail meanwhile, e.g. a DataLoader pin-memory
+    # thread when autotuning runs inside a training loop. The capture has its own side
+    # stream, which no other thread uses.
     timed_graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(timed_graph):
+    with torch.cuda.graph(timed_graph, capture_error_mode="thread_local"):
         for _ in range(rounds_per_graph):
             _slot_outputs = [
                 fn(*arg_sets[i], **kwarg_sets[i], **extra_kwargs) for i in range(n_sets)
