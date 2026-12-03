@@ -293,9 +293,12 @@ class BlockScaleFactorStore(EpiOp):
         assert gemm.cta_tile_shape_mnk[1] % vec_acc == 0
         epi_tile_n = gemm.epi_tile[1]
         # Each SF vector must be produced within a single epilogue subtile: the
-        # contiguous N run of a subtile must cover whole SF vectors. The sole
-        # strided epi N tile (SM100 2-CTA CTA-M=64 (2,2) warp layout) is already
-        # rejected above, so every surviving epi_tile_n is contiguous.
+        # contiguous N run of a subtile must cover whole SF vectors. On SM100,
+        # blackwell_helpers.compute_epilogue_tile_shape builds
+        # coalesce((tile_n // warp_n, warp_n):(1, cta_n // warp_n)), which is
+        # strided only when warp_n == 2 (2-CTA CTA-M=64 (2,2) warp grid,
+        # already rejected above); for warp_n == 1 (and SM90/SM120 int tilers)
+        # every surviving epi_tile_n is contiguous.
         epi_n_run = cute.size(epi_tile_n)
         assert epi_n_run % vec_acc == 0, (
             f"epi tile N run ({epi_n_run}) must cover whole SF vectors of {vec_acc} acc columns"
@@ -967,7 +970,7 @@ def sfd_quantize_subtile_col(
     sf_dtype = tDgSFD_cur.element_type
     is_e8m0 = const_expr(sf_dtype is cutlass.Float8E8M0FNU)
     # 1-slot scratch for the exact e8m0 integer reciprocal (254 - exponent
-    # byte); scalar setitem to dodge the degenerate-view store bug.
+    # byte).
     tScratchB = cute.make_rmem_tensor(cute.make_layout(1), cutlass.Uint8)
     tScratch_sf = cute.recast_tensor(tScratchB, sf_dtype)
     tScratch_e8 = cute.recast_tensor(tScratchB, cutlass.Float8E8M0FNU)

@@ -68,8 +68,10 @@ def warp_reduce(
         if const_expr(nan):
             kwargs["nan"] = True
         # prims.redux_sync models Float32 fmin/fmax (incl. .abs/.NaN) as the
-        # Pure nvvm.redux_sync dialect op; cute.arch.warp_redux_sync routes
-        # f32 through effectful inline asm instead.
+        # Pure nvvm.redux_sync dialect op; on cutlass-dsl 4.8.1,
+        # cute.arch.warp_redux_sync routes f32 through effectful inline asm.
+        # Clean up once QuACK requires >= 4.9.0, where warp_redux_sync emits
+        # the same pure nvvm.redux.sync op for Float32.
         redux_kind = {
             "add": prims.ReductionKind.ADD,
             "max": prims.ReductionKind.MAX,

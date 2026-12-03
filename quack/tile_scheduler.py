@@ -84,14 +84,14 @@ def get_raster_order_from_option(
 
 
 class WorkTileInfo:
-    """Drop-in generalization of WorkTileInfo for split-K.
+    """Work tile: tile_idx is (pid_m, pid_n, split_idx, batch_idx), with split_idx a
+    dynamic value only when num_split_k > 1 (a static None otherwise).
 
-    tile_idx is (pid_m, pid_n, split_idx, batch_idx), with split_idx a dynamic value
-    only when num_split_k > 1 (a static None otherwise, keeping the non-split case
-    identical to the DSL class). The DSL's WorkTileInfo asserts exactly 4 dynamic
-    loop-carried values in __new_from_mlir_values__; this one derives the counts from
-    the template so the decoded split-K coordinate can cross persistent-loop
-    boundaries.
+    Stateless: __new_from_mlir_values__ re-derives the tile_idx value count from the
+    template, so any instance can rebuild. cutlass.utils' WorkTileInfo (>= 4.8.1) emits
+    identical code but records the count in __extract_mlir_values__ (a rebuild needs
+    that call on the same object first), and lives in a module the wheel marks for
+    removal.
     """
 
     def __init__(self, tile_idx: cute.Coord, is_valid_tile: Boolean):

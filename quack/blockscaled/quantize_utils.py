@@ -58,9 +58,9 @@ def quantize_sf_slots(tAmax_flt, tSFD_flt, tScale_flt, value_dtype, norm_const=N
     norm_const: optional extra factor folded into both the SF and the rescale
                 (per-tensor scale for nvfp4); None for mx formats.
 
-    All three are flat filtered views with matching slot order. Scalar setitem
-    throughout: TensorSSA load/store on filtered views whose layout degenerates
-    to all-zero strides is silently dropped by the DSL.
+    All three are flat filtered views with matching slot order. Keep scalar
+    setitem for the SF bytes: a TensorSSA f32->e8m0 store into tSFD_flt spills
+    the tile-wide SF register buffer to local memory (STL.U8/LDL).
     """
     rcp_dmax = 1.0 / QUANT_DTYPE_MAX[value_dtype]
     if const_expr(norm_const is not None):

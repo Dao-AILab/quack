@@ -2360,9 +2360,10 @@ def gemm_epilogue(
 
     ``vectorize=False`` keeps the SM100 fn-loop vectorizer off for this
     epilogue (no effect on other archs — only SM100 vectorizes this loop).
-    Escape hatch for the upstream DSL vectorizer's crash bugs (fused
+    Escape hatch for the upstream DSL vectorizer's crash bugs on 4.8.1 (fused
     two-result ``cute.math.sincos``; an arith-computed value reused in both
-    ``pack()`` lanes — nondeterministic segfault/double-free/compile hang).
+    ``pack()`` lanes — nondeterministic segfault/double-free/compile hang;
+    both fixed in 4.9.0, re-evaluate removing once QuACK requires >= 4.9.0).
     It disables f32x2 packing of the fn math: free while the epilogue hides
     under the mainloop (rope_posfreq B300 K=4096: novec +0.01% vs vectorized
     +0.46% over bias-only), expensive once exposed (K=512: +72% vs +51% — the

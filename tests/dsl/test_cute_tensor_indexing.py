@@ -129,6 +129,7 @@ def test_tensor_ssa_top_level_slices_reach_upstream_unchanged() -> None:
 
 
 def _upstream_tensor_ssa_supports_linear_slices() -> bool:
+    # Clean up once QuACK requires >= 4.9.0 (linear slices are always supported there).
     supported: list[bool] = []
 
     def check() -> None:

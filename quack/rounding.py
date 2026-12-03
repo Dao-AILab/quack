@@ -58,6 +58,10 @@ def _asm(res_type, ptx: str, constraints: str, args):
     lowers to nvvm.inline_ptx, which is modeled as effectful (no CSE/DCE,
     ordered against other effectful ops incl. barriers); that is right for
     mbarrier/tensormap PTX, a pessimization for pure math.
+
+    Note for >= 4.9.0: cutlass-dsl 4.9.0 adds ``cute.arch.cvt_f32x4_to_{fp4,fp6,fp8}x4``
+    and ``cute.arch.cvt_f32x2_{bf16,f16,f8}x2_pzo``; evaluate replacing the matching
+    inline-asm converts here once QuACK requires >= 4.9.0 (verify purity/SASS).
     """
     return llvm.inline_asm(
         res_type, args, ptx, constraints, has_side_effects=False, is_align_stack=False
