@@ -227,39 +227,6 @@ def _scaled_by(k):
     return decorate
 
 
-def _added_by(k):
-    def decorate(fn):
-        @functools.wraps(fn)
-        def wrapper(*args):
-            return fn(*args) + k
-
-        return wrapper
-
-    return decorate
-
-
-def _scaled_by_default(k):
-    def decorate(fn):
-        @functools.wraps(fn)
-        def wrapper(x, _k=k):
-            return fn(x) * _k
-
-        return wrapper
-
-    return decorate
-
-
-def _scaled_by_kwdefault(k):
-    def decorate(fn):
-        @functools.wraps(fn)
-        def wrapper(x, *, _k=k):
-            return fn(x) * _k
-
-        return wrapper
-
-    return decorate
-
-
 class _ScaleInstance:
     def __init__(self, fn, k):
         self.k = k
@@ -273,39 +240,15 @@ def _plus_one(x):
     return x + 1
 
 
-_ctx_scales = [1.0]
-
-
 @dataclasses.dataclass
 class _ScaleWhileCalled(contextlib.ContextDecorator):
     k: float
 
     def __enter__(self):
-        _ctx_scales.append(self.k)
+        return None
 
     def __exit__(self, *exc):
-        _ctx_scales.pop()
-
-
-def _times_ctx_scale(x):
-    return x * _ctx_scales[-1]
-
-
-def _scaled_method(k):
-    @dataclasses.dataclass
-    class Holder:
-        @_scaled_by(k)
-        def value(self, x):
-            return x + 1
-
-    return Holder().value
-
-
-def _scaled_deep(k):
-    fn = _scaled_by(k)(_plus_one)
-    for _ in range(40):
-        fn = _scaled_by(1.0)(fn)
-    return fn
+        return False
 
 
 def _make_toolchain_decorators():
@@ -315,12 +258,11 @@ def _make_toolchain_decorators():
 
 
 def test_semantic_key_skips_toolchain_wrapper_state(tmp_path, monkeypatch):
-    """A toolchain decorator's wrapper (cute.jit's, dsl_user_op's) names
-    runtime machinery, pinned by the toolchain version, and some of it has no
-    semantic key (RLock in globals, closure, defaults, kwdefaults, or callable
-    wrapper object). What user/stdlib decorators on top do and capture still
-    counts at every layer, past 32 layers, through a bound method, and in a
-    ContextDecorator."""
+    """Bare toolchain decorator wrappers (cute.jit, dsl_user_op, stacked
+    toolchain wrappers, or callable toolchain wrapper classes) skip wrapper
+    globals/closures/defaults (e.g. RLock) and hash only the unwrapped leaf's
+    source. Sibling packages under symlinked nvidia_cutlass_dsl/dsl_packages/
+    also match while prefix-colliding directories outside it fail closed."""
     import sys
     import types
 
@@ -328,7 +270,7 @@ def test_semantic_key_skips_toolchain_wrapper_state(tmp_path, monkeypatch):
 
     jit, jit_default_lock, JitCallable, JitNoUpdate = _make_toolchain_decorators()
 
-    for deco in (jit, jit_default_lock):
+    for deco in (jit, jit_default_lock, lambda f: jit(jit_default_lock(f))):
         assert function_semantic_key(deco(_plus_one))[0] == "function"
         assert function_semantic_key(deco(_plus_one)) == function_semantic_key(deco(_plus_one))
         assert deco(_plus_one)(1) == 2
@@ -348,7 +290,7 @@ def test_semantic_key_skips_toolchain_wrapper_state(tmp_path, monkeypatch):
     )
 
     # Sibling package under symlinked nvidia_cutlass_dsl/dsl_packages/ matches;
-    # a prefix-similar sibling directory outside dsl_packages/ still fails closed.
+    # a prefix-similar sibling directory outside dsl_packages/ fails closed.
     real_root = tmp_path / "real" / "nvidia_cutlass_dsl" / "dsl_packages"
     fake_cutlass_init = real_root / "cutlass" / "__init__.py"
     fake_sibling_file = real_root / "future_dsl_pkg" / "deco.py"
@@ -374,87 +316,18 @@ def test_semantic_key_skips_toolchain_wrapper_state(tmp_path, monkeypatch):
         with pytest.raises(TypeError, match="no fail-closed semantic key"):
             function_semantic_key(outside_ns["jit"](_plus_one))
 
-    # Inline .__wrapped__ attribute access across a toolchain boundary fails
-    # closed, while unrelated "__wrapped__" string literals do not trigger it.
-    def _make_inline_wrapped_access(k):
-        def base(x):
-            return x * k
 
-        compiled = jit(base)
-
-        @functools.wraps(compiled)
-        def wrapper(x):
-            return compiled(0) + compiled.__wrapped__(x)
-
-        return wrapper
-
-    assert _make_inline_wrapped_access(2)(4) == 8 and _make_inline_wrapped_access(3)(4) == 12
-    with pytest.raises(TypeError, match="no fail-closed semantic key"):
-        function_semantic_key(_make_inline_wrapped_access(2))
-
-    def _make_wrapped_str_literal(k):
-        compiled = jit(_plus_one)
-
-        @functools.wraps(compiled)
-        def wrapper(x):
-            return {"__wrapped__": x * k}["__wrapped__"] + compiled(0)
-
-        return wrapper
-
-    assert function_semantic_key(_make_wrapped_str_literal(2)) != function_semantic_key(
-        _make_wrapped_str_literal(3)
-    )
-
-    for build, unscaled in (
-        (lambda k: _scaled_by(k)(_plus_one), 2),
-        (lambda k: _scaled_by(k)(jit(_plus_one)), 2),
-        (lambda k: _scaled_by(1.0)(_scaled_by(k)(jit(_plus_one))), 2),
-        (lambda k: _scaled_by(1.0)(_scaled_by_default(k)(jit(_plus_one))), 2),
-        (lambda k: _scaled_by(1.0)(_scaled_by_kwdefault(k)(jit(_plus_one))), 2),
-        (lambda k: _scaled_by(k)(jit_default_lock(_plus_one)), 2),
-        (lambda k: _scaled_by(k)(JitCallable(_plus_one)), 2),
-        (_scaled_deep, 2),
-        (_scaled_method, 2),
-        (lambda k: _ScaleWhileCalled(k)(_times_ctx_scale), 1),
-        (lambda k: _ScaleWhileCalled(k)(jit(_times_ctx_scale)), 1),
-    ):
-        two, three = build(2.0), build(3.0)
-        assert two(1) == 2.0 * unscaled and three(1) == 3.0 * unscaled
-        assert function_semantic_key(two) != function_semantic_key(three)
-        assert function_semantic_key(two) == function_semantic_key(build(2.0))
-
-
-def test_semantic_key_wrappers_and_receivers():
-    """Wrapper bodies, extern leaves under user decorators, fail-closed
-    non-function wrappers, @lru_cache chains, and Python/C-builtin bound
-    receivers all preserve exact semantic identity."""
-    import math
-
+def test_semantic_key_rejects_custom_wrappers_and_keys_receivers():
+    """Custom decorator wrappers (@functools.wraps, ContextDecorator,
+    @lru_cache, non-toolchain callable instances), wrapped bound methods, and
+    malformed __wrapped__ cycles fail closed, while plain bound methods with
+    keyable receivers and C-builtin bound methods preserve receiver identity."""
     from cutlass.cute.runtime import from_dlpack
 
     from quack.gemm_runtime.identity import function_semantic_key, semantic_value_key
 
     jit, _, JitCallable, _ = _make_toolchain_decorators()
 
-    # Different wrapper bodies capturing identical variable names (fn, k).
-    assert function_semantic_key(_scaled_by(2.0)(_plus_one)) != function_semantic_key(
-        _added_by(2.0)(_plus_one)
-    )
-    assert function_semantic_key(_scaled_by(2.0)(jit(_plus_one))) != function_semantic_key(
-        _added_by(2.0)(jit(_plus_one))
-    )
-
-    # User decorators stacked on top of extern leaves (toolchain / C builtins).
-    assert function_semantic_key(from_dlpack)[0] == "extern_function"
-    assert function_semantic_key(_scaled_by(2.0)(from_dlpack)) != function_semantic_key(
-        _scaled_by(3.0)(from_dlpack)
-    )
-    assert function_semantic_key(_scaled_by(2.0)(math.sin)) != function_semantic_key(
-        _scaled_by(3.0)(math.sin)
-    )
-
-    # Non-toolchain callable instances (including dataclasses without explicit
-    # __quack_semantic_key__) fail closed.
     @dataclasses.dataclass
     class _DataclassWrap:
         k: float
@@ -462,13 +335,34 @@ def test_semantic_key_wrappers_and_receivers():
         def __call__(self, x):
             return self.__wrapped__(x) * self.k
 
-    dc_wrap = functools.update_wrapper(_DataclassWrap(2.0), _plus_one)
-    with pytest.raises(TypeError, match="no fail-closed semantic key"):
-        function_semantic_key(_ScaleInstance(_plus_one, 2.0))
-    with pytest.raises(TypeError, match="no fail-closed semantic key"):
-        semantic_value_key(_ScaleInstance(_plus_one, 2.0), set())
-    with pytest.raises(TypeError, match="no fail-closed semantic key"):
-        semantic_value_key(dc_wrap, set())
+    @functools.lru_cache(maxsize=None)
+    def _cached(x):
+        return x + 1
+
+    # Custom decorators (including above or below @cute.jit, above externs),
+    # non-DSL library decorators (torch.no_grad/enable_grad), ContextDecorator,
+    # @lru_cache, and non-toolchain callable wrappers all fail closed.
+    for bad in (
+        _scaled_by(2.0)(_plus_one),
+        _scaled_by(2.0)(jit(_plus_one)),
+        jit(_scaled_by(2.0)(_plus_one)),
+        _scaled_by(2.0)(from_dlpack),
+        torch.no_grad()(_plus_one),
+        torch.enable_grad()(_plus_one),
+        _ScaleWhileCalled(2.0)(_plus_one),
+        _ScaleWhileCalled(2.0)(jit(_plus_one)),
+        _ScaleInstance(_plus_one, 2.0),
+        functools.update_wrapper(_DataclassWrap(2.0), _plus_one),
+        _cached,
+    ):
+        with pytest.raises(TypeError, match="no fail-closed semantic key"):
+            semantic_value_key(bad, set())
+
+    # Stateful callable instances in extern packages (e.g. torch.nn.Module)
+    # fail closed both directly and as leaves under a DSL wrapper.
+    for bad_callable in (torch.nn.LeakyReLU(0.1), JitCallable(torch.nn.LeakyReLU(0.1))):
+        with pytest.raises(TypeError, match="cannot fingerprint epilogue callable"):
+            function_semantic_key(bad_callable)
 
     # Open PEP 420 namespaces like `nvidia` are not blanket-extern.
     nv_factory = {"__name__": "nvidia.downstream_probe"}
@@ -489,37 +383,19 @@ def test_semantic_key_wrappers_and_receivers():
     with pytest.raises(TypeError, match="cyclic __wrapped__"):
         function_semantic_key(_cyc_a)
 
-    # @lru_cache: plain closure, recursive function, and under a user decorator.
-    def _make_cached(k):
-        @functools.lru_cache(maxsize=None)
-        def f(x):
-            return x * k
-
-        return f
-
-    @functools.lru_cache(maxsize=None)
-    def _rec_lru(n):
-        return 1 if n <= 1 else n * _rec_lru(n - 1)
-
-    assert semantic_value_key(_make_cached(2.0), set()) != semantic_value_key(
-        _make_cached(3.0), set()
-    )
-    assert function_semantic_key(_make_cached(2.0)) != function_semantic_key(_make_cached(3.0))
-    assert function_semantic_key(_rec_lru)[0] == "function"
-    assert semantic_value_key(_rec_lru, set())[0] == "wrapped"
-    assert function_semantic_key(_scaled_by(2.0)(_make_cached(3.0))) != function_semantic_key(
-        _scaled_by(3.0)(_make_cached(3.0))
-    )
-    assert function_semantic_key(_scaled_by(2.0)(_make_cached(3.0))) != function_semantic_key(
-        _scaled_by(2.0)(_make_cached(4.0))
-    )
-
-    # Bound receivers (Python and C-builtin), direct and wrapped.
+    # Plain bound methods key their receiver fail-closed; wrapped bound methods
+    # (both wrap-after-bind and bind-after-decoration) fail closed; C-builtin
+    # bound methods distinguish receivers; a stray __self__ on a plain function
+    # does not recurse infinitely.
     @dataclasses.dataclass
     class _Op:
         k: float
 
         def f(self, x):
+            return self.k * x
+
+        @jit
+        def jit_f(self, x):
             return self.k * x
 
     class _UnkeyableOp:
@@ -529,43 +405,54 @@ def test_semantic_key_wrappers_and_receivers():
         def f(self, x):
             return self.k * x
 
-    for wrap in (jit, JitCallable, _scaled_by(1.0), functools.lru_cache(maxsize=None)):
-        assert semantic_value_key(wrap(_Op(2.0).f), set()) != semantic_value_key(
-            wrap(_Op(3.0).f), set()
-        )
-        assert semantic_value_key(wrap(_Op(2.0).f), set()) == semantic_value_key(
-            wrap(_Op(2.0).f), set()
-        )
-        with pytest.raises(TypeError, match="no fail-closed semantic key"):
-            semantic_value_key(wrap(_UnkeyableOp(2.0).f), set())
-
     assert function_semantic_key(_Op(2.0).f) != function_semantic_key(_Op(3.0).f)
     assert function_semantic_key(_Op(2.0).f) == function_semantic_key(_Op(2.0).f)
+    assert semantic_value_key(_Op(2.0).f, set()) != semantic_value_key(_Op(3.0).f, set())
     with pytest.raises(TypeError, match="no fail-closed semantic key"):
         function_semantic_key(_UnkeyableOp(2.0).f)
 
+    for bad_wrapped in (
+        _Op(2.0).jit_f,
+        jit(_Op(2.0).f),
+        JitCallable(_Op(2.0).f),
+        jit((2).__mul__),
+        JitCallable((2).__mul__),
+        JitCallable({1: 2}.get),
+    ):
+        with pytest.raises(TypeError, match="no fail-closed semantic key"):
+            semantic_value_key(bad_wrapped, set())
+        with pytest.raises(TypeError, match="no fail-closed semantic key"):
+            function_semantic_key(bad_wrapped)
+
+    # A plain function carrying a non-module __self__ attribute fails closed
+    # instead of silently ignoring __self__ or recursing infinitely.
+    def _make_stray_self(k):
+        def f(x):
+            return x * f.__self__
+
+        f.__self__ = k
+        return f
+
+    assert _make_stray_self(2)(4) == 8 and _make_stray_self(3)(4) == 12
+    with pytest.raises(TypeError, match="no fail-closed semantic key"):
+        function_semantic_key(_make_stray_self(2))
+    with pytest.raises(TypeError, match="no fail-closed semantic key"):
+        semantic_value_key(_make_stray_self(2), set())
+
     assert semantic_value_key((2).__mul__, set()) != semantic_value_key((3).__mul__, set())
-    assert semantic_value_key(JitCallable((2).__mul__), set()) != semantic_value_key(
-        JitCallable((3).__mul__), set()
-    )
-    assert semantic_value_key(jit((2).__mul__), set()) != semantic_value_key(
-        jit((3).__mul__), set()
-    )
     assert semantic_value_key({1: 2}.get, set()) != semantic_value_key({1: 3}.get, set())
-    assert semantic_value_key(JitCallable({1: 2}.get), set()) != semantic_value_key(
-        JitCallable({1: 3}.get), set()
-    )
 
 
 def test_semantic_key_graph_invariants():
-    """Traversal-order invariance, recursion disambiguation, strong-ref memo,
-    calling-convention bytecode hashing, and bounded DAG representation."""
+    """Recursive helpers stay disambiguated and order-invariant, unscanned
+    toolchain leaves do not suppress sibling scans, strong-ref memo prevents
+    address reuse, bytecode fallback distinguishes calling conventions, and
+    shared DAGs stay compact."""
     from quack.gemm_runtime.identity import function_semantic_key, semantic_value_key
 
-    jit, _, JitCallable, _ = _make_toolchain_decorators()
+    _, _, JitCallable, _ = _make_toolchain_decorators()
 
-    # Unscanned leaf under a toolchain wrapper must not suppress sibling scans,
-    # and capturing a deeper unwrapped leaf directly must still fingerprint it.
+    # Unscanned leaf under a toolchain wrapper must not suppress sibling scans.
     def _make_shared_leaf(k):
         def b_plain(x):
             return x * k
@@ -579,24 +466,6 @@ def test_semantic_key_graph_invariants():
 
     assert function_semantic_key(_make_shared_leaf(2.0)) != function_semantic_key(
         _make_shared_leaf(3.0)
-    )
-
-    def _make_direct_deeper_capture(k):
-        def base(x):
-            return x * k
-
-        compiled = jit(base)
-        eager = compiled.__wrapped__
-
-        @functools.wraps(compiled)
-        def wrapper(x):
-            return compiled(0) + eager(x)
-
-        return wrapper
-
-    assert _make_direct_deeper_capture(2)(4) == 8 and _make_direct_deeper_capture(3)(4) == 12
-    assert function_semantic_key(_make_direct_deeper_capture(2)) != function_semantic_key(
-        _make_direct_deeper_capture(3)
     )
 
     # Fallback bytecode fingerprint distinguishes calling conventions (*x vs x).
@@ -618,7 +487,8 @@ def test_semantic_key_graph_invariants():
         (_TempClosureFactor(2), _TempClosureFactor(3)), set()
     ) != semantic_value_key((_TempClosureFactor(2), _TempClosureFactor(7)), set())
 
-    # Mutually recursive dict order invariance & same-qualname disambiguation.
+    # Recursive helpers (like pexp2) work cleanly, mutually recursive dicts are
+    # insertion-order invariant, and same-qualname recursive graphs don't alias.
     def _mut_f(x):
         return _mut_g(x)
 
@@ -648,28 +518,17 @@ def test_semantic_key_graph_invariants():
     assert a1(2) == 2 and a2(2) == 3
     assert function_semantic_key(a1) != function_semantic_key(a2)
 
-    # Helper called by a @wraps wrapper gets the same key in any visit order.
-    def _shared_leaf(x):
-        return x
+    @dataclasses.dataclass
+    class _Node:
+        left: object
+        right: object
 
-    def _leaf_helper(x):
-        return _shared_leaf(x) + 1
+    cyc_node = _Node(None, None)
+    cyc_node.left = cyc_node
+    assert semantic_value_key(cyc_node, set())[0] == "dataclass"
 
-    @functools.wraps(_shared_leaf)
-    def _leaf_wrapper(x):
-        return _leaf_helper(x)
-
-    assert semantic_value_key((_leaf_helper, _leaf_wrapper), set()) == (
-        "tuple",
-        (semantic_value_key(_leaf_helper, set()), semantic_value_key(_leaf_wrapper, set())),
-    )
-    assert semantic_value_key((_leaf_wrapper, _leaf_helper), set()) == (
-        "tuple",
-        (semantic_value_key(_leaf_wrapper, set()), semantic_value_key(_leaf_helper, set())),
-    )
-
-    # Shared dependency DAGs (plain, @wraps, dataclass) stay fast and compact.
-    def _build_diamond(k, depth=20, wrap_layers=False):
+    # Shared dependency DAGs (functions and dataclasses) stay fast and compact.
+    def _build_diamond(k, depth=20):
         fn = lambda x: x * k  # noqa: E731
         for _ in range(depth):
             a = b = fn
@@ -677,19 +536,12 @@ def test_semantic_key_graph_invariants():
             def layer(x, _a=a, _b=b):
                 return _a(x) if x > 0 else _b(x)
 
-            fn = _scaled_by(1.0)(layer) if wrap_layers else layer
+            fn = layer
         return fn
 
-    for wrap_layers in (False, True):
-        k2 = function_semantic_key(_build_diamond(2.0, wrap_layers=wrap_layers))
-        k3 = function_semantic_key(_build_diamond(3.0, wrap_layers=wrap_layers))
-        assert k2 != k3
-        assert len(repr(k2)) < 512
-
-    @dataclasses.dataclass
-    class _Node:
-        left: object
-        right: object
+    k2 = function_semantic_key(_build_diamond(2.0))
+    k3 = function_semantic_key(_build_diamond(3.0))
+    assert k2 != k3 and len(repr(k2)) < 512
 
     def _build_dc_diamond(val, depth=20):
         node = _Node(val, val)
@@ -699,8 +551,7 @@ def test_semantic_key_graph_invariants():
 
     dc2 = semantic_value_key(_build_dc_diamond(2), set())
     dc3 = semantic_value_key(_build_dc_diamond(3), set())
-    assert dc2 != dc3
-    assert len(repr(dc2)) < 512
+    assert dc2 != dc3 and len(repr(dc2)) < 512
 
 
 def test_semantic_key_reads_installed_user_code(tmp_path, monkeypatch):

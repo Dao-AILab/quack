@@ -115,10 +115,14 @@ Consequences worth knowing:
   (it is called as plain Python).
 * The worker trusts the copy. It does not recompute the digest, and module
   state that some other module changes at import time is not replayed there.
-* A decorated helper (`@cute.jit`, `@dsl_user_op`) counts by its own source
-  only. What it reads from its module is covered by the disk cache's source
-  fingerprint of the quack package (downstream: `quack.cache.EXTRA_SOURCE_DIRS`),
-  not by the digest. See `function_semantic_key`.
+* Only plain functions and bare CuTe DSL helpers (`@cute.jit`, `@dsl_user_op`)
+  are accepted — custom decorator wrappers (`@functools.wraps`, `ContextDecorator`,
+  `@lru_cache`, `torch.no_grad`) and wrapped bound methods fail closed with
+  `TypeError` unless opting in via `__quack_semantic_key__`. A bare DSL helper
+  counts by its own source only (its defaults, closures, and helper references
+  are not walked; edits to registered `.py` files under `quack/` and
+  `quack.cache.EXTRA_SOURCE_DIRS` invalidate the disk cache). See
+  `quack/gemm_runtime/identity.py`.
 * The in-memory jit cache compares plain arguments with `==`; the disk key
   pickles them. An IntEnum and its int are one entry in memory and two on
   disk, so plan builders pass one spelling (`rounding_mode` is normalized).

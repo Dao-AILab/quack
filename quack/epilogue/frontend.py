@@ -104,21 +104,33 @@ Speed-of-light rules (bugs otherwise; all were hit once)
 
 Caching and identity
 --------------------
-An EpiMod's ``semantic_key`` deep-fingerprints the fn (source plus every
-global/closure it references, recursively — factory patterns and helper
-edits change it; formatting does not) together with the prepass fn, outputs,
-mode, and each op's ``cache_key()`` (type + name + ``config_key()``). The
-fingerprint is FAIL-CLOSED: primitives, containers, enums, modules/classes,
-functions (incl. wrapped/partial/builtin), dataclasses, and objects
-implementing ``__quack_semantic_key__(self) -> object`` are supported;
-anything else raises at decoration time — a capture we cannot fingerprint
-must never reach the compile cache, because a too-coarse key silently reuses
-the wrong kernel. EpiOps implement the protocol as their ``cache_key()``.
-One limit: a ``@cute.jit`` / ``@dsl_user_op`` helper counts by its own source
-only; the module constants it reads and the helpers it calls are covered by
-the cache's source fingerprint of the package (downstream code: add its
-directory to ``quack.cache.EXTRA_SOURCE_DIRS``), not by the digest. See
-:func:`quack.gemm_runtime.identity.function_semantic_key`.
+An EpiMod's ``semantic_key`` deep-fingerprints the fn (source, defaults, and
+directly referenced non-dunder globals/closures, recursively — factory patterns
+and plain helper edits change it) together with the prepass fn, outputs, mode,
+and each op's ``cache_key()`` (type + name + ``config_key()``). The fingerprint
+is FAIL-CLOSED: primitives, containers, enums, modules/classes (by name),
+plain functions, bare ``@cute.jit`` / ``@dsl_user_op`` helpers, plain bound
+methods with keyable receivers, partials, builtins, dataclasses,
+``torch.dtype``, and objects implementing ``__quack_semantic_key__(self) ->
+object`` are supported. Anything else — including custom decorator wrappers
+(``@functools.wraps``, ``ContextDecorator``, ``@lru_cache``,
+``torch.no_grad``), wrapped bound methods, and stateful callable instances
+(e.g. ``torch.nn.Module``) — raises ``TypeError`` at decoration time rather
+than risking silent stale-cubin reuse. EpiOps implement the protocol as their
+``cache_key()``.
+
+Author contract for caching:
+* Pass varying values through the plain authored fn (or closures/defaults it
+  reads directly), and do not mutate semantic inputs after decoration
+  (``_identify`` snapshots once at construction; modules/classes key by name,
+  not their attributes).
+* A bare ``@cute.jit`` / ``@dsl_user_op`` helper counts by its own source
+  only — its defaults, closures, and helper references are not walked. Edits
+  to registered ``.py`` files (``quack/`` and ``quack.cache.EXTRA_SOURCE_DIRS``,
+  registered before first cache use) invalidate the disk cache, not different
+  runtime bindings. See :mod:`quack.gemm_runtime.identity` for the full design
+  rationale.
+
 Kernel classes are minted per (semantic digest, operand kinds, SM, modes)
 but never cross the jit-cache boundary directly: a compile is handed
 ``(epi_mod, mint_key)`` and mints the class where it runs. The jit cache keys
