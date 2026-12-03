@@ -61,6 +61,10 @@ def run_lowlevel_varlen_k_gemm(
     cu_seqlens_k,
     A_idx,
     *,
+    tile_M=256,
+    tile_N=256,
+    tile_K=None,
+    cluster_M=2,
     dynamic_persistent=False,
     use_tma_gather=False,
 ):
@@ -76,9 +80,10 @@ def run_lowlevel_varlen_k_gemm(
         out,
         C=None,
         tile_count_semaphore=tile_count_semaphore,
-        tile_M=256,
-        tile_N=256,
-        cluster_M=2,
+        tile_M=tile_M,
+        tile_N=tile_N,
+        tile_K=tile_K,
+        cluster_M=cluster_M,
         cluster_N=1,
         persistent=True,
         is_dynamic_persistent=dynamic_persistent,
@@ -89,6 +94,7 @@ def run_lowlevel_varlen_k_gemm(
 
 
 @sm100_tma_gather_only
+@pytest.mark.parametrize("tile_cluster", [(128, 128, 1), (256, 256, 2)])
 @pytest.mark.parametrize("dynamic_persistent", [False, True])
 @pytest.mark.parametrize("input_dtype", [torch.bfloat16])
 @pytest.mark.parametrize("n", [1024])
@@ -98,8 +104,10 @@ def test_gemm_varlen_k_tma_gather_matches_cpasync(
     n,
     input_dtype,
     dynamic_persistent,
+    tile_cluster,
 ):
     """Compare TMA gather vs cp.async gather for varlen_k."""
+    tile_M, tile_N, cluster_M = tile_cluster
     device = "cuda"
     torch.random.manual_seed(42)
     num_groups = 4
@@ -125,6 +133,9 @@ def test_gemm_varlen_k_tma_gather_matches_cpasync(
         out_cpasync,
         cu_seqlens_k,
         A_idx,
+        tile_M=tile_M,
+        tile_N=tile_N,
+        cluster_M=cluster_M,
         dynamic_persistent=dynamic_persistent,
         use_tma_gather=False,
     )
@@ -134,6 +145,9 @@ def test_gemm_varlen_k_tma_gather_matches_cpasync(
         out_tma,
         cu_seqlens_k,
         A_idx,
+        tile_M=tile_M,
+        tile_N=tile_N,
+        cluster_M=cluster_M,
         dynamic_persistent=dynamic_persistent,
         use_tma_gather=True,
     )
@@ -151,6 +165,46 @@ def test_gemm_varlen_k_tma_gather_matches_cpasync(
     assert (out_tma - out_ref).abs().max() < 2 * (out_pt - out_ref).abs().max() + 1e-5
     assert (out_cpasync - out_ref).abs().max() < 2 * (out_pt - out_ref).abs().max() + 1e-5
     torch.testing.assert_close(out_tma, out_cpasync, atol=3e-2, rtol=1e-3)
+
+
+@sm100_tma_gather_only
+@pytest.mark.parametrize("tile_cluster", [(128, 128, 1), (256, 256, 2)])
+def test_gemm_varlen_k_tma_gather_tile_k128(tile_cluster):
+    """Test TMA gather4 varlen_k with tile_K=128."""
+    tile_M, tile_N, cluster_M = tile_cluster
+    device = "cuda"
+    input_dtype = torch.bfloat16
+    m, n = 1024, 1024
+    torch.random.manual_seed(42)
+    num_groups = 4
+    seq_lens = torch.randint(1, 4, (num_groups,), device="cpu") * 128
+    total_k = seq_lens.sum().item()
+    cu_seqlens_k = torch.cat(
+        [torch.zeros(1, dtype=torch.int32), seq_lens.cumsum(0).to(torch.int32)]
+    ).to(device)
+    A, A_idx = generate_A_with_gather(m, total_k, device, input_dtype, gather_A=True)
+    B_ref = torch.randn((total_k, n), device=device, dtype=input_dtype) / math.sqrt(
+        total_k / num_groups
+    )
+    B = B_ref.T
+    out_tma = torch.empty((num_groups, m, n), device=device, dtype=input_dtype)
+
+    run_lowlevel_varlen_k_gemm(
+        A,
+        B,
+        out_tma,
+        cu_seqlens_k,
+        A_idx,
+        tile_M=tile_M,
+        tile_N=tile_N,
+        tile_K=128,
+        cluster_M=cluster_M,
+        use_tma_gather=True,
+    )
+
+    out_ref = gemm_ref(A.float(), B_ref.float(), cu_seqlens_k=cu_seqlens_k, A_idx=A_idx)
+    out_pt = gemm_ref(A, B_ref, cu_seqlens_k=cu_seqlens_k, A_idx=A_idx)
+    assert (out_tma - out_ref).abs().max() < 2 * (out_pt - out_ref).abs().max() + 1e-5
 
 
 @pytest.mark.parametrize("permute_batch", [False, True])

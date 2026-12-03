@@ -140,7 +140,6 @@ def make_smem_layout_atom_tma_gather_a(
     tiled_mma: cute.TiledMma,
     mma_tiler_mnk: cute.Tile,
     a_dtype: Type[Numeric],
-    gather_size: int = 4,
     *,
     loc=None,
     ip=None,
@@ -171,9 +170,7 @@ def make_smem_layout_atom_tma_gather_a(
         a_smem_layout_atom = cute.make_composed_layout(
             swizzle,
             0,
-            cute.make_layout(
-                (gather_size, smem_layout.shape[1]), stride=smem_layout.stride, loc=loc, ip=ip
-            ),
+            cute.make_layout((4, smem_layout.shape[1]), stride=smem_layout.stride, loc=loc, ip=ip),
             loc=loc,
             ip=ip,
         )
@@ -182,9 +179,7 @@ def make_smem_layout_atom_tma_gather_a(
         a_smem_layout_atom = cute.make_composed_layout(
             swizzle,
             0,
-            cute.make_layout(
-                (smem_layout.shape[0], gather_size), stride=smem_layout.stride, loc=loc, ip=ip
-            ),
+            cute.make_layout((smem_layout.shape[0], 4), stride=smem_layout.stride, loc=loc, ip=ip),
             loc=loc,
             ip=ip,
         )

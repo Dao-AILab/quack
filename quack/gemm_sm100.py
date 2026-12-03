@@ -796,14 +796,8 @@ class GemmSm100(GemmTmaBase):
         a_smem_layout = cute.slice_(self.a_smem_layout_staged, (None, None, None, 0))
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
         tma_atom_a, tma_tensor_a = None, None
-        a_op = (
-            cpasync.CopyBulkTensorTileG2SOp(self.cta_group)
-            if const_expr(not self.gather_A)
-            else sm100_utils.cluster_shape_to_tma_atom_A(
-                self.cluster_shape_mnk, self.tiled_mma.thr_id
-            )
-        )
         if const_expr(not self.gather_A):
+            a_op = cpasync.CopyBulkTensorTileG2SOp(self.cta_group)
             # varlen_m + an active M-fold reduce sink: rag A (2-extra-dim
             # wraparound; loads can't ptr_shift) so rows past the sequence end
             # zero-fill instead of reading the next sequence — restores the
@@ -832,17 +826,25 @@ class GemmSm100(GemmTmaBase):
                 ),
             )
         elif const_expr(self.use_tma_gather):
-            # gather4 descriptor: box has 1 in the gathered dim, tile size in the contiguous dim.
-            # varlen_m (K-major): box (1, tile_K), gather M rows at K offset
-            # varlen_k (M-major): box (64, 1), gather K cols at M offset
+            # Single-instruction gather4 TMA atom (4 gathered rows x contiguous atom).
+            # varlen_m (K-major): (4, atom_K), gather M rows with stride (1, 0)
+            # varlen_k (M-major): (atom_M, 4), gather K cols with stride (0, 1)
             tma_smem_layout = quack_sm100_utils.make_smem_layout_atom_tma_gather_a(
-                self.tiled_mma, self.mma_tiler, self.a_dtype, gather_size=1
+                self.tiled_mma, self.mma_tiler, self.a_dtype
             )
+            a_gather_op = cpasync.CopyBulkTensor2DGather4G2SOp(self.cta_group)
+            gI_layout = (
+                cute.make_layout((varlen_args.mAIdx.shape[0], mA.shape[1]), stride=(1, 0))
+                if const_expr(varlen_m)
+                else cute.make_layout((mA.shape[0], varlen_args.mAIdx.shape[0]), stride=(0, 1))
+            )
+            gI = cute.make_tensor(varlen_args.mAIdx.iterator, gI_layout)
             tma_atom_a, tma_tensor_a = cpasync.make_tiled_tma_atom(
-                a_op,
+                a_gather_op,
                 mA,
                 tma_smem_layout,
                 tma_smem_layout.shape,
+                gmem_coord_tensor=gI,
                 internal_type=(cutlass.TFloat32 if mA.element_type is Float32 else None),
             )
         # block_copy takes compiler-driven multicast metadata at the copy site,
@@ -2040,7 +2042,6 @@ class GemmSm100(GemmTmaBase):
             )
         len_m = varlen_manager.len_m(batch_idx)
         len_k = varlen_manager.len_k(batch_idx)
-        num_cta = 2 if self.use_2cta_instrs else 1
         dma_warp_idx = warp_idx - self.ab_load_warp_id
         dma_tidx = cute.arch.thread_idx()[0] - self.ab_load_warp_id * 32
         copy_A, prefetch_A = None, None
@@ -2053,18 +2054,15 @@ class GemmSm100(GemmTmaBase):
                     sAIdx,
                     dma_warp_idx,
                     num_warps=self.num_ab_load_warps,
-                    num_cta=num_cta,
                 )
             elif const_expr(varlen_k):
-                col_idx = Int32(tile_coord_mnkl[0] * self.cta_tile_shape_mnk[0])
                 copy_A, prefetch_A = copy_utils.gather_k_get_tma_copy_fn(
                     tma_atom_a,
+                    mA_mk,
                     sA,
                     sAIdx,
-                    col_idx,
                     dma_warp_idx,
                     num_warps=self.num_ab_load_warps,
-                    num_cta=num_cta,
                 )
         else:
             # cp.async path
