@@ -253,3 +253,42 @@ def test_gemm_forced_fallback_varlen_m(force_fallback):
         ref_parts.append(A[s:e].float() @ B[i].float().T)
     ref = torch.cat(ref_parts).to(DTYPE)
     torch.testing.assert_close(D, ref, atol=ATOL, rtol=RTOL)
+
+
+@requires_sm100
+@pytest.mark.parametrize("cluster_M,cluster_N", [(4, 2), (2, 4)])
+def test_gemm_forced_fallback_blockscaled(force_fallback, cluster_M, cluster_N):
+    """Forced fallback path with MXFP8 blockscaled operands: the only
+    execution of the fallback SFA/SFB atoms (the size-8 rows in
+    test_gemm_sm100_blockscaled run static/preferred, and the dense forced
+    tests have no SF loads). (4,2)->(2,1) shrinks both multicast extents, so
+    SFA and the chunk-granular SFB both take their fallback atom/mask;
+    (2,4)->(2,1) keeps cluster M, so B/SFB reuse the preferred copy while
+    A/SFA fall back."""
+    from quack.blockscaled.utils import (
+        create_blockscaled_operand_quantized,
+        create_blockscaled_operand_tensor,
+        scale_view_for_kernel,
+    )
+
+    torch.manual_seed(4)
+    l, m, n, k, sf_vec = 4, 2048, 1536, 512, 32  # 384 CTAs: steals active
+    a_ref, mA, a_sc = create_blockscaled_operand_quantized(l, m, k, False, sf_vec)
+    b_ref, mB, b_sc = create_blockscaled_operand_quantized(l, n, k, False, sf_vec)
+    _, mD = create_blockscaled_operand_tensor(l, m, n, False, BFloat16, init="empty")
+    _run_gemm(
+        mA.permute(2, 0, 1),
+        mB.permute(2, 0, 1),
+        mD.permute(2, 0, 1),
+        tile_M=256,
+        tile_N=256,
+        cluster_M=cluster_M,
+        cluster_N=cluster_N,
+        SFA=scale_view_for_kernel(a_sc, m, k // sf_vec, l),
+        SFB=scale_view_for_kernel(b_sc, n, k // sf_vec, l),
+        bs_format_a="mxfp8_e4m3",
+        bs_format_b="mxfp8_e4m3",
+    )
+    ref = torch.einsum("mkl,nkl->mnl", a_ref, b_ref)
+    err = (mD.float() - ref).abs().max().item()
+    assert err < 5e-3, f"quack vs dequant max_err={err}"
