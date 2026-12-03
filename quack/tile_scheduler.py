@@ -950,11 +950,13 @@ class TileScheduler:
                     cute.arch.mbarrier_arrive_and_expect_tx(
                         mbar_ptr, SCHED_SLOT_BYTES, peer_cta_rank_in_cluster
                     )
-                    utils.store_shared_remote_x4(
-                        sched_data[0] + bidx_in_cluster,
-                        sched_data[1] + bidy_in_cluster,
-                        sched_data[2],
-                        sched_data[3],
+                    utils.store_shared_remote(
+                        (
+                            sched_data[0] + bidx_in_cluster,
+                            sched_data[1] + bidy_in_cluster,
+                            sched_data[2],
+                            sched_data[3],
+                        ),
                         smem_ptr=self._sched_smem[None, pipeline_idx].iterator,
                         mbar_ptr=mbar_ptr,
                         peer_cta_rank_in_cluster=peer_cta_rank_in_cluster,
