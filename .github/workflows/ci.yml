@@ -131,6 +131,8 @@ jobs:
             echo 'QUACK_CI_UNIFIED_MEMORY=1'
           } >> "$GITHUB_ENV"
       - uses: ./_ci/.github/actions/gpu-test
+        env:
+          QUACK_CI_WORKERS_PER_GPU: ${{ matrix.gpu == 'b200' && '2' || '1' }}
         with:
           backend: ${{ matrix.backend }}
           cuda: ${{ matrix.cuda }}

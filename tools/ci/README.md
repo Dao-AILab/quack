@@ -78,7 +78,9 @@ user service; the listener restarts with `unless-stopped`. Its workspace is
 mounted at the same path on host and listener (`/scratch/quack-ci/work`) so
 the daemon can bind the checkout into each test container. The listener sets
 `QUACK_CI_DOCKER_GPUS=0,1,2,3`. Tests see only these four devices via CDI and
-never receive the Docker socket. PR approval and disposable fork caches follow
+never receive the Docker socket. Each eligible B200 runs two xdist workers and
+16 async compile workers (8 and 64 total when all four GPUs are available).
+PR approval and disposable fork caches follow
 the same rules as Thor.
 
 On the host, inspect the listener without connecting to system Docker:
@@ -233,9 +235,10 @@ of its memory.
 
 Per `gpu-test/action.yml`: a single pass with async kernel compilation —
 
-- `CUDA_VISIBLE_DEVICES=$FREE_GPUS pytest tests/ -n $NUM_GPUS --dist worksteal --async-compile=$((8 * NUM_GPUS)) --async-compile-strict`
+- `CUDA_VISIBLE_DEVICES=$FREE_GPUS pytest tests/ -n $workers --dist worksteal --async-compile=$((8 * workers)) --async-compile-strict`.
+  There is one xdist worker per selected GPU, or two on the self-hosted B200s.
   On Slurm runners the GPUs are the ones Slurm allocates. On Docker and Apptainer
-  runners the action picks visible GPUs with at least 50 GB free, waiting up to 5 minutes and
+  runners the action picks visible GPUs with at least 50,000 MiB free per worker, waiting up to 5 minutes and
   polling every 15 seconds when runner assignment races with transient GPU
   contention. Cold kernel-compile misses are shipped to a pool of 8 CPU
   workers per xdist worker (forkserver sidecar, GPU-blind) while the affected tests defer and
