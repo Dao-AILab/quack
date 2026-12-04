@@ -1190,31 +1190,35 @@ def s2t_get_copy_fn(
     """
     Make tiledCopy for smem to tmem load, then return a copy function over stages.
 
-    :param src_tensor: The source tensor in smem
-    :param dst_tensor: The destination tensor in tmem
+    :param src_tensor: The source tensor in smem, shape (MMA, MMA_MN, MMA_K, SRC_STAGE)
+    :param dst_tensor: The destination tensor in tmem, shape (MMA, MMA_MN, MMA_K, DST_STAGE)
     """
     assert src_tensor.element_type == dst_tensor.element_type
-    # (MMA, MMA_MN, MMA_K, STAGE)
+    # (MMA, MMA_MN, MMA_K, SRC_STAGE)
     src_compact = cute.filter_zeros(src_tensor)
-    # (MMA, MMA_MN, MMA_K)
+    # (MMA, MMA_MN, MMA_K, DST_STAGE)
     dst_compact = cute.filter_zeros(dst_tensor)
+    assert const_expr(cute.rank(dst_compact) == 4)
     # Make S2T CopyAtom and tiledCopy.
     copy_atom = cute.make_copy_atom(tcgen05.Cp4x32x128bOp(cta_group), dst_tensor.element_type)
-    tiled_copy = tcgen05.make_s2t_copy(copy_atom, dst_compact)
+    tiled_copy = tcgen05.make_s2t_copy(copy_atom, dst_compact[None, None, None, 0])
     thr_copy = tiled_copy.get_slice(0)
     # Make the copy's SMEM->TMEM replication explicit in the source layout.
     src_compact = tcgen05.append_s2t_broadcast_mode(copy_atom.op, src_compact)
-    # ((ATOM_V, REST_V), Rest_Tiler, MMA_MN, MMA_K, STAGE)
+    # ((ATOM_V, REST_V), Rest_Tiler, MMA_MN, MMA_K, SRC_STAGE)
     src_partition = tcgen05.get_s2t_smem_desc_tensor(tiled_copy, thr_copy.partition_S(src_compact))
-    # ((ATOM_V, REST_V), Rest_Tiler, MMA_MN, MMA_K)
+    # ((ATOM_V, REST_V), Rest_Tiler, MMA_MN, MMA_K, DST_STAGE)
     dst_partition = thr_copy.partition_D(dst_compact)
 
     @dsl_user_op
-    def copy_s2t(stage_idx, *, loc=None, ip=None, **new_kwargs):
-        # Stage slice of partitioned source tensor: ((ATOM_V, REST_V), Rest_Tiler, MMA_MN, MMA_K)
-        stage_coord = (None, None, None, None, stage_idx)
+    def copy_s2t(src_stage_idx, dst_stage_idx, *, loc=None, ip=None, **new_kwargs):
         cute.copy(
-            tiled_copy, src_partition[stage_coord], dst_partition, loc=loc, ip=ip, **new_kwargs
+            tiled_copy,
+            src_partition[None, None, None, None, src_stage_idx],
+            dst_partition[None, None, None, None, dst_stage_idx],
+            loc=loc,
+            ip=ip,
+            **new_kwargs,
         )
 
     return copy_s2t

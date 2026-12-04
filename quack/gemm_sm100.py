@@ -636,30 +636,61 @@ class GemmSm100(GemmTmaBase):
         else:
             self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols("sm_100")
 
-        # Overlapping accumulator and scaling factor in tmem, targetting the case tile_n == 256
-        # For iter 0, 2, ..., accum is in col 0...255 and SF are in col 256...256+SF_size.
-        # For iter 1, 3, ..., accum is in col 256...511 and SF are in col 0...0+SF_size.
-        # During the epilogue, we release acc_pipeline after being done with @SF_size columns.
-        # In the cute-dsl example,
-        # https://github.com/NVIDIA/cutlass/blob/08185b9c3e90510ee2b656662ed0d53b06d28157/examples/python/CuTeDSL/blackwell/dense_blockscaled_gemm_persistent.py#L369
-        # instead the 2 stages of accum are in col 0...255 and 256-SF_size...512-SF_size, and
-        # the SF are in 512-SF_size...511. The 2 accum stages overlap, so in the epilogue,
-        # they alternate the direction of epi tiles (from right to left, then from left to right)
-        # to release acc_pipeline early.
-        # The two approaches perform about the same.
+        # Overlapping accumulator and scaling factor in TMEM (tile_n == 256):
+        # TMEM has 512 cols = two 256-col halves. Acc and SF ping-pong across
+        # opposite halves: on even tiles Acc is in [0, 256) and SF in [256, 256+SF);
+        # on odd tiles Acc is in [256, 512) and SF in [0, SF).
+        # acc_pipeline stays 1-stage (producer cannot start tile t+1 until epilogue
+        # finishes reading the first SF cols of tile t and releases early), while
+        # TMEM holds 2 physical Acc stages and 2 physical SF stages.
+        # (Alternative in CUTLASS's example: keep SF fixed at [512-SF, 512) and
+        # overlap the two Acc stages at [0, 256) and [256-SF, 512-SF), alternating
+        # epilogue tile direction; ping-pong halves perform the same while keeping
+        # forward epilogue order for composable epilogues and the C-load warp.)
         self.overlap_accum_sf = self.blockscaled and self.num_acc_stage == 1
+        self.num_acc_tmem_stage = 2 if self.overlap_accum_sf else self.num_acc_stage
+        epi_tile_num = cute.size(
+            cute.zipped_divide(cute.make_layout(self.cta_tile_shape_mnk[:2]), self.epi_tile),
+            mode=[1],
+        )
         if const_expr(self.overlap_accum_sf):
-            num_sf_tmem_cols = (
-                (
-                    cute.ceil_div(self.cta_tile_shape_mnk[0], 128)
-                    + cute.ceil_div(self.cta_tile_shape_mnk[1], 128)
-                )
-                # One column per scale block per 128 rows of M or N.
-                * (self.mma_tiler[2] // self.sf_vec_size)
+            # Early release assumes one full-M subtile sweeping contiguous N columns left-to-right.
+            assert cute.size(self.epi_tile[0]) == self.cta_tile_shape_mnk[0]
+            assert self.epi_tile[1].stride == 1
+            tmem_null = cute.make_ptr(self.sf_dtype, 0, cute.AddressSpace.tmem)
+            sfa_tmem_layout, sfb_tmem_layout = self._make_sf_tmem_layouts(
+                self.tiled_mma, self.sfa_smem_layout_staged, self.sfb_smem_layout_staged
             )
-            self.iter_acc_early_release = num_sf_tmem_cols // cute.size(self.epi_tile[1])
+            num_sf_tmem_cols = tcgen05.find_tmem_tensor_col_offset(
+                cute.make_tensor(tmem_null, sfa_tmem_layout)
+            ) + tcgen05.find_tmem_tensor_col_offset(cute.make_tensor(tmem_null, sfb_tmem_layout))
+            # Release acc_pipeline once the epilogue has read past the SF columns.
+            self.acc_release_epi_idx = (
+                cute.ceil_div(num_sf_tmem_cols, cute.size(self.epi_tile[1])) - 1
+            )
+            assert 0 <= self.acc_release_epi_idx < epi_tile_num
         else:
-            self.iter_acc_early_release = -1
+            self.acc_release_epi_idx = epi_tile_num - 1
+
+    def _make_sf_tmem_layouts(
+        self,
+        tiled_mma: cute.TiledMma,
+        sfa_smem_layout: cute.Layout,
+        sfb_smem_layout: cute.Layout,
+    ) -> Tuple[cute.Layout, cute.Layout]:
+        sfa_layout = blockscaled_utils.make_tmem_layout_sfa(
+            tiled_mma,
+            self.mma_tiler,
+            self.sf_vec_size,
+            cute.slice_(sfa_smem_layout, (None, None, None, 0)),
+        )
+        sfb_layout = blockscaled_utils.make_tmem_layout_sfb(
+            tiled_mma,
+            self.mma_tiler,
+            self.sf_vec_size,
+            cute.slice_(sfb_smem_layout, (None, None, None, 0)),
+        )
+        return sfa_layout, sfb_layout
 
     @cute.jit
     def __call__(
@@ -1214,9 +1245,7 @@ class GemmSm100(GemmTmaBase):
         # (MMA, MMA_M, MMA_N)
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
         # (MMA, MMA_M, MMA_N, STAGE)
-        tCtAcc_fake = tiled_mma.make_fragment_C(
-            cute.append(acc_shape, self.num_acc_stage if not self.overlap_accum_sf else 2)
-        )
+        tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, self.num_acc_tmem_stage))
 
         varlen_manager = VarlenManager.create(
             varlen_params,
@@ -1679,42 +1708,44 @@ class GemmSm100(GemmTmaBase):
             # (MMA, MMA_M, MMA_N, STAGE)
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
 
+            tCtSFA_base, tCtSFB_base = None, None
+            copy_s2t_sfa_base, copy_s2t_sfb_base = None, None
             if const_expr(self.blockscaled):
-                # Make SFA tmem tensor
-                acc_tmem_col_offset = const_expr(
+                # (MMA, MMA_M/N, MMA_K)
+                tCtSFA_layout, tCtSFB_layout = self._make_sf_tmem_layouts(
+                    tiled_mma, sfa_smem_layout, sfb_smem_layout
+                )
+                if const_expr(self.overlap_accum_sf):
+                    # Stage 0 at col 0 (half 0), stage 1 at col 256 (half 1); stride in sf elements.
+                    acc_stage_cols = const_expr(
+                        tcgen05.find_tmem_tensor_col_offset(tCtAcc_base[None, None, None, 0])
+                    )
+                    sfa_col_offset = 0
+                    sf_stage_layout = cute.make_layout(
+                        2, stride=acc_stage_cols * (32 // self.sf_dtype.width)
+                    )
+                else:
+                    # Single fixed stage placed immediately after all Acc stages.
+                    sfa_col_offset = const_expr(tcgen05.find_tmem_tensor_col_offset(tCtAcc_base))
+                    sf_stage_layout = cute.make_layout(1, stride=0)
+                sfa_tmem_ptr = cute.recast_ptr(acc_tmem_ptr + sfa_col_offset, dtype=self.sf_dtype)
+                sfa_tmem_cols = const_expr(
                     tcgen05.find_tmem_tensor_col_offset(
-                        tCtAcc_base
-                        if const_expr(not self.overlap_accum_sf)
-                        else tCtAcc_base[None, None, None, 0]
+                        cute.make_tensor(sfa_tmem_ptr, tCtSFA_layout)
                     )
                 )
-                sfa_tmem_ptr = cute.recast_ptr(
-                    acc_tmem_ptr + acc_tmem_col_offset, dtype=self.sf_dtype
-                )
-                # (MMA, MMA_M, MMA_K)
-                tCtSFA_layout = blockscaled_utils.make_tmem_layout_sfa(
-                    tiled_mma,
-                    self.mma_tiler,
-                    self.sf_vec_size,
-                    cute.slice_(sfa_smem_layout, (None, None, None, 0)),
-                )
-                tCtSFA = cute.make_tensor(sfa_tmem_ptr, tCtSFA_layout)
-                # Make SFB tmem tensor
-                sfa_tmem_col_offset = tcgen05.find_tmem_tensor_col_offset(tCtSFA)
-                sfb_tmem_col_offset = acc_tmem_col_offset + sfa_tmem_col_offset
                 sfb_tmem_ptr = cute.recast_ptr(
-                    acc_tmem_ptr + sfb_tmem_col_offset, dtype=self.sf_dtype
+                    acc_tmem_ptr + sfa_col_offset + sfa_tmem_cols, dtype=self.sf_dtype
                 )
-                # (MMA, MMA_N, MMA_K)
-                tCtSFB_layout = blockscaled_utils.make_tmem_layout_sfb(
-                    tiled_mma,
-                    self.mma_tiler,
-                    self.sf_vec_size,
-                    cute.slice_(sfb_smem_layout, (None, None, None, 0)),
+                # (MMA, MMA_M/N, MMA_K, SF_STAGE)
+                tCtSFA_base = cute.make_tensor(
+                    sfa_tmem_ptr, cute.append(tCtSFA_layout, sf_stage_layout)
                 )
-                tCtSFB = cute.make_tensor(sfb_tmem_ptr, tCtSFB_layout)
-            else:
-                tCtSFA, tCtSFB = None, None
+                tCtSFB_base = cute.make_tensor(
+                    sfb_tmem_ptr, cute.append(tCtSFB_layout, sf_stage_layout)
+                )
+                copy_s2t_sfa_base = copy_utils.s2t_get_copy_fn(sSFA, tCtSFA_base, self.cta_group)
+                copy_s2t_sfb_base = copy_utils.s2t_get_copy_fn(sSFB, tCtSFB_base, self.cta_group)
 
             # Persistent tile scheduling loop
             tile_scheduler = TileSchedulerCls()
@@ -1737,26 +1768,30 @@ class GemmSm100(GemmTmaBase):
                 )
                 # Set tensor memory buffer for current tile
                 # (MMA, MMA_M, MMA_N)
-                acc_stage_idx = (
-                    acc_producer_state.phase ^ 1
-                    if const_expr(self.overlap_accum_sf)
-                    else acc_producer_state.index
-                )
+                if const_expr(self.overlap_accum_sf):
+                    # 1-stage pipeline (producer starts at phase=1): Acc and SF occupy opposite TMEM halves.
+                    acc_stage_idx = acc_producer_state.phase ^ 1
+                    sf_stage_idx = acc_producer_state.phase
+                else:
+                    acc_stage_idx = acc_producer_state.index
+                    sf_stage_idx = 0
                 tCtAcc = tCtAcc_base[None, None, None, acc_stage_idx]
-                tCtSFB_mma = tCtSFB
-                if const_expr(self.blockscaled and self.sfb_n_atom_misaligned):
-                    # Trick 2 (TMEM half-atom shift): odd N-tiles of tile_n=64/192
-                    # start 64-N into their first atom; shift the 32-N-group mode
-                    # by +2 (= 64 N-cols = 2 TMEM cols, 2-col aligned for MMA).
-                    tCtSFB_mma = cute.domain_offset(
-                        ((((None, (tile_coord_mnkl[1] & 1) * 2), None), None), None, None),
-                        tCtSFB,
-                    )
+                tCtSFA, tCtSFB_mma = None, None
                 copy_s2t_sfa, copy_s2t_sfb = None, None
                 sf_valid_insts = None
                 if const_expr(self.blockscaled):
-                    copy_s2t_sfa = copy_utils.s2t_get_copy_fn(sSFA, tCtSFA, self.cta_group)
-                    copy_s2t_sfb = copy_utils.s2t_get_copy_fn(sSFB, tCtSFB, self.cta_group)
+                    tCtSFA = tCtSFA_base[None, None, None, sf_stage_idx]
+                    tCtSFB_mma = tCtSFB_base[None, None, None, sf_stage_idx]
+                    if const_expr(self.sfb_n_atom_misaligned):
+                        # Trick 2 (TMEM half-atom shift): odd N-tiles of tile_n=64/192
+                        # start 64-N into their first atom; shift the 32-N-group mode
+                        # by +2 (= 64 N-cols = 2 TMEM cols, 2-col aligned for MMA).
+                        tCtSFB_mma = cute.domain_offset(
+                            ((((None, (tile_coord_mnkl[1] & 1) * 2), None), None), None, None),
+                            tCtSFB_mma,
+                        )
+                    copy_s2t_sfa = partial(copy_s2t_sfa_base, dst_stage_idx=sf_stage_idx)
+                    copy_s2t_sfb = partial(copy_s2t_sfb_base, dst_stage_idx=sf_stage_idx)
                     # Valid instructions in a ragged-K last tile; the mma loop skips the
                     # all-pad rest (see self.mma). % maps a full tile to 0 (nothing to skip).
                     num_insts = self.mma_tiler[2] // self.mma_inst_shape_mnk[2]
@@ -1789,24 +1824,6 @@ class GemmSm100(GemmTmaBase):
                     copy_s2t_sfb,
                     sf_valid_insts,
                 )
-                if const_expr(self.overlap_accum_sf):
-                    # After iter 0, 2, ..., shift tmem ptr by -256.
-                    # After iter 1, 3, ..., shift tmem ptr by 256.
-                    tCtSFA, tCtSFB = [
-                        cute.make_tensor(
-                            cute.recast_ptr(
-                                # Doing tmem ptr arithmetic requires 32-bit type, wrong otherwise
-                                cute.recast_ptr(mT.iterator, dtype=Float32)
-                                + cute.assume(
-                                    acc_tmem_col_offset * (acc_producer_state.phase * 2 - 1),
-                                    divby=acc_tmem_col_offset,
-                                ),
-                                dtype=self.sf_dtype,
-                            ),
-                            mT.layout,
-                        )
-                        for mT in [tCtSFA, tCtSFB]
-                    ]
                 iket.range_pop()
                 # Advance to next tile
                 tile_scheduler.advance_to_next_work()
@@ -1879,9 +1896,9 @@ class GemmSm100(GemmTmaBase):
                 # Set tensor memory buffer for current tile
                 # (T2R, T2R_M, T2R_N, EPI_M, EPI_M)
                 epi_acc_stage = (
-                    acc_consumer_state.index
-                    if const_expr(not self.overlap_accum_sf)
-                    else acc_consumer_state.phase
+                    acc_consumer_state.phase
+                    if const_expr(self.overlap_accum_sf)
+                    else acc_consumer_state.index
                 )
                 tTR_tAcc = tTR_tAcc_base[None, None, None, None, None, epi_acc_stage]
                 # Wait for accumulator buffer full
@@ -1907,10 +1924,6 @@ class GemmSm100(GemmTmaBase):
 
                 tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
                 k_len = varlen_manager.len_k(batch_idx)
-                epi_tile_num = cute.size(
-                    cute.zipped_divide(cute.make_layout(self.cta_tile_shape_mnk[:2]), epi_tile),
-                    mode=[1],
-                )
                 clear_acc = varlen_k and k_len == 0
                 if const_expr(self.split_k > 1):
                     # An empty split (split_k > total k-tiles) still runs the epilogue with a
@@ -1928,9 +1941,6 @@ class GemmSm100(GemmTmaBase):
                     tTR_rAcc,
                     acc_pipeline=acc_pipeline,
                     acc_consumer_state=acc_consumer_state,
-                    acc_release_idx=self.iter_acc_early_release
-                    if const_expr(self.overlap_accum_sf)
-                    else epi_tile_num - 1,
                     clear_acc=clear_acc,
                 )
 
@@ -2304,7 +2314,6 @@ class GemmSm100(GemmTmaBase):
         epi_coord: [int, int],
         acc_pipeline: pipeline.PipelineAsync,
         acc_consumer_state: pipeline.PipelineState,
-        acc_release_idx: int,
         clear_acc: Boolean = False,
         no_release: cutlass.Constexpr[bool] = False,
     ):
@@ -2319,7 +2328,7 @@ class GemmSm100(GemmTmaBase):
         # no_release: the epilogue prepass (epi_needs_acc_prepass) re-reads the
         # accumulator in the store pass, so it must stay valid.
         if const_expr(not no_release):
-            if epi_coord[1] == acc_release_idx:
+            if epi_coord[1] == self.acc_release_epi_idx:
                 cute.arch.fence_view_async_tmem_load()
                 acc_pipeline.consumer_release(acc_consumer_state)
 

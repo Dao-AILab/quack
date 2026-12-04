@@ -736,6 +736,115 @@ def test_blockscaled_varlen_k_non128_tile_n_pitched_sfb(mma_tiler_mn, cluster_sh
     assert err < 5e-3, f"max_err={err}"
 
 
+@requires_sm100
+@pytest.mark.parametrize(
+    "ab_dtype,sf_dtype,sf_vec_size,d_dtype,mma_tiler_mn,cluster_shape_mn,k,is_dynamic_persistent",
+    [
+        # Static persistent launches cap the grid at SM count (<=148 CTAs / <=74 2-CTA clusters),
+        # deterministically forcing every CTA/cluster through multiple even/odd/even waves.
+        # 1-ktile cases stress immediate early acc_pipeline release; k=512 (>=2*tile_k) cycles
+        # AB source stages while holding one SF TMEM destination stage per output tile.
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (128, 256),
+            (1, 1),
+            128,
+            False,
+        ),
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (256, 256),
+            (2, 1),
+            128,
+            False,
+        ),
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (256, 256),
+            (2, 1),
+            512,
+            False,
+        ),
+        (
+            cutlass.Float4E2M1FN,
+            cutlass.Float8E4M3FN,
+            16,
+            cutlass.BFloat16,
+            (256, 256),
+            (2, 1),
+            256,
+            False,
+        ),
+        (
+            cutlass.Float4E2M1FN,
+            cutlass.Float8E4M3FN,
+            16,
+            cutlass.BFloat16,
+            (256, 256),
+            (2, 1),
+            512,
+            True,
+        ),
+        (
+            cutlass.Float4E2M1FN,
+            cutlass.Float8E4M3FN,
+            16,
+            cutlass.Float32,
+            (128, 256),
+            (1, 1),
+            256,
+            True,
+        ),
+    ],
+)
+def test_blockscaled_overlap_accum_sf_multi_tile(
+    ab_dtype,
+    sf_dtype,
+    sf_vec_size,
+    d_dtype,
+    mma_tiler_mn,
+    cluster_shape_mn,
+    k,
+    is_dynamic_persistent,
+):
+    l, m, n = 4, 2048, 2048
+    fmt = BlockScaledFormat.from_cutlass_dtypes(ab_dtype, sf_dtype, sf_vec_size).name
+    a_ref, mA = create_blockscaled_operand_tensor(l, m, k, False, ab_dtype)
+    b_ref, mB = create_blockscaled_operand_tensor(l, n, k, False, ab_dtype)
+    _, mD = create_blockscaled_operand_tensor(l, m, n, False, d_dtype, init="empty")
+    sfa_ref, mSFA = create_blockscaled_scale_tensor(l, m, k, sf_vec_size, sf_dtype)
+    sfb_ref, mSFB = create_blockscaled_scale_tensor(l, n, k, sf_vec_size, sf_dtype)
+    gemm(
+        mA.permute(2, 0, 1),
+        mB.permute(2, 0, 1),
+        mD.permute(2, 0, 1),
+        None,
+        None,
+        tile_M=mma_tiler_mn[0],
+        tile_N=mma_tiler_mn[1],
+        cluster_M=cluster_shape_mn[0],
+        cluster_N=cluster_shape_mn[1],
+        is_dynamic_persistent=is_dynamic_persistent,
+        SFA=mSFA,
+        SFB=mSFB,
+        bs_format_a=fmt,
+        bs_format_b=fmt,
+    )
+
+    ref = blockscaled_gemm_reference(a_ref, b_ref, sfa_ref, sfb_ref).to(mD.dtype).float()
+    err = (mD.float() - ref).abs().max().item()
+    assert err < 1e-3, f"max_err={err}"
+
+
 def test_mma_kind_mirrors_kernel_kind():
     """The tcgen05 kind rules are encoded at two layers that key on different
     things: quack.blockscaled.operand.mma_kind_for_pair (format names, torch
