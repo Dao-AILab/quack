@@ -13,6 +13,7 @@ from cutlass.experimental import primitives as prims
 
 import quack.utils as utils
 from quack.fast_math import FastDivmod
+from quack.pipeline import mbarrier_wait_acquire_cluster
 from quack.cute_dsl_utils import mlir_namedtuple
 
 
@@ -675,7 +676,18 @@ class TileScheduler:
             pass
         else:
             iket.range_push("fetch_wait")
-            self._scheduler_pipeline.consumer_wait(self._pipeline_state)
+            if const_expr(cute.size(params.cluster_shape_mnk) > 1):
+                # CTA 0's STAS completes this barrier from another CTA, a release at
+                # cluster scope; consumer_wait acquires at cta scope only. Wait and
+                # acquire at cluster scope before reading the slot.
+                mbarrier_wait_acquire_cluster(
+                    self._scheduler_pipeline.sync_object_full.get_barrier(
+                        self._pipeline_state.index
+                    ),
+                    self._pipeline_state.phase,
+                )
+            else:
+                self._scheduler_pipeline.consumer_wait(self._pipeline_state)
             iket.range_pop()
             iket.range_push("fetch_decode")
             pid_m, pid_n, batch_idx, is_valid_i32 = [
