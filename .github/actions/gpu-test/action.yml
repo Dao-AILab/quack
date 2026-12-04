@@ -1,39 +1,34 @@
 name: GPU Test
-description: Pull SIF from Docker Hub (cached by tag), compile and run tests
+description: >-
+  Fetch the image from Docker Hub (cached by tag), compile and run tests — through
+  Slurm/Pyxis, rootless Docker, or Apptainer
 inputs:
-  cuda:
-    description: cu129 or cu132 — selects which image to run for this job
-    required: true
-  gpu:
+  backend:
     description: >-
-      Runner GPU label (h100, b300). Used to pick driver-version-specific
-      apptainer flags — the cu13.2 image bundles a CUDA 13.1 libcuda.so.590
-      compat shim that's needed on the h100 runner's 575 kernel driver but
-      mismatches the b300 runner's 595 kernel driver (CUDA error 803). On
-      b300 we override LD_LIBRARY_PATH so apptainer's host-injected libcuda
-      wins instead.
+      Explicit container launcher backend: slurm, docker, or apptainer. Fails
+      closed if the requested backend is unavailable rather than falling back.
     required: true
-  image_cu129:
-    description: Docker image for the cu129 variant (e.g. tridao/quack-kernels:cu12.9-DATE)
+  cuda:
+    description: >-
+      Image variant label (cu132). Names the job and suffixes the per-leg cache
+      directories; it does not select the image.
     required: true
-  image_cu132:
-    description: Docker image for the cu132 variant (e.g. tridao/quack-kernels:cu13.2-DATE)
+  image:
+    description: Docker image to test in (e.g. tridao/quack-kernels:cu13.2-DATE)
     required: true
   arch:
     description: >-
       Optional QUACK_ARCH override (e.g. "120"). When set, quack dispatches to
       that arch's kernel implementations while still compiling/running on the
-      host GPU. QUACK_CACHE_DIR, TORCHINDUCTOR_CACHE_DIR, and TRITON_CACHE_DIR
-      are all suffixed with both the cuda variant and the arch (e.g.
-      .quack_cache_cu132_sm120), so different (cuda, arch) pairs don't share
-      a cache directory on the same self-hosted runner. See the in-line
-      comment near the cache exports for why TORCHINDUCTOR_/TRITON_ isolation
-      matters (cross-toolchain cubin collisions → cuModuleLoad SEGV).
+      host GPU. QUACK_CACHE_DIR is suffixed with both the cuda variant and the
+      arch (e.g. .quack_cache_cu132_sm120), so different (cuda, arch) pairs
+      don't share a kernel cache directory. Inductor and Triton caches are per
+      run; see the in-line comment near the cache exports.
     required: false
     default: ''
   gpu_wait_seconds:
     description: >-
-      Maximum time to wait for a GPU with at least 50 GB free when contention
+      Maximum time to wait for a GPU with at least 50 GB free per worker when contention
       races with runner assignment.
     required: false
     default: '300'
@@ -41,164 +36,405 @@ inputs:
     description: Seconds between GPU availability checks.
     required: false
     default: '15'
+  slurm_gpus:
+    description: >-
+      GPUs to request per job on Slurm runners. The suite runs one xdist worker
+      per GPU; several workers cannot share a GPU because the largest tests
+      need most of its memory.
+    required: false
+    default: '4'
+  workdir:
+    description: >-
+      Path to the repository checkout to mount read-only and copy into the
+      container for testing. Defaults to the current directory so callers can
+      keep the host-side harness checked out separately from untrusted PR code.
+    required: false
+    default: '.'
+  isolated:
+    description: >-
+      When true, do not mount persistent container-home or kernel cache
+      directories/volumes (use disposable container-local /tmp storage instead)
+      and refuse the Apptainer backend. Use for fork PRs.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
   steps:
-    - name: Pull SIF (cached) and prune stale variants
+    - name: Fetch image (cached) and prune stale variants
       shell: bash
       env:
-        CUDA: ${{ inputs.cuda }}
-        IMAGE_CU129: ${{ inputs.image_cu129 }}
-        IMAGE_CU132: ${{ inputs.image_cu132 }}
+        ACTION_PATH: ${{ github.action_path }}
+        BACKEND: ${{ inputs.backend }}
+        ISOLATED: ${{ inputs.isolated }}
+        IMAGE: ${{ inputs.image }}
       run: |
+        if [[ "$ISOLATED" != true && "$ISOLATED" != false ]]; then
+          echo "::error::isolated must be 'true' or 'false' (got '$ISOLATED')"
+          exit 2
+        fi
+        case "$BACKEND" in
+          docker)
+            if ! [[ "${QUACK_CI_DOCKER_GPUS:-}" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+              echo '::error::QUACK_CI_DOCKER_GPUS must be a comma-separated list of GPU indices (e.g. 0,1,2,3)'
+              exit 2
+            fi
+            # Docker caches pulls, but image creation time isn't last CI use.
+            # Track just the tags this listener uses; never prune the whole daemon.
+            repo=${IMAGE%:*}
+            tag=${IMAGE##*:}
+            stamps="$HOME/.cache/quack-ci/docker-images/$repo"
+            mkdir -p "$stamps"
+            docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE"
+            touch "$stamps/$tag"
+            while IFS= read -r stale; do
+              if docker image rm "$repo:$stale"; then rm -- "$stamps/$stale"; fi
+            done < <(find "$stamps" -maxdepth 1 -type f ! -name "$tag" -mtime +6 -printf '%f\n')
+            exit 0
+            ;;
+          slurm)
+            # Fail closed if Slurm/Pyxis is unavailable rather than falling back
+            # to Apptainer (which binds host $HOME and env by default).
+            # (grep without -q: it must read all of srun's output, or srun dies of
+            # SIGPIPE and pipefail turns a match into "no Pyxis".)
+            if ! (command -v srun >/dev/null 2>&1 && srun --help 2>&1 | grep -- '--container-image' >/dev/null); then
+              echo '::error::Slurm/Pyxis backend requested but srun --container-image is unavailable'
+              exit 2
+            fi
+            EXT=sqsh
+            ;;
+          apptainer)
+            if [[ "$ISOLATED" = true ]]; then
+              echo '::error::Refusing to run an isolated job on the Apptainer backend'
+              exit 2
+            fi
+            if ! command -v apptainer >/dev/null 2>&1; then
+              echo '::error::Apptainer backend requested but apptainer is unavailable'
+              exit 2
+            fi
+            EXT=sif
+            ;;
+          *)
+            echo "::error::Unsupported backend '$BACKEND' (expected slurm, docker, or apptainer)"
+            exit 2
+            ;;
+        esac
         WORK_DIR="${CI_WORK_DIR:-$HOME}"
-        mkdir -p "$WORK_DIR/apptainer_cache" /tmp/apptainer_tmp
+        mkdir -p "$WORK_DIR"
 
-        sif_path() { echo "$WORK_DIR/$(echo "$1" | tr '/: ' '---').sif"; }
-        SIF_CU129=$(sif_path "$IMAGE_CU129")
-        SIF_CU132=$(sif_path "$IMAGE_CU132")
+        ACTIVE_IMAGE="$IMAGE"
+        ACTIVE_FILE="$WORK_DIR/$(echo "$IMAGE" | tr -- '/: ' '---').$EXT"
 
-        if [ "$CUDA" = "cu129" ]; then
-          ACTIVE_IMAGE="$IMAGE_CU129"; ACTIVE_SIF="$SIF_CU129"
-        else
-          ACTIVE_IMAGE="$IMAGE_CU132"; ACTIVE_SIF="$SIF_CU132"
+        # One fetch at a time per image: runners sharing $WORK_DIR would otherwise
+        # race on the same download. Re-check under the lock, pull to a unique
+        # temporary name and rename atomically, so neither an interrupted pull
+        # nor a second runner can leave a partial image that later runs reuse.
+        (
+          flock 9
+          if [ -f "$ACTIVE_FILE" ]; then
+            touch -m "$ACTIVE_FILE"  # mtime tracks the last CI use, not the import date
+            echo "Using cached image: $ACTIVE_FILE"
+            exit 0
+          fi
+          echo "Pulling docker://$ACTIVE_IMAGE → $ACTIVE_FILE"
+          TMP_FILE=$(mktemp -u "$ACTIVE_FILE.tmp.XXXXXXXX")
+          trap 'rm -f "$TMP_FILE"' EXIT
+          if [ "$BACKEND" = slurm ]; then
+            # Download + mksquashfs is CPU-heavy: run it as a job, not on the
+            # login node the runner lives on.
+            source "$ACTION_PATH/../../../tools/docker/sqsh.env"
+            srun --job-name=quack-ci-import --cpus-per-task=8 --mem=16G --time=30 \
+              enroot import --output "$TMP_FILE" "docker://$ACTIVE_IMAGE"
+          else
+            mkdir -p "$WORK_DIR/apptainer_cache" /tmp/apptainer_tmp
+            APPTAINER_TMPDIR="/tmp/apptainer_tmp" \
+            APPTAINER_CACHEDIR="$WORK_DIR/apptainer_cache" \
+              apptainer pull "$TMP_FILE" "docker://$ACTIVE_IMAGE"
+          fi
+          mv "$TMP_FILE" "$ACTIVE_FILE"
+        ) 9> "$ACTIVE_FILE.lock"
+
+        # Keep other tags for a week after last use. Check age under the fetch
+        # lock so pruning can't race a runner refreshing an old tag for a queued job.
+        REPO_SLUG=$(echo "${IMAGE%%:*}" | tr -- '/ ' '--')
+        for file in "$WORK_DIR/$REPO_SLUG-"*."$EXT"; do
+          [[ -f "$file" && "$file" != "$ACTIVE_FILE" ]] || continue
+          (
+            flock -n 9 || exit 0
+            [[ -f "$file" ]] || exit 0
+            find "$file" -maxdepth 0 -type f -mtime +6 -delete
+          ) 9> "$file.lock"
+        done
+
+        echo "QUACK_IMAGE_FILE=$ACTIVE_FILE" >> "$GITHUB_ENV"
+        if [ "$ISOLATED" != true ]; then
+          echo "QUACK_CI_HOME=$WORK_DIR/container-home" >> "$GITHUB_ENV"
+          # Slurm runners of one account share the kernel (.o) cache, whatever
+          # their CI_WORK_DIR, so a leg is warm whichever runner takes it.
+          # Concurrent runs are safe, of the same or different code: entries
+          # live under a fingerprint of the quack sources and are written
+          # atomically under a per-key flock (coherent across nodes on shared
+          # storage). Inductor/Triton caches are per run (see INNER below).
+          if [ "$BACKEND" = slurm ]; then
+            echo "QUACK_CI_KERNEL_CACHE=${CI_KERNEL_CACHE_DIR:-$HOME/quack-ci-kernel-cache}" >> "$GITHUB_ENV"
+          fi
         fi
-
-        if [ ! -f "$ACTIVE_SIF" ]; then
-          echo "Pulling docker://$ACTIVE_IMAGE → $ACTIVE_SIF"
-          # Pull to .tmp and rename atomically so an interrupted pull doesn't
-          # leave a partial SIF that the next run would silently reuse.
-          APPTAINER_TMPDIR="/tmp/apptainer_tmp" \
-          APPTAINER_CACHEDIR="$WORK_DIR/apptainer_cache" \
-            apptainer pull "$ACTIVE_SIF.tmp" "docker://$ACTIVE_IMAGE"
-          mv "$ACTIVE_SIF.tmp" "$ACTIVE_SIF"
-        else
-          echo "Using cached SIF: $ACTIVE_SIF"
-        fi
-
-        # Cleanup: delete *only* old quack-kernels SIFs left from previous image
-        # bumps. Match a strict prefix so unrelated SIFs sharing $WORK_DIR (when
-        # CI_WORK_DIR is unset and $WORK_DIR == $HOME, the runner user's personal
-        # SIFs) are never touched.
-        find "$WORK_DIR" -maxdepth 1 -name "*quack-kernels*.sif" \
-          ! -name "$(basename "$SIF_CU129")" \
-          ! -name "$(basename "$SIF_CU132")" \
-          -delete
-
-        echo "QUACK_SIF=$ACTIVE_SIF" >> "$GITHUB_ENV"
 
     - name: Compile and run tests
       shell: bash
       env:
+        ACTION_PATH: ${{ github.action_path }}
+        BACKEND: ${{ inputs.backend }}
+        ISOLATED: ${{ inputs.isolated }}
+        WORKDIR: ${{ inputs.workdir }}
         ARCH: ${{ inputs.arch }}
         CUDA: ${{ inputs.cuda }}
-        GPU: ${{ inputs.gpu }}
+        IMAGE: ${{ inputs.image }}
         GPU_WAIT_SECONDS: ${{ inputs.gpu_wait_seconds }}
         GPU_POLL_SECONDS: ${{ inputs.gpu_poll_seconds }}
+        SLURM_GPUS: ${{ inputs.slurm_gpus }}
       run: |
-        if ! [[ "$GPU_WAIT_SECONDS" =~ ^[0-9]+$ && "$GPU_POLL_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
-          echo "::error::gpu_wait_seconds must be non-negative and gpu_poll_seconds must be positive"
+        if [[ "$ISOLATED" != true && "$ISOLATED" != false ]]; then
+          echo "::error::isolated must be 'true' or 'false' (got '$ISOLATED')"
+          exit 2
+        fi
+        if ! [[ "$CUDA" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+          echo "::error::Invalid cuda label: $CUDA"
+          exit 2
+        fi
+        if [[ -n "$ARCH" ]] && ! [[ "$ARCH" =~ ^[0-9]+$ ]]; then
+          echo "::error::Invalid arch override: $ARCH"
+          exit 2
+        fi
+        WS_REAL=$(realpath -- "$GITHUB_WORKSPACE")
+        SRC_DIR=$(realpath -- "${WORKDIR:-.}")
+        ACTION_REAL=$(realpath -- "$ACTION_PATH")
+        if [[ ! -d "$SRC_DIR" || ( "$SRC_DIR" != "$WS_REAL" && "$SRC_DIR" != "$WS_REAL"/* ) ]]; then
+          echo "::error::workdir must resolve to a directory inside GITHUB_WORKSPACE: ${WORKDIR:-.}"
+          exit 2
+        fi
+        if [[ ! -d "$ACTION_REAL" || "$ACTION_REAL" != "$WS_REAL"/* ]]; then
+          echo "::error::action path must resolve inside GITHUB_WORKSPACE: $ACTION_PATH"
+          exit 2
+        fi
+        if [[ "$SRC_DIR" == *[,:]* || "$ACTION_REAL" == *[,:]* ]]; then
+          echo "::error::Mount paths must not contain ',' or ':'"
           exit 2
         fi
 
-        # Runner placement checks the host before the listener starts, but a
-        # tenant can allocate memory between that check and job assignment.
-        # Absorb short races here instead of immediately failing the CI leg.
-        # 50000 MiB covers the measured ~45 GiB peak of the largest fp32
-        # forward/backward RMSNorm case with a small safety margin.
-        GPU_DEADLINE=$(( $(date +%s) + GPU_WAIT_SECONDS ))
-        while :; do
-          FREE_GPUS=$(
-            nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits 2>/dev/null |
-              awk -F', ' '$2 >= 50000 {print $1}' |
-              paste -sd,
-          ) || true
-          if [ -n "$FREE_GPUS" ]; then
-            break
-          fi
-
-          NOW=$(date +%s)
-          if (( NOW >= GPU_DEADLINE )); then
-            echo "::error::No GPUs with >= 50GB free memory after waiting ${GPU_WAIT_SECONDS}s"
-            nvidia-smi --query-gpu=index,memory.used,memory.free \
-              --format=csv,noheader,nounits || true
-            exit 1
-          fi
-          REMAINING=$(( GPU_DEADLINE - NOW ))
-          echo "No GPU has >= 50GB free; retrying in ${GPU_POLL_SECONDS}s (${REMAINING}s remaining)"
-          sleep "$GPU_POLL_SECONDS"
-        done
-
-        NUM_GPUS=$(tr ',' '\n' <<< "$FREE_GPUS" | wc -l)
-        echo "Running tests on GPUs: $FREE_GPUS"
-
-        # The cu13.2 image's Dockerfile bakes LD_LIBRARY_PATH=/usr/local/cuda/compat
-        # so its libcuda.so.590 forward-compat shim wins over apptainer's
-        # host-injected libcuda in /.singularity.d/libs. That's correct on h100
-        # (driver 575, CUDA 12.9 — needs the 590 shim to run cu13 cute-dsl) but
-        # wrong on b300 (driver 595, CUDA 13.2 — the 590 shim is OLDER than the
-        # kernel module and triggers CUDA error 803). Override so b300 uses the
-        # host libcuda instead. cu129 image doesn't set LD_LIBRARY_PATH, so the
-        # override is a harmless no-op there.
-        EXTRA_APPTAINER_ENV=""
-        if [ "$GPU" = "b300" ]; then
-          EXTRA_APPTAINER_ENV="--env LD_LIBRARY_PATH=/.singularity.d/libs"
+        # The script that runs inside the container, shared by all launchers.
+        # The host checkout is mounted read-only at /ci-src and copied into a
+        # disposable container-local directory without .git so test code can
+        # never modify host Git config/hooks on persistent self-hosted runners.
+        INNER=$(cat <<'INNER_EOF'
+        set -o pipefail
+        RUN_CACHE=$(mktemp -d /tmp/quack-ci-run.XXXXXX)
+        WORK_SRC="$RUN_CACHE/src"
+        mkdir -p "$WORK_SRC"
+        trap 'rm -rf "$RUN_CACHE"' EXIT
+        tar -C /ci-src --exclude=./.git -cf - . | tar -C "$WORK_SRC" --no-same-owner -xf -
+        cd "$WORK_SRC"
+        if [ "$ISOLATED" = true ]; then
+          export HOME="$RUN_CACHE/home"
+          export QUACK_CI_KERNEL_CACHE="$RUN_CACHE/kernel-cache"
+          mkdir -p "$HOME" "$QUACK_CI_KERNEL_CACHE"
         fi
-        # PYTHONNOUSERSITE=1 — apptainer bind-mounts $HOME by default, so without
-        # this Python inside the SIF picks up packages from the runner user's
-        # ~/.local/lib/python3.12/site-packages, shadowing the SIF's copies.
-        apptainer exec --nv --writable-tmpfs \
-          --env PYTHONNOUSERSITE=1 \
-          --env FREE_GPUS="$FREE_GPUS" \
-          --env NUM_GPUS="$NUM_GPUS" \
-          $EXTRA_APPTAINER_ENV "$QUACK_SIF" bash -c "
-          # Editable-install over the container's baked-in quack so any code
-          # that reads install metadata (importlib.metadata.version, etc.) sees
-          # the PR's version, not the image's snapshot.
-          pip install --break-system-packages --no-deps -q -e . &&
-          # Per-leg cache directories. apptainer --writable-tmpfs does NOT
-          # isolate /tmp (the host /tmp is bind-mounted in), and HOME is
-          # bound by default too — so without explicit overrides every CI
-          # leg shares torch's defaults (/tmp/torchinductor_<user> and
-          # ~/.triton/cache) across all (cuda, arch, Python, Triton, torch)
-          # combinations. A stale Inductor entry pointing at a cubin that
-          # was compiled by a different toolchain produces a SIGSEGV inside
-          # cuModuleLoad (via Triton's cuda_utils.so) when the next leg
-          # loads it. Suffixing with the cuda variant (and sm-arch when set)
-          # gives each leg its own pair of caches so cross-toolchain
-          # collisions cannot happen; cache-warmup speedups within a leg are
-          # preserved.
-          if [ -n '$ARCH' ]; then
-            export QUACK_ARCH='$ARCH' &&
-            export QUACK_CACHE_DIR=\$HOME/.quack_cache_${CUDA}_sm$ARCH &&
-            export TORCHINDUCTOR_CACHE_DIR=\$HOME/.torchinductor_cache_${CUDA}_sm$ARCH &&
-            export TRITON_CACHE_DIR=\$HOME/.triton_cache_${CUDA}_sm$ARCH &&
-            echo \"Using QUACK_ARCH=\$QUACK_ARCH, QUACK_CACHE_DIR=\$QUACK_CACHE_DIR, TORCHINDUCTOR_CACHE_DIR=\$TORCHINDUCTOR_CACHE_DIR, TRITON_CACHE_DIR=\$TRITON_CACHE_DIR\"
-          else
-            export QUACK_CACHE_DIR=\$HOME/.quack_cache_${CUDA} &&
-            export TORCHINDUCTOR_CACHE_DIR=\$HOME/.torchinductor_cache_${CUDA} &&
-            export TRITON_CACHE_DIR=\$HOME/.triton_cache_${CUDA}
-          fi &&
-          mkdir -p \$QUACK_CACHE_DIR \$TORCHINDUCTOR_CACHE_DIR \$TRITON_CACHE_DIR &&
-          # Keep the persistent QuACK .o cache bounded on self-hosted
-          # runners. Cache entries live under source-fingerprint directories;
-          # once a fingerprint is older than a week it is unlikely to be reused
-          # by active PRs, and stale .o.tmp.* files are interrupted exports.
-          (
-            if command -v flock >/dev/null 2>&1; then flock 9 || exit 0; fi
-            find \"\$QUACK_CACHE_DIR\" -mindepth 1 -maxdepth 1 -type d -mtime +7 -prune -exec rm -rf {} + || true
-            find \"\$QUACK_CACHE_DIR\" -type f -name '*.tmp.*' -mtime +1 -delete || true
-          ) 9>\"\$QUACK_CACHE_DIR/.prune.lock\" &&
-          # --max-worker-restart N spawns a replacement worker after a worker
-          # death so the rest of the suite still runs. The test that was in
-          # flight when the worker died is reported as a failure (no retry, so
-          # crashes are never masked).
-          #
-          # --async-compile=24: single-pass workflow. Cold kernel-compile
-          # misses are shipped to a pool of CPU workers (24 total, split
-          # across the xdist workers) while the tests defer and retry; warm
-          # runs pay nothing. Replaces the old two-pass
-          # \"--compile-only then real run\" strategy.
-          CUDA_VISIBLE_DEVICES=\$FREE_GPUS pytest tests/ -n \$NUM_GPUS --dist worksteal --max-worker-restart \$NUM_GPUS --async-compile=24
-        "
+        # Editable-install over the container's baked-in quack so any code
+        # that reads install metadata (importlib.metadata.version, etc.) sees
+        # the PR's version, not the image's snapshot.
+        # --no-deps: the image supplies every dependency. Fail here if this
+        # commit's pyproject.toml needs one the image lacks (fix: cut a new
+        # image, see tools/ci/README.md), instead of running without it.
+        # --no-build-isolation: build with the image's setuptools (the only
+        # build requirement) instead of downloading one from PyPI into a
+        # throwaway environment on every run. That fetch cost 2-8 s and
+        # failed outright once when PyPI returned an error; the install now
+        # takes ~1 s with no network. A new build requirement must go into
+        # the image.
+        pip install --break-system-packages --no-deps --no-build-isolation -q -e .
+        pip check
+        # The kernel (.o) cache persists across trusted runs, one directory per
+        # leg (cuda variant, and sm-arch when set): under QUACK_CI_KERNEL_CACHE
+        # when the launcher shares one across runners, else under HOME.
+        #
+        # Tuning results, Inductor and Triton get a fresh cache per run on
+        # local disk, and Inductor compiles in the test process. Rebuilding
+        # these caches costs seconds (wall time within noise of warm caches),
+        # and persisting them, or running Inductor's compile pool, broke runs:
+        # - The pool (32 workers forked per xdist worker, from a process
+        #   that already runs threads) hung 2 of ~24 suite runs on the H100
+        #   runners (Nov 2026): a forked worker blocks forever on an
+        #   inherited executor lock while importing Triton.
+        # - Triton's cache renames over existing entries without a lock (the
+        #   tuning results are written the same way). On the cluster's
+        #   shared storage a concurrent open() can then fail with ENOENT, so
+        #   with in-process compiles xdist workers building the same kernel
+        #   broke each other (a missing cache file, or
+        #   CUDA_ERROR_FILE_NOT_FOUND from cuModuleLoad).
+        # - A stale entry built by another toolchain (back when legs shared
+        #   torch's default cache dirs) SIGSEGVs in cuModuleLoad.
+        # mktemp rather than a fixed path: apptainer binds the host /tmp,
+        # which other legs on that host share.
+        KERNEL_CACHE="${QUACK_CI_KERNEL_CACHE:-$HOME}"
+        export TORCHINDUCTOR_COMPILE_THREADS=1
+        export TORCHINDUCTOR_CACHE_DIR="$RUN_CACHE/inductor" TRITON_CACHE_DIR="$RUN_CACHE/triton"
+        export QUACK_AUTOTUNE_CACHE_DIR="$RUN_CACHE/autotune"
+        if [ -n "${ARCH:-}" ]; then
+          export QUACK_ARCH="$ARCH"
+          export QUACK_CACHE_DIR="$KERNEL_CACHE/.quack_cache_${CUDA}_sm${ARCH}"
+          echo "Using QUACK_ARCH=$QUACK_ARCH, QUACK_CACHE_DIR=$QUACK_CACHE_DIR"
+        else
+          unset QUACK_ARCH
+          export QUACK_CACHE_DIR="$KERNEL_CACHE/.quack_cache_${CUDA}"
+        fi
+        mkdir -p "$QUACK_CACHE_DIR" "$QUACK_AUTOTUNE_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR"
+        # Keep the persistent QuACK .o cache bounded on self-hosted runners.
+        # Cache entries live under source-fingerprint directories; once a
+        # fingerprint has gone unused for a week (every process that uses one
+        # bumps its mtime, see quack/cache/jit.py) it is unlikely to be reused
+        # by active PRs, and stale .o.tmp.* files are interrupted exports.
+        #
+        # Runners can share this directory, so a prune must never overlap a
+        # run that uses it: each run holds a shared flock on .lease for its
+        # whole life (fd 9 stays open until pytest exits), and prunes only if
+        # it gets the lock exclusively at once, i.e. no other run is active,
+        # then converts it to shared. flock is coherent across nodes on the
+        # cluster's shared storage. Without flock, never prune.
+        if [ "$ISOLATED" != true ]; then
+          exec 9>>"$QUACK_CACHE_DIR/.lease"
+          if command -v flock >/dev/null 2>&1 && flock -n -x 9; then
+            find "$QUACK_CACHE_DIR" -mindepth 1 -maxdepth 1 -type d -mtime +7 -prune -exec rm -rf {} + || true
+            find "$QUACK_CACHE_DIR" -type f -name '*.tmp.*' -mtime +1 -delete || true
+          fi
+          { ! command -v flock >/dev/null 2>&1 || flock -s 9; }
+        fi
+        # --max-worker-restart N spawns a replacement worker after a worker
+        # death so the rest of the suite still runs. The test that was in
+        # flight when the worker died is reported as a failure (no retry, so
+        # crashes are never masked).
+        #
+        # --async-compile: single-pass workflow. Cold kernel-compile
+        # misses are shipped to a pool of CPU workers (the total is split
+        # across the xdist workers) while the tests defer and retry; warm
+        # runs pay nothing. 8 compile processes per xdist worker, one per CPU
+        # it is given (measured on cold H100 legs, Nov 2026).
+        #
+        # --async-compile-strict: fail the leg if the pool did not compile a
+        # kernel it should have.
+        # Pin the Triton 3.9 FP fusion behavior for torch.compile reference paths.
+        export TRITON_DEFAULT_FP_FUSION=1
+        workers=$((NUM_GPUS * ${QUACK_CI_WORKERS_PER_GPU:-1}))
+        CUDA_VISIBLE_DEVICES="$FREE_GPUS" pytest tests/ -n "$workers" --dist worksteal --max-worker-restart "$workers" --async-compile="$((8 * workers))" --async-compile-strict
+        INNER_EOF
+        )
+
+        # Container stdout is PR-controlled; prevent it from issuing Actions
+        # workflow commands (e.g. ::add-mask::, ::error::).
+        STOP_MARKER=$(cat /proc/sys/kernel/random/uuid)
+        DOCKER_JOB=""
+        cleanup() {
+          if [[ -n "$DOCKER_JOB" ]]; then
+            docker rm -f "$DOCKER_JOB" >/dev/null 2>&1 || true
+          fi
+          echo "::$STOP_MARKER::"
+        }
+
+        case "$BACKEND" in
+          slurm)
+            if ! [[ "$SLURM_GPUS" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::slurm_gpus must be a positive integer"
+              exit 2
+            fi
+            # Slurm picks and reserves the GPUs, so there is no free-memory polling
+            # and its CUDA_VISIBLE_DEVICES is used as given: one xdist worker per
+            # GPU, 8 CPUs each. Enroot only injects the driver into images that
+            # ask for it, hence NVIDIA_VISIBLE_DEVICES (the image sets it too).
+            #
+            # The runner account's real home is NOT mounted, and the checkout is
+            # mounted read-only at /ci-src. Trusted runs also mount a dedicated
+            # container-home and the shared Slurm kernel cache; isolated (fork)
+            # runs request only /ci-src:ro and use disposable /tmp storage. Only
+            # an explicit allowlist of env vars is exported via srun --export.
+            if [ "$ISOLATED" = true ]; then
+              SLURM_MOUNTS="$SRC_DIR:/ci-src:ro"
+              SLURM_EXPORTS="NVIDIA_VISIBLE_DEVICES,NVIDIA_DRIVER_CAPABILITIES,ISOLATED,ARCH,CUDA"
+            else
+              if [[ "$QUACK_CI_HOME" == *[,:]* || "$QUACK_CI_KERNEL_CACHE" == *[,:]* ]]; then
+                echo "::error::Slurm mount paths must not contain ',' or ':'"
+                exit 2
+              fi
+              mkdir -p "$QUACK_CI_HOME" "$QUACK_CI_KERNEL_CACHE"
+              SLURM_MOUNTS="$SRC_DIR:/ci-src:ro,$QUACK_CI_HOME:$QUACK_CI_HOME,$QUACK_CI_KERNEL_CACHE:$QUACK_CI_KERNEL_CACHE"
+              SLURM_EXPORTS="NVIDIA_VISIBLE_DEVICES,NVIDIA_DRIVER_CAPABILITIES,ISOLATED,ARCH,CUDA,QUACK_CI_HOME,QUACK_CI_KERNEL_CACHE"
+            fi
+            echo "::stop-commands::$STOP_MARKER"
+            trap cleanup EXIT
+            NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+            srun --job-name="quack-ci-$CUDA${ARCH:+-sm$ARCH}" --nodes=1 \
+              --export="$SLURM_EXPORTS" \
+              --gres="gpu:$SLURM_GPUS" --cpus-per-task=$(( 8 * SLURM_GPUS )) --time=30 \
+              --container-image="$QUACK_IMAGE_FILE" --container-writable \
+              --no-container-mount-home \
+              --container-mounts="$SLURM_MOUNTS" \
+              --container-workdir=/tmp \
+              bash -ec '
+                if [ -n "${QUACK_CI_HOME:-}" ]; then export HOME="$QUACK_CI_HOME"; fi
+                export PYTHONNOUSERSITE=1 FREE_GPUS="$CUDA_VISIBLE_DEVICES"
+                export NUM_GPUS=$(tr "," "\n" <<< "$FREE_GPUS" | wc -l)
+                exec bash -ec "$1"
+              ' _ "$INNER"
+            ;;
+          docker)
+            IFS=, read -ra gpus <<< "$QUACK_CI_DOCKER_GPUS"
+            devices=()
+            for gpu in "${gpus[@]}"; do devices+=(--device "nvidia.com/gpu=$gpu"); done
+            # Only the read-only checkout, read-only harness helpers, and (for
+            # trusted runs) the cache volume cross into the test container. Use
+            # --mount type=bind so a missing source path fails instead of silently
+            # creating an empty directory on the daemon host. The listener has the
+            # CI user's rootless socket; the tests do not.
+            docker_mounts=(
+              --mount "type=bind,source=$SRC_DIR,target=/ci-src,readonly"
+              --mount "type=bind,source=$ACTION_REAL,target=/ci-action,readonly"
+            )
+            if [ "$ISOLATED" != true ]; then
+              docker_mounts+=(--mount "type=volume,source=quack-ci-cache,target=/ci-home" -e HOME=/ci-home)
+            fi
+            DOCKER_JOB="quack-job-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            echo "::stop-commands::$STOP_MARKER"
+            trap cleanup EXIT
+            docker run --rm --init --name "$DOCKER_JOB" --hostname quack-job --cap-drop ALL \
+              --security-opt no-new-privileges --shm-size 16g --memory "${QUACK_CI_DOCKER_MEMORY:-200g}" "${devices[@]}" \
+              "${docker_mounts[@]}" -w /tmp \
+              -e PYTHONNOUSERSITE=1 -e ISOLATED -e ARCH -e CUDA \
+              -e GPU_WAIT_SECONDS -e GPU_POLL_SECONDS -e QUACK_CI_UNIFIED_MEMORY -e QUACK_CI_WORKERS_PER_GPU \
+              "$IMAGE" timeout --verbose --kill-after=60s "${QUACK_CI_DOCKER_TIMEOUT:-30m}" \
+              bash -ec 'source /ci-action/free-gpus.sh; exec bash -ec "$1"' _ "$INNER"
+            ;;
+          apptainer)
+            if [ "$ISOLATED" = true ]; then
+              echo "::error::Refusing to run an isolated job on the Apptainer backend"
+              exit 2
+            fi
+            source "$ACTION_REAL/free-gpus.sh"
+            echo "::stop-commands::$STOP_MARKER"
+            trap cleanup EXIT
+            # Trusted-only backend: Apptainer binds host $HOME/cwd by default, so
+            # /ci-src:ro does not isolate host paths here. PYTHONNOUSERSITE=1 stops
+            # Python inside the SIF from shadowing packages with ~/.local.
+            apptainer exec --nv --writable-tmpfs \
+              --bind "$SRC_DIR:/ci-src:ro" \
+              --pwd /tmp \
+              --env PYTHONNOUSERSITE=1 \
+              --env ISOLATED="$ISOLATED" \
+              --env ARCH="$ARCH" \
+              --env CUDA="$CUDA" \
+              --env FREE_GPUS="$FREE_GPUS" \
+              --env NUM_GPUS="$NUM_GPUS" \
+              "$QUACK_IMAGE_FILE" bash -ec "$INNER"
+            ;;
+          *)
+            echo "::error::Unsupported backend '$BACKEND' (expected slurm, docker, or apptainer)"
+            exit 2
+            ;;
+        esac

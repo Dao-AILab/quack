@@ -21,13 +21,16 @@ Multi-GPU with xdist:
   pytest tests/ -n 4                                   # workers round-robin across GPUs
 """
 
-import os
-import subprocess
+import gc
+import itertools
 import json
 import logging
+import os
+import subprocess
 import tempfile
-from pathlib import Path
+from collections import defaultdict
 from getpass import getuser
+from pathlib import Path
 
 import pytest
 
@@ -100,6 +103,12 @@ pytest_plugins = ["quack.testing.pytest_plugin"]
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "long_running: takes seconds (nested pytest sessions, autotuning); under"
+        " --dist worksteal these tests start early, spread over the workers"
+        " (pytest_collection_modifyitems)",
+    )
     # Compile-only context lifecycle is owned by quack.testing.pytest_plugin.
     # This hook handles only project-specific concerns: xdist GPU assignment
     # logging. The actual assignment happens at conftest import time above so
@@ -120,12 +129,59 @@ def pytest_configure(config):
             )
 
 
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node):
+    """Tell xdist workers the controller's ``--dist`` mode: a worker's own
+    ``config.option.dist`` reads "no"."""
+    node.workerinput["dist"] = node.config.getvalue("dist")
+
+
+@pytest.hookimpl(trylast=True)  # after -k/-m/--deselect: the shares are of what runs
+def pytest_collection_modifyitems(config, items):
+    """Under ``--dist worksteal``, start the ``long_running`` tests early, spread
+    over the workers.
+
+    worksteal (CI) first hands each worker one contiguous share of the
+    collection; an idle worker then steals the far half of the longest queue.
+    Collected in place, test_async_compile.py's nested sessions (a third of a
+    warm run's test time) all sat in one share, and the ones stolen from it at
+    the end ran last: the slowest worker finished ~8 s after the mean. Each
+    share now gets a round-robin slice of them a quarter of the way in, out of
+    reach of steals, so they run side by side and short tests fill in the end.
+    Not at the very start: on a cold run, the tests before them queue compiles
+    for the pool to work through while the nested sessions run.
+
+    Other modes are left alone: ``load`` hands out tests in small batches, so
+    the shares above do not exist, and ``loadscope``/``loadfile`` keep a
+    module's tests on one worker regardless of order.
+    """
+    workerinput = getattr(config, "workerinput", {})
+    if workerinput.get("dist") == "worksteal":
+        _spread_long_running(items, workerinput["workercount"])
+
+
+def _spread_long_running(items, n_workers):
+    long_running = [item for item in items if item.get_closest_marker("long_running")]
+    if n_workers < 2 or not long_running:
+        return
+    rest = iter([item for item in items if not item.get_closest_marker("long_running")])
+    spread, start = [], 0
+    for i in range(n_workers):
+        # worksteal's first split: each worker in turn gets an even share of what is left.
+        share = (len(items) - start) // (n_workers - i)
+        mine = long_running[i::n_workers]
+        offset = max(0, min(share // 4, share - len(mine)))
+        spread += itertools.islice(rest, max(0, start + offset - len(spread)))
+        spread += mine
+        start += share
+        spread += itertools.islice(rest, max(0, start - len(spread)))
+    items[:] = spread + list(rest)
+
+
 def pytest_collection_finish(session):
     """Print a summary of collected tests grouped by file and function."""
     if not session.items:
         return
-    from collections import defaultdict
-
     counts = defaultdict(lambda: defaultdict(int))
     for item in session.items:
         file_name = item.location[0]
@@ -142,6 +198,66 @@ def pytest_collection_finish(session):
 # only normal-mode hook we keep here is the OOM-retry, which is QuACK-specific.
 
 
+@pytest.fixture
+def through_pool(tmp_path, monkeypatch):
+    """``through_pool(call, cold=())`` runs ``call()`` so that the kernels it
+    needs must compile in the async pool: a fresh cache directory makes them
+    cold on disk, and the call is retried until their ``.o`` files land.
+    ``cold`` lists jit-cached compile functions whose in-memory entries are
+    set aside meanwhile (another test may have compiled the same kernel in
+    this process). Returns ``(call's result, kernels the pool submitted)``;
+    fails if any kernel compiled in-process instead (a refused submit, a
+    failed worker, an unloadable ``.o``), or if the pool finishes no compile
+    for ``timeout`` seconds."""
+    import time
+    import warnings
+
+    import quack.cache as cache_state
+    from quack.cache import async_compile
+
+    monkeypatch.setattr(cache_state, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(cache_state, "CACHE_ENABLED", True)
+
+    def run(call, cold=(), timeout=180):
+        saved = [(fn, dict(fn.cache)) for fn in cold]
+        for fn, _ in saved:
+            fn.cache.clear()
+        try:
+            with async_compile.pool_scope() as pool:
+                before, n_fallbacks = pool.n_submitted, len(async_compile._fallbacks)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    # Time out only while the pool makes no progress: these
+                    # kernels queue behind every compile submitted before
+                    # them, which on a cold, loaded run outlasts any fixed
+                    # budget.
+                    done, stalled_since = pool.stats()["done"], time.monotonic()
+                    while True:
+                        try:
+                            result = call()
+                            break
+                        except async_compile.CompilePending:
+                            if (now_done := pool.stats()["done"]) != done:
+                                done, stalled_since = now_done, time.monotonic()
+                            assert time.monotonic() - stalled_since < timeout, (
+                                f"the pool finished no compile in {timeout} s"
+                            )
+                            time.sleep(0.2)
+                failed = [
+                    str(w.message) for w in caught if "async compile failed" in str(w.message)
+                ]
+                assert not failed, f"pool worker failed, compiled in-process instead: {failed}"
+                # left in the log: the session's own report still attributes them
+                in_process = async_compile._fallbacks[n_fallbacks:]
+                assert not in_process, f"compiled in-process instead: {in_process}"
+                return result, pool.n_submitted - before
+        finally:
+            for fn, entries in saved:
+                fn.cache.update(entries)
+
+    return run
+
+
 def _is_oom(exc_type, exc_val):
     """Check if an exception is a CUDA out-of-memory error."""
     import torch
@@ -150,6 +266,13 @@ def _is_oom(exc_type, exc_val):
         return True
     if issubclass(exc_type, RuntimeError) and "out of memory" in str(exc_val).lower():
         return True
+    # Kernel-side allocations fail outside torch's allocator. cutlass-dsl >= 4.8
+    # reports them as CUDADialectError ("cudaErrorMemoryAllocation ... CUDA out of
+    # memory error"), which derives from Exception, not RuntimeError. Match that
+    # class by name (no cutlass import here) rather than any exception whose text
+    # mentions memory, so e.g. an AssertionError quoting captured output is not retried.
+    if any(c.__name__ in ("CUDADialectError", "DSLCudaRuntimeError") for c in exc_type.__mro__):
+        return "out of memory" in str(exc_val).lower()
     return False
 
 
@@ -180,7 +303,7 @@ def pytest_runtest_call(item):
       being deferred and retried once its ``.o`` landed.
 
     Hence the shape below: ``CompilePending`` is handed to the defer
-    machinery exactly the way ``_defer_if_compile_pending`` would
+    machinery exactly the way the plugin's ``pytest_runtest_call`` does
     (``_quack_pending_sha`` + force-pass; the defer loop discards this
     attempt's reports and re-runs the test later), and any other retry
     exception — including a second OOM — becomes the recorded outcome via
@@ -191,7 +314,6 @@ def pytest_runtest_call(item):
     """
     outcome = yield
     if outcome.excinfo is not None and _is_oom(*outcome.excinfo[:2]):
-        import gc
         import torch
 
         logging.warning("OOM in %s, freeing GPU memory and retrying once", item.nodeid)
@@ -203,9 +325,9 @@ def pytest_runtest_call(item):
             from quack.cache.async_compile import CompilePending
 
             if isinstance(e, CompilePending):
-                # Defer: mirror _defer_if_compile_pending (force-pass; the
-                # defer loop discards this attempt and retries the test).
-                item._quack_pending_sha = e.sha
+                from quack.testing.pytest_plugin import _defer_compile_pending_call
+
+                _defer_compile_pending_call(item, e)
                 outcome.force_result(None)
             else:
                 # Real retry failure: report it through the outcome instead

@@ -149,10 +149,13 @@ process pays the heavy import once, workers fork from it copy-on-write.
   worker at spawn. Since executor workers spawn synchronously inside `submit`, masking
   `sys.modules["__main__"]` with an empty stub during the submit is sufficient.
   (Inductor solves the same problem with a dedicated worker entrypoint.)
-- **`prewarm()`** (Inductor's `warm_pool()` analog): the pytest plugin submits a no-op
-  at `pytest_configure` so the sidecar's ~13 s import overlaps collection instead of
-  the first cold compile. Measured: in-session cold time 38 s → 29 s on the benchmark
-  set.
+- **`prewarm()`** (Inductor's `warm_pool()` analog): at `pytest_configure` the plugin
+  starts the forkserver (`multiprocessing.forkserver.ensure_running()`, which returns at
+  once) so the sidecar's import overlaps collection instead of the first cold compile.
+  Measured: in-session cold time 38 s → 29 s on the benchmark set. It used to submit a
+  no-op instead, but forking that first worker waits for the preload, so `prewarm()`
+  blocked 3-4 s in every process that activates a pool (each xdist worker, each nested
+  session in `tests/test_async_compile.py`).
 
 ### Pool API surface
 
@@ -180,6 +183,7 @@ JSON key includes package version, tuning key (tensor metadata), and config stri
 | Variable | Default | Description |
 |---|---|---|
 | `QUACK_CACHE_AUTOTUNING` | unset | Set to `1` to enable disk caching of tuning results |
+| `QUACK_AUTOTUNE_CACHE_DIR` | `$QUACK_CACHE_DIR` | Where tuning results are stored, if not with the kernels |
 | `QUACK_FORCE_CACHE_UPDATE` | unset | Set to `1` to ignore cached tuning results |
 
 ### Compile/Bench Overlap
@@ -221,34 +225,41 @@ Cold runs cost ≈ warm + compile-critical-path (measured: warm 26 s, cold 29–
 in-session for a 398-test / 130-key set); warm runs submit nothing and pay nothing
 beyond one idle sidecar import in the background.
 
-### Single-process mode (`_SingleProcDeferLoop`)
+### The runner (`_DeferAndRetry`), single process and xdist alike
 
-Replaces `pytest_runtestloop` with a deque: a deferred test rotates to the back
-(reports discarded, no logging) and is retried once its sha resolves — *without*
-re-running the test until then (rotation is a poll, not a re-run). Fixture-teardown
-scoping is handled by a misprediction guard in `_run_protocol`: `runtestprotocol`
-scopes teardown to a *predicted* next item, deferral breaks the prediction chain, and
-pytest asserts on the mismatch ("previous item was not torn down properly") — so the
-guard forces a full teardown whenever the actually-run item differs from the
-prediction.
+The session's test loop — pytest's own, or xdist's `WorkerInteractor` — calls
+`pytest_runtest_protocol` for each test. The plugin wraps that call (a wrapper that
+encloses pytest's builtin ones): it first retries the deferred tests whose kernel is
+ready, then runs the test.
 
-### xdist mode (`_XdistWorkerDefer`)
-
-xdist's `WorkerInteractor` owns the runtestloop but invokes `pytest_runtest_protocol`
-as a hook, so the plugin takes over the protocol (tryfirst + firstresult):
-
-- A deferred item is stashed; the worker still sends `runtest_protocol_complete`, the
-  master marks the item complete (order-independent `.remove()`) and **keeps streaming
-  new items — skip-ahead comes for free**.
-- Stashed items are retried opportunistically between incoming items, and drained in a
-  `pytest_runtestloop` hookwrapper after xdist's inner loop exits (channel still open,
-  late reports flow normally). Late reports temporarily repoint
-  `WorkerInteractor.item_index` (the worker asserts report↔index consistency).
-- The drain is skipped on `-x`/`--maxfail` aborts.
-- Deferral suppresses the call phase cheaply (`force_result`, avoiding ~100 ms of
-  failure-`longrepr` formatting per deferral) but leaves a setup-phase `CompilePending`
-  as a failure so pytest skips the body on half-built fixtures. Teardown errors on
-  deferred attempts are still forwarded.
+- A deferred attempt's reports are discarded (no logging) and the test is retried once
+  its sha resolves — *without* re-running it until then (a poll, not a re-run). Under
+  xdist the worker still sends `runtest_protocol_complete`, the master marks the item
+  complete (order-independent `.remove()`) and **keeps streaming new items — skip-ahead
+  comes for free**. Late reports temporarily repoint `WorkerInteractor.item_index`
+  (the worker asserts report↔index consistency).
+- Each attempt has a `pytest_runtest_protocol` hook call of its own, never nested in
+  another test's: the loop's call for a first attempt, one the runner makes for a
+  retry. pytest's per-test wrappers (warnings capture and filters, assertion hooks,
+  faulthandler timeout) apply to that test alone, and other plugins' wrappers see each
+  attempt once. The hook's result carries nothing (a wrapper may drop it): an attempt
+  logs or defers itself.
+- Tests still deferred when the loop ends are retried in a `pytest_runtestloop` wrapper
+  (an xdist worker's channel is still open, so late reports flow normally). After a
+  stop (`-x`/`--maxfail`, possibly by a failing retry), nothing more runs.
+- Wedge escape: a test whose kernel has polled "pending" for `_WEDGE_TIMEOUT_S` since
+  its deferral is retried with the pool suppressed (in-process compile). Only time
+  spent pending counts, not time waiting for a retry.
+- Fixture-teardown scoping: `runtestprotocol` scopes teardown to a *predicted* next
+  item, a retry breaks the prediction chain, and pytest asserts on the mismatch
+  ("previous item was not torn down properly"), so the runner forces a full teardown
+  whenever the item run differs from the prediction, as a teardown of the last test
+  run (plain pytest runs those finalizers there): their warnings and errors are
+  reported under that test.
+- Deferral makes the call phase a pass (avoiding ~100 ms of failure-`longrepr`
+  formatting per deferral) but leaves a setup-phase `CompilePending` a failure so
+  pytest skips the body on half-built fixtures. Teardown errors on deferred attempts
+  are still forwarded.
 
 ### Session-end integrity check
 
@@ -259,9 +270,13 @@ gap prints the missing tests and flips the exit status to failure.
 
 ### CI (`.github/actions/gpu-test/action.yml`)
 
-Single pass: `pytest tests/ -n $NUM_GPUS --dist worksteal --async-compile=24`. The
-per-runner `QUACK_CACHE_DIR` carries `.o` files across runs; cross-arch legs set
-`QUACK_ARCH` (honored by the pool's arch pinning).
+Single pass: `pytest tests/ -n $NUM_GPUS --dist worksteal --async-compile=$((8 * NUM_GPUS))`
+(8 compile processes per xdist worker, one per CPU it is given: the private pools are
+busy at different times, and an idle one costs nothing). The
+persistent `QUACK_CACHE_DIR` carries `.o` files across runs: one directory shared by
+the Slurm (H100) runners, a per-runner one under Docker or Apptainer. Tuning results
+(`QUACK_AUTOTUNE_CACHE_DIR`) and Inductor/Triton caches are per run. Cross-arch legs
+set `QUACK_ARCH` (honored by the pool's arch pinning).
 
 ## `custom_op` Fakes Are Pure No-ops
 
@@ -298,7 +313,7 @@ pytest --async-compile=32
   └─ pytest_configure: activate(pool), pool.prewarm()   # sidecar import overlaps collection
        └─ test runs, kernel dispatch → jit_cache miss
             ├─ submit pickled (_compile_*, args) to pool → raise CompilePending
-            ├─ defer loop: rotate test to back, run other tests
+            ├─ runner: stash the test, run other tests, retry it once its .o lands
             ├─ pool worker (forked, GPU-blind): _compile_*(...) → export .o
             └─ retry: .o fast path (~1ms) → kernel launches → asserts run
   └─ pytest_sessionfinish: collected-vs-reported integrity check
@@ -311,7 +326,7 @@ pytest --async-compile=32
 | `quack/cache/jit.py` | `@jit_cache` (in-memory + `.o` disk cache), `FileLock`, pool integration (step 3b) |
 | `quack/cache/async_compile.py` | `CompilePending`, `CompilePool`, forkserver sidecar, `pool_scope`, `suppress_pool`, `_neutral_main` |
 | `quack/cache/_pool_preload.py` | forkserver preload: arch pinning (no CUDA), torch/cutlass import |
-| `quack/testing/pytest_plugin.py` | `--async-compile` flag, single-proc + xdist defer loops, integrity check |
+| `quack/testing/pytest_plugin.py` | `--async-compile` flag, the defer-and-retry runner (single process and xdist), integrity check |
 | `autotuner.py` | bench loop under `pool_scope` (compile/bench overlap), `FileCacheManager` result cache |
 | `quack/dsl/torch_library_op.py` | `cute_op`: custom_op with pure no-op fakes |
 | `tests/test_async_compile.py`, `tests/test_autotuner.py`, `tests/test_cache.py` | regression tests encoding the failure modes above |

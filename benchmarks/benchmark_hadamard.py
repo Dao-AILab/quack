@@ -1,13 +1,14 @@
 import argparse
+from functools import partial
 import math
 import os
 
 os.environ.setdefault("TORCH_COMPILE_DYNAMIC", "0")
 
 import torch
-from triton.testing import Benchmark, do_bench, perf_report
+from triton.testing import Benchmark, perf_report
 
-from quack.bench.bench_utils import run_and_print
+from quack.bench.bench_utils import do_bench, run_and_print
 from quack.transform.hadamard import hadamard_transform, hadamard_transform_ref
 
 try:
@@ -67,7 +68,9 @@ def _providers(include_torch_ref: bool):
     return providers
 
 
-def make_benchmark(dtype_name: str, include_torch_ref: bool, x_vals=None) -> Benchmark:
+def make_benchmark(
+    dtype_name: str, include_torch_ref: bool, x_vals=None, l2_cold: bool = True
+) -> Benchmark:
     line_vals, line_names = zip(*_providers(include_torch_ref))
     return Benchmark(
         x_names=["M", "N"],
@@ -76,30 +79,30 @@ def make_benchmark(dtype_name: str, include_torch_ref: bool, x_vals=None) -> Ben
         line_vals=list(line_vals),
         line_names=list(line_names),
         plot_name=f"hadamard-{dtype_name}",
-        args={"dtype_name": dtype_name},
+        args={"dtype_name": dtype_name, "l2_cold": l2_cold},
         xlabel="(M, N)",
         ylabel="GB/s",
     )
 
 
-def hadamard_runner(M, N, provider, dtype_name):
+def hadamard_runner(M, N, provider, dtype_name, l2_cold=True):
     dtype = DTYPE_MAP[dtype_name]
     scale = 1.0 / math.sqrt(1 << (N - 1).bit_length())
 
     x = torch.randn(M, N, device="cuda", dtype=dtype)
 
     if provider == "quack":
-        fn = lambda: hadamard_transform(x, scale=scale)
+        fn = partial(hadamard_transform, x, scale=scale)
     elif provider == "fast_hadamard":
-        fn = lambda: fast_hadamard_transform(x, scale)
+        fn = partial(fast_hadamard_transform, x, scale)
     elif provider == "torch_clone":
-        fn = lambda: torch.clone(x)
+        fn = partial(torch.clone, x)
     elif provider == "torch_ref":
-        fn = lambda: hadamard_transform_ref(x, scale=scale)
+        fn = partial(hadamard_transform_ref, x, scale=scale)
     else:
         raise ValueError(provider)
 
-    ms = do_bench(fn, warmup=10, rep=100)
+    ms = do_bench(fn, l2_cold=l2_cold)
     # I/O: read x + write y
     nbytes = 2 * x.numel() * x.dtype.itemsize
     return _result(nbytes, ms)
@@ -125,6 +128,11 @@ def main():
         action="store_true",
         help="Also bench the slow torch FWHT reference",
     )
+    parser.add_argument(
+        "--l2-hot",
+        action="store_true",
+        help="Run single-buffer L2-hot CUDA graph instead of default L2-cold rotation",
+    )
     parser.add_argument("--save_path", default=None)
     args = parser.parse_args()
 
@@ -138,7 +146,9 @@ def main():
 
     torch.manual_seed(0)
 
-    bench = perf_report(make_benchmark(args.dtype, args.include_torch_ref, x_vals))(hadamard_runner)
+    bench = perf_report(
+        make_benchmark(args.dtype, args.include_torch_ref, x_vals, l2_cold=not args.l2_hot)
+    )(hadamard_runner)
     run_and_print(bench, save_path=args.save_path)
 
 

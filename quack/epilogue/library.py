@@ -24,9 +24,6 @@ torch references.
 
 from __future__ import annotations
 
-import functools
-
-
 from cutlass import Int32
 
 from quack.activation import (
@@ -43,13 +40,16 @@ from quack.activation import (
     swiglu,
 )
 from quack.epilogue.ops import (
+    ColVec,
     ColVecLoad,
     ColVecReduce,
     ColVecSelect,
     OnlineLSEReduce,
+    RowVec,
     RowVecLoad,
     RowVecReduce,
     Scalar,
+    Tile,
     TileStore,
 )
 from quack.epilogue.head_rmsnorm import HeadRstd
@@ -68,6 +68,16 @@ def norm_gelu(acc, rstd, weight):
 @gemm_epilogue()
 def scaled_residual(acc, c, alpha):
     return {"D": acc * alpha + c}
+
+
+@gemm_epilogue()
+def scaled_mm(acc, sa=ColVec(), sb=RowVec()):
+    """Rowwise FP8 GEMM: sa scales each row of A, sb each column of B."""
+    if sa is not None:
+        acc = acc * sa
+    if sb is not None:
+        acc = acc * sb
+    return {"D": acc}
 
 
 @gemm_epilogue()
@@ -201,16 +211,8 @@ def swiglu_mod(acc):
     return {"postact": swiglu(gate, up)}
 
 
-@functools.lru_cache(maxsize=None)
-def gated_quant_mod(activation):
-    """gemm + gated activation + QUANTIZED postact (the MoE FC1 fusion):
-    ``postact`` is fp8 e4m3 or packed fp4 values (its dtype picks
-    mxfp8/mxfp4/nvfp4 together with the SF dtype), ``postact_sf`` the blocked
-    (l?, rm, rk, 32, 4, 4) scale-factor tensor the kernel writes (rk over the
-    HALF-width postact N), and the optional ``sfd_norm_const`` scalar folds
-    1/per_tensor_scale into the SFs (nvfp4). SM100 only. SF vectors live in
-    accumulator space — one vector of ``vec`` postact values spans 2*vec acc
-    columns — see BlockScaleFactorStore(output=...)."""
+def _make_gated_quant_mod(activation):
+    """Build a gated activation + quantized postact epilogue mod."""
     act = gate_fn_map[activation]
 
     @gemm_epilogue(
@@ -231,7 +233,41 @@ def gated_quant_mod(activation):
     return gated_quant_epi
 
 
-swiglu_quant_mod = gated_quant_mod("swiglu")
+def _register_global_mod(attr_name: str, mod):
+    """Bind ``mod`` to a module-level global so ``GemmMod._module_locator()``
+    finds ``(module, attr_name)`` at import time.
+
+    That lets fresh processes, async-compile workers, and ``torch.compile``
+    custom ops resolve library mods by import path (zero closure pickling, and
+    no ``@lru_cache`` / ``exec()`` inside Dynamo traces).
+    """
+    globals()[attr_name] = mod
+    return mod
+
+
+def _slug(x) -> str:
+    return "none" if x is None else str(x).replace("-", "_")
+
+
+_GATED_QUANT_MODS = {
+    gate_k: _register_global_mod(f"_mod_gated_quant_{_slug(gate_k)}", _make_gated_quant_mod(gate_k))
+    for gate_k in gate_fn_map
+}
+
+
+def gated_quant_mod(activation):
+    """gemm + gated activation + QUANTIZED postact (the MoE FC1 fusion):
+    ``postact`` is fp8 e4m3 or packed fp4 values (its dtype picks
+    mxfp8/mxfp4/nvfp4 together with the SF dtype), ``postact_sf`` the blocked
+    (l?, rm, rk, 32, 4, 4) scale-factor tensor the kernel writes (rk over the
+    HALF-width postact N), and the optional ``sfd_norm_const`` scalar folds
+    1/per_tensor_scale into the SFs (nvfp4). SM100 only. SF vectors live in
+    accumulator space — one vector of ``vec`` postact values spans 2*vec acc
+    columns — see BlockScaleFactorStore(output=...)."""
+    return _GATED_QUANT_MODS[activation]
+
+
+swiglu_quant_mod = _GATED_QUANT_MODS["swiglu"]
 
 
 @gemm_epilogue(outputs=("postact",), mode="acc_pair")
@@ -475,256 +511,488 @@ def rms_bwd_entry_epi(acc, c, y, rstd, w):
     return {"D": t * rstd + c, "dots": (t, xhat), "dw": (acc, xhat)}
 
 
-# --- Variant mod factories ----------------------------------------------------
+# --- Variant mods & pre-registered tables (zero exec() / Dynamo-safe) ---------
 # The gemm_interface entry points (gemm_act / gemm_dact / gemm_norm_act /
 # gemm_rms) ride these. The operand names (mAuxOut, mRowVecBroadcast,
 # mColVecBroadcast, mColVecReduce, sr_seed) are the wire names shared with
 # run_gemm_epi_plan epi_values and concat_layout keys.
 #
-# The frontend derives a fn's operands from its SIGNATURE, and an absent
-# operand must not exist in the signature at all (that is what compiles the
-# term out), so each present-operand combination is its own generated fn:
-# the factory assembles the source, exec-compiles it, and the fail-closed
-# semantic fingerprint keys on the code object (per-combination bytecode +
-# the referenced activation fn's own source through getclosurevars).
-#
-# Why generated source and not a closure over the flags: a closure would be
-# ONE function whose parameter list carries every possible operand — but the
-# signature IS the frontend's interface. A dead `bias_n` parameter would be
-# inferred as a real RowVecLoad operand (smem, cp.async, a loop input the
-# vectorizer must chew), and passing a neutral value instead (bias=0.0)
-# reaches the kernel as a live runtime term, not a compiled-out one. Faking
-# it via __signature__ doesn't help either: operand kinds, the trace-time
-# call, and the co_varnames-based fingerprint all read the real code object.
-# Generating the def is the only path where "operand absent" means "term
-# does not exist in the kernel".
-
-
-def _gen_epi_fn(fname, tag, params, body, ns):
-    lines = [f"def {fname}({', '.join(['acc', *params])}):"]
-    lines.append(f'    """generated epilogue [{tag}]"""')
-    lines += [f"    {ln}" for ln in body]
-    src = "\n".join(lines)
-    code = compile(src, f"<quack-epilogue:{tag}>", "exec")
-    ns = {**ns, "unpack": unpack, "pack": pack, "__name__": "quack.epilogue.library_generated"}
-    exec(code, ns)
-    return ns[fname]
-
-
-def _vec_pins(params):
-    pins = {}
-    if "mRowVecBroadcast" in params:
-        pins["mRowVecBroadcast"] = RowVecLoad("mRowVecBroadcast")
-    if "mColVecBroadcast" in params:
-        pins["mColVecBroadcast"] = ColVecLoad("mColVecBroadcast")
-    return pins
-
+# Optional inputs declare default-marker ports (Scalar/Tile/RowVec/ColVec) and
+# compile out cleanly inside _mint when omitted or neutral, eliminating all
+# runtime string codegen (compile(..., "exec")). Pre-populating module-level
+# registries binds every library mod in globals() at import time, so
+# MODS_BY_DIGEST and _module_locator() resolve across processes and TorchDynamo
+# never traces through @lru_cache or exec().
 
 _SR_OPS = (Scalar("sr_seed", dtype=Int32),)
 
 
-@functools.lru_cache(maxsize=None)
-def linear_act_mod(activation, *, gated, has_c, has_rowvec, has_colvec, sr=False, has_alpha=False):
-    """gemm_act/gemm_gated as a mod: D = alpha * acc (+ C + rowvec + colvec),
-    aux = act(D). Math order matches apply_linear_epilogue: alpha scales the
-    accumulator only (before C / rowvec / colvec), so ``act(alpha * A @ B)``
-    is a pre-activation scale."""
-    fn_map = gate_fn_map if gated else act_fn_map
-    act = fn_map[activation]
-    params, body = [], []
-    if has_alpha:
-        params.append("alpha")
-    if has_c:
-        params.append("c")
-    if has_rowvec:
-        params.append("mRowVecBroadcast")
-    if has_colvec:
-        params.append("mColVecBroadcast")
-    expr = "acc"
-    if has_alpha:
-        body.append("x = acc * alpha")
-        expr = "x"
-    if has_c:
-        body.append(f"x = {expr} + c")
-        expr = "x"
-    if has_rowvec:
-        body.append(f"x = {expr} + mRowVecBroadcast")
-        expr = "x"
-    if has_colvec:
-        body.append(f"x = {expr} + mColVecBroadcast")
-        expr = "x"
+def _make_linear_act_mod(activation, gated: bool, sr: bool):
+    act = (gate_fn_map if gated else act_fn_map)[activation]
     if gated:
-        body.append(f"g, u = unpack({expr})")
-        body.append('return {"D": pack(g, u), "mAuxOut": act(g, u)}')
-    elif act is not None:
-        body.append(f'return {{"D": {expr}, "mAuxOut": act({expr})}}')
+
+        def linear_act_epi(
+            acc,
+            alpha=Scalar(neutral=1.0),
+            c=Tile(),
+            mRowVecBroadcast=RowVec(),
+            mColVecBroadcast=ColVec(),
+        ):
+            x = acc * alpha if alpha is not None else acc
+            if c is not None:
+                x = x + c
+            if mRowVecBroadcast is not None:
+                x = x + mRowVecBroadcast
+            if mColVecBroadcast is not None:
+                x = x + mColVecBroadcast
+            g, u = unpack(x)
+            return {"D": pack(g, u), "mAuxOut": act(g, u)}
+
     else:
-        body.append(f'return {{"D": {expr}, "mAuxOut": {expr}}}')
-    tag = (
-        f"act:{activation}:g{int(gated)}c{int(has_c)}r{int(has_rowvec)}"
-        f"v{int(has_colvec)}a{int(has_alpha)}"
-    )
-    fn = _gen_epi_fn("linear_act_epi", tag, params, body, {"act": act})
-    ops = _vec_pins(params)
-    if has_alpha:
-        ops["alpha"] = Scalar("alpha")
+
+        def linear_act_epi(
+            acc,
+            alpha=Scalar(neutral=1.0),
+            c=Tile(),
+            mRowVecBroadcast=RowVec(),
+            mColVecBroadcast=ColVec(),
+        ):
+            x = acc * alpha if alpha is not None else acc
+            if c is not None:
+                x = x + c
+            if mRowVecBroadcast is not None:
+                x = x + mRowVecBroadcast
+            if mColVecBroadcast is not None:
+                x = x + mColVecBroadcast
+            return {"D": x, "mAuxOut": act(x) if act is not None else x}
+
     return gemm_epilogue(
         outputs=("mAuxOut",),
-        ops=ops,
         mode="acc_pair" if gated else None,
         extra_ops=_SR_OPS if sr else (),
-    )(fn)
+    )(linear_act_epi)
 
 
-@functools.lru_cache(maxsize=None)
-def norm_act_mod(activation, *, gated, has_c, has_rowvec, has_colvec, sr=False, has_alpha=False):
-    """gemm_norm_act as a mod: x = (alpha * acc + C) * colvec * rowvec; D = x,
-    aux = act(x). Scale order: colvec then rowvec. ``alpha`` scales the
-    accumulator ONLY (before C and the norm scales) — it exists to carry NVFP4
-    per-tensor dequant scales, which belong to the matmul product alone."""
-    fn_map = gate_fn_map if gated else act_fn_map
-    act = fn_map[activation]
-    params, body = [], []
-    if has_alpha:
-        params.append("alpha")
-    if has_c:
-        params.append("c")
-    if has_rowvec:
-        params.append("mRowVecBroadcast")
-    if has_colvec:
-        params.append("mColVecBroadcast")
-    expr = "acc"
-    if has_alpha:
-        body.append("x = acc * alpha")
-        expr = "x"
-    if has_c:
-        body.append(f"x = {expr} + c")
-        expr = "x"
-    if has_colvec:
-        body.append(f"x = {expr} * mColVecBroadcast")
-        expr = "x"
-    if has_rowvec:
-        body.append(f"x = {expr} * mRowVecBroadcast")
-        expr = "x"
+def _make_linear_d_mod(sr: bool):
+    def linear_d_epi(
+        acc,
+        alpha=Scalar(neutral=1.0),
+        c=Tile(),
+        mRowVecBroadcast=RowVec(),
+        mColVecBroadcast=ColVec(),
+    ):
+        x = acc * alpha if alpha is not None else acc
+        if c is not None:
+            x = x + c
+        if mRowVecBroadcast is not None:
+            x = x + mRowVecBroadcast
+        if mColVecBroadcast is not None:
+            x = x + mColVecBroadcast
+        return {"D": x}
+
+    return gemm_epilogue(extra_ops=_SR_OPS if sr else ())(linear_d_epi)
+
+
+def _make_norm_act_mod(activation, gated: bool, sr: bool):
+    act = (gate_fn_map if gated else act_fn_map)[activation]
     if gated:
-        body.append(f"g, u = unpack({expr})")
-        body.append('return {"D": pack(g, u), "mAuxOut": act(g, u)}')
-    elif act is not None:
-        body.append(f'return {{"D": {expr}, "mAuxOut": act({expr})}}')
+
+        def norm_act_epi(
+            acc,
+            alpha=Scalar(neutral=1.0),
+            c=Tile(),
+            mRowVecBroadcast=RowVec(),
+            mColVecBroadcast=ColVec(),
+        ):
+            x = acc * alpha if alpha is not None else acc
+            if c is not None:
+                x = x + c
+            if mColVecBroadcast is not None:
+                x = x * mColVecBroadcast
+            if mRowVecBroadcast is not None:
+                x = x * mRowVecBroadcast
+            g, u = unpack(x)
+            return {"D": pack(g, u), "mAuxOut": act(g, u)}
+
     else:
-        body.append(f'return {{"D": {expr}, "mAuxOut": {expr}}}')
-    tag = (
-        f"norm_act:{activation}:g{int(gated)}c{int(has_c)}r{int(has_rowvec)}"
-        f"v{int(has_colvec)}a{int(has_alpha)}"
-    )
-    fn = _gen_epi_fn("norm_act_epi", tag, params, body, {"act": act})
-    ops = _vec_pins(params)
-    if has_alpha:
-        ops["alpha"] = Scalar("alpha")
+
+        def norm_act_epi(
+            acc,
+            alpha=Scalar(neutral=1.0),
+            c=Tile(),
+            mRowVecBroadcast=RowVec(),
+            mColVecBroadcast=ColVec(),
+        ):
+            x = acc * alpha if alpha is not None else acc
+            if c is not None:
+                x = x + c
+            if mColVecBroadcast is not None:
+                x = x * mColVecBroadcast
+            if mRowVecBroadcast is not None:
+                x = x * mRowVecBroadcast
+            return {"D": x, "mAuxOut": act(x) if act is not None else x}
+
     return gemm_epilogue(
         outputs=("mAuxOut",),
-        ops=ops,
         mode="acc_pair" if gated else None,
         extra_ops=_SR_OPS if sr else (),
-    )(fn)
+    )(norm_act_epi)
 
 
-@functools.lru_cache(maxsize=None)
-def dact_mod(activation, *, has_scale=False, has_reduce=False):
-    """gemm_dact as a mod: c is the preact, acc is dout; D = dx, aux = act(c).
-    Scale multiplies dout (dact is linear in it) and the postact; reduce
-    accumulates postact * unscaled dout, matching dgated_mod."""
+def _make_dact_mod(activation, has_reduce: bool):
     dact = dact_fn_map[activation]
-    params = ["c", "mColVecBroadcast"] if has_scale else ["c"]
-    dout = "acc * mColVecBroadcast" if has_scale else "acc"
-    if dact is None:
-        body, dx, out = [], dout, "c"
-    else:
-        body, dx, out = [f"dx, out = dact(c, {dout})"], "dx", "out"
-    postact = f"{out} * mColVecBroadcast" if has_scale else out
-    if has_reduce:
-        body.append(f'return {{"D": {dx}, "mAuxOut": {postact}, "mColVecReduce": ({out}, acc)}}')
-    else:
-        body.append(f'return {{"D": {dx}, "mAuxOut": {postact}}}')
-    tag = f"dact:{activation}:s{int(has_scale)}r{int(has_reduce)}"
-    fn = _gen_epi_fn("dact_epi", tag, params, body, {"dact": dact})
+
+    def dact_epi(acc, c, mColVecBroadcast=ColVec()):
+        dout = acc * mColVecBroadcast if mColVecBroadcast is not None else acc
+        if dact is None:
+            dx, out = dout, c
+        else:
+            dx, out = dact(c, dout)
+        postact = out * mColVecBroadcast if mColVecBroadcast is not None else out
+        if has_reduce:
+            return {"D": dx, "mAuxOut": postact, "mColVecReduce": (out, acc)}
+        return {"D": dx, "mAuxOut": postact}
+
     return gemm_epilogue(
         outputs=("mAuxOut",),
-        ops=_vec_pins(params),
         reduces={"mColVecReduce": ColVecReduce("mColVecReduce", scaled=True)}
         if has_reduce
         else None,
-    )(fn)
+    )(dact_epi)
 
 
-@functools.lru_cache(maxsize=None)
-def dgated_mod(activation, *, has_scale, has_reduce):
-    """gemm_dgated as a mod: acc = dout (per pair), c = packed (x, y) preact.
-    Reduce accumulates postact * unscaled dout; postact is scaled after."""
+def _make_dgated_mod(activation, has_reduce: bool):
     dgate = dgate_fn_map[activation]
-    params, body = ["c"], []
-    if has_scale:
-        params.append("mColVecBroadcast")
-    body.append("x, y = unpack(c)")
-    dout = "acc * mColVecBroadcast" if has_scale else "acc"
-    body.append(f"dx, dy, out = dgate(x, y, {dout})")
-    postact = "out * mColVecBroadcast" if has_scale else "out"
-    if has_reduce:
-        # Scaled reduce: return the factors so the fold is one
-        # fma(out, dout, acc) per pair.
-        body.append(
-            f'return {{"D": pack(dx, dy), "mAuxOut": {postact}, "mColVecReduce": (out, acc)}}'
-        )
-    else:
-        body.append(f'return {{"D": pack(dx, dy), "mAuxOut": {postact}}}')
-    tag = f"dgated:{activation}:s{int(has_scale)}r{int(has_reduce)}"
-    fn = _gen_epi_fn("dgated_epi", tag, params, body, {"dgate": dgate})
+
+    def dgated_epi(acc, c, mColVecBroadcast=ColVec()):
+        x, y = unpack(c)
+        dout = acc * mColVecBroadcast if mColVecBroadcast is not None else acc
+        dx, dy, out = dgate(x, y, dout)
+        postact = out * mColVecBroadcast if mColVecBroadcast is not None else out
+        if has_reduce:
+            return {"D": pack(dx, dy), "mAuxOut": postact, "mColVecReduce": (out, acc)}
+        return {"D": pack(dx, dy), "mAuxOut": postact}
+
     return gemm_epilogue(
         outputs=("mAuxOut",),
-        ops=_vec_pins(params),
         reduces={"mColVecReduce": ColVecReduce("mColVecReduce", scaled=True)}
         if has_reduce
         else None,
         mode="packed_cd_b16x2",
-    )(fn)
+    )(dgated_epi)
 
 
-@functools.lru_cache(maxsize=None)
+def _make_rstd_gated_mod(activation):
+    gate = gate_fn_map[activation]
+
+    @gemm_epilogue(outputs=("postact",), ops={"rstd": ColVec("rstd")}, mode="acc_pair")
+    def rstd_gated_epi(acc, rstd):
+        g, u = unpack(acc * rstd)
+        return {"postact": gate(g, u)}
+
+    return rstd_gated_epi
+
+
+def _make_rstd_gated_preact_mod(activation):
+    gate = gate_fn_map[activation]
+
+    @gemm_epilogue(outputs=("postact",), ops={"rstd": ColVec("rstd")}, mode="acc_pair")
+    def rstd_gated_preact_epi(acc, rstd):
+        g, u = unpack(acc)
+        gs, us = unpack(acc * rstd)
+        return {"D": pack(g, u), "postact": gate(gs, us)}
+
+    return rstd_gated_preact_epi
+
+
+def _make_dgated_rstd_preact_mod(activation):
+    dgate = dgate_fn_map[activation]
+
+    @gemm_epilogue(
+        outputs=("postact",),
+        ops={"rstd": ColVec("rstd")},
+        reduces={"dsum": ColVecReduce("dsum")},
+        mode="packed_cd_b16x2",
+    )
+    def dgated_rstd_preact_epi(acc, c, rstd):
+        g, u = unpack(c)
+        gs, us = g * rstd, u * rstd
+        dgs, dus, s = dgate(gs, us, acc)
+        return {"D": pack(dgs * rstd, dus * rstd), "postact": s, "dsum": dgs * g + dus * u}
+
+    return dgated_rstd_preact_epi
+
+
+def _make_sq_reduce_mod(has_aux: bool, optional_aux: bool = False):
+    def sq_reduce_epi(acc, alpha=Scalar(neutral=1.0), c=Tile(), mRowVecBroadcast=RowVec()):
+        x = acc * alpha if alpha is not None else acc
+        if c is not None:
+            x = x + c
+        d = x * mRowVecBroadcast if mRowVecBroadcast is not None else x
+        if has_aux or optional_aux:
+            return {"D": d, "mColVecReduce": (x, x), "mAuxOut": x}
+        return {"D": d, "mColVecReduce": (x, x)}
+
+    # Scaled reduce: (x, x) folds as one fma(x, x, acc) per pair instead of FMUL+FADD.
+    # No host finalize: __call__ returns the RAW per-tile partials, and gemm_rms
+    # fuses sum + rsqrt in rms_final_reduce (a host torch.sum would reorder the fold).
+    reduce_op = ColVecReduce("mColVecReduce", scaled=True)
+    reduce_op.host_finalize = None
+    outputs = (
+        (TileStore("mAuxOut", optional=True),)
+        if optional_aux
+        else (("mAuxOut",) if has_aux else ())
+    )
+    return gemm_epilogue(outputs=outputs, reduces={"mColVecReduce": reduce_op})(sq_reduce_epi)
+
+
+def _make_ln_affine_act_mod(activation):
+    act = act_fn_map[activation]
+
+    @gemm_epilogue(
+        outputs=("postact",),
+        ops={
+            "s": ColVecLoad("s"),
+            "t": ColVecLoad("t"),
+            "wg": RowVecLoad("wg"),
+            "wb": RowVecLoad("wb"),
+        },
+    )
+    def ln_affine_act_epi(acc, s, t, wg, wb):
+        z = (acc * s - t * wg) + wb
+        return {"D": z, "postact": act(z) if act is not None else z}
+
+    return ln_affine_act_epi
+
+
+def _make_dact_ln_stats_mod(activation, sinks: str):
+    dact = dact_fn_map[activation]
+    ops = {"s": ColVec("s")}
+    reduces = {"r1": ColVecReduce("r1", scaled=True)}
+    if sinks in ("full", "dwb"):
+        reduces["dwb"] = RowVecReduce("dwb")
+    if sinks == "full":
+        ops["t"] = ColVec("t")
+        reduces["dwg"] = RowVecReduce("dwg", scaled=True)
+
+        def dact_ln_stats_epi(acc, c, s, t):
+            dz, _ = (acc, c) if dact is None else dact(c, acc)
+            return {"D": dz * s, "r1": (dz, c), "dwb": dz, "dwg": (dz, t)}
+
+    else:
+
+        def dact_ln_stats_epi(acc, c, s):
+            dz, _ = (acc, c) if dact is None else dact(c, acc)
+            if sinks == "dwb":
+                return {"D": dz * s, "r1": (dz, c), "dwb": dz}
+            return {"D": dz * s, "r1": (dz, c)}
+
+    return gemm_epilogue(ops=ops, reduces=reduces)(dact_ln_stats_epi)
+
+
+def _make_ln_bwd_apply_mod(sinks: str):
+    reduces = {"dw": RowVecReduce("dw", scaled=True)}
+    if sinks == "full":
+        reduces["dbias"] = RowVecReduce("dbias")
+
+    @gemm_epilogue(
+        ops={
+            "w": RowVecLoad("w"),
+            "corr_mul": ColVecLoad("corr_mul"),
+            "corr_add": ColVecLoad("corr_add"),
+        },
+        reduces=reduces,
+    )
+    def ln_bwd_apply_gen_epi(acc, c, y, w, corr_mul, corr_add):
+        dh = acc * w + c + y * corr_mul + corr_add
+        if sinks == "full":
+            return {"D": dh, "dw": (acc, y), "dbias": dh}
+        return {"D": dh, "dw": (acc, y)}
+
+    return ln_bwd_apply_gen_epi
+
+
+def _make_dact_dbias_mod(activation):
+    dact = dact_fn_map[activation]
+
+    @gemm_epilogue(reduces={"dwb": RowVecReduce("dwb")})
+    def dact_dbias_epi(acc, c):
+        dz, _ = (acc, c) if dact is None else dact(c, acc)
+        return {"D": dz, "dwb": dz}
+
+    return dact_dbias_epi
+
+
+# Pre-register every factory variant as a module global at import time (see
+# _register_global_mod): _module_locator() resolves each mod by import path
+# across processes / async-compile workers without tracing @lru_cache under Dynamo.
+_LINEAR_D_MODS = {
+    sr: _register_global_mod(f"_mod_linear_d_sr{int(sr)}", _make_linear_d_mod(sr))
+    for sr in (False, True)
+}
+
+_LINEAR_ACT_MODS = {
+    (act_k, False, sr): _register_global_mod(
+        f"_mod_linear_act_{_slug(act_k)}_sr{int(sr)}", _make_linear_act_mod(act_k, False, sr)
+    )
+    for act_k in act_fn_map
+    for sr in (False, True)
+} | {
+    (gate_k, True, sr): _register_global_mod(
+        f"_mod_linear_gated_{_slug(gate_k)}_sr{int(sr)}", _make_linear_act_mod(gate_k, True, sr)
+    )
+    for gate_k in gate_fn_map
+    for sr in (False, True)
+}
+
+_NORM_ACT_MODS = {
+    (act_k, False, sr): _register_global_mod(
+        f"_mod_norm_act_{_slug(act_k)}_sr{int(sr)}", _make_norm_act_mod(act_k, False, sr)
+    )
+    for act_k in act_fn_map
+    for sr in (False, True)
+} | {
+    (gate_k, True, sr): _register_global_mod(
+        f"_mod_norm_gated_{_slug(gate_k)}_sr{int(sr)}", _make_norm_act_mod(gate_k, True, sr)
+    )
+    for gate_k in gate_fn_map
+    for sr in (False, True)
+}
+
+_DACT_MODS = {
+    (act_k, red): _register_global_mod(
+        f"_mod_dact_{_slug(act_k)}_r{int(red)}", _make_dact_mod(act_k, red)
+    )
+    for act_k in dact_fn_map
+    for red in (False, True)
+}
+
+_DGATED_MODS = {
+    (gate_k, red): _register_global_mod(
+        f"_mod_dgated_{_slug(gate_k)}_r{int(red)}", _make_dgated_mod(gate_k, red)
+    )
+    for gate_k in dgate_fn_map
+    for red in (False, True)
+}
+
+_RSTD_GATED_MODS = {
+    gate_k: _register_global_mod(f"_mod_rstd_gated_{_slug(gate_k)}", _make_rstd_gated_mod(gate_k))
+    for gate_k in gate_fn_map
+}
+_RSTD_GATED_PREACT_MODS = {
+    gate_k: _register_global_mod(
+        f"_mod_rstd_gated_preact_{_slug(gate_k)}", _make_rstd_gated_preact_mod(gate_k)
+    )
+    for gate_k in gate_fn_map
+}
+_DGATED_RSTD_PREACT_MODS = {
+    gate_k: _register_global_mod(
+        f"_mod_dgated_rstd_preact_{_slug(gate_k)}", _make_dgated_rstd_preact_mod(gate_k)
+    )
+    for gate_k in dgate_fn_map
+}
+
+_SQ_REDUCE_MODS = {
+    aux: _register_global_mod(f"_mod_sq_reduce_aux{int(aux)}", _make_sq_reduce_mod(aux))
+    for aux in (False, True)
+}
+
+_LN_AFFINE_ACT_MODS = {
+    act_k: _register_global_mod(
+        f"_mod_ln_affine_act_{_slug(act_k)}", _make_ln_affine_act_mod(act_k)
+    )
+    for act_k in act_fn_map
+}
+
+_DACT_LN_STATS_MODS = {
+    (act_k, sk): _register_global_mod(
+        f"_mod_dact_ln_stats_{_slug(act_k)}_{sk}", _make_dact_ln_stats_mod(act_k, sk)
+    )
+    for act_k in dact_fn_map
+    for sk in ("full", "dwb", "r1")
+}
+
+_LN_BWD_APPLY_MODS = {
+    sk: _register_global_mod(f"_mod_ln_bwd_apply_{sk}", _make_ln_bwd_apply_mod(sk))
+    for sk in ("full", "dw")
+}
+
+_DACT_DBIAS_MODS = {
+    act_k: _register_global_mod(f"_mod_dact_dbias_{_slug(act_k)}", _make_dact_dbias_mod(act_k))
+    for act_k in dact_fn_map
+}
+
+
+def linear_d_mod(*, sr=False):
+    """D-writing linear epilogue (alpha, residual C, rowvec/colvec bias, SR)."""
+    return _LINEAR_D_MODS[bool(sr)]
+
+
+def linear_act_mod(
+    activation,
+    *,
+    gated=False,
+    has_c=False,
+    has_rowvec=False,
+    has_colvec=False,
+    sr=False,
+    has_alpha=False,
+):
+    """gemm_act/gemm_gated as a mod: D = alpha * acc (+ C + rowvec + colvec),
+    aux = act(D). Math order matches apply_linear_epilogue: alpha scales the
+    accumulator only (before C / rowvec / colvec), so ``act(alpha * A @ B)``
+    is a pre-activation scale. Optional inputs compile out via default port
+    markers."""
+    return _LINEAR_ACT_MODS[(activation, bool(gated), bool(sr))]
+
+
+def norm_act_mod(
+    activation,
+    *,
+    gated=False,
+    has_c=False,
+    has_rowvec=False,
+    has_colvec=False,
+    sr=False,
+    has_alpha=False,
+):
+    """gemm_norm_act as a mod: x = (alpha * acc + C) * colvec * rowvec; D = x,
+    aux = act(x). Scale order: colvec then rowvec. ``alpha`` scales the
+    accumulator ONLY (before C and the norm scales) — it exists to carry NVFP4
+    per-tensor dequant scales, which belong to the matmul product alone.
+    Optional inputs compile out via default port markers."""
+    return _NORM_ACT_MODS[(activation, bool(gated), bool(sr))]
+
+
+def dact_mod(activation, *, has_scale=False, has_reduce=False):
+    """gemm_dact as a mod: c is the preact, acc is dout; D = dx, aux = act(c).
+    Scale multiplies dout (dact is linear in it) and the postact; reduce
+    accumulates postact * unscaled dout, matching dgated_mod. Optional
+    mColVecBroadcast compiles out via its default port marker."""
+    return _DACT_MODS[(activation, bool(has_reduce))]
+
+
+def dgated_mod(activation, *, has_scale=False, has_reduce=False):
+    """gemm_dgated as a mod: acc = dout (per pair), c = packed (x, y) preact.
+    Reduce accumulates postact * unscaled dout; postact is scaled after.
+    Optional mColVecBroadcast compiles out via its default port marker."""
+    return _DGATED_MODS[(activation, bool(has_reduce))]
+
+
 def rstd_gated_mod(activation):
     """GEMM2 of a block: apply the deferred rstd (colvec), then gated-activation
     pairs (gate_fn_map key: swiglu = llama, geglu = Gemma)."""
-    gate = gate_fn_map[activation]
-    body = [
-        "g, u = unpack(acc * rstd)",
-        'return {"postact": gate(g, u)}',
-    ]
-    fn = _gen_epi_fn("rstd_gated_epi", f"rstd_gated:{activation}", ["rstd"], body, {"gate": gate})
-    return gemm_epilogue(outputs=("postact",), ops={"rstd": ColVecLoad("rstd")}, mode="acc_pair")(
-        fn
-    )
+    return _RSTD_GATED_MODS[activation]
 
 
-@functools.lru_cache(maxsize=None)
 def rstd_gated_preact_mod(activation):
     """rstd_gated_mod that ALSO stores the UNSCALED preact (D = the raw
     accumulator pairs) — the training-mode gate_up epilogue: the saved preact
     is the exact operand dgated_rstd_preact_mod's backward needs (rstd is
     saved separately as an f32 colvec, so scaling stays exact in bwd)."""
-    gate = gate_fn_map[activation]
-    body = [
-        "g, u = unpack(acc)",
-        "gs, us = unpack(acc * rstd)",
-        'return {"D": pack(g, u), "postact": gate(gs, us)}',
-    ]
-    fn = _gen_epi_fn(
-        "rstd_gated_preact_epi", f"rstd_gated_preact:{activation}", ["rstd"], body, {"gate": gate}
-    )
-    return gemm_epilogue(outputs=("postact",), ops={"rstd": ColVecLoad("rstd")}, mode="acc_pair")(
-        fn
-    )
+    return _RSTD_GATED_PREACT_MODS[activation]
 
 
-@functools.lru_cache(maxsize=None)
 def dgated_rstd_preact_mod(activation):
     """Backward of s = gate(rstd * GU) — scale BEFORE activation, the
     llama/Gemma rstd_gated_preact_mod convention (dgated_mod/dswiglu_norm_mod
@@ -735,76 +1003,22 @@ def dgated_rstd_preact_mod(activation):
     dsum = sum_pairs(dgs*g + dus*u) per tile (host: corr = -(rstd^3/d)*sum).
     dsum is a plain reduce: the stat is a two-product sum, so the scaled
     (val, scale) fma fold does not apply."""
-    dgate = dgate_fn_map[activation]
-    body = [
-        "g, u = unpack(c)",
-        "gs, us = g * rstd, u * rstd",
-        "dgs, dus, s = dgate(gs, us, acc)",
-        'return {"D": pack(dgs * rstd, dus * rstd), "postact": s, "dsum": dgs * g + dus * u}',
-    ]
-    fn = _gen_epi_fn(
-        "dgated_rstd_preact_epi",
-        f"dgated_rstd_preact:{activation}",
-        ["c", "rstd"],
-        body,
-        {"dgate": dgate},
-    )
-    return gemm_epilogue(
-        outputs=("postact",),
-        ops={"rstd": ColVecLoad("rstd")},
-        reduces={"dsum": ColVecReduce("dsum")},
-        mode="packed_cd_b16x2",
-    )(fn)
+    return _DGATED_RSTD_PREACT_MODS[activation]
 
 
-rstd_swiglu_epi = rstd_gated_mod("swiglu")
-rstd_swiglu_preact_epi = rstd_gated_preact_mod("swiglu")
-dswiglu_rstd_preact_mod = dgated_rstd_preact_mod("swiglu")
+rstd_swiglu_epi = _RSTD_GATED_MODS["swiglu"]
+rstd_swiglu_preact_epi = _RSTD_GATED_PREACT_MODS["swiglu"]
+dswiglu_rstd_preact_mod = _DGATED_RSTD_PREACT_MODS["swiglu"]
 
 
-@functools.lru_cache(maxsize=None)
-def sq_reduce_mod(*, has_c, has_rowvec, has_aux, has_alpha=False):
+def sq_reduce_mod(*, has_c=False, has_rowvec=False, has_aux=False, has_alpha=False):
     """gemm_rms's sq-reduce as a mod: x = alpha * acc (+ C); reduce[m] +=
     sum_n x^2 (before the rowvec scale); optional aux = x; D = x * rowvec.
     ``alpha`` scales the accumulator ONLY (NVFP4 per-tensor dequant scales);
     it MUST land before the sq-reduce or the host rsqrt normalizes the wrong
-    magnitude (RMSNorm's scale invariance would hide most of the error)."""
-    params, body = [], []
-    if has_alpha:
-        params.append("alpha")
-    if has_c:
-        params.append("c")
-    if has_rowvec:
-        params.append("mRowVecBroadcast")
-    expr = "acc"
-    if has_alpha:
-        body.append("x = acc * alpha")
-        expr = "x"
-    if has_c:
-        body.append(f"x = {expr} + c")
-        expr = "x"
-    d = f"{expr} * mRowVecBroadcast" if has_rowvec else expr
-    # Scaled reduce: (x, x) folds as one fma(x, x, acc) per pair instead of
-    # FMUL+FADD.
-    ret = f'"D": {d}, "mColVecReduce": ({expr}, {expr})'
-    if has_aux:
-        ret += f', "mAuxOut": {expr}'
-    body.append(f"return {{{ret}}}")
-    tag = f"sq_reduce:c{int(has_c)}r{int(has_rowvec)}a{int(has_aux)}s{int(has_alpha)}"
-    fn = _gen_epi_fn("sq_reduce_epi", tag, params, body, {})
-    # No host finalize: __call__ returns the RAW per-tile partials, and
-    # gemm_rms fuses sum + rsqrt in rms_final_reduce (bitwise-equal to the
-    # pre-object pipeline; a host torch.sum would reorder the fold).
-    reduce = ColVecReduce("mColVecReduce", scaled=True)
-    reduce.host_finalize = None
-    ops = _vec_pins(params)
-    if has_alpha:
-        ops["alpha"] = Scalar("alpha")
-    return gemm_epilogue(
-        outputs=("mAuxOut",) if has_aux else (),
-        ops=ops,
-        reduces={"mColVecReduce": reduce},
-    )(fn)
+    magnitude (RMSNorm's scale invariance would hide most of the error).
+    Optional inputs compile out via default port markers."""
+    return _SQ_REDUCE_MODS[bool(has_aux)]
 
 
 # --- SigLIP / deferred-LayerNorm transformer block ----------------------------
@@ -818,8 +1032,7 @@ def sq_reduce_mod(*, has_c, has_rowvec, has_aux, has_alpha=False):
 # sum_j dz*z, column-sums dwb/dwg for dbeta and the rank-1 dW corrections)
 # live in the epilogue that PRODUCES dz — one GEMM earlier, so the correction
 # colvecs arrive finalized at the next dgrad's apply epilogue (no self-stat).
-# Full algebra + host finalizers: tests/test_siglip_pipeline.py; procedure:
-# skills/codaify.
+# Full algebra + host finalizers: tests/test_siglip_pipeline.py.
 
 
 @gemm_epilogue(
@@ -836,35 +1049,14 @@ def ln_affine_epi(acc, s, t, wg, wb):
     return {"D": (acc * s - t * wg) + wb}
 
 
-@functools.lru_cache(maxsize=None)
 def ln_affine_act_mod(activation):
     """SigLIP/ViT fc1: deferred-LN affine then activation (act_fn_map key —
     gelu_tanh_approx for SigLIP, gelu_erf for timm/torchvision ViT, quick_gelu
     for CLIP); D = the bf16 preact (saved for dact in bwd), postact feeds fc2."""
-    act = act_fn_map[activation]
-    body = [
-        "z = (acc * s - t * wg) + wb",
-        'return {"D": z, "postact": act(z)}',
-    ]
-    fn = _gen_epi_fn(
-        "ln_affine_act_epi",
-        f"ln_affine_act:{activation}",
-        ["s", "t", "wg", "wb"],
-        body,
-        {"act": act},
-    )
-    return gemm_epilogue(
-        outputs=("postact",),
-        ops={
-            "s": ColVecLoad("s"),
-            "t": ColVecLoad("t"),
-            "wg": RowVecLoad("wg"),
-            "wb": RowVecLoad("wb"),
-        },
-    )(fn)
+    return _LN_AFFINE_ACT_MODS[activation]
 
 
-ln_affine_gelu_epi = ln_affine_act_mod("gelu_tanh_approx")
+ln_affine_gelu_epi = _LN_AFFINE_ACT_MODS["gelu_tanh_approx"]
 
 
 @gemm_epilogue(
@@ -884,7 +1076,6 @@ def ln_partial_epi(acc, c, bias, weight):
     return {"D": y * weight, "resid_out": y, "hsum": y, "sqsum": (y, y)}
 
 
-@functools.lru_cache(maxsize=None)
 def dact_ln_stats_mod(activation, sinks="full"):
     """SigLIP/ViT fc2-dgrad: acc = dpostact, c = saved bf16 preact z. dz
     through act' (dact_fn_map key); D = s*dz (the boundary's sig folded so
@@ -894,39 +1085,19 @@ def dact_ln_stats_mod(activation, sinks="full"):
     (dgamma's W-path + rank-1 dW term).
 
     ``sinks`` trades in-kernel rowvec sinks for host GEMVs off the stored D
-    (iket: the VecReduce end-loop flush is ~60% of epilogue time at K~1152;
-    every colsum is recoverable because D = s*dz is bijective per row):
+    (the VecReduce end-loop flush is ~60% of epilogue time at K~1152; every
+    colsum is recoverable because D = s*dz is bijective per row):
       * "full": r1 + dwb + dwg in-kernel (the original).
       * "dwb":  r1 + dwb; host dwg = mu^T @ D with mu = t/s (one GEMV).
       * "r1":   r1 only;  host dwb = (1/s)^T @ D, dwg = mu^T @ D — one
         (2, m) @ (m, n) GEMM re-reading D once.
     The dropped ``t`` colvec leaves the signature entirely (compiled out)."""
-    dact = dact_fn_map[activation]
-    ret = {
-        "full": 'return {"D": dz * s, "r1": (dz, c), "dwb": dz, "dwg": (dz, t)}',
-        "dwb": 'return {"D": dz * s, "r1": (dz, c), "dwb": dz}',
-        "r1": 'return {"D": dz * s, "r1": (dz, c)}',
-    }[sinks]
-    params = ["c", "s", "t"] if sinks == "full" else ["c", "s"]
-    body = ["dz, _ = dact(c, acc)", ret]
-    fn = _gen_epi_fn(
-        "dact_ln_stats_epi", f"dact_ln_stats:{activation}:{sinks}", params, body, {"dact": dact}
-    )
-    ops = {"s": ColVecLoad("s")}
-    if sinks == "full":
-        ops["t"] = ColVecLoad("t")
-    reduces = {"r1": ColVecReduce("r1", scaled=True)}
-    if sinks in ("full", "dwb"):
-        reduces["dwb"] = RowVecReduce("dwb")
-    if sinks == "full":
-        reduces["dwg"] = RowVecReduce("dwg", scaled=True)
-    return gemm_epilogue(ops=ops, reduces=reduces)(fn)
+    return _DACT_LN_STATS_MODS[(activation, sinks)]
 
 
-dgelu_ln_stats_epi = dact_ln_stats_mod("gelu_tanh_approx")
+dgelu_ln_stats_epi = _DACT_LN_STATS_MODS[("gelu_tanh_approx", "full")]
 
 
-@functools.lru_cache(maxsize=None)
 def ln_bwd_apply_mod(sinks="full"):
     """LayerNorm-bwd apply around a dgrad GEMM (SigLIP fc1-dgrad/qkv-dgrad):
     acc = da (grad of a = h*gamma), c = residual grad, y = saved residual h.
@@ -941,48 +1112,18 @@ def ln_bwd_apply_mod(sinks="full"):
     RowVecReduce — dbias is the column-sum of the STORED D, recoverable
     host-side (ones GEMV / fold into a downstream read of D). dw = sum_m
     acc*y is NOT recoverable (acc unsaved)."""
-    body = [
-        "dh = acc * w + c + y * corr_mul + corr_add",
-        'return {"D": dh, "dw": (acc, y), "dbias": dh}'
-        if sinks == "full"
-        else 'return {"D": dh, "dw": (acc, y)}',
-    ]
-    fn = _gen_epi_fn(
-        "ln_bwd_apply_gen_epi",
-        f"ln_bwd_apply:{sinks}",
-        ["c", "y", "w", "corr_mul", "corr_add"],
-        body,
-        {},
-    )
-    reduces = {"dw": RowVecReduce("dw", scaled=True)}
-    if sinks == "full":
-        reduces["dbias"] = RowVecReduce("dbias")
-    return gemm_epilogue(
-        ops={
-            "w": RowVecLoad("w"),
-            "corr_mul": ColVecLoad("corr_mul"),
-            "corr_add": ColVecLoad("corr_add"),
-        },
-        reduces=reduces,
-    )(fn)
+    return _LN_BWD_APPLY_MODS[sinks]
 
 
-ln_bwd_apply_epi = ln_bwd_apply_mod("full")
+ln_bwd_apply_epi = _LN_BWD_APPLY_MODS["full"]
 
 
-@functools.lru_cache(maxsize=None)
 def dact_dbias_mod(activation):
     """Standard-organization fc2-dgrad (SigLIP/ViT): act' (dact_fn_map key)
     from the saved preact c, UNSCALED dz out (the boundary's LN-bwd runs as a
     separate narrow fused kernel), plus the fc1-bias grad column-sums. Contrast
     dact_ln_stats_mod (deferred org: sig-folded D + 3 boundary-stat sinks)."""
-    dact = dact_fn_map[activation]
-    body = [
-        "dz, _ = dact(c, acc)",
-        'return {"D": dz, "dwb": dz}',
-    ]
-    fn = _gen_epi_fn("dact_dbias_epi", f"dact_dbias:{activation}", ["c"], body, {"dact": dact})
-    return gemm_epilogue(reduces={"dwb": RowVecReduce("dwb")})(fn)
+    return _DACT_DBIAS_MODS[activation]
 
 
-dgelu_dbias_epi = dact_dbias_mod("gelu_tanh_approx")
+dgelu_dbias_epi = _DACT_DBIAS_MODS["gelu_tanh_approx"]

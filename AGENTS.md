@@ -11,9 +11,6 @@ QuACK (Quirky Assortment of CuTe Kernels) — high-performance CUDA kernels writ
 pip install -e '.[dev]'
 pre-commit install
 
-# For CUDA 13.x
-pip install -e '.[dev,cu13]' --extra-index-url https://download.pytorch.org/whl/cu130
-
 # Lint & format
 ruff check --fix quack/ tests/ benchmarks/
 ruff format quack/ tests/ benchmarks/
@@ -29,7 +26,7 @@ pytest tests/test_rmsnorm.py::test_rmsnorm_fwd -x -k "bfloat16"
 # Misses are compiled by a pool of N CPU workers (forkserver sidecar) while
 # deferred tests retry once their .o lands. No-op when the cache is warm.
 pytest tests/test_rmsnorm.py --async-compile=16
-pytest tests/ -n 8 --async-compile=32
+pytest tests/ -n 8 --dist worksteal --async-compile=32
 ```
 
 ## CuTe DSL Conventions
@@ -52,20 +49,23 @@ Key rules:
 
 **Reduction kernels** (`rmsnorm.py`, `softmax.py`, `cross_entropy.py`) inherit from `ReductionBase` in `reduction_base.py`. They share a pattern: configure cluster size, get tiled copies, allocate reduction buffers with mbarriers, then launch a `@cute.kernel`.
 
-**GEMM** has a multi-layer design:
-- `gemm.py` — public API, validates inputs, selects SM version, caches compiled kernels
-- `gemm_interface.py` — unified interface across SM versions
+**GEMM** has a multi-layer design (see `docs/gemm_interface_design.md`):
+- `gemm.py` — low-level explicit-tile GEMM dispatch backed by `gemm_runtime/host.py`
+- `gemm_interface.py` — unified public PyTorch interface across SM versions
 - `gemm_sm90.py` / `gemm_sm100.py` — SM-specific implementations
 - `quack/epilogue/` — fused epilogues: `ops.py` (EpiOp vocabulary) → `mixin.py`
   (ComposableEpiMixin) → `frontend.py`/`visit.py` (`@gemm_epilogue` fn authoring +
   minted kernel classes) → `library.py` + domain modules (rotary, scaled_exp, ...).
   Hand-written mixins (`gemm_default_epi.py`, `gemm_drmsnorm_bwd.py`) are the escape hatch.
 - `quack/gemm_runtime/` — generic host plumbing shared by every epilogue/transform:
-  `identity.py` (digests, refs, registries — a leaf) → `host.py` (plan/compile/launch) →
-  `torch_op.py` (the single `quack::gemm_epi` custom op) + `autotune.py`
+  `identity.py` (semantic digests, the `GemmMod` base, the digest registry — a leaf) →
+  `host.py` (plan/compile/launch) → `torch_op.py` (the single `quack::gemm_epi` custom op)
+  + `autotune.py`. A mod (epilogue or transform) is keyed by its digest and reaches
+  async-compile workers by value; see `AI/epilogue_transform_reorg.md`.
 - `quack/operand_transform/` — A-operand transforms (dequant, dropout, value fns):
-  `transform.py`/`kinds.py` (kernel-side) → `frontend.py` (`@a_transform`, handles) →
-  `host.py` (bundles, W4 config rules) + `formats/` (packed-weight decode formats)
+  `transform.py`/`kinds.py` (kernel-side) → `mod.py` (the `transform_a=` handle protocol) →
+  `formats/` (packed-weight decode formats, themselves transform mods), `frontend.py`
+  (`@a_transform`) + `host.py` (bundles, W4 config rules)
 - `gemm_config.py` — `GemmConfig` dataclass with tile sizes, cluster dims, swizzle settings
 
 ### Core utilities
@@ -81,6 +81,10 @@ Key rules:
 Tests use pytest with parametrize across dtypes (`float32`, `float16`, `bfloat16`), dimensions, and batch sizes. Each test includes a reference implementation for numerical validation.
 
 Every test must verify **numerical correctness** against a reference, not just shapes or smoke. A test that only checks `.shape` or "doesn't crash" is not a test — it hides bugs. Always compare kernel output values against a PyTorch reference (float32 for ground truth, same dtype for tolerance baseline).
+
+With xdist, pass `--dist worksteal` as CI does (`-n` alone means `--dist load`). Mark tests
+that take seconds `@pytest.mark.long_running`; under worksteal, `tests/conftest.py` starts
+them early, spread over the workers.
 
 ## Iteration Speed
 

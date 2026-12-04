@@ -5,14 +5,17 @@ norm_gelu case additionally against the hand-written GemmNormAct kernel — the
 fn frontend must produce the same math the mixin produces.
 """
 
+import contextlib
+import dataclasses
+import functools
+
 import pytest
 from quack.epilogue.ops import ColVecReduce, OnlineLSEReduce, RowVecReduce, Scalar, TileLoad
 from quack.epilogue.frontend import gemm_epilogue, pack, unpack
 from quack.gemm_config import cta_tile_shape_m
-from quack.gemm_runtime.host import resolve_gemm_class
 import math
-import pickle
 import torch
+import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32
 from quack.epilogue.library import (
@@ -66,15 +69,48 @@ from quack.epilogue.library import (
     rms_partial_epi,
     rope_epi,
     rstd_swiglu_epi,
+    scaled_mm,
     scaled_residual,
     swiglu_mod,
 )
+
+from quack.cute_dsl_utils import get_device_capacity
+
+# SM120 has no TMA multicast, so its GEMM takes only 1x1 clusters. QUACK_ARCH-aware: the
+# H100 CI leg with QUACK_ARCH=120 builds the SM120 kernel too.
+_SM120 = torch.cuda.is_available() and get_device_capacity(torch.device("cuda"))[0] == 12
+_CLUSTER_M = 1 if _SM120 else 2  # cluster_M for these tests: 2, or 1 on SM120
+_needs_multicast = pytest.mark.skipif(_SM120, reason="SM120 has no TMA multicast (1x1 clusters)")
 
 
 def _rel_check(out, ref, name, tol=2e-2):
     err = (out.float() - ref).abs().max().item()
     scale = ref.abs().max().item()
     assert err < tol * scale + 1e-2, f"{name}: err {err} vs scale {scale}"
+
+
+def test_rowwise_fp8_scaled_mm():
+    # M == N so the scale axes must come from the epilogue, not shape inference.
+    m = n = 256
+    k = 512
+    torch.manual_seed(0)
+    a = (torch.randn(m, k, device="cuda") / math.sqrt(k)).to(torch.float8_e4m3fn)
+    w = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
+    sa = torch.rand(m, device="cuda") + 0.5
+    sb = torch.rand(n, device="cuda") + 0.5
+
+    # Dequantize the actual FP8 operands before the reference matmul.
+    ref = (a.float() * sa[:, None]) @ (w.float() * sb[:, None]).T
+    for sa_arg, sb_arg in ((sa, sb), (sa[None, :], sb[None, :])):
+        out = scaled_mm(a, w.T, sa=sa_arg, sb=sb_arg, out_dtype=torch.bfloat16, tuned=False)
+        torch.testing.assert_close(out["D"], ref.bfloat16(), atol=1e-3, rtol=8e-3)
+    out_c = torch.compile(
+        lambda x, wt, s_a, s_b: scaled_mm(
+            x, wt, sa=s_a, sb=s_b, out_dtype=torch.bfloat16, tuned=False
+        )["D"],
+        fullgraph=True,
+    )(a, w.T, sa, sb)
+    torch.testing.assert_close(out_c, ref.bfloat16(), atol=1e-3, rtol=8e-3)
 
 
 def _cache_config_epi_fn(acc):
@@ -87,47 +123,534 @@ _cache_max_mod = gemm_epilogue(reduces={"stat": ColVecReduce("stat", combine="ma
 )
 
 
-def test_epi_mod_semantic_cache_key_and_resolver():
-    """Static op config changes identity; a pickled class recipe remints locally."""
+@cute.jit
+def _trace_state_probe(x, doubled: bool):
+    if cutlass.const_expr(doubled):
+        x = x * 2
+    return x
+
+
+def test_semantic_key_is_independent_of_trace_state():
+    """A function's fingerprint must not depend on whether this process has
+    traced it yet. The DSL swaps a traced ``@cute.jit`` function for a
+    rewritten one that starts at the ``def`` line, so ``inspect.getsource``
+    stops returning the decorator lines: a mod built after the trace then had
+    a different digest from one built before it. Seen as a kernel recompiled
+    on the second run of a warm cache, and as a digest mismatch when an
+    async-compile worker rebuilt a mod it had already traced a helper of."""
+    import inspect
+
+    from quack.gemm_runtime.identity import function_semantic_key
+    from quack.testing.trace import run_traced
+
+    first_line = lambda: inspect.unwrap(_trace_state_probe).__code__.co_firstlineno  # noqa: E731
+    before, line_before = function_semantic_key(_trace_state_probe), first_line()
+    run_traced(lambda: _trace_state_probe(Int32(3), True))
+    if first_line() == line_before:
+        pytest.skip("this DSL version does not swap in a rewritten function on trace")
+    assert function_semantic_key(_trace_state_probe) == before
+
+
+def _mul_by(k):
+    def mul(x):
+        return x * k
+
+    return mul
+
+
+def test_semantic_key_tells_sibling_closures_apart():
+    """Two closures of one factory share a module and a qualname and differ
+    in what they captured. A fn that uses two of them must change identity
+    when either changes: the cycle guard used to go by name, so the second
+    one was recorded as a back-reference and its capture never read."""
+    from quack.gemm_runtime.identity import function_semantic_key
+
+    def build(a, b):
+        left, right = _mul_by(a), _mul_by(b)
+
+        def epi(acc):
+            return {"D": left(acc) + right(acc)}
+
+        return epi
+
+    assert function_semantic_key(build(2, 3)) != function_semantic_key(build(2, 5))
+    assert function_semantic_key(build(2, 3)) == function_semantic_key(build(2, 3))
+
+
+_TOOLCHAIN_DECORATOR_SRC = """
+import functools, threading
+_lock = threading.RLock()
+
+def jit(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _lock:
+            return fn(*args, **kwargs)
+    return wrapper
+
+def jit_default_lock(fn):
+    @functools.wraps(fn)
+    def wrapper(x, _lock=_lock, *, _kw_lock=_lock):
+        with _lock:
+            with _kw_lock:
+                return fn(x)
+    return wrapper
+
+class JitCallable:
+    def __init__(self, fn):
+        self._lock = _lock
+        functools.update_wrapper(self, fn)
+
+    def __call__(self, *args, **kwargs):
+        with self._lock:
+            return self.__wrapped__(*args, **kwargs)
+
+class JitNoUpdate:
+    def __init__(self, fn):
+        self._lock = _lock
+        self.__wrapped__ = fn
+
+    def __call__(self, *args, **kwargs):
+        with self._lock:
+            return self.__wrapped__(*args, **kwargs)
+"""
+
+
+def _scaled_by(k):
+    def decorate(fn):
+        @functools.wraps(fn)
+        def wrapper(*args):
+            return fn(*args) * k
+
+        return wrapper
+
+    return decorate
+
+
+class _ScaleInstance:
+    def __init__(self, fn, k):
+        self.k = k
+        functools.update_wrapper(self, fn)
+
+    def __call__(self, x):
+        return self.__wrapped__(x) * self.k
+
+
+def _plus_one(x):
+    return x + 1
+
+
+@dataclasses.dataclass
+class _ScaleWhileCalled(contextlib.ContextDecorator):
+    k: float
+
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _make_toolchain_decorators():
+    ns = {"__name__": "cutlass._quack_semantic_key_probe"}
+    exec(_TOOLCHAIN_DECORATOR_SRC, ns)
+    return ns["jit"], ns["jit_default_lock"], ns["JitCallable"], ns["JitNoUpdate"]
+
+
+def test_semantic_key_skips_toolchain_wrapper_state(tmp_path, monkeypatch):
+    """Bare toolchain decorator wrappers (cute.jit, dsl_user_op, stacked
+    toolchain wrappers, or callable toolchain wrapper classes) skip wrapper
+    globals/closures/defaults (e.g. RLock) and hash only the unwrapped leaf's
+    source. Sibling packages under symlinked nvidia_cutlass_dsl/dsl_packages/
+    also match while prefix-colliding directories outside it fail closed."""
+    import sys
+    import types
+
+    from quack.gemm_runtime.identity import function_semantic_key, semantic_value_key
+
+    jit, jit_default_lock, JitCallable, JitNoUpdate = _make_toolchain_decorators()
+
+    for deco in (jit, jit_default_lock, lambda f: jit(jit_default_lock(f))):
+        assert function_semantic_key(deco(_plus_one))[0] == "function"
+        assert function_semantic_key(deco(_plus_one)) == function_semantic_key(deco(_plus_one))
+        assert deco(_plus_one)(1) == 2
+
+    wrapped_callable = JitCallable(_plus_one)
+    assert wrapped_callable(1) == 2
+    assert semantic_value_key(wrapped_callable, set())[0] == "function"
+    assert semantic_value_key(wrapped_callable, set()) == semantic_value_key(
+        JitCallable(_plus_one), set()
+    )
+
+    ext_a, ext_b = {"__name__": "cutlass._probe_a"}, {"__name__": "cutlass._probe_b"}
+    exec("def fn(x): return x", ext_a)
+    exec("def fn(x): return x", ext_b)
+    assert semantic_value_key(JitNoUpdate(ext_a["fn"]), set()) != semantic_value_key(
+        JitNoUpdate(ext_b["fn"]), set()
+    )
+
+    # Sibling package under symlinked nvidia_cutlass_dsl/dsl_packages/ matches;
+    # a prefix-similar sibling directory outside dsl_packages/ fails closed.
+    real_root = tmp_path / "real" / "nvidia_cutlass_dsl" / "dsl_packages"
+    fake_cutlass_init = real_root / "cutlass" / "__init__.py"
+    fake_sibling_file = real_root / "future_dsl_pkg" / "deco.py"
+    outside_file = tmp_path / "real" / "nvidia_cutlass_dsl" / "dsl_packages_other" / "deco.py"
+    for path in (fake_cutlass_init, fake_sibling_file, outside_file):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    fake_cutlass_init.write_text("")
+    fake_sibling_file.write_text(_TOOLCHAIN_DECORATOR_SRC)
+    outside_file.write_text(_TOOLCHAIN_DECORATOR_SRC)
+    link_root = tmp_path / "link_dsl"
+    link_root.symlink_to(tmp_path / "real" / "nvidia_cutlass_dsl")
+
+    sibling_ns = {"__name__": "future_dsl_pkg.deco", "__file__": str(fake_sibling_file)}
+    exec(compile(_TOOLCHAIN_DECORATOR_SRC, str(fake_sibling_file), "exec"), sibling_ns)
+    outside_ns = {"__name__": "outside_pkg.deco", "__file__": str(outside_file)}
+    exec(compile(_TOOLCHAIN_DECORATOR_SRC, str(outside_file), "exec"), outside_ns)
+
+    fake_cutlass_mod = types.ModuleType("cutlass")
+    fake_cutlass_mod.__file__ = str(link_root / "dsl_packages" / "cutlass" / "__init__.py")
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "cutlass", fake_cutlass_mod)
+        assert function_semantic_key(sibling_ns["jit"](_plus_one))[0] == "function"
+        with pytest.raises(TypeError, match="no fail-closed semantic key"):
+            function_semantic_key(outside_ns["jit"](_plus_one))
+
+
+def test_semantic_key_rejects_custom_wrappers_and_keys_receivers():
+    """Custom decorator wrappers (@functools.wraps, ContextDecorator,
+    @lru_cache, non-toolchain callable instances), wrapped bound methods, and
+    malformed __wrapped__ cycles fail closed, while plain bound methods with
+    keyable receivers and C-builtin bound methods preserve receiver identity."""
+    from cutlass.cute.runtime import from_dlpack
+
+    from quack.gemm_runtime.identity import function_semantic_key, semantic_value_key
+
+    jit, _, JitCallable, _ = _make_toolchain_decorators()
+
+    @dataclasses.dataclass
+    class _DataclassWrap:
+        k: float
+
+        def __call__(self, x):
+            return self.__wrapped__(x) * self.k
+
+    @functools.lru_cache(maxsize=None)
+    def _cached(x):
+        return x + 1
+
+    # Custom decorators (including above or below @cute.jit, above externs),
+    # non-DSL library decorators (torch.no_grad/enable_grad), ContextDecorator,
+    # @lru_cache, and non-toolchain callable wrappers all fail closed.
+    for bad in (
+        _scaled_by(2.0)(_plus_one),
+        _scaled_by(2.0)(jit(_plus_one)),
+        jit(_scaled_by(2.0)(_plus_one)),
+        _scaled_by(2.0)(from_dlpack),
+        torch.no_grad()(_plus_one),
+        torch.enable_grad()(_plus_one),
+        _ScaleWhileCalled(2.0)(_plus_one),
+        _ScaleWhileCalled(2.0)(jit(_plus_one)),
+        _ScaleInstance(_plus_one, 2.0),
+        functools.update_wrapper(_DataclassWrap(2.0), _plus_one),
+        _cached,
+    ):
+        with pytest.raises(TypeError, match="no fail-closed semantic key"):
+            semantic_value_key(bad, set())
+
+    # Stateful callable instances in extern packages (e.g. torch.nn.Module)
+    # fail closed both directly and as leaves under a DSL wrapper.
+    for bad_callable in (torch.nn.LeakyReLU(0.1), JitCallable(torch.nn.LeakyReLU(0.1))):
+        with pytest.raises(TypeError, match="cannot fingerprint epilogue callable"):
+            function_semantic_key(bad_callable)
+
+    # Open PEP 420 namespaces like `nvidia` are not blanket-extern.
+    nv_factory = {"__name__": "nvidia.downstream_probe"}
+    exec("def make(k):\n    def f(x): return x * k\n    return f\n", nv_factory)
+    assert function_semantic_key(nv_factory["make"](2.0)) != function_semantic_key(
+        nv_factory["make"](3.0)
+    )
+
+    # Malformed __wrapped__ cycles fail closed.
+    def _cyc_a(x):
+        return x
+
+    def _cyc_b(x):
+        return x
+
+    _cyc_a.__wrapped__ = _cyc_b
+    _cyc_b.__wrapped__ = _cyc_a
+    with pytest.raises(TypeError, match="cyclic __wrapped__"):
+        function_semantic_key(_cyc_a)
+
+    # Plain bound methods key their receiver fail-closed; wrapped bound methods
+    # (both wrap-after-bind and bind-after-decoration) fail closed; C-builtin
+    # bound methods distinguish receivers; a stray __self__ on a plain function
+    # does not recurse infinitely.
+    @dataclasses.dataclass
+    class _Op:
+        k: float
+
+        def f(self, x):
+            return self.k * x
+
+        @jit
+        def jit_f(self, x):
+            return self.k * x
+
+    class _UnkeyableOp:
+        def __init__(self, k):
+            self.k = k
+
+        def f(self, x):
+            return self.k * x
+
+    assert function_semantic_key(_Op(2.0).f) != function_semantic_key(_Op(3.0).f)
+    assert function_semantic_key(_Op(2.0).f) == function_semantic_key(_Op(2.0).f)
+    assert semantic_value_key(_Op(2.0).f, set()) != semantic_value_key(_Op(3.0).f, set())
+    with pytest.raises(TypeError, match="no fail-closed semantic key"):
+        function_semantic_key(_UnkeyableOp(2.0).f)
+
+    for bad_wrapped in (
+        _Op(2.0).jit_f,
+        jit(_Op(2.0).f),
+        JitCallable(_Op(2.0).f),
+        jit((2).__mul__),
+        JitCallable((2).__mul__),
+        JitCallable({1: 2}.get),
+    ):
+        with pytest.raises(TypeError, match="no fail-closed semantic key"):
+            semantic_value_key(bad_wrapped, set())
+        with pytest.raises(TypeError, match="no fail-closed semantic key"):
+            function_semantic_key(bad_wrapped)
+
+    # A plain function carrying a non-module __self__ attribute fails closed
+    # instead of silently ignoring __self__ or recursing infinitely.
+    def _make_stray_self(k):
+        def f(x):
+            return x * f.__self__
+
+        f.__self__ = k
+        return f
+
+    assert _make_stray_self(2)(4) == 8 and _make_stray_self(3)(4) == 12
+    with pytest.raises(TypeError, match="no fail-closed semantic key"):
+        function_semantic_key(_make_stray_self(2))
+    with pytest.raises(TypeError, match="no fail-closed semantic key"):
+        semantic_value_key(_make_stray_self(2), set())
+
+    assert semantic_value_key((2).__mul__, set()) != semantic_value_key((3).__mul__, set())
+    assert semantic_value_key({1: 2}.get, set()) != semantic_value_key({1: 3}.get, set())
+
+
+def test_semantic_key_graph_invariants():
+    """Recursive helpers stay disambiguated and order-invariant, unscanned
+    toolchain leaves do not suppress sibling scans, strong-ref memo prevents
+    address reuse, bytecode fallback distinguishes calling conventions, and
+    shared DAGs stay compact."""
+    from quack.gemm_runtime.identity import function_semantic_key, semantic_value_key
+
+    _, _, JitCallable, _ = _make_toolchain_decorators()
+
+    # Unscanned leaf under a toolchain wrapper must not suppress sibling scans.
+    def _make_shared_leaf(k):
+        def b_plain(x):
+            return x * k
+
+        a_decorated = JitCallable(b_plain)
+
+        def epilogue(x):
+            return a_decorated(x) + b_plain(x)
+
+        return epilogue
+
+    assert function_semantic_key(_make_shared_leaf(2.0)) != function_semantic_key(
+        _make_shared_leaf(3.0)
+    )
+
+    # Fallback bytecode fingerprint distinguishes calling conventions (*x vs x).
+    ns1, ns2 = {}, {}
+    exec("def f(x): return len(x)", ns1)
+    exec("def f(*x): return len(x)", ns2)
+    assert function_semantic_key(ns1["f"]) != function_semantic_key(ns2["f"])
+
+    # Strong refs in _memo prevent address reuse on temporary closures.
+    class _TempClosureFactor:
+        def __init__(self, k):
+            self.k = k
+
+        def __quack_semantic_key__(self):
+            k = self.k
+            return lambda x: x * k
+
+    assert semantic_value_key(
+        (_TempClosureFactor(2), _TempClosureFactor(3)), set()
+    ) != semantic_value_key((_TempClosureFactor(2), _TempClosureFactor(7)), set())
+
+    # Recursive helpers (like pexp2) work cleanly, mutually recursive dicts are
+    # insertion-order invariant, and same-qualname recursive graphs don't alias.
+    def _mut_f(x):
+        return _mut_g(x)
+
+    def _mut_g(x):
+        return _mut_f(x)
+
+    assert semantic_value_key({"f": _mut_f, "g": _mut_g}, set()) == semantic_value_key(
+        {"g": _mut_g, "f": _mut_f}, set()
+    )
+
+    def _make_rec_node(k):
+        succ = [None]
+
+        def f(n):
+            return k if n == 0 else succ[0](n - 1)
+
+        return f, succ
+
+    a1, sa1 = _make_rec_node(2)
+    b1, sb1 = _make_rec_node(3)
+    sa1[0], sb1[0] = b1, a1  # A -> B -> A
+
+    a2, sa2 = _make_rec_node(2)
+    b2, sb2 = _make_rec_node(3)
+    sa2[0], sb2[0] = b2, b2  # A -> B -> B
+
+    assert a1(2) == 2 and a2(2) == 3
+    assert function_semantic_key(a1) != function_semantic_key(a2)
+
+    @dataclasses.dataclass
+    class _Node:
+        left: object
+        right: object
+
+    cyc_node = _Node(None, None)
+    cyc_node.left = cyc_node
+    assert semantic_value_key(cyc_node, set())[0] == "dataclass"
+
+    # Shared dependency DAGs (functions and dataclasses) stay fast and compact.
+    def _build_diamond(k, depth=20):
+        fn = lambda x: x * k  # noqa: E731
+        for _ in range(depth):
+            a = b = fn
+
+            def layer(x, _a=a, _b=b):
+                return _a(x) if x > 0 else _b(x)
+
+            fn = layer
+        return fn
+
+    k2 = function_semantic_key(_build_diamond(2.0))
+    k3 = function_semantic_key(_build_diamond(3.0))
+    assert k2 != k3 and len(repr(k2)) < 512
+
+    def _build_dc_diamond(val, depth=20):
+        node = _Node(val, val)
+        for _ in range(depth):
+            node = _Node(node, node)
+        return node
+
+    dc2 = semantic_value_key(_build_dc_diamond(2), set())
+    dc3 = semantic_value_key(_build_dc_diamond(3), set())
+    assert dc2 != dc3 and len(repr(dc2)) < 512
+
+
+def test_semantic_key_reads_installed_user_code(tmp_path, monkeypatch):
+    """A downstream package installed in site-packages is user code: two
+    closures of its epilogue factory are two epilogues. Installed code used
+    to be fingerprinted by name alone, which is right only for the toolchain
+    (cutlass, torch, ...) and the standard library."""
+    import importlib
+    import sys
+
+    from cutlass.cute.runtime import from_dlpack
+
+    from quack.gemm_runtime.identity import function_semantic_key
+
+    pkg = tmp_path / "site-packages" / "quack_downstream_probe"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text(
+        "def make_scale(s):\n    def epi(acc):\n        return {'D': acc * s}\n    return epi\n"
+    )
+    monkeypatch.syspath_prepend(str(pkg.parent))
+    probe = importlib.import_module("quack_downstream_probe")
+    monkeypatch.setitem(sys.modules, "quack_downstream_probe", probe)  # removed again at teardown
+    assert function_semantic_key(probe.make_scale(0.5)) != function_semantic_key(
+        probe.make_scale(2.0)
+    )
+    assert function_semantic_key(from_dlpack)[0] == "extern_function"
+
+
+def test_epi_mod_sink_order_is_identity():
+    """Sinks are minted into the kernel's EpilogueArguments in declaration
+    order, so two mods that differ only in that order are two kernels with
+    different launch ABIs. The digest used to sort them."""
+
+    def fn(acc):
+        return {"D": acc, "lo": acc, "hi": acc}
+
+    lo, hi = ColVecReduce("lo"), ColVecReduce("hi", combine="max")
+    ab = gemm_epilogue(reduces={"lo": lo, "hi": hi})(fn)
+    ba = gemm_epilogue(reduces={"hi": hi, "lo": lo})(fn)
+    assert ab.semantic_digest != ba.semantic_digest
+    assert ab.semantic_digest == gemm_epilogue(reduces={"lo": lo, "hi": hi})(fn).semantic_digest
+
+
+def test_epi_mod_identity_is_its_content():
+    """Static op config changes a mod's identity; a by-value copy keeps it.
+    The jit cache's disk key sees the digest and not the object, so a copy
+    in another process asks for, and mints, the same kernel."""
+    import cloudpickle
+
+    from quack.cache.jit import _key_to_hash
     from quack.rounding import RoundingMode
 
     assert _cache_add_mod.semantic_digest != _cache_max_mod.semantic_digest
     # trailing (): arg_forms; trailing False: add_to_output
     mint_key = ((), 10, False, False, (), RoundingMode.RN, (), False)
-    ref = pickle.loads(pickle.dumps(_cache_add_mod._class_ref(mint_key)))
-    cls = resolve_gemm_class(ref)
+    copy = cloudpickle.loads(cloudpickle.dumps(_cache_add_mod))
+    assert copy is not _cache_add_mod and copy.semantic_digest == _cache_add_mod.semantic_digest
+    # equal by content, so the in-memory jit cache (keyed by the arguments)
+    # holds one entry and one mod per digest however often a mod is rebuilt
+    assert copy == _cache_add_mod != _cache_max_mod
+    assert {(_cache_add_mod, mint_key): "kernel"}[(copy, mint_key)] == "kernel"
+
+    def key(mod):  # shaped like _compile_gemm_epi's: (epi_mod, mint_key) first
+        return _key_to_hash(("_compile_gemm_epi", (mod, mint_key), (128, 128)))
+
+    assert key(copy) == key(_cache_add_mod) != key(_cache_max_mod)
+    cls = copy._mint(*mint_key)
     assert cls._epi_mod_class_semantic_key == (_cache_add_mod.semantic_digest, mint_key)
 
 
-def test_epi_mod_local_payload_identity_and_consumption():
-    cloudpickle = pytest.importorskip("cloudpickle")  # noqa: F841
-    from quack.cache.async_compile import PoolPayload
-    from quack.gemm_runtime.identity import LOCAL_EPI_MODS, install_epi_mod_payload
-    from quack.rounding import RoundingMode
+def test_epi_mod_ships_by_value_after_eager_call():
+    """An eager call leaves compiled launch plans in the mod's process-local
+    caches. They hold tvm-ffi functions, which do not pickle, so the copy an
+    async-compile worker receives must drop them: with one left in, the pool
+    refused the mod's next cold kernel and it compiled in-process."""
+    import cloudpickle
 
     def build():
         @gemm_epilogue()
-        def local_epi(acc):
-            return {"D": acc}
+        def local_scaled(acc, alpha):
+            return {"D": acc * alpha}
 
-        return local_epi
+        return local_scaled
 
     mod = build()
-    mint_key = ((), 10, False, False, (), RoundingMode.RN, (), False)
-    ref = mod._class_ref(mint_key)
-    payload = ref.__quack_pool_payload__()
-    assert isinstance(payload, PoolPayload)
-    assert payload.identity == mod.semantic_digest
+    torch.manual_seed(31)
+    m, n, k = 256, 384, 512
+    A = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / math.sqrt(k) * 4
+    B = torch.randn(k, n, device="cuda", dtype=torch.bfloat16) / math.sqrt(k) * 4
+    # Populate this instance's caches. The digest-keyed autotuner can hold an
+    # equal mod from an earlier async attempt and cache the plan on that one.
+    out = mod(A, B, alpha=2.0, tuned=False)["D"]
+    _rel_check(out, 2.0 * (A.float() @ B.float()), "eager")
+    assert mod._plan_cache and mod._call_cache, "precondition: the eager call cached its plan"
 
-    # Model the separate worker: it starts without the submitter's registry.
-    assert LOCAL_EPI_MODS.resolve(mod.semantic_digest) is mod  # consumes (pops)
-    with pytest.raises(ValueError, match="digest mismatch"):
-        install_epi_mod_payload("wrong-digest", payload.data)
-    assert LOCAL_EPI_MODS.resolve(mod.semantic_digest) is None
-
-    install_epi_mod_payload(payload.identity, payload.data)
-    resolve_gemm_class(ref)  # consumes the installed payload
-    assert LOCAL_EPI_MODS.resolve(mod.semantic_digest) is None
+    shipped = cloudpickle.loads(cloudpickle.dumps(mod))  # what the pool sends a worker
+    assert shipped.semantic_digest == mod.semantic_digest
+    assert not any(getattr(shipped, name) for name in mod._PROCESS_LOCAL_CACHES)
+    assert mod._plan_cache and mod._call_cache, "the submitter keeps its own caches"
 
 
 def test_epi_scalar_fixed_abi():
@@ -215,7 +738,7 @@ def test_epi_mod_norm_gelu(batched):
         epi_args=dict(rstd=rstd, weight=weight, postact=postact),
         tile_M=128,
         tile_N=256,
-        cluster_M=2,
+        cluster_M=_CLUSTER_M,
         cluster_N=1,
     )
 
@@ -241,7 +764,7 @@ def test_epi_mod_norm_gelu(batched):
             epi_args=dict(mAuxOut=postact2, mRowVecBroadcast=weight, mColVecBroadcast=rstd),
             tile_M=128,
             tile_N=256,
-            cluster_M=2,
+            cluster_M=_CLUSTER_M,
             cluster_N=1,
         )
         _rel_check(D, D2.float(), "D vs handwritten", tol=1e-3)
@@ -256,19 +779,52 @@ def async_probe_epi(acc, alpha):
     return {"D": acc * alpha}
 
 
-def test_epi_mod_async_compile(tmp_path, monkeypatch):
+def test_epi_mod_compile_key_has_one_spelling(monkeypatch):
+    """``rounding_mode`` reaches EpiMod.gemm as the enum from eager callers
+    and as a plain int from the torch custom op: one kernel, so one disk key
+    (the same check as test_gemm_compile_key_has_one_spelling, for the
+    epilogue compile path)."""
+    import quack.gemm_runtime.host as host
+    from quack.cache.jit import _key_to_hash
+    from quack.rounding import RoundingMode
+
+    class _Seen(Exception):
+        pass
+
+    keys = []
+
+    def spy(*args, **kwargs):
+        keys.append(_key_to_hash(("_compile_gemm_epi", args, tuple(sorted(kwargs.items())))))
+        raise _Seen  # the key is all we need: no compile, no launch
+
+    monkeypatch.setattr(host, "_compile_gemm_epi", spy)
+    A = torch.randn(1, 256, 256, device="cuda", dtype=torch.bfloat16)
+    B = torch.randn(1, 256, 256, device="cuda", dtype=torch.bfloat16)
+    D = torch.empty(1, 256, 256, device="cuda", dtype=torch.bfloat16)
+    for mode in (RoundingMode.RN, 0):
+        monkeypatch.setattr(async_probe_epi, "_plan_cache", {})
+        with pytest.raises(_Seen):
+            async_probe_epi.gemm(
+                A,
+                B,
+                D,
+                epi_args=dict(alpha=2.0),
+                tile_M=128,
+                tile_N=128,
+                cluster_M=1,
+                cluster_N=1,
+                rounding_mode=mode,
+            )
+    assert keys[0] == keys[1]
+
+
+def test_epi_mod_async_compile(through_pool):
     """Async-compile pool end-to-end for minted epilogue kernels: a
-    module-anchored mod resolves by import in the worker, a factory-local mod
-    ships by value (cloudpickle payload side-channel). A fresh CACHE_DIR
-    forces cold misses through the pool; the test fails if the pool was
-    bypassed (no submission) or a worker failed (in-process fallback warns)."""
-    import time
-    import warnings
+    module-level mod and one made inside a function both reach the worker by
+    value (cloudpickle). Fails if the pool was bypassed (no submission) or
+    a kernel compiled in-process (see ``through_pool``)."""
+    import cloudpickle  # noqa: F401
 
-    import quack.cache as cache_state
-    from quack.cache import async_compile
-
-    pytest.importorskip("cloudpickle")
     device = "cuda"
     torch.random.manual_seed(25)
 
@@ -284,49 +840,84 @@ def test_epi_mod_async_compile(tmp_path, monkeypatch):
     B = torch.randn((l, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
     ref = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
     cases = [
-        ("by-import", async_probe_epi, dict(alpha=2.0), 2.0 * ref),
-        ("payload", build(0.25), dict(alpha=3.0), 3.0 * ref + 0.25),
+        ("module-level", async_probe_epi, dict(alpha=2.0), 2.0 * ref),
+        ("function-local", build(0.25), dict(alpha=3.0), 3.0 * ref + 0.25),
     ]
-
-    monkeypatch.setattr(cache_state, "CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(cache_state, "CACHE_ENABLED", True)
-    with async_compile.pool_scope() as pool:
-        submitted_before = pool.n_submitted
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            for label, mod, eargs, expected in cases:
-                D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
-                deadline = time.monotonic() + 180
-                while True:
-                    try:
-                        mod.gemm(
-                            A,
-                            B,
-                            D,
-                            epi_args=eargs,
-                            tile_M=128,
-                            tile_N=128,
-                            cluster_M=1,
-                            cluster_N=1,
-                        )
-                        break
-                    except async_compile.CompilePending:
-                        assert time.monotonic() < deadline, f"{label}: compile never completed"
-                        time.sleep(0.2)
-                _rel_check(D, expected, label)
-        fallbacks = [str(w.message) for w in caught if "async compile failed" in str(w.message)]
-        assert not fallbacks, f"pool worker failed, compiled in-process instead: {fallbacks}"
-        assert pool.n_submitted - submitted_before == 2, (
-            f"expected both epilogue compiles to go through the pool, "
-            f"got {pool.n_submitted - submitted_before} submissions"
+    for label, mod, eargs, expected in cases:
+        D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
+        _, compiled = through_pool(
+            lambda: mod.gemm(
+                A, B, D, epi_args=eargs, tile_M=128, tile_N=128, cluster_M=1, cluster_N=1
+            )
         )
+        assert compiled == 1, f"{label}: the compile did not go through the pool"
+        _rel_check(D, expected, label)
+
+
+@pytest.mark.long_running  # ~5 s: starts a fresh interpreter
+def test_library_mods_ship_to_a_fresh_process(tmp_path):
+    """The epilogues of quack.epilogue.{library,rotary,scaled_exp}, a few
+    factory products and four transforms survive the trip to an async-compile
+    worker: pickled by value here, unpickled in a fresh process, and able to
+    mint their classes there. It checks that a mod ships and mints, not that
+    the worker traces the same math. A library mod that holds something
+    unpicklable would otherwise show up only as an in-process compile, on
+    the one arch whose tests use it."""
+    import subprocess
+    import sys
+    import textwrap
+
+    import cloudpickle
+
+    from quack.epilogue import library, rotary, scaled_exp
+    from quack.epilogue.frontend import EpiMod
+    from quack.linear_cross_entropy import _lce_dw_scale, _lce_dx_scale
+    from quack.operand_transform import dropout_a
+    from quack.operand_transform.formats import W4_FORMATS
+    from quack.rounding import RoundingMode
+
+    epi_mods = {
+        f"{module.__name__}.{name}": value
+        for module in (library, rotary, scaled_exp)
+        for name, value in vars(module).items()
+        if isinstance(value, EpiMod)
+    }
+    epi_mods["linear_act_mod"] = library.linear_act_mod(
+        "gelu_tanh_approx", gated=False, has_c=True, has_rowvec=False, has_colvec=True
+    )
+    epi_mods["dact_mod"] = library.dact_mod("relu", has_scale=True, has_reduce=True)
+    epi_mods["sq_reduce_mod"] = library.sq_reduce_mod(has_c=False, has_rowvec=True, has_aux=True)
+    epi_mods["gated_quant_mod"] = library.gated_quant_mod("geglu")
+    transforms = [_lce_dx_scale, _lce_dw_scale, dropout_a(0.3), W4_FORMATS["qtip2s"]]
+
+    mint_key = ((), 10, False, False, (), RoundingMode.RN, (), False)
+    digests = [mod.semantic_digest for mod in (*epi_mods.values(), *transforms)]
+    shipped = tmp_path / "shipped.pkl"
+    # exactly how the pool serializes a compile request's arguments
+    shipped.write_bytes(cloudpickle.dumps((epi_mods, transforms, mint_key, digests)))
+    child = textwrap.dedent(
+        """
+        import pickle, sys
+
+        epi_mods, transforms, mint_key, digests = pickle.load(open(sys.argv[1], "rb"))
+        assert [m.semantic_digest for m in (*epi_mods.values(), *transforms)] == digests
+        for name, mod in epi_mods.items():
+            cls = mod._mint(*mint_key)  # what _compile_gemm_epi does with (epi_mod, mint_key)
+            assert cls._epi_mod_class_semantic_key == (mod.semantic_digest, mint_key), name
+        print("received", len(epi_mods), "epilogues", len(transforms), "transforms")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", child, str(shipped)], capture_output=True, text=True, timeout=600
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"received {len(epi_mods)} epilogues {len(transforms)} transforms" in result.stdout
 
 
 def test_epi_mod_factory_local():
     """An EpiMod never bound to a module global (factory-local, closure-
-    carrying) must still plan/compile: it gets an ``epi_mod_local`` ref
-    resolved through the process registry, and under --async-compile the
-    pool ships it by value (cloudpickle payload side-channel)."""
+    carrying) must still plan/compile, and under --async-compile the pool
+    ships it by value (cloudpickle)."""
     device = "cuda"
     torch.random.manual_seed(24)
 
@@ -492,7 +1083,7 @@ def test_epi_mod_dact():
         epi_args=dict(postact=postact),
         tile_M=128,
         tile_N=256,
-        cluster_M=2,
+        cluster_M=_CLUSTER_M,
         cluster_N=1,
     )
 
@@ -514,7 +1105,7 @@ def test_epi_mod_dact():
         epi_args=dict(mAuxOut=postact2),
         tile_M=128,
         tile_N=256,
-        cluster_M=2,
+        cluster_M=_CLUSTER_M,
         cluster_N=1,
     )
     _rel_check(dx, dx2.float(), "dx vs handwritten", tol=1e-3)
@@ -530,7 +1121,7 @@ def test_epi_mod_dgelu_dbias(m):
     device = "cuda"
     torch.random.manual_seed(4)
     l, n, k = 2, 1024, 736
-    tile_M, tile_N, cluster_M = 128, 256, 2
+    tile_M, tile_N, cluster_M = 128, 256, _CLUSTER_M
     cta_tile_M = cta_tile_shape_m(tile_M, cluster_M, torch.cuda.get_device_capability()[0])
     dout = torch.randn((l, m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
     W = torch.randn((l, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
@@ -622,7 +1213,7 @@ def test_epi_mod_rms_fused(tile_N):
 # cluster_M=2 with tile_M=128 gives cta_tile_m=64 + 2-CTA on SM100, i.e. the
 # (2, 2) epilogue warp shape. The half-N gated aux store used to corrupt warp 1's
 # smem there (~27% of postact wrong); see TileStore._make_tiled_copy_r2s.
-@pytest.mark.parametrize("cluster_M", [1, 2])
+@pytest.mark.parametrize("cluster_M", [1, pytest.param(2, marks=_needs_multicast)])
 def test_epi_mod_gated_swiglu(cluster_M):
     """GemmGated as a mod, cross-checked against the hand-written kernel."""
     device = "cuda"
@@ -663,7 +1254,7 @@ def test_epi_mod_gated_swiglu(cluster_M):
     _rel_check(postact, postact2.float(), "postact vs handwritten", tol=1e-3)
 
 
-@pytest.mark.parametrize("cluster_M", [1, 2])
+@pytest.mark.parametrize("cluster_M", [1, pytest.param(2, marks=_needs_multicast)])
 def test_epi_mod_gated_operands_and_d(cluster_M):
     """Gated mod with rowvec (per-lane tuple), colvec (scalar), and D writeback."""
     device = "cuda"
@@ -2474,7 +3065,14 @@ def test_epi_mod_multi_output_mixed_dtype():
     y1 = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
     y2 = torch.empty((l, m, n), device=device, dtype=torch.float32)  # mixed dtype
     dual_out.gemm(
-        A, B, D, epi_args=dict(y1=y1, y2=y2), tile_M=128, tile_N=256, cluster_M=2, cluster_N=1
+        A,
+        B,
+        D,
+        epi_args=dict(y1=y1, y2=y2),
+        tile_M=128,
+        tile_N=256,
+        cluster_M=_CLUSTER_M,
+        cluster_N=1,
     )
     ref = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
     _rel_check(D, ref, "D")

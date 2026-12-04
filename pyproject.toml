@@ -5,16 +5,18 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "quack-kernels"
 dynamic = ["version"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
-    "nvidia-cutlass-dsl>=4.7",
+    "nvidia-cutlass-dsl[cu13]>=4.8.1",
+    "numpy",
     "torch",
     "apache-tvm-ffi>=0.1.6,<0.2",
     "einops",
+    "cloudpickle",
 ]
 
 [project.optional-dependencies]
-cu13 = ["nvidia-cutlass-dsl[cu13]>=4.7"]
+cu13 = []  # Backward compatibility: CUDA 13 is now the default.
 heuristics = ["nvidia-matmul-heuristics"]
 jax = ["jax", "jax-tvm-ffi"]
 bench = ["pandas", "tyro"]
@@ -31,16 +33,6 @@ include = ["quack*"]
 
 [tool.setuptools.dynamic]
 version = {attr = "quack.__version__"}
-
-[[tool.uv.index]]
-name = "pytorch-cu132"
-url = "https://download.pytorch.org/whl/cu132"
-explicit = true
-
-[tool.uv.sources]
-torch = [
-    { index = "pytorch-cu132", marker = "extra == 'cu13'" },
-]
 
 [tool.pytest.ini_options]
 # Disable pytest plugins we don't need. These add per-test hook dispatch and
@@ -78,6 +70,9 @@ line-length = 100
 exclude = [".#*"]
 
 [tool.ruff.lint]
+# Ruff's default rule set, spelled out: ruff 0.16 widened the default from
+# these four groups to ~400 rules, which is not what this repo lints against.
+select = ["E4", "E7", "E9", "F"]
 extend-select = ["B904"]
 ignore = [
     "E731",  # do not assign a lambda expression, use a def

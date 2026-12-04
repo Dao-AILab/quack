@@ -1,14 +1,22 @@
 # tests/test_layernorm.py
 
+import math
+
 import pytest
 import torch
 
+from quack.cute_dsl_utils import get_device_capacity
 from quack.rmsnorm import (
     layernorm_bwd,
     layernorm_fwd,
     layernorm_mean_ref,
     layernorm_ref,
     layernorm_rstd_ref,
+)
+from quack.rmsnorm_config import (
+    RmsNormBwdConfig,
+    RmsNormFwdConfig,
+    _max_dynamic_smem_bytes,
 )
 
 # (atol, rtol) per dtype: fwd is a single normalization, bwd chains two
@@ -42,17 +50,44 @@ def test_layernorm_forward_backward(M, N, input_dtype, eps, has_bias):
     training step would. Where the bwd kernel doesn't support the shape, the
     fwd is still validated (skip_bwd), mirroring test_rmsnorm_forward_backward.
     """
+    # Skip shapes that exceed per-CTA opt-in dynamic SMEM on lower-SMEM / smaller-cluster GPUs.
+    # For the power-of-2 N grid above (all N <= 262144 fit on SM90/SM100 227 KB, max cluster 16):
+    # - SM120 (99 KB, max cluster 8): skips fwd for N > 131072 (fp32); skips bwd for
+    #   N > 131072 (bf16/fp16) and N > 65536 (fp32).
+    # - SM80 (163 KB, no clusters): skips fwd for N > 65536 (bf16/fp16) / N > 32768 (fp32);
+    #   skips bwd for N > 32768 (bf16/fp16) / N > 16384 (fp32).
+    # - SM86/SM89 (99 KB, no clusters): skips fwd for N > 32768 (bf16/fp16) / N > 16384 (fp32);
+    #   skips bwd for N > 16384 (bf16/fp16) / N > 8192 (fp32).
     device = "cuda"
-    skip_bwd = N > 128 * 1024 and input_dtype == torch.float32  # bwd: not enough smem for fp32
-    major, _ = torch.cuda.get_device_capability()
-    if major == 12:
-        # SM12x 99 KB SMEM: fwd holds input tile in smem; fp32 exceeds when N/cluster_n > ~25K
-        fwd_smem_n_limit = 131072 if input_dtype == torch.float32 else 262144
-        if N > fwd_smem_n_limit:
-            pytest.skip("SM12x: exceeds 99 KB SMEM")
-        # bwd double-buffers x and dout tiles, so its limit is tighter; run fwd-only above it.
-        bwd_smem_n_limit = 32768 if input_dtype == torch.float32 else 65536
-        skip_bwd = skip_bwd or N > bwd_smem_n_limit
+    major, _ = get_device_capacity()
+    cap = _max_dynamic_smem_bytes()
+    x_bits = input_dtype.itemsize * 8
+    vecsize = math.gcd(N, 128 // max(x_bits, 32))  # weight is fp32
+    fwd_cfg = RmsNormFwdConfig.from_analytical_heuristic(
+        N, x_bits, is_layernorm=True, vecsize=vecsize
+    )
+    if (
+        cap
+        and fwd_cfg.smem_bytes(N, x_bits, vecsize=vecsize, arch_major=major, is_layernorm=True)
+        > cap
+    ):
+        pytest.skip(f"sm_{major}x: fwd exceeds {cap} B opt-in SMEM")
+    bwd_cfg = RmsNormBwdConfig.from_analytical_heuristic(
+        N,
+        x_bits,
+        x_bits,
+        T_hint=M,
+        num_acc=1 + int(has_bias),
+        vecsize=vecsize,
+        is_layernorm=True,
+    )
+    skip_bwd = bool(
+        cap
+        and bwd_cfg.smem_bytes(
+            N, x_bits, x_bits, vecsize=vecsize, arch_major=major, is_layernorm=True
+        )
+        > cap
+    )
 
     fwd_atol, fwd_rtol = TOLERANCES_FWD[input_dtype]
     bwd_atol, bwd_rtol = TOLERANCES_BWD[input_dtype]

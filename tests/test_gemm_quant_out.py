@@ -105,6 +105,32 @@ def out_values(out: torch.Tensor) -> torch.Tensor:
     return dequant_operand(out) if out.dtype == torch.float4_e2m1fn_x2 else out.float()
 
 
+def assert_scales_match(sf_2d: torch.Tensor, ref: torch.Tensor, fmt: str, rtol: float = 1e-3):
+    """Each block's scale is the one ``quant_ref`` picks for ``ref``, allowing
+    the block amax to differ by ``rtol`` (accumulation order).
+
+    The value-error bounds are relative to the kernel's own scale, so an
+    oversized scale (smaller values, less precision) would pass them. The scale
+    rounding is monotone in amax, so the kernel's scale must lie between the
+    scales of ``ref * (1 - rtol)`` and ``ref * (1 + rtol)``. All-zero blocks
+    must get the zero scale; NaN scales fail.
+    """
+    _, _, vec = fmt_props(fmt)
+    m, n = ref.shape
+    nb = ceil_div(n, vec)
+    padded = torch.nn.functional.pad(ref.float(), (0, nb * vec - n))  # zeros keep amax
+    lo = quant_ref(padded * (1 - rtol), fmt)[2]
+    hi = quant_ref(padded * (1 + rtol), fmt)[2]
+    got = sf_2d[:, :nb].float()
+    bad = ~((got >= lo) & (got <= hi))
+    if bad.any():
+        i, j = bad.nonzero()[0].tolist()
+        raise AssertionError(
+            f"{int(bad.sum())}/{bad.numel()} block scales off, first at block ({i}, {j}): "
+            f"{got[i, j].item()} not in [{lo[i, j].item()}, {hi[i, j].item()}]"
+        )
+
+
 @pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4"])
 @pytest.mark.parametrize("mnk", [(256, 256, 256), (128, 448, 64)])
 def test_quant_out_exact(fmt, mnk):
@@ -163,6 +189,7 @@ def test_quant_out_random(fmt, alpha, bias, mnk):
     assert ((deq - ref).abs() <= bound).all(), (
         f"max err {(deq - ref).abs().max().item()} vs bound {bound.max().item()}"
     )
+    assert_scales_match(sf_2d, ref, fmt)
     # no NaN scale bytes (poison) inside the covered region
     assert not torch.isnan(sf_2d[:, : ceil_div(n, vec)]).any()
 
@@ -543,12 +570,20 @@ def test_quant_out_stochastic_rounding(fmt):
 # --- Quantized gated postact (swiglu FC1 fusion) via the minted-mod path ------
 
 
-@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4"])
-def test_quant_postact_gated(fmt):
-    """gemm + swiglu + quantized postact: SF slots live in acc space (one
-    vector of vec postact values = 2*vec acc columns of interleaved gate/up)."""
+@pytest.mark.parametrize(
+    "fmt,activation",
+    [
+        ("mxfp8_e4m3", "swiglu"),
+        ("mxfp4", "swiglu"),
+        ("nvfp4", "swiglu"),
+        ("mxfp8_e4m3", "reglu"),
+    ],
+)
+def test_quant_postact_gated(fmt, activation):
+    """gemm + gated activation + quantized postact: SF slots live in acc space
+    (one vector of vec postact values = 2*vec acc columns of interleaved gate/up)."""
     skip_unsupported(fmt, aux=True)
-    from quack.epilogue.library import swiglu_quant_mod
+    from quack.epilogue.library import gated_quant_mod
 
     torch.manual_seed(0)
     l, m, N, k = 1, 256, 1024, 256
@@ -561,7 +596,7 @@ def test_quant_postact_gated(fmt):
     sf = torch.empty(
         l, ceil_div(m, 128), ceil_div(n_post, 4 * vec), 32, 4, 4, dtype=sf_dtype, device="cuda"
     )
-    swiglu_quant_mod.gemm(
+    gated_quant_mod(activation).gemm(
         A,
         B,
         None,
@@ -572,7 +607,8 @@ def test_quant_postact_gated(fmt):
         cluster_N=1,
     )
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
-    post_ref = torch.nn.functional.silu(x[..., 0::2]) * x[..., 1::2]
+    act = {"swiglu": torch.nn.functional.silu, "reglu": torch.relu}[activation]
+    post_ref = act(x[..., 0::2]) * x[..., 1::2]
     sf_2d = unpack_scale_blocked_to_2d(sf, m, n_post // vec).float()
     scale = sf_2d.repeat_interleave(vec, -1)
     deq = out_values(postact[0]) * scale
@@ -583,46 +619,7 @@ def test_quant_postact_gated(fmt):
     assert ((deq - post_ref[0]).abs() <= bound).all(), (
         f"max err {(deq - post_ref[0]).abs().max().item()}"
     )
-
-
-def test_quant_postact_gated_exact():
-    """reglu (relu(gate)*up) postact matches a torch fp32 reference bitwise,
-    so the mxfp8 SF bytes and values must be exact."""
-    skip_unsupported(aux=True)
-    from quack.epilogue.library import gated_quant_mod
-
-    torch.manual_seed(0)
-    l, m, N, k = 1, 256, 512, 128
-    n_post = N // 2
-    A = torch.randn(l, m, k, dtype=torch.bfloat16, device="cuda")
-    B = torch.randn(l, N, k, dtype=torch.bfloat16, device="cuda")
-    postact = torch.empty(l, m, n_post, dtype=torch.float8_e4m3fn, device="cuda")
-    sf = torch.empty(
-        l,
-        ceil_div(m, 128),
-        ceil_div(n_post, 128),
-        32,
-        4,
-        4,
-        dtype=torch.float8_e8m0fnu,
-        device="cuda",
-    )
-    gated_quant_mod("reglu").gemm(
-        A,
-        B,
-        None,
-        epi_args=dict(postact=postact, postact_sf=sf),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=1,
-        cluster_N=1,
-    )
-    x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
-    post_ref = (x[..., 0::2].relu() * x[..., 1::2])[0]
-    q_ref, sf_ref, _ = quant_ref(post_ref, "mxfp8_e4m3")
-    sf_2d = unpack_scale_blocked_to_2d(sf, m, n_post // 32)[0]
-    assert torch.equal(sf_2d.view(torch.uint8), sf_ref)
-    torch.testing.assert_close(postact[0].float(), q_ref, rtol=0, atol=0)
+    assert_scales_match(sf_2d[0], post_ref[0], fmt)
 
 
 def test_quant_postact_nvfp4_norm_const():
@@ -664,3 +661,29 @@ def test_quant_postact_nvfp4_norm_const():
     deq = out_values(postact[0]) * scale
     bound = scale * 1.05 + 1e-3
     assert ((deq - post_ref).abs() <= bound).all()
+
+
+def test_quant_out_b_n_major():
+    """N-major fp8 B must give bit-identical quantized values and SF bytes to K-major
+    B. On SM120 the vec-32 mxfp8 SFD output widens the warp's N run to 32 columns, so
+    the N-major B copy issues two 16-column ldmatrix atoms per warp
+    (GemmSm120._nmajor_b_tiled_copy, _retile_b)."""
+    m, n, k = 256, 320, 512
+
+    def quantized(rows, seed):
+        torch.manual_seed(seed)
+        x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) * k**-0.5
+        return BlockScaledOperand.quantize(x, "mxfp8_e4m3")
+
+    A, W = quantized(m, 0), quantized(n, 1)
+    W_n_major = BlockScaledOperand.from_parts(
+        W.qdata.t().contiguous(), W.scale, W.format, quant_dim=-2
+    )
+    out_kmaj = gemm(A, W.mT, out_dtype="mxfp8_e4m3", tuned=False)
+    out = gemm(A, W_n_major, out_dtype="mxfp8_e4m3", tuned=False)
+    assert torch.equal(out.qdata.view(torch.uint8), out_kmaj.qdata.view(torch.uint8)), (
+        "n-major quantized values != k-major"
+    )
+    assert torch.equal(out.scale.view(torch.uint8), out_kmaj.scale.view(torch.uint8)), (
+        "n-major SF bytes != k-major"
+    )

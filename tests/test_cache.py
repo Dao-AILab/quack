@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 
 # Note: ``quack.cache`` is intentionally re-imported inside each test below;
 # the inside-function import makes the dependency explicit at the test
@@ -69,6 +71,7 @@ def test_jit_module_sees_live_flags():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.long_running  # ~8 s: starts several interpreters
 def test_jit_cache_lock_serializes_redundant_compiles(tmp_path):
     """N concurrent processes hitting the same cold key compile exactly once.
 
@@ -206,26 +209,50 @@ def test_jit_cache_lock_serializes_redundant_compiles(tmp_path):
     )
 
 
+def test_warm_load_marks_fingerprint_dir_in_use(tmp_path, monkeypatch):
+    """A process that only reads a warm cache still bumps the fingerprint
+    directory's mtime. A load adds no directory entries, so without the bump
+    the directory keeps the mtime of its last compile, and CI's mtime-based
+    prune (shared across runners) can delete a directory another run is
+    reading."""
+    from pathlib import Path
+
+    import cutlass.cute as cute
+
+    import quack.cache as cache_state
+    from quack.cache import async_compile, jit
+
+    monkeypatch.setattr(cache_state, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(cache_state, "CACHE_ENABLED", True)
+    monkeypatch.setattr(async_compile, "_active_pool", None)  # compile right here
+    # The .o written below is a placeholder; loading it returns a stub.
+    monkeypatch.setattr(cute.runtime, "load_module", lambda path, enable_tvm_ffi=True: {"func": 1})
+
+    class _Compiled:
+        def export_to_c(self, object_file_path, function_name):
+            Path(object_file_path).write_bytes(b"placeholder-o")
+
+    @jit.jit_cache
+    def _compile_stub(key):
+        return _Compiled()
+
+    _compile_stub("k")  # cold: compile + export
+    fingerprint_dir = tmp_path / jit._compute_source_fingerprint()
+    assert any(fingerprint_dir.glob("*.o"))
+
+    # A later process: nothing in memory, directory last modified a week ago.
+    _compile_stub.cache_clear()
+    jit._mark_in_use.cache_clear()
+    week_ago = fingerprint_dir.stat().st_mtime - 8 * 86400
+    os.utime(fingerprint_dir, (week_ago, week_ago))
+
+    assert _compile_stub("k") == 1  # warm load, no new directory entries
+    assert fingerprint_dir.stat().st_mtime > week_ago + 7 * 86400
+
+
 # ---------------------------------------------------------------------------
 # R4: register_fake schema-split is auto-derived from the eager signature
 # ---------------------------------------------------------------------------
-
-
-def test_parse_concat_layout_roundtrip():
-    """``_parse_concat_layout`` is the shared str↔tuple helper used by both
-    eager bodies and the fake registration. A regression that breaks one
-    side without the other reintroduces the 7acaadd compile-key drift.
-    """
-    from quack.gemm_interface import _parse_concat_layout
-
-    assert _parse_concat_layout(None) is None
-    assert _parse_concat_layout("") is None  # empty string → None
-    assert _parse_concat_layout("a") == ("a",)
-    assert _parse_concat_layout("a,b") == ("a", "b")
-    # Idempotency: pre-converted tuples pass through unchanged so callers can
-    # chain through the helper without checking the input type first.
-    assert _parse_concat_layout(("a", "b")) == ("a", "b")
-    assert _parse_concat_layout(()) == ()
 
 
 def test_merge_tensor_helper():
@@ -241,3 +268,52 @@ def test_merge_tensor_helper():
 # ---------------------------------------------------------------------------
 # Smoke: module imports / re-imports stay consistent
 # ---------------------------------------------------------------------------
+
+
+def test_gemm_compile_key_has_one_spelling(monkeypatch):
+    """One kernel, one disk key. ``rounding_mode`` reaches the plan builder as
+    the RoundingMode enum from eager callers and as a plain int from the
+    torch custom op. The two are equal, so they share an in-memory entry, but
+    they pickle differently: the same kernel was compiled and stored twice."""
+    import pickle
+
+    import pytest
+    import torch
+
+    import quack.gemm as G
+    import quack.gemm_runtime.host as host
+    from quack.rounding import RoundingMode
+
+    if not torch.cuda.is_available():
+        pytest.skip("the plan builder reads the device capability")
+
+    class _Seen(Exception):
+        pass
+
+    A = torch.randn(1, 256, 256, device="cuda", dtype=torch.bfloat16)
+    B = torch.randn(1, 256, 256, device="cuda", dtype=torch.bfloat16)
+    D = torch.empty(1, 256, 256, device="cuda", dtype=torch.bfloat16)
+    for pair in ((RoundingMode.RN, 0), (RoundingMode.RS, int(RoundingMode.RS))):
+        keys = []
+
+        def spy(*args, **kwargs):
+            keys.append(pickle.dumps((args, kwargs)))
+            raise _Seen  # the key is all we need: no compile, no launch
+
+        monkeypatch.setattr(host, "_compile_gemm_epi", spy)
+        for mode in pair:
+            monkeypatch.setattr(G, "_gemm_plan_cache", {})
+            with pytest.raises(_Seen):
+                G.gemm(
+                    A,
+                    B,
+                    D,
+                    None,
+                    None,
+                    tile_M=128,
+                    tile_N=128,
+                    cluster_M=1,
+                    cluster_N=1,
+                    rounding_mode=mode,
+                )
+        assert keys[0] == keys[1]

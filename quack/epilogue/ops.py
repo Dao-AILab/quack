@@ -28,6 +28,7 @@ from cutlass.cute.nvgpu import warp
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 from cutlass.experimental import primitives as prims
+from cutlass.tensor_utils import LayoutEnum
 
 import torch
 
@@ -82,7 +83,7 @@ def setup_epi_tensor(gemm, tensor, epi_tile=None, op_type="store", stage=None):
     if stage is None:
         stage = gemm.epi_stage
     dtype = tensor.element_type
-    layout = cutlass.utils.LayoutEnum.from_tensor(tensor)
+    layout = LayoutEnum.from_tensor(tensor)
     utils_cls = blackwell_helpers if gemm.arch >= 100 else sm90_utils
     smem_layout_staged = utils_cls.make_smem_layout_epi(dtype, layout, epi_tile, stage)
     # Ragging-for-TMA is for varlen_m stores that need a per-batch row offset baked
@@ -319,6 +320,8 @@ class EpiOp:
     #            one rescale per subtile instead of per element).
     #   None: not usable from the fn frontend (hand-written mixins only).
     fn_port = None
+    is_mutated = False
+    optional = False
 
     def fn_prepare(self, gemm, state, paired):
         """Per-subtile port state derived from this op's begin_loop result.
@@ -334,8 +337,25 @@ class EpiOp:
         with the accumulator tile fragment."""
         raise NotImplementedError
 
-    def __init__(self, name):
+    def __init__(self, name=None):
         self.name = name
+
+    def bind_name(self, name: str):
+        """Bind an unnamed default-value port marker (e.g. ``bias=RowVec()``) to
+        its parameter name on ``@gemm_epilogue`` initialization."""
+        if self.name == name:
+            return self
+        if self.name is not None:
+            raise ValueError(f"op {self!r} is already named {self.name!r}, cannot bind to {name!r}")
+        import copy as _copy
+
+        cloned = _copy.copy(self)
+        cloned.name = name
+        return cloned
+
+    def is_inactive_value(self, value) -> bool:
+        """True when ``value`` means this optional port should compile out."""
+        return value is None
 
     def config_key(self):
         """Picklable static configuration that affects generated code.
@@ -377,6 +397,14 @@ class EpiOp:
             return None
 
         return (torch2cute_dtype_map[value.dtype], value.ndim)
+
+    def is_absent_key(self, key) -> bool:
+        """True when ``host_arg_key``'s descriptor means the op is compiled out."""
+        return key is None
+
+    def tile_n_valid(self, tile_n: int, value) -> bool:
+        """True when ``tile_n`` satisfies this op's per-argument geometry constraint."""
+        return True
 
     def host_fake_arg(self, key, fctx):
         """Fake trace-time argument reconstructed from ``host_arg_key``'s
@@ -520,12 +548,22 @@ class Scalar(EpiOp):
 
     fn_port = "scalar"
 
-    def __init__(self, name, dtype=None):
+    def __init__(self, name=None, dtype=None, neutral=None):
         super().__init__(name)
         self.dtype = dtype
+        self.neutral = neutral
 
     def config_key(self):
-        return (self.dtype,)
+        return (self.dtype,) if self.neutral is None else (self.dtype, self.neutral)
+
+    def is_inactive_value(self, value) -> bool:
+        if value is None:
+            return True
+        if self.neutral is not None and not isinstance(
+            value, (torch.Tensor, torch.SymInt, torch.SymFloat, torch.SymBool)
+        ):
+            return value == self.neutral
+        return False
 
     def _target_dtype(self):
         return self.dtype if self.dtype is not None else Float32
@@ -540,8 +578,6 @@ class Scalar(EpiOp):
             raise ValueError(f"scalar '{self.name}' tensor must contain exactly one element")
         if not value.is_cuda:
             raise ValueError(f"scalar '{self.name}' tensor must be on CUDA")
-        if not value.is_contiguous():
-            raise ValueError(f"scalar '{self.name}' tensor must be contiguous")
         actual = torch2cute_dtype_map.get(value.dtype)
         target = self._target_dtype()
         if actual != target:
@@ -562,12 +598,15 @@ class Scalar(EpiOp):
     # neutral-folding rule (e.g. alpha == 1.0 -> absent) pass the mode as an
     # epi_key_overrides entry instead of relying on this default.
     def host_arg_key(self, value):
-        if value is None:
+        if self.is_inactive_value(value):
             return self.host_key_for_mode(0)
-        if hasattr(value, "data_ptr"):
+        if isinstance(value, torch.Tensor):
             self._validate_pointer_value(value)
             return self.host_key_for_mode(2)
         return self.host_key_for_mode(1)
+
+    def is_absent_key(self, key) -> bool:
+        return key is None or self._decode_host_key(key)[0] == "absent"
 
     def host_fake_arg(self, key, fctx):
         mode, dtype = self._decode_host_key(key)
@@ -615,6 +654,30 @@ class VecLoad(EpiOp):
         vec_dim = fctx.n if self.dim == 1 else fctx.m
         shape = (fctx.l, vec_dim) if ndim == 2 else (vec_dim,)
         return make_fake_tensor(dtype, shape, leading_dim=ndim - 1, divisibility=4)
+
+    def host_validate(self, value, *, m, n, batch, varlen_m, **_):
+        if type(self) not in (RowVecLoad, ColVecLoad):
+            return
+        vec_dim = n if self.dim == 1 else m
+        batch_l = 1 if batch is None else batch
+        if self.dim == 0 and varlen_m:
+            if tuple(value.shape) != (vec_dim,):
+                raise ValueError(
+                    f"{self.name} must have shape ({vec_dim},) under varlen_m, "
+                    f"got {tuple(value.shape)}"
+                )
+        elif value.ndim == 1:
+            if value.shape[0] != vec_dim:
+                raise ValueError(
+                    f"{self.name} must have shape ({vec_dim},), got {tuple(value.shape)}"
+                )
+        elif value.ndim == 2:
+            if tuple(value.shape) != (batch_l, vec_dim):
+                raise ValueError(
+                    f"{self.name} must have shape ({batch_l}, {vec_dim}), got {tuple(value.shape)}"
+                )
+        else:
+            raise ValueError(f"{self.name} must be 1-D or 2-D, got shape {tuple(value.shape)}")
 
     def param_fields(self):
         return [(self.name, object, None)]
@@ -724,6 +787,9 @@ class RowVecLoad(VecLoad):
     fn_port = "row"
 
 
+RowVec = RowVecLoad
+
+
 class ColVecLoad(VecLoad):
     """Loads a col vector (M,) via cp_async, broadcasts along N with stride (1,0).
 
@@ -786,6 +852,9 @@ class ColVecLoad(VecLoad):
         return [tDsV, tDrV_cvt]
 
 
+ColVec = ColVecLoad
+
+
 def _gated_epi_tile_fn(gemm, epi_tile):
     """Halve the N dimension of the epi_tile for gated postact."""
     if isinstance(epi_tile[1], cute.Layout):
@@ -823,8 +892,17 @@ class TileStore(EpiOp):
             (see gemm_base.epilogue and ComposableEpiMixin._epi_store_quant).
     """
 
+    is_mutated = True
+
     def __init__(
-        self, name, epi_tile_fn=None, gated=False, rounding=None, store_pred_fn=None, quant=None
+        self,
+        name,
+        epi_tile_fn=None,
+        gated=False,
+        rounding=None,
+        store_pred_fn=None,
+        quant=None,
+        optional=False,
     ):
         super().__init__(name)
         if gated and epi_tile_fn is None:
@@ -838,15 +916,17 @@ class TileStore(EpiOp):
                 f"quantize codec for output {name!r} must declare output={name!r}"
             )
         self.quant = quant
+        self.optional = bool(optional)
 
     def config_key(self):
-        return (
+        base = (
             _callable_config_key(self.epi_tile_fn),
             self.gated,
             self.rounding,
             _callable_config_key(self.store_pred_fn),
             self.quant.cache_key() if self.quant is not None else None,
         )
+        return (*base, True) if self.optional else base
 
     def is_tile_store(self):
         return True
@@ -913,7 +993,7 @@ class TileStore(EpiOp):
 
     def to_params(self, gemm, args):
         tensor = getattr(args, self.name)
-        layout = cutlass.utils.LayoutEnum.from_tensor(tensor)
+        layout = LayoutEnum.from_tensor(tensor)
         if self.gated:
             # The smem store path degrades to a universal SIMT copy for
             # narrow dtypes (get_smem_store_atom / SM100's get_smem_store_op),
@@ -1002,7 +1082,7 @@ class TileStore(EpiOp):
         else:
             return copy_utils.get_smem_store_atom(
                 dtype,
-                transpose=layout != cutlass.utils.LayoutEnum.ROW_MAJOR,
+                transpose=layout != LayoutEnum.ROW_MAJOR,
                 major_mode_size=cute.size(getattr(params, self._epi_tile_key()), mode=[1])
                 // gemm.atom_layout_mnk[1],
             )
@@ -1146,6 +1226,8 @@ class DStore(EpiOp):
     store_convert / store_r2s hooks and the same quantize seam.
     """
 
+    is_mutated = True
+
     def __init__(self):
         super().__init__("D")
 
@@ -1208,7 +1290,7 @@ class TileLoad(EpiOp):
 
     fn_port = "tile"
 
-    def __init__(self, name, epi_tile_fn=None):
+    def __init__(self, name=None, epi_tile_fn=None):
         super().__init__(name)
         self.epi_tile_fn = epi_tile_fn
 
@@ -1255,7 +1337,7 @@ class TileLoad(EpiOp):
 
     def to_params(self, gemm, args):
         tensor = getattr(args, self.name)
-        setattr(gemm, self._layout_gemm_attr(), cutlass.utils.LayoutEnum.from_tensor(tensor))
+        setattr(gemm, self._layout_gemm_attr(), LayoutEnum.from_tensor(tensor))
         setattr(gemm, self._dtype_gemm_attr(), tensor.element_type)
         epi_tile = self.epi_tile_fn(gemm, gemm.epi_tile) if self.epi_tile_fn else None
         tma_atom, tma_tensor, smem_layout, epi_tile_out = setup_epi_tensor(
@@ -1352,6 +1434,9 @@ class TileLoad(EpiOp):
     @cute.jit
     def begin_loop(self, gemm, state, epi_coord):
         return state.tRS_rTile
+
+
+Tile = TileLoad
 
 
 @cute.jit
@@ -1475,11 +1560,12 @@ class VecReduce(EpiOp):
     dim = 0  # 0 for colvec output along M, 1 for rowvec output along N
     epi_m_major_preference = 0
     fn_port = "sink"
+    is_mutated = True
     # f32 values exchanged through smem per (row, warp) in the inter-warp
     # merge: 1 for plain reduces, 2 for coupled accumulators (OnlineLSE).
     reduce_planes = 1
 
-    def __init__(self, name, combine="add", scaled=False, check_oob=None):
+    def __init__(self, name=None, combine="add", scaled=False, check_oob=None, optional=False):
         super().__init__(name)
         if combine not in ("add", "max", "max_abs"):
             raise ValueError(f"unsupported combine {combine!r}")
@@ -1499,9 +1585,11 @@ class VecReduce(EpiOp):
         # product directly into the accumulator, and one FFMA instead of
         # FMUL+FADD per pair.
         self.scaled = scaled
+        self.optional = bool(optional)
 
     def config_key(self):
-        return (self.combine, self.scaled, self.check_oob)
+        base = (self.combine, self.scaled, self.check_oob)
+        return (*base, True) if self.optional else base
 
     def sink_alloc_shape(self, lead, n, tile_m, tile_n, num_seqs=None):
         """Buffer shape for a (lead=(batch?, m) or (total_m,), n) problem at
@@ -2205,6 +2293,19 @@ class GroupedColStatsBase(EpiOp):
         # value is baked; pass None at call time (converter emits ConstNone).
         return None if isinstance(value, int) else value
 
+    @staticmethod
+    def _group_cols_val(value):
+        gc = (
+            value
+            if isinstance(value, int)
+            else (value.shape[0] if isinstance(value, torch.Tensor) and value.ndim == 1 else None)
+        )
+        return None if (gc is None or isinstance(gc, torch.SymInt) or gc <= 0) else gc
+
+    def tile_n_valid(self, tile_n: int, value) -> bool:
+        gc = self._group_cols_val(value)
+        return True if gc is None else tile_n % gc == 0
+
     def host_validate(self, value, *, n, tile_N, **_):
         """Validate the reduction-group geometry independently of optional
         consumers such as GroupedColStatsOut.
@@ -2515,6 +2616,8 @@ class GroupedColStatsOut(EpiOp):
     Declare via ``extra_ops`` alongside the stats op (the fn never sees it);
     the buffer arg is optional — absent, the op is compiled out."""
 
+    is_mutated = True
+
     def __init__(self, name, stats_op):
         super().__init__(name)
         assert isinstance(stats_op, GroupedColStatsBase), "stats_op must be a grouped-stats op"
@@ -2634,15 +2737,16 @@ class OnlineLSEReduce(ColVecReduce):
     N is known tile_N-divisible; the frontend host rejects ragged N then.
     """
 
-    def __init__(self, name, check_oob=True):
-        super().__init__(name)
+    def __init__(self, name=None, check_oob=True, optional=False):
+        super().__init__(name, optional=optional)
         self.check_oob = check_oob
 
     def host_finalize(self, partials):
         return torch.logsumexp(partials, dim=-1)
 
     def config_key(self):
-        return (self.combine, self.check_oob)
+        base = (self.combine, self.check_oob)
+        return (*base, True) if self.optional else base
 
     # The fold identity is a true -inf (exact for genuinely -inf logits,
     # e.g. attention masks — a finite sentinel like -1e30 is not). The one
@@ -2894,6 +2998,7 @@ class ColVecSelect(EpiOp):
     """
 
     fn_port = "sink"
+    is_mutated = True
 
     def __init__(self, name, idx_op):
         super().__init__(name)

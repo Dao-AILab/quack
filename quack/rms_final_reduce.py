@@ -4,7 +4,7 @@
 # writes per-tile partial sums of squares.
 
 import math
-from typing import Type
+from typing import Optional, Type
 
 import cuda.bindings.driver as cuda
 
@@ -16,7 +16,12 @@ import torch
 from torch import Tensor
 
 import quack.copy_utils as copy_utils
-from quack.compile_utils import make_fake_tensor as fake_tensor
+from quack.compile_utils import (
+    common_vecsize,
+    ensure_last_dim_contiguous,
+    make_fake_tensor as fake_tensor,
+    validate_writable_output,
+)
 from quack.reduce import row_reduce
 from quack.reduction_base import ReductionBase
 from quack.cache import jit_cache
@@ -30,8 +35,9 @@ class RmsFinalReduce(ReductionBase):
     Inherits from ReductionBase for tiled copy, reduction buffer, and cluster support.
     """
 
-    def __init__(self, dtype: Type[cutlass.Numeric], N: int):
+    def __init__(self, dtype: Type[cutlass.Numeric], N: int, vecsize: Optional[int] = None):
         super().__init__(dtype, N, stage=1)
+        self.vecsize = math.gcd(N, 128 // dtype.width) if vecsize is None else vecsize
 
     def _threads_per_row(self):
         N = self.N
@@ -54,8 +60,7 @@ class RmsFinalReduce(ReductionBase):
     ):
         assert mX.element_type == self.dtype
         self._set_cluster_n()
-        vecsize = math.gcd(self.N, 128 // self.dtype.width)
-        tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
+        tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=self.vecsize)
         num_threads = tiled_copy.size
         self.kernel(mX, mRstd, scale, eps, tiler_mn, tiled_copy, threads_per_row).launch(
             grid=[cute.ceil_div(mX.shape[0], tiler_mn[0]), 1, 1],
@@ -78,7 +83,7 @@ class RmsFinalReduce(ReductionBase):
         bidx, _, _ = cute.arch.block_idx()
         tv_layout = tiled_copy.layout_tv_tiled
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         reduction_buffer, mbar_ptr = self._allocate_reduction_buffer_and_mbar(smem, tv_layout)
 
         shape = mX.shape
@@ -119,13 +124,12 @@ class RmsFinalReduce(ReductionBase):
 
 
 @jit_cache
-def _compile_rms_final_reduce(dtype, N):
+def _compile_rms_final_reduce(dtype, N, vecsize):
     batch_sym = cute.sym_int()
-    div = math.gcd(N, 128 // dtype.width)
-    x_cute = fake_tensor(dtype, (batch_sym, N), div)
+    x_cute = fake_tensor(dtype, (batch_sym, N), vecsize)
     rstd_cute = fake_tensor(Float32, (batch_sym,))
     return cute.compile(
-        RmsFinalReduce(dtype, N),
+        RmsFinalReduce(dtype, N, vecsize=vecsize),
         x_cute,
         rstd_cute,
         Float32(0),  # scale
@@ -133,6 +137,9 @@ def _compile_rms_final_reduce(dtype, N):
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi",
     )
+
+
+_SUPPORTED_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
 @cute_op(
@@ -147,9 +154,28 @@ def _rms_final_reduce_out(
     eps: float,
 ) -> None:
     """Compute rstd[m] = rsqrt(sum_n(x[m, n]) * scale + eps)."""
-    x_dtype = torch2cute_dtype_map[x.dtype]
+    if x.dtype not in _SUPPORTED_DTYPES:
+        raise TypeError(f"rms_final_reduce supports {_SUPPORTED_DTYPES}, got {x.dtype}")
+    if rstd.ndim != 1 or rstd.shape[0] != x.shape[0]:
+        raise ValueError(
+            f"rstd must be a 1D tensor of length {x.shape[0]}, got shape={tuple(rstd.shape)}"
+        )
+    validate_writable_output(rstd, "rstd")
+    if x.shape[0] == 0:
+        return
     N = x.shape[1]
-    compiled_fn = _compile_rms_final_reduce(x_dtype, N)
+    if N == 0:
+        fill_val = float("inf") if eps == 0.0 else (float("nan") if eps < 0.0 else eps**-0.5)
+        rstd.fill_(fill_val)
+        return
+    x = ensure_last_dim_contiguous(x)
+    x_dtype = torch2cute_dtype_map[x.dtype]
+    # Vector width must divide N (predicate_k is per-vector), row stride, base
+    # pointer alignment (e.g. sliced sink views from autotuned gemm_rms where
+    # worst-case allocation is wider than the winning config's n_tiles), and
+    # the 16-byte load width.
+    vecsize = common_vecsize(N, x)
+    compiled_fn = _compile_rms_final_reduce(x_dtype, N, vecsize)
     compiled_fn(x, rstd, scale, eps)
 
 

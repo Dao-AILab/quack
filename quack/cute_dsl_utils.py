@@ -4,6 +4,7 @@ from typing import Tuple, get_origin
 from functools import lru_cache
 from dataclasses import dataclass, fields
 
+import importlib.util
 import os
 import re
 
@@ -16,9 +17,23 @@ except ImportError:
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Float16, BFloat16, Float32, Float8E4M3FN, Float8E5M2
+from cutlass import Int32, Int64, Float16, BFloat16, Float32
 from cutlass.base_dsl.tvm_ffi_builder import spec
 from cutlass.cutlass_dsl import NumericMeta
+from cutlass.cute.nvgpu import tcgen05
+
+
+# cutlass-dsl 4.8 adds Rubin (sm_107) tcgen05 helpers (cutlass.utils.rubin_helpers) and
+# tcgen05.append_s2t_broadcast_mode. Remove these shims once QuACK requires 4.8.
+HAS_SM107_MMA = importlib.util.find_spec("cutlass.utils.rubin_helpers") is not None
+
+
+def append_s2t_broadcast_mode(op, smem_tensor):
+    """tcgen05.append_s2t_broadcast_mode where available. On older DSLs, return the tensor
+    unchanged: they lack the broadcast metadata, and only sm_107 K=128 nvfp4 needs it."""
+    if hasattr(tcgen05, "append_s2t_broadcast_mode"):
+        return tcgen05.append_s2t_broadcast_mode(op, smem_tensor)
+    return smem_tensor
 
 
 StaticTypes = (cutlass.Constexpr, NumericMeta, int, bool, str, float, type(None))
@@ -28,26 +43,35 @@ load_cubin_module_data_og = cutlass.base_dsl.runtime.cuda.load_cubin_module_data
 cute_compile_og = cute.compile
 
 
-# Patch TVM-FFI converter to handle Constexpr type annotations as compile-time constants.
-# Fields annotated with cutlass.Constexpr[T] are emitted as ConstNone (not runtime args).
-# At call time, pass None for these fields; the compile-time value is baked in.
+# Patch the TVM-FFI converter for NamedTuple arguments. It honors Constexpr only on dataclass
+# fields (as a literal, checked against the value passed at call time). Here:
+# - A NamedTuple field annotated cutlass.Constexpr[T] is emitted as ConstNone, not as a runtime
+#   arg: the compile-time value is baked in, and the caller passes None for it.
+# - A NamedTuple passed to a parameter annotated `tuple` (a kernel's EpilogueArguments class is
+#   minted per epilogue) is converted with its own field annotations, not as a plain tuple.
+# The converter recurses through this module global, so the patch also sees nested fields.
+# Keyword-only arguments (is_constexpr, adapted, ...) are the converter's own: forward them.
 import cutlass.cute._tvm_ffi_args_spec_converter as _converter_module  # noqa
 
 _original_convert_single_arg = _converter_module._convert_single_arg
 
 
-def _patched_convert_single_arg(arg, arg_name, arg_type, ctx):
-    if arg_type is not None and get_origin(arg_type) is cutlass.Constexpr:
+def _patched_convert_single_arg(arg, arg_name, arg_type, ctx, **kwargs):
+    # is_constexpr=True: the converter already treats this as a constexpr (a dataclass field,
+    # whose value is passed at call time and checked against the baked one).
+    if (
+        not kwargs.get("is_constexpr")
+        and arg_type is not None
+        and get_origin(arg_type) is cutlass.Constexpr
+    ):
         return spec.ConstNone(arg_name)
-    # If arg is a NamedTuple but arg_type doesn't have _fields (e.g. annotated as tuple),
-    # redirect so the converter uses the NamedTuple's own type hints.
     if (
         isinstance(arg, tuple)
         and hasattr(type(arg), "_fields")
         and (arg_type is None or not hasattr(arg_type, "_fields"))
     ):
-        return _original_convert_single_arg(arg, arg_name, type(arg), ctx)
-    return _original_convert_single_arg(arg, arg_name, arg_type, ctx)
+        arg_type = type(arg)
+    return _original_convert_single_arg(arg, arg_name, arg_type, ctx, **kwargs)
 
 
 _converter_module._convert_single_arg = _patched_convert_single_arg
@@ -55,10 +79,12 @@ _converter_module._convert_single_arg = _patched_convert_single_arg
 
 torch2cute_dtype_map = {
     torch.uint8: cutlass.Uint8,
+    torch.int8: cutlass.Int8,
+    torch.uint16: cutlass.Uint16,
+    torch.int16: cutlass.Int16,
+    torch.uint32: cutlass.Uint32,
     # Packed fp4: dlpack presents the logical (doubled) K extent to the DSL.
     torch.float4_e2m1fn_x2: cutlass.Float4E2M1FN,
-    torch.float8_e4m3fn: Float8E4M3FN,
-    torch.float8_e5m2: Float8E5M2,
     torch.float8_e4m3fn: cutlass.Float8E4M3FN,
     torch.float8_e5m2: cutlass.Float8E5M2,
     torch.float8_e8m0fnu: cutlass.Float8E8M0FNU,
@@ -90,6 +116,30 @@ def get_max_active_clusters(
     return cutlass.utils.HardwareInfo(device_id).get_max_active_clusters(cluster_size=cluster_size)
 
 
+def max_cluster_size(arch_major: int) -> int:
+    """Largest CTA cluster (in CTAs) that GPUs of this major arch can launch.
+
+    SM90 and SM10x (H100, B200/B300) launch up to 16 CTAs with the non-portable
+    cluster opt-in. Thor (SM110) and SM12x stop at the portable 8: a 16-CTA
+    launch fails with cudaErrorInvalidClusterSize even with
+    cudaFuncAttributeNonPortableClusterSizeAllowed. SM8x has no clusters.
+    """
+    if arch_major < 9:
+        return 1
+    return 16 if arch_major in (9, 10) else 8
+
+
+def max_full_gpu_cluster_size(arch_major: int) -> int:
+    """Largest cluster size whose clusters still spread over (nearly) every SM.
+
+    All CTAs of a cluster run in one GPC. Thor (SM110) has a single GPC with 8
+    SMs, so 8-CTA clusters only ever run on 8 of its 20 SMs, while 4-CTA
+    clusters reach all of them (measured with %smid). Elsewhere this is
+    max_cluster_size.
+    """
+    return 4 if arch_major == 11 else max_cluster_size(arch_major)
+
+
 def _parse_arch_str(arch_str: str) -> Tuple[int, int]:
     """Parse arch string (e.g. 'sm_90', 'sm90', '90', 'sm_100a') to (major, minor) tuple."""
     match = re.match(r"^(?:sm_?)?(\d+)(\d)([af]?)$", arch_str.strip(), re.IGNORECASE)
@@ -99,17 +149,14 @@ def _parse_arch_str(arch_str: str) -> Tuple[int, int]:
     return int(major), int(minor)
 
 
-@lru_cache
-def _get_device_capacity_cached(device: torch.device = None) -> Tuple[int, int]:
-    """Return (major, minor) device capability.
-
-    Override with QUACK_ARCH (e.g. 'sm_90' or '90') for CPU-only compilation
-    without a GPU present.
-    """
+def _get_device_capacity(device: torch.device | None) -> Tuple[int, int]:
     arch_override = os.environ.get("QUACK_ARCH")
     if arch_override is not None:
         return _parse_arch_str(arch_override)
     return torch.cuda.get_device_capability(device)
+
+
+_get_device_capacity_cached = lru_cache(_get_device_capacity)
 
 
 def get_device_capacity(
@@ -126,6 +173,9 @@ def get_device_capacity(
     """
     if isinstance(device, torch.Tensor):
         device = device.device
+    # Dynamo skips lru_cache wrappers and warns; trace the uncached helper directly.
+    if torch.compiler.is_compiling():
+        return _get_device_capacity(device)
     return _get_device_capacity_cached(device)
 
 

@@ -53,6 +53,10 @@ class MaxLog2(GroupedColStatsBase):
     def config_key(self):
         return (self.round_to_int,)
 
+    def tile_n_valid(self, tile_n: int, value) -> bool:
+        gc = self._group_cols_val(value)
+        return True if gc is None else tile_n == gc
+
     @cute.jit
     def begin(self, gemm, param, smem_tensor, ctx):
         group_cols = const_expr(self._group_cols(param))

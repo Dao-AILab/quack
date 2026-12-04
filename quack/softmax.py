@@ -1,7 +1,7 @@
 # Copyright (c) 2025, Wentao Guo, Ted Zadouri, Tri Dao.
 
 import math
-from typing import Type
+from typing import Optional, Type
 from functools import partial
 
 import torch
@@ -14,17 +14,28 @@ from cutlass import Int64, Float32, const_expr
 
 import quack.utils as utils
 import quack.copy_utils as copy_utils
-from quack.compile_utils import make_fake_tensor as fake_tensor
+from quack.compile_utils import (
+    common_vecsize,
+    ensure_last_dim_contiguous,
+    make_fake_tensor as fake_tensor,
+    validate_writable_output,
+)
 from quack.dsl import cute_op
 from quack.reduce import row_reduce, online_softmax_reduce
 from quack.reduction_base import ReductionBase
 from quack.cache import jit_cache
-from quack.cute_dsl_utils import torch2cute_dtype_map
+from quack.cute_dsl_utils import max_cluster_size, torch2cute_dtype_map
 from cutlass.base_dsl.enums import Arch
 
 
 class Softmax(ReductionBase):
-    def __init__(self, dtype: Type[cutlass.Numeric], N: int, online_softmax: bool = True):
+    def __init__(
+        self,
+        dtype: Type[cutlass.Numeric],
+        N: int,
+        online_softmax: bool = True,
+        vecsize: Optional[int] = None,
+    ):
         # 2 stages: 1 for max, 1 for sum
         super().__init__(
             dtype,
@@ -33,6 +44,7 @@ class Softmax(ReductionBase):
             reduction_dtype=Float32 if not online_softmax else Int64,
         )
         self.online_softmax = online_softmax
+        self._vecsize = vecsize
 
     def _threads_per_row(self):
         N = self.N
@@ -47,8 +59,7 @@ class Softmax(ReductionBase):
         if arch < Arch.sm_90:
             self.cluster_n = 1
             return
-        # SM12x supports cluster up to 8
-        max_cluster = 8 if arch.major == 12 else 16
+        max_cluster = max_cluster_size(arch.major)
         N = self.N
         if arch.major == 12 and const_expr(self.dtype.width >= 32):
             # SM12x 99 KB SMEM: fp32 needs tighter clustering (same limits as fp16)
@@ -73,11 +84,15 @@ class Softmax(ReductionBase):
         assert mX.element_type == self.dtype
         self._set_cluster_n()
         largest_dtype_width = const_expr(max(t.element_type.width for t in [mX, mO]))
-        tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(
-            vecsize=128 // largest_dtype_width
+        vecsize = const_expr(
+            self._vecsize
+            if self._vecsize is not None
+            else math.gcd(self.N, 128 // largest_dtype_width)
         )
+        self._cap_cluster_n(vecsize)
+        tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
         num_threads = tiled_copy.size
-        self.kernel(mX, mO, tiler_mn, tiled_copy, threads_per_row).launch(
+        self.kernel(mX, mO, tiler_mn, tiled_copy, threads_per_row, vecsize).launch(
             grid=[cute.ceil_div(mX.shape[0], tiler_mn[0]), self.cluster_n, 1],
             block=[num_threads, 1, 1],
             cluster=[1, self.cluster_n, 1] if const_expr(self.cluster_n > 1) else None,
@@ -92,6 +107,7 @@ class Softmax(ReductionBase):
         tiler_mn: cute.Shape,
         tiled_copy: cute.TiledCopy,
         threads_per_row: cutlass.Constexpr[int],
+        vecsize: cutlass.Constexpr[int],
     ):
         tv_layout = tiled_copy.layout_tv_tiled
 
@@ -104,7 +120,7 @@ class Softmax(ReductionBase):
         # slice for CTAs
         gX, gO, cX = [cute.local_tile(mT, tiler_mn, (bidx, cluster_y)) for mT in (mX, mO, idX)]
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sX = smem.allocate_tensor(
             mX.element_type, cute.make_ordered_layout(tiler_mn, order=(1, 0)), byte_alignment=16
         )
@@ -130,10 +146,13 @@ class Softmax(ReductionBase):
         num_warps = cute.size(tiled_copy) // cute.arch.WARP_SIZE
         self._initialize_cluster(tidx, mbar_ptr, num_warps)
 
+        # cp.async requires >= 4 bytes (32 bits) per copy transaction.
+        use_async = const_expr(vecsize * mX.element_type.width >= 32)
         if tXcX[0][0] < shape[0]:
-            copy(tXgX, tXsX, is_async=True)
-        cute.arch.cp_async_commit_group()
-        cute.arch.cp_async_wait_group(0)
+            copy(tXgX, tXsX, is_async=use_async)
+        if const_expr(use_async):
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
         # Fill OOB values with -inf
         if const_expr(not is_even_N):
             utils.fill_oob(tXsX, tXpX, -tXsX.element_type.inf)
@@ -151,7 +170,9 @@ class Softmax(ReductionBase):
                 hook_fn=cute.arch.cluster_wait if const_expr(self.cluster_n > 1) else None,
             )
             log2_e = math.log2(math.e)
-            exp_x = cute.math.exp2(x * log2_e - (max_x * log2_e), fastmath=True)
+            max_x_safe = Float32(0.0) if max_x == -Float32.inf else max_x
+            # Scale before subtracting so the per-element op compiles to a single FFMA.
+            exp_x = cute.math.exp2(x * log2_e - (max_x_safe * log2_e), fastmath=True)
             denom = row_reduce(
                 exp_x,
                 cute.ReductionOp.ADD,
@@ -177,12 +198,12 @@ class Softmax(ReductionBase):
 
     @staticmethod
     @jit_cache
-    def compile(dtype, out_dtype, N):
+    def compile(dtype, out_dtype, N, vecsize=None):
         batch_sym = cute.sym_int()
-        div = math.gcd(128 // dtype.width, N)
+        div = math.gcd(128 // max(dtype.width, out_dtype.width), N) if vecsize is None else vecsize
         x_cute, out_cute = [fake_tensor(dt, (batch_sym, N), div) for dt in [dtype, out_dtype]]
         return cute.compile(
-            Softmax(dtype, N),
+            Softmax(dtype, N, vecsize=div),
             x_cute,
             out_cute,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
@@ -199,24 +220,29 @@ def _softmax_fwd(x: torch.Tensor, out: torch.Tensor) -> None:
         Softmax output tensor of same shape as x
     """
     assert x.dim() == 2, "Input must be 2D"
+    assert out.dim() == 2 and out.shape == x.shape, "out must match x shape"
     assert x.dtype in [torch.float16, torch.bfloat16, torch.float32], "Unsupported dtype"
     if x.numel() == 0:
         return
+    validate_writable_output(out, "out")
+    x = ensure_last_dim_contiguous(x)
     N = x.size(1)
     dtype, out_dtype = [torch2cute_dtype_map[t.dtype] for t in [x, out]]
-    Softmax.compile(dtype, out_dtype, N)(x, out)
+    vecsize = common_vecsize(N, x, out)
+    Softmax.compile(dtype, out_dtype, N, vecsize)(x, out)
 
 
 def softmax_fwd(x: torch.Tensor) -> torch.Tensor:
-    out = torch.empty_like(x)
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     _softmax_fwd(x, out)
     return out
 
 
 class SoftmaxBackward(ReductionBase):
-    def __init__(self, dtype: Type[cutlass.Numeric], N: int):
+    def __init__(self, dtype: Type[cutlass.Numeric], N: int, vecsize: Optional[int] = None):
         # 1 stage for computing dot product
         super().__init__(dtype, N, stage=1, reduction_dtype=Float32)
+        self._vecsize = vecsize
 
     def _threads_per_row(self):
         N = self.N
@@ -231,8 +257,7 @@ class SoftmaxBackward(ReductionBase):
         if arch < Arch.sm_90:
             self.cluster_n = 1
             return
-        # SM12x supports cluster up to 8
-        max_cluster = 8 if arch.major == 12 else 16
+        max_cluster = max_cluster_size(arch.major)
         N = self.N
         if arch.major == 12 and const_expr(self.dtype.width >= 32):
             # SM12x 99 KB SMEM: fp32 bwd has 2 SMEM tensors, needs tighter clustering
@@ -261,11 +286,15 @@ class SoftmaxBackward(ReductionBase):
         assert mdY.element_type == self.dtype
         self._set_cluster_n()
         largest_dtype_width = const_expr(max(t.element_type.width for t in [mdY, mY, mdX]))
-        tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(
-            vecsize=128 // largest_dtype_width
+        vecsize = const_expr(
+            self._vecsize
+            if self._vecsize is not None
+            else math.gcd(self.N, 128 // largest_dtype_width)
         )
+        self._cap_cluster_n(vecsize)
+        tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
         num_threads = tiled_copy.size
-        self.kernel(mdY, mY, mdX, tiler_mn, tiled_copy, threads_per_row).launch(
+        self.kernel(mdY, mY, mdX, tiler_mn, tiled_copy, threads_per_row, vecsize).launch(
             grid=[cute.ceil_div(mdY.shape[0], tiler_mn[0]), self.cluster_n, 1],
             block=[num_threads, 1, 1],
             cluster=[1, self.cluster_n, 1] if const_expr(self.cluster_n > 1) else None,
@@ -281,6 +310,7 @@ class SoftmaxBackward(ReductionBase):
         tiler_mn: cute.Shape,
         tiled_copy: cute.TiledCopy,
         threads_per_row: cutlass.Constexpr[int],
+        vecsize: cutlass.Constexpr[int],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -294,7 +324,7 @@ class SoftmaxBackward(ReductionBase):
             cute.local_tile(mT, tiler_mn, (bidx, cluster_y)) for mT in (mdY, mY, mdX, idX)
         ]
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sdY = smem.allocate_tensor(
             mdY.element_type, cute.make_ordered_layout(tiler_mn, order=(1, 0)), byte_alignment=16
         )
@@ -323,12 +353,21 @@ class SoftmaxBackward(ReductionBase):
         num_warps = cute.size(tiled_copy) // cute.arch.WARP_SIZE
         self._initialize_cluster(tidx, mbar_ptr, num_warps)
 
+        use_async_dy = const_expr(vecsize * mdY.element_type.width >= 32)
+        use_async_y = const_expr(vecsize * mY.element_type.width >= 32)
+        use_async = const_expr(use_async_dy or use_async_y)
         if tXcX[0][0] < shape[0]:
-            copy(tdYgdY, tdYsdY, is_async=True)
-            copy(tYgY, tYsY, is_async=True)
-        cute.arch.cp_async_commit_group()
-        cute.arch.cp_async_wait_group(0)
-        # Don't need fill_oob since cp.async will automatically fills OOB elements with zeros
+            copy(tdYgdY, tdYsdY, is_async=use_async_dy)
+            copy(tYgY, tYsY, is_async=use_async_y)
+        if const_expr(use_async):
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
+        # cp.async zero-fills OOB elements automatically; synchronous copies do not.
+        if const_expr(not is_even_N):
+            if const_expr(not use_async_dy):
+                utils.fill_oob(tdYsdY, tXpX, mdY.element_type.zero)
+            if const_expr(not use_async_y):
+                utils.fill_oob(tYsY, tXpX, mY.element_type.zero)
 
         cute.autovec_copy(tdYsdY, tdYrdY)
         cute.autovec_copy(tYsY, tYrY)
@@ -354,14 +393,18 @@ class SoftmaxBackward(ReductionBase):
 
     @staticmethod
     @jit_cache
-    def compile(dtype, y_dtype, dx_dtype, N):
+    def compile(dtype, y_dtype, dx_dtype, N, vecsize=None):
         batch_sym = cute.sym_int()
-        div = math.gcd(128 // dtype.width, N)
+        div = (
+            math.gcd(128 // max(dtype.width, y_dtype.width, dx_dtype.width), N)
+            if vecsize is None
+            else vecsize
+        )
         dy_cute, y_cute, dx_cute = [
             fake_tensor(dt, (batch_sym, N), div) for dt in [dtype, y_dtype, dx_dtype]
         ]
         return cute.compile(
-            SoftmaxBackward(dtype, N),
+            SoftmaxBackward(dtype, N, vecsize=div),
             dy_cute,
             y_cute,
             dx_cute,
@@ -382,17 +425,22 @@ def _softmax_backward(dy: torch.Tensor, y: torch.Tensor, dx: torch.Tensor) -> No
     assert dy.dim() == 2, "dy must be 2D"
     assert y.dim() == 2, "y must be 2D"
     assert dy.shape == y.shape, "dy and y must have same shape"
+    assert dx.dim() == 2 and dx.shape == dy.shape, "dx must match dy shape"
     assert dy.dtype in [torch.float16, torch.bfloat16, torch.float32], "Unsupported dtype"
     assert y.dtype == dy.dtype, "dy and y must have same dtype"
     if dy.numel() == 0:
         return
+    validate_writable_output(dx, "dx")
+    dy = ensure_last_dim_contiguous(dy)
+    y = ensure_last_dim_contiguous(y)
     N = dy.size(1)
     dtype, y_dtype, dx_dtype = [torch2cute_dtype_map[t.dtype] for t in [dy, y, dx]]
-    SoftmaxBackward.compile(dtype, y_dtype, dx_dtype, N)(dy, y, dx)
+    vecsize = common_vecsize(N, dy, y, dx)
+    SoftmaxBackward.compile(dtype, y_dtype, dx_dtype, N, vecsize)(dy, y, dx)
 
 
 def softmax_bwd(dy: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    dx = torch.empty_like(dy)
+    dx = torch.empty(dy.shape, dtype=dy.dtype, device=dy.device)
     _softmax_backward(dy, y, dx)
     return dx
 

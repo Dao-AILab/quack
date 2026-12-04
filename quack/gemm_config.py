@@ -1,9 +1,60 @@
 # Copyright (C) 2025, Tri Dao.
 import itertools
+import operator
+import os
 from enum import IntEnum
-from typing import Optional, List
+from typing import Optional, List, Tuple
 from functools import lru_cache, partial
 from dataclasses import dataclass
+
+
+def _realize_int(x) -> int:
+    """Realize a Python/Dynamo integer (incl. LazyConstantVariable under dynamic=True)
+    into a concrete Python int."""
+    _ = x == 0
+    return operator.index(x)
+
+
+def _validate_m_bins(bins) -> Tuple[int, ...]:
+    vals = tuple(_realize_int(x) for x in bins)
+    if vals and (any(x <= 0 for x in vals) or list(vals) != sorted(set(vals))):
+        raise ValueError(f"m_bins must be strictly increasing positive ints, got {bins!r}")
+    return vals
+
+
+def _parse_env_m_bins() -> Tuple[int, ...]:
+    raw = os.environ.get("QUACK_M_BINS", "").strip()
+    if not raw:
+        return (32, 128, 512, 4096)
+    return _validate_m_bins([int(x.strip()) for x in raw.split(",") if x.strip()])
+
+
+DEFAULT_M_BINS: Tuple[int, ...] = _parse_env_m_bins()
+
+
+def get_default_m_bins() -> Tuple[int, ...]:
+    return DEFAULT_M_BINS
+
+
+def set_default_m_bins(bins: Tuple[int, ...] | List[int]) -> None:
+    global DEFAULT_M_BINS
+    DEFAULT_M_BINS = _validate_m_bins(bins)
+
+
+def bucket_dim(dim, bins: Optional[Tuple[int, ...]] = None) -> int:
+    """Bucket a dimension (int or SymInt) into configurable regime bins using
+    guarded `<=` comparisons so TorchDynamo resolves SymInts to plain Python ints
+    under ShapeEnv range guards."""
+    if bins is None:
+        bins = DEFAULT_M_BINS
+    else:
+        bins = _validate_m_bins(bins)
+    if not bins:
+        return _realize_int(dim)
+    for b in bins:
+        if dim <= b:
+            return int(b)
+    return int(bins[-1]) * 2
 
 
 class SplitKMode(IntEnum):
@@ -54,60 +105,88 @@ class GemmConfig:
     use_tma_gather: bool = False
 
 
+def is_2cta_sm100(tile_m: int, cluster_m: int, blockscaled: bool = False) -> bool:
+    """Whether SM100/SM110 selects 2-CTA MMA instructions (splitting tile_m
+    across the CTA pair): even cluster_m with tile_m in {128, 256} (dense) or
+    {256} only (blockscaled). Single source of truth shared by
+    ``GemmSm100.use_2cta_instrs`` and ``cta_tile_shape_m``."""
+    valid_2cta_m = (256,) if blockscaled else (128, 256)
+    return cluster_m % 2 == 0 and tile_m in valid_2cta_m
+
+
 def cta_tile_shape_m(
     tile_m: int, cluster_m: int, device_capacity: int, blockscaled: bool = False
 ) -> int:
-    """Per-CTA M tile. Mirrors GemmSm100.use_2cta_instrs (keep in sync): on
-    SM100/SM103 an even cluster_m with MMA tiler M in {128, 256} ({256} only
-    when blockscaled) selects the 2-CTA MMA, which splits tile_m across the
-    CTA pair. Tile schedulers, OOB limits, and reduce-sink partial slots all
-    count M in this unit — host-side buffers sized per M tile must use it too."""
-    if device_capacity not in (10, 11) or cluster_m % 2:
-        return tile_m
-    valid_2cta_m = (256,) if blockscaled else (128, 256)
-    return tile_m // 2 if tile_m in valid_2cta_m else tile_m
+    """Per-CTA M tile. Tile schedulers, OOB limits, and reduce-sink partial
+    slots all count M in this unit — host-side buffers sized per M tile must
+    use it too."""
+    if device_capacity in (10, 11) and is_2cta_sm100(tile_m, cluster_m, blockscaled):
+        return tile_m // 2
+    return tile_m
 
 
-def blockscaled_config_ok(c: GemmConfig) -> bool:
+def blockscaled_config_ok(c: GemmConfig, device_capacity: Optional[int] = None) -> bool:
     """Can this config run a blockscaled GEMM (SM100 tcgen05 MMA, or SM120
-    warp MMA)? THE single statement of the constraint set — both autotune
-    prune paths call this."""
-    if c.device_capacity == 12:
+    warp MMA)? THE single statement of the constraint set — all autotune and
+    fallback paths call this."""
+    cap = c.device_capacity if device_capacity is None else device_capacity
+    if cap == 12:
         # SM120 warp-MMA blockscaled (MXFP8): the SF smem layouts and fragment
-        # partition helpers are whole-128-tile granular.
+        # partition helpers are whole-128-tile granular, and SM120 has no TMA multicast.
         return (
             not c.swap_ab  # untested with blockscaled; SFA/SFB would swap too
             and c.tile_k is None  # tile_k is derived from the SF atom column
             and c.tile_m in (128, 256)
             and c.tile_n in (128, 256)
+            and c.cluster_m == 1
+            and c.cluster_n == 1
+            and c.cluster_k == 1
         )
     return (
-        c.device_capacity in (10, 11)
+        cap in (10, 11)
         and not c.swap_ab  # untested with blockscaled; SFA/SFB would swap too
         and c.tile_k is None  # tile_k is derived from the MMA instruction
         and c.tile_m in (128, 256)
+        and (c.tile_m != 256 or c.cluster_m % 2 == 0)
         # SF tmem datapath is 64-N granular; tcgen05 MMA N is capped at 256
         and c.tile_n % 64 == 0
         and 64 <= c.tile_n <= 256
-        # SF multicast is limited to 4 CTAs per cluster dim
+        # SF multicast is limited to 4 CTAs per cluster dim; cluster_k must be 1
         and c.cluster_m <= 4
         and c.cluster_n <= 4
+        and c.cluster_k == 1
     )
 
 
-def config_supports(config: GemmConfig, *, gather_A: bool = False, varlen_m: bool = False) -> bool:
-    """Structural validity of a config for gather_A / varlen_m.
+def config_supports(
+    config: GemmConfig,
+    *,
+    gather_A: bool = False,
+    varlen_m: bool = False,
+    device_capacity: Optional[int] = None,
+) -> bool:
+    """Structural validity of a config for target SM, cluster dims, and gather_A / varlen_m.
 
-    Single source of truth shared by the autotune pruner
-    (gemm_interface.prune_invalid_gemm_configs) and the analytic heuristic's
-    candidate spaces (gemm_heuristic; enforced by tests/test_gemm_heuristic.py).
+    Single source of truth shared by ``config_valid`` and the analytic heuristic's
+    candidate spaces.
     """
+    cap = config.device_capacity if device_capacity is None else device_capacity
+    cm, cn, ck = config.cluster_m, config.cluster_n, config.cluster_k
+    if ck != 1 or cm <= 0 or cn <= 0 or (cm & (cm - 1)) != 0 or (cn & (cn - 1)) != 0:
+        return False
+    # Mirrors cute_dsl_utils.max_cluster_size (16 on SM90/SM10x, 8 on SM110 Thor,
+    # 1 on SM8x), plus SM120 GEMM's 1x1 constraint (no TMA multicast).
+    max_cluster = 16 if cap in (9, 10) else (8 if cap == 11 else 1)
+    if cm * cn > max_cluster:
+        return False
+    if cap in (10, 11) and config.tile_m == 256 and cm % 2 != 0:
+        return False
     if (gather_A or varlen_m) and config.swap_ab:
         return False
     if gather_A:
-        if config.cluster_n != 1:
+        if cn != 1:
             return False
-        if config.device_capacity == 9 and (config.tile_n == 208 or config.is_dynamic_persistent):
+        if cap == 9 and (config.tile_n == 208 or config.is_dynamic_persistent):
             return False
     return True
 
@@ -267,8 +346,9 @@ def get_all_configs(
     """Return autotuning configs for all supported device capabilities.
 
     Each GemmConfig is tagged with its target device_capacity, so the caller can
-    filter at runtime based on the actual device. This avoids querying the device
-    (and initializing a CUDA context) at import time.
+    filter at runtime by comparing ``config_capacity`` of the tag and of the
+    actual device. This avoids querying the device (and initializing a CUDA
+    context) at import time.
     """
     return (
         _get_sm80_configs()
@@ -276,6 +356,15 @@ def get_all_configs(
         + _get_sm100_configs(epilogue)
         + _get_sm120_configs(epilogue, tune_coop)
     )
+
+
+def config_capacity(device_capacity: int) -> int:
+    """The config family of a device_capacity (a GPU's major arch or a config tag).
+
+    Thor (SM110) runs the SM100 kernel, so it shares the SM100 configs: configs
+    tagged 10 or 11 run on either.
+    """
+    return 10 if device_capacity == 11 else device_capacity
 
 
 def default_config(device) -> GemmConfig:

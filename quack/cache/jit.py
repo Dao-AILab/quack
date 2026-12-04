@@ -82,8 +82,38 @@ def _compute_source_fingerprint() -> str:
     return h.hexdigest()
 
 
+@functools.lru_cache(maxsize=None)
+def _mark_in_use(fingerprint_dir: Path) -> None:
+    """Bump the fingerprint directory's mtime, once per process.
+
+    A directory's mtime changes only when entries are added or removed, so a
+    fully warm cache that is only read would keep the mtime of its last
+    compile. CI prunes fingerprint directories by mtime and shares them
+    between runners: without this, a directory still in use by one run could
+    look a week old and be deleted under it by another run's prune.
+    """
+    try:
+        os.utime(fingerprint_dir)
+    except OSError:
+        pass  # e.g. a read-only cache: pruning is not our concern there
+
+
+def _disk_key(obj):
+    """An argument as it enters the disk key. An object that defines
+    ``__quack_cache_key__()`` (an epilogue or transform mod, passed to the
+    compile function as itself) is that key: what it is, not which object it
+    is. Plain tuples are walked, so such an object is found as an argument or
+    inside tuples of arguments; anything else is pickled as it is."""
+    key = getattr(type(obj), "__quack_cache_key__", None)
+    if key is not None:
+        return key(obj)
+    if type(obj) is tuple:
+        return tuple(_disk_key(item) for item in obj)
+    return obj
+
+
 def _key_to_hash(key: tuple) -> str:
-    return hashlib.sha256(pickle.dumps(key)).hexdigest()
+    return hashlib.sha256(pickle.dumps(_disk_key(key))).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +161,8 @@ def jit_cache(fn):
     """Decorator that caches compiled CuTe DSL kernels in-memory and on disk.
 
     The decorated function should return a compiled kernel (i.e. call cute.compile).
-    The disk cache key is (fn.__qualname__, *args, **sorted_kwargs).
+    The disk cache key is (fn.__qualname__, *args, **sorted_kwargs), with any
+    argument that defines ``__quack_cache_key__()`` replaced by its result.
 
     Concurrency model
     -----------------
@@ -180,6 +211,7 @@ def jit_cache(fn):
         sha = _key_to_hash((fn.__qualname__,) + cache_key)
         cache_path = get_cache_path() / _compute_source_fingerprint()
         cache_path.mkdir(parents=True, exist_ok=True)
+        _mark_in_use(cache_path)
         o_path = cache_path / f"{sha}.o"
         lock_path = cache_path / f"{sha}.lock"
 
@@ -231,6 +263,13 @@ def jit_cache(fn):
         #     so the real exception surfaces with a local traceback.
         from quack.cache import async_compile as _async
 
+        # Set when a pool exists but this key is about to compile in-process:
+        # (reason, detail), recorded with the compile's wall time so the
+        # caller (pytest plugin) can show which kernels missed the pool.
+        fallback = None
+        bypass = _async.pool_bypass_reason()
+        if bypass is not None:
+            fallback = (bypass, "")
         pool = _async.get_active_pool()
         if pool is not None:
             state, err = pool.poll(sha)
@@ -244,6 +283,7 @@ def jit_cache(fn):
                 if pool.submit(sha, fn, args, kwargs, o_path):
                     raise _async.CompilePending(sha, fn.__qualname__)
                 # unpicklable key / <locals> qualname: compile in-process
+                fallback = ("unshippable", pool.refused.get(sha, ""))
             elif state == "pending":
                 raise _async.CompilePending(sha, fn.__qualname__)
             elif state == "done":
@@ -260,17 +300,37 @@ def jit_cache(fn):
                                 return loaded
                 except RuntimeError:
                     pass  # lock timeout; fall through to slow path
+                fallback = ("missing_object", f"worker reported success but {o_path} did not load")
             else:  # "failed"
-                # warnings.warn, not print: this fires inside a test whose stdout
-                # pytest captures and discards on pass (the in-process fallback
-                # usually succeeds), so a print never reaches the user — the
-                # warning lands in pytest's warnings summary instead.
-                warnings.warn(
-                    f"quack cache: async compile failed for {fn.__qualname__} "
-                    f"[{sha[:12]}]: {err}; recompiling in-process for a real traceback",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
+                pool.noticed.add(sha)
+                fallback = ("worker_failed", str(err))
+
+        def compile_in_process():
+            """``fn(*args, **kwargs)``, reporting a kernel the active pool should
+            have compiled. Only a compile that succeeds here is one the pool
+            missed: a key that fails here too (e.g. a config a test expects to
+            be rejected) just raises, carrying the worker's error as a note."""
+            t0 = time.monotonic()
+            try:
+                compiled_fn = fn(*args, **kwargs)
+            except Exception as e:
+                if fallback is not None and fallback[0] == "worker_failed":
+                    e.add_note(f"quack cache: the async compile worker failed too: {fallback[1]}")
+                raise
+            if fallback is not None:
+                _async.record_fallback(sha, fn.__qualname__, *fallback, time.monotonic() - t0)
+                if fallback[0] == "worker_failed":
+                    # warnings.warn, not print: this fires inside a test whose
+                    # stdout pytest captures and discards on pass, so a print
+                    # never reaches the user — the warning lands in pytest's
+                    # warnings summary instead.
+                    warnings.warn(
+                        f"quack cache: async compile failed for {fn.__qualname__} "
+                        f"[{sha[:12]}]: {fallback[1]}; compiled in-process instead",
+                        RuntimeWarning,
+                        stacklevel=3,
+                    )
+            return compiled_fn
 
         # 4. Slow path: take EXCLUSIVE lock and compile under it. The recheck
         #    inside the lock catches the race where another process compiled
@@ -295,7 +355,7 @@ def jit_cache(fn):
                 stacklevel=2,
             )
             misses += 1
-            compiled_fn = fn(*args, **kwargs)
+            compiled_fn = compile_in_process()
             cache[cache_key] = compiled_fn
             return compiled_fn
         try:
@@ -310,7 +370,7 @@ def jit_cache(fn):
                     return loaded
 
             misses += 1
-            compiled_fn = fn(*args, **kwargs)
+            compiled_fn = compile_in_process()
             # Export to a private temp file, then atomically rename into
             # place: a process killed mid-export (xdist worker OOM-kill,
             # timeout) must never leave a truncated .o at the final path —

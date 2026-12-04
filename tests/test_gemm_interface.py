@@ -1,0 +1,2275 @@
+# Copyright (c) 2026, Tri Dao.
+"""End-to-end tests for the redesigned GEMM host/interface stack:
+
+1. Default-marker ``@gemm_epilogue`` port syntax (``RowVec``, ``ColVec``, ``Tile``,
+   ``Scalar``, ``= None`` compile-out, optional outputs & sinks, pinned shape checks).
+2. Self-contained operand containers (``PackedWeight`` incl. ``int4`` & ``qtip2s``
+   and ``n_out < n_full`` rowvec padding/slicing, ``TransformedOperand``) through
+   ``EpiMod``, ``EpiPlan.run``, and ``quack.gemm_interface.gemm`` in eager & ``torch.compile``.
+3. ``config=`` explicit ``GemmConfig`` pinning across ``gemm``, ``gemm_add``,
+   ``gemm_symmetric`` (incl. square-cluster validation), ``gemm_act``, ``gemm_dact``,
+   ``gemm_rms``, ``gemm_norm_act`` in both eager and ``torch.compile(fullgraph=True)``.
+4. Dynamic scalar values without graph recompilation, configurable ``m_bins``
+   dynamic-``M`` bucketing (both sink & autotuned non-sink paths), concurrent CUDA
+   streams on ``gemm_w4a16(split_k=2)``, and SM100 blockscaled ``cluster_m=2`` split-K.
+"""
+
+import math
+import pytest
+import torch
+import torch.nn.functional as F
+
+from quack.activation import silu as dsl_silu
+from quack.cute_dsl_utils import get_device_capacity
+from quack.epilogue import ColVec, RowVec, Scalar, Tile, gemm_epilogue
+from quack.epilogue.frontend import epilogue_from_class
+from quack.epilogue.library import linear_d_mod
+from quack.epilogue.ops import ColVecReduce, RowVecReduce, TileStore
+from quack.gemm_config import (
+    DEFAULT_M_BINS,
+    GemmConfig,
+    bucket_dim,
+    default_config,
+    get_default_m_bins,
+    set_default_m_bins,
+)
+from quack.gemm_interface import (
+    gemm,
+    gemm_act,
+    gemm_add,
+    gemm_blockscaled_ref,
+    gemm_dact,
+    gemm_norm_act,
+    gemm_rms,
+    gemm_symmetric,
+)
+from quack.gemm_runtime.torch_op import _COMPILE_TUNE_CACHE
+from quack.gemm_w4 import gemm_w4a16
+from quack.operand_transform import PackedWeight, TransformedOperand, a_transform
+
+
+def _assert_close_vs_fp32(
+    out: torch.Tensor, ref_fp32: torch.Tensor, ref_pt: torch.Tensor, eps=1e-5
+):
+    assert not torch.isnan(out).any(), "output contains NaNs"
+    err = (out.float() - ref_fp32.float()).abs().max().item()
+    base = (ref_pt.float() - ref_fp32.float()).abs().max().item()
+    assert err <= 2.5 * base + eps, f"max diff {err:.3e} > 2.5 * pt_diff {base:.3e} + {eps}"
+
+
+@gemm_epilogue(
+    outputs=(TileStore("aux", optional=True),),
+    reduces={"row_sum": ColVecReduce("row_sum", optional=True)},
+)
+def _default_marker_epi(
+    acc,
+    c=Tile(),
+    bias=RowVec(),
+    col=ColVec(),
+    alpha=Scalar(neutral=1.0),
+):
+    x = acc * alpha if alpha is not None else acc
+    if c is not None:
+        x = x + c
+    if bias is not None:
+        x = x + bias
+    if col is not None:
+        x = x * col
+    y = dsl_silu(x)
+    return {"D": x, "aux": y, "row_sum": y}
+
+
+@pytest.mark.long_running
+@pytest.mark.parametrize("has_c", [False, True])
+@pytest.mark.parametrize("has_bias", [False, True])
+@pytest.mark.parametrize("has_col", [False, True])
+@pytest.mark.parametrize("alpha", [1.0, 0.75])
+@pytest.mark.parametrize("want_aux", [False, True])
+@pytest.mark.parametrize("want_sink", [False, True])
+def test_default_marker_epilogue_compile_out(has_c, has_bias, has_col, alpha, want_aux, want_sink):
+    torch.manual_seed(0)
+    M, N, K = 160, 256, 128
+    dtype = torch.bfloat16
+    A = torch.randn(M, K, device="cuda", dtype=dtype)
+    B = torch.randn(K, N, device="cuda", dtype=dtype) / math.sqrt(K)
+    C = torch.randn(M, N, device="cuda", dtype=dtype) if has_c else None
+    bias = torch.randn(N, device="cuda", dtype=torch.float32) if has_bias else None
+    col = torch.randn(M, device="cuda", dtype=torch.float32) if has_col else None
+
+    res = _default_marker_epi(
+        A,
+        B,
+        C,
+        tuned=False,
+        bias=bias,
+        col=col,
+        alpha=alpha,
+        want_outputs=("aux",) if want_aux else (),
+        want_sinks=("row_sum",) if want_sink else (),
+    )
+
+    def _ref(a_t, b_t, c_t, dt):
+        x = (a_t @ b_t) * alpha
+        if c_t is not None:
+            x = x + c_t
+        if bias is not None:
+            x = x + (bias if dt == torch.float32 else bias.to(dt))
+        if col is not None:
+            x = x * (col[:, None] if dt == torch.float32 else col.to(dt)[:, None])
+        y = F.silu(x)
+        return x, y, y.float().sum(dim=-1)
+
+    x_ref, y_ref, s_ref = _ref(
+        A.float(), B.float(), C.float() if C is not None else None, torch.float32
+    )
+    x_pt, y_pt, s_pt = _ref(A, B, C, dtype)
+
+    _assert_close_vs_fp32(res["D"], x_ref, x_pt, eps=1e-4)
+    assert ("aux" in res) == want_aux
+    assert ("row_sum" in res) == want_sink
+    if want_aux:
+        _assert_close_vs_fp32(res["aux"], y_ref, y_pt, eps=1e-4)
+    if want_sink:
+        _assert_close_vs_fp32(res["row_sum"], s_ref, s_pt, eps=5e-2)
+
+
+def test_default_marker_pinned_validation():
+    M, N, K = 128, 128, 128
+    A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    B = torch.randn(K, N, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="bias must have shape"):
+        _default_marker_epi(A, B, tuned=False, bias=torch.randn(N + 8, device="cuda"))
+    with pytest.raises(ValueError, match="col must have shape"):
+        _default_marker_epi(A, B, tuned=False, col=torch.randn(2, M, device="cuda"))
+    with pytest.raises(TypeError, match="want_outputs"):
+        _default_marker_epi(A, B, tuned=False, want_outputs="aux")
+    with pytest.raises(ValueError, match="unknown want_sinks"):
+        _default_marker_epi(A, B, tuned=False, want_sinks=("bogus",))
+
+
+@a_transform(args={"u": "colvec_ktile"})
+def _scale_a_ktile(x, u):
+    return x * u
+
+
+@pytest.mark.parametrize("fmt_name", ["int4", "qtip2s"])
+@pytest.mark.parametrize("use_compile", [False, True])
+def test_operand_containers_gemm_and_epimod(fmt_name, use_compile):
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap not in (9, 12):
+        pytest.skip("RS A-operand transforms / W4 decode target SM90 and SM120")
+
+    torch.manual_seed(42)
+    M, N, K = 128, 320, 256  # N=320 exercises n_out padding -> 384 and slicing back to 320
+    act = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    w_ref = torch.randn(N, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    bias = torch.randn(N, device="cuda", dtype=torch.float32)
+
+    from quack.operand_transform.formats import decode_format
+
+    fmt = decode_format(fmt_name)
+    q, sf = fmt.quantize_reference(w_ref)
+    w_deq = fmt.dequant_reference(q, sf)  # (N, K) fp32
+    pw = PackedWeight.from_quantized(q, sf, format=fmt_name)
+    assert pw.n_out == N
+
+    def _run_pw(a, bs):
+        return gemm(a, pw, bias=bs, alpha=0.5, tuned=False)
+
+    fn_pw = torch.compile(_run_pw, fullgraph=True) if use_compile else _run_pw
+    out_gemm = fn_pw(act, bias)
+    assert out_gemm.shape == (M, N)
+    ref_fp32 = 0.5 * (act.float() @ w_deq.T) + bias
+    ref_pt = (0.5 * (act @ w_deq.to(torch.bfloat16).T).float() + bias).to(torch.bfloat16)
+    _assert_close_vs_fp32(out_gemm, ref_fp32, ref_pt, eps=2e-3)
+
+    if not use_compile and fmt_name == "int4":
+        # EpiPlan.run with PackedWeight (aligned N=384) and TransformedOperand
+        N_al = 384
+        w_al = torch.randn(N_al, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+        q_al, sf_al = fmt.quantize_reference(w_al)
+        w_al_deq = fmt.dequant_reference(q_al, sf_al)
+        pw_al = PackedWeight.from_quantized(q_al, sf_al, format="int4")
+        out_plan = torch.empty(M, N_al, device="cuda", dtype=torch.bfloat16)
+        mod_d = linear_d_mod()
+        plan = mod_d.plan(act, pw_al, out={"D": out_plan})
+        plan.run(act, pw_al, out={"D": out_plan})
+        _assert_close_vs_fp32(
+            out_plan, act.float() @ w_al_deq.T, act @ w_al_deq.to(torch.bfloat16).T, eps=2e-3
+        )
+
+    if fmt_name == "int4":
+        # Value transform container on A (with runtime colvec_ktile strip: (K // 64, M))
+        B = torch.randn(K, 256, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+        u = torch.randn(K // 64, M, device="cuda", dtype=torch.bfloat16)
+        cfg_rs = GemmConfig(
+            tile_m=128,
+            tile_n=128,
+            tile_k=64,
+            cluster_m=1,
+            cluster_n=1,
+            pingpong=False,
+            is_dynamic_persistent=False,
+            device_capacity=cap,
+        )
+
+        def _run_ta(a, u_in, b_in, bs):
+            return gemm(
+                TransformedOperand(a, _scale_a_ktile, u=u_in),
+                b_in,
+                bias=bs,
+                config=cfg_rs,
+                tuned=False,
+            )
+
+        fn_ta = torch.compile(_run_ta, fullgraph=True) if use_compile else _run_ta
+        out_ta = fn_ta(act, u, B, bias[:256])
+        A_scaled_fp32 = act.float() * u.T.float().repeat_interleave(64, dim=-1)
+        A_scaled_pt = act * u.T.repeat_interleave(64, dim=-1)
+        ref_ta_fp32 = A_scaled_fp32 @ B.float() + bias[:256]
+        ref_ta_pt = (A_scaled_pt @ B).float() + bias[:256]
+        _assert_close_vs_fp32(out_ta, ref_ta_fp32, ref_ta_pt, eps=1e-3)
+
+
+@pytest.mark.long_running
+@pytest.mark.parametrize("use_compile", [False, True])
+def test_explicit_config_across_public_entrypoints(use_compile):
+    torch.manual_seed(7)
+    M, N, K = 256, 256, 256
+    dtype = torch.bfloat16
+    dev = torch.device("cuda")
+    cap = get_device_capacity(dev)[0]
+    cfg = default_config(dev)
+    sym_cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=cap >= 10,
+        device_capacity=cap,
+    )
+
+    A = torch.randn(M, K, device=dev, dtype=dtype)
+    B = torch.randn(K, N, device=dev, dtype=dtype) / math.sqrt(K)
+    C = torch.randn(M, N, device=dev, dtype=dtype)
+    C_sym = 0.5 * (C + C.T)
+    bias = torch.randn(N, device=dev, dtype=torch.float32)
+    rstd_in = torch.rand(M, device=dev, dtype=torch.float32) + 0.5
+
+    def _wrap(fn):
+        return torch.compile(fn, fullgraph=True) if use_compile else fn
+
+    out_g = _wrap(lambda a, b, bs: gemm(a, b, bias=bs, config=cfg, tuned=False))(A, B, bias)
+    _assert_close_vs_fp32(out_g, A.float() @ B.float() + bias, (A @ B).float() + bias, eps=1e-4)
+
+    out_add = _wrap(
+        lambda a, b, c: gemm_add(a, b, c, alpha=1.25, beta=0.5, config=cfg, tuned=False)
+    )(A, B, C)
+    _assert_close_vs_fp32(
+        out_add,
+        1.25 * (A.float() @ B.float()) + 0.5 * C.float(),
+        1.25 * (A @ B) + 0.5 * C,
+        eps=1e-4,
+    )
+
+    if not use_compile:
+        bad_sym_cfg = GemmConfig(
+            tile_m=128, tile_n=192, cluster_m=1, cluster_n=1, device_capacity=cap
+        )
+        with pytest.raises(ValueError, match="square cluster footprint"):
+            gemm_symmetric(A, A.mT, C=C_sym, config=bad_sym_cfg)
+
+    out_sym_buf = torch.full((M, M), float("nan"), device=dev, dtype=dtype)
+    out_sym = _wrap(lambda a, c, o: gemm_symmetric(a, a.mT, C=c, out=o, config=sym_cfg))(
+        A, C_sym, out_sym_buf
+    )
+    _assert_close_vs_fp32(
+        out_sym, A.float() @ A.float().T + C_sym.float(), A @ A.T + C_sym, eps=1e-3
+    )
+
+    pre_act, post_act = _wrap(
+        lambda a, b, bs: gemm_act(a, b, bias=bs, activation="silu", config=cfg, tuned=False)
+    )(A, B, bias)
+    pre_ref = A.float() @ B.float() + bias
+    _assert_close_vs_fp32(pre_act, pre_ref, (A @ B).float() + bias, eps=1e-4)
+    _assert_close_vs_fp32(post_act, F.silu(pre_ref), F.silu((A @ B + bias.to(dtype))), eps=1e-3)
+
+    dx, dpost, dcol = _wrap(
+        lambda a, b, pre, s: gemm_dact(
+            a,
+            b,
+            pre,
+            activation="silu",
+            colvec_scale=s,
+            colvec_reduce=True,
+            config=cfg,
+            tuned=False,
+        )
+    )(A, B, pre_act, rstd_in)
+
+    def _dact_silu_ref(a_t, b_t, pre_t, scale_t, dt):
+        acc = a_t @ b_t
+        sc = scale_t[:, None] if dt == torch.float32 else scale_t.to(dt)[:, None]
+        dout = acc * sc
+        sig = torch.sigmoid(pre_t.float())
+        out_act = (pre_t.float() * sig).to(dt)
+        dx_out = (dout.float() * sig * (1.0 + pre_t.float() * (1.0 - sig))).to(dt)
+        dpost_out = (out_act * sc).to(dt)
+        dcol_out = (out_act.float() * acc.float()).sum(dim=-1)
+        return dx_out, dpost_out, dcol_out
+
+    dx_ref, dpost_ref, dcol_ref = _dact_silu_ref(
+        A.float(), B.float(), pre_act.float(), rstd_in, torch.float32
+    )
+    dx_pt, dpost_pt, dcol_pt = _dact_silu_ref(A, B, pre_act, rstd_in, dtype)
+    _assert_close_vs_fp32(dx, dx_ref, dx_pt, eps=1e-3)
+    _assert_close_vs_fp32(dpost, dpost_ref, dpost_pt, eps=1e-3)
+    _assert_close_vs_fp32(dcol, dcol_ref, dcol_pt, eps=5e-2)
+
+    d_rms, rstd_out = _wrap(
+        lambda a, b, c, w: gemm_rms(a, b, C=c, norm_weight=w, config=cfg, tuned=False)
+    )(A, B, C, bias.to(dtype))
+    raw_ref = A.float() @ B.float() + C.float()
+    rstd_ref = torch.rsqrt(raw_ref.square().mean(dim=-1) + 1e-6)
+    _assert_close_vs_fp32(
+        d_rms, raw_ref * bias.to(dtype).float(), (A @ B + C) * bias.to(dtype), eps=1e-3
+    )
+    assert (rstd_out - rstd_ref).abs().max().item() < 5e-3
+
+    _, norm_post = _wrap(
+        lambda a, b, r: gemm_norm_act(a, b, rstd=r, activation="silu", config=cfg, tuned=False)
+    )(A, B, rstd_out)
+    _assert_close_vs_fp32(
+        norm_post,
+        F.silu((A.float() @ B.float()) * rstd_out[:, None]),
+        F.silu((A @ B).float() * rstd_out[:, None]).to(dtype),
+        eps=1e-3,
+    )
+
+
+def test_dynamic_scalar_no_recompile():
+    import torch._dynamo.testing
+
+    torch.manual_seed(19)
+    M, N, K = 128, 256, 128
+    A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    B = torch.randn(K, N, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+
+    # 1. 1-element device Tensor scalar: zero Dynamo recompilations across values
+    cnt = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+
+    @torch.compile(backend=cnt, fullgraph=True)
+    def scaled_epi_ptr(a, b, alpha_t):
+        return _default_marker_epi(a, b, tuned=False, alpha=alpha_t)["D"]
+
+    for alpha in (0.25, 0.75, 1.5):
+        alpha_t = torch.tensor([alpha], device="cuda", dtype=torch.float32)
+        out = scaled_epi_ptr(A, B, alpha_t)
+        _assert_close_vs_fp32(
+            out, (A.float() @ B.float()) * alpha, (A @ B).float() * alpha, eps=1e-4
+        )
+    assert cnt.frame_count == 1, (
+        f"expected 1 compiled frame across device-scalar alphas, got {cnt.frame_count}"
+    )
+
+    # 2. Python float scalar under dynamic=True + fullgraph=True (SymFloat safe)
+    @torch.compile(fullgraph=True, dynamic=True)
+    def scaled_epi_imm(a, b, alpha: float):
+        return _default_marker_epi(a, b, tuned=False, alpha=alpha)["D"]
+
+    for alpha in (0.25, 1.25):
+        out = scaled_epi_imm(A, B, alpha)
+        _assert_close_vs_fp32(
+            out, (A.float() @ B.float()) * alpha, (A @ B).float() * alpha, eps=1e-4
+        )
+
+
+@pytest.mark.long_running
+def test_m_bins_configurability_and_dynamic_compile(monkeypatch, tmp_path):
+    import quack.gemm_runtime.autotune as epi_autotune
+    import quack.gemm_runtime.torch_op as torch_op_mod
+
+    orig = get_default_m_bins()
+    try:
+        assert orig == DEFAULT_M_BINS
+        set_default_m_bins((64, 256))
+        assert get_default_m_bins() == (64, 256)
+        assert bucket_dim(19) == 64
+        assert bucket_dim(100) == 256
+        assert bucket_dim(300) == 512
+        assert bucket_dim(37, ()) == 37
+        for bad in ((0,), (-1,), (128, 64), (64, 64)):
+            with pytest.raises(ValueError):
+                set_default_m_bins(bad)
+            with pytest.raises(ValueError):
+                bucket_dim(32, bad)
+    finally:
+        set_default_m_bins(orig)
+
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    small_cfgs = [
+        GemmConfig(tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, device_capacity=cap),
+        GemmConfig(
+            tile_m=128, tile_n=256, cluster_m=1, cluster_n=1, pingpong=False, device_capacity=cap
+        ),
+    ]
+    monkeypatch.setattr(
+        epi_autotune, "_config_space", lambda mod, device, transform_a=None: small_cfgs
+    )
+    monkeypatch.setattr(epi_autotune, "_MOD_TUNERS", {})
+    torch._dynamo.reset()
+    torch_op_mod._COMPILE_TUNE_CACHE.clear()
+
+    torch.manual_seed(11)
+    N, K = 512, 256
+    dtype = torch.bfloat16
+    B1 = torch.randn(K, N, device="cuda", dtype=dtype) / math.sqrt(K)
+    B2 = torch.randn(N, N, device="cuda", dtype=dtype) / math.sqrt(N)
+    w = torch.randn(N, device="cuda", dtype=dtype)
+
+    # tuned=True exercises _resolve_config_flat + _cold_resolve_config
+    def fused_rms_mlp(x):
+        h, rstd = gemm_rms(x, B1, norm_weight=w, tuned=True, m_bins=(32, 128, 512))
+        _, out = gemm_norm_act(
+            h, B2, rstd=rstd, activation="silu", tuned=True, m_bins=(32, 128, 512)
+        )
+        return out
+
+    import warnings
+
+    compiled_fn = torch.compile(fused_rms_mlp, dynamic=True, fullgraph=True)
+
+    with warnings.catch_warnings(record=True) as caught_warns:
+        warnings.simplefilter("always")
+        for M in (17, 29, 80, 112, 200):
+            x = torch.randn(M, K, device="cuda", dtype=dtype)
+            out_c = compiled_fn(x)
+            out_e = fused_rms_mlp(x)
+            raw = x.float() @ B1.float()
+            rstd_ref = torch.rsqrt(raw.square().mean(dim=-1) + 1e-6)
+            h_ref = raw * w.float()
+            ref_fp32 = F.silu((h_ref @ B2.float()) * rstd_ref[:, None])
+            raw_pt = x @ B1
+            rstd_pt = torch.rsqrt(raw_pt.float().square().mean(dim=-1) + 1e-6)
+            h_pt = (raw_pt.float() * w.float()).to(dtype)
+            ref_pt = F.silu((h_pt @ B2).float() * rstd_pt[:, None]).to(dtype)
+            _assert_close_vs_fp32(out_c, ref_fp32, ref_pt, eps=2e-3)
+            _assert_close_vs_fp32(out_e, ref_fp32, ref_pt, eps=2e-3)
+    fallback_warns = [
+        w for w in caught_warns if "trace-time autotuning fell back" in str(w.message)
+    ]
+    assert not fallback_warns, f"unexpected autotune fallback warning: {fallback_warns}"
+    from quack.epilogue.library import norm_act_mod, sq_reduce_mod
+
+    expected_buckets = {
+        (mod.semantic_digest, m_b)
+        for mod in (sq_reduce_mod(has_aux=False), norm_act_mod("silu", gated=False))
+        for m_b in (32, 128, 512)
+    }
+    actual_buckets = {(k[0], k[3]) for k in torch_op_mod._COMPILE_TUNE_CACHE}
+    assert actual_buckets == expected_buckets
+
+    # Verify bucketed autotuning reuses one bucket tune across M=17 and M=29
+    # (including 2-D A with a 2-D (1, N) bias, 3-D (L=3) A with both 2-D (3, N)
+    # and 1-D (N,) bias, and fp8 operands in _cold_resolve_config)
+    _COMPILE_TUNE_CACHE.clear()
+    bias_2d = torch.randn(1, N, device="cuda", dtype=dtype) * 0.1
+    for M in (17, 29):
+        x = torch.randn(M, K, device="cuda", dtype=dtype)
+        out_b = gemm(x, B1, bias=bias_2d, alpha=0.75, tuned=True, m_bins=(32, 128))
+        ref_b = 0.75 * (x.float() @ B1.float()) + bias_2d.float()
+        _assert_close_vs_fp32(out_b, ref_b, (0.75 * (x @ B1).float() + bias_2d).to(dtype), eps=1e-3)
+    assert len(_COMPILE_TUNE_CACHE) == 1
+
+    x3 = torch.randn(3, 17, K, device="cuda", dtype=dtype) / math.sqrt(K)
+    B3 = B1.unsqueeze(0).expand(3, -1, -1).contiguous()
+    bias_3_n = torch.randn(3, N, device="cuda", dtype=dtype) * 0.1
+    bias_1_n = torch.randn(N, device="cuda", dtype=dtype) * 0.1
+    out_3_2d = gemm(x3, B3, bias=bias_3_n, tuned=True, m_bins=(32, 128))
+    out_3_1d = gemm(x3, B3, bias=bias_1_n, tuned=True, m_bins=(32, 128))
+    _assert_close_vs_fp32(
+        out_3_2d,
+        x3.float() @ B3.float() + bias_3_n.float().unsqueeze(1),
+        x3 @ B3 + bias_3_n.unsqueeze(1),
+        eps=1e-3,
+    )
+    _assert_close_vs_fp32(
+        out_3_1d, x3.float() @ B3.float() + bias_1_n.float(), x3 @ B3 + bias_1_n, eps=1e-3
+    )
+    assert len(_COMPILE_TUNE_CACHE) == 3
+
+    # fp8 sink autotuning under torch.compile (_cold_resolve_config fp8 randn)
+    x_fp8 = (torch.randn(128, K, device="cuda") / math.sqrt(K)).to(torch.float8_e4m3fn)
+    b_fp8 = ((torch.randn(N, K, device="cuda") / math.sqrt(K)).to(torch.float8_e4m3fn)).mT
+
+    @torch.compile(dynamic=True, fullgraph=True)
+    def fp8_rms_fn(a_f8):
+        return gemm_rms(a_f8, b_fp8, out_dtype=torch.bfloat16, tuned=True, m_bins=(64, 256))
+
+    with warnings.catch_warnings(record=True) as caught_fp8:
+        warnings.simplefilter("always")
+        h_fp8, rstd_fp8 = fp8_rms_fn(x_fp8)
+    assert not [w for w in caught_fp8 if "trace-time autotuning fell back" in str(w.message)]
+    raw_fp8 = x_fp8.float() @ b_fp8.float()
+    torch.testing.assert_close(h_fp8.float(), raw_fp8, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(
+        rstd_fp8, torch.rsqrt(raw_fp8.square().mean(dim=-1) + 1e-6), atol=5e-2, rtol=5e-2
+    )
+
+    # Cold bucket tuning must preserve CUDA RNG state and honor explicit fp32
+    # pointer scalars even when torch default dtype is float64.
+    _COMPILE_TUNE_CACHE.clear()
+    x_rng = torch.randn(64, K, device="cuda", dtype=dtype)
+    alpha_ptr = torch.tensor([0.5], device="cuda", dtype=torch.float32)
+    orig_def_dt = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        torch.cuda.manual_seed(777)
+        out_cold = gemm(x_rng, B1, alpha=alpha_ptr, tuned=True, m_bins=(128,))
+        draw_after_cold = torch.randn(16, device="cuda", dtype=torch.float32)
+        torch.cuda.manual_seed(777)
+        out_warm = gemm(x_rng, B1, alpha=alpha_ptr, tuned=True, m_bins=(128,))
+        draw_after_warm = torch.randn(16, device="cuda", dtype=torch.float32)
+    finally:
+        torch.set_default_dtype(orig_def_dt)
+    assert torch.equal(draw_after_cold, draw_after_warm)
+    assert torch.equal(out_cold, out_warm)
+
+
+def test_concurrent_streams_w4_splitk():
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap not in (9, 12):
+        pytest.skip("W4 decode targets SM90 and SM120")
+
+    torch.manual_seed(31)
+    M, N, K = 32, 256, 2048
+    from quack.operand_transform.formats import decode_format
+
+    fmt = decode_format("int4")
+    w_ref = torch.randn(N, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    q, sf_orig = fmt.quantize_reference(w_ref)
+    w_deq = fmt.dequant_reference(q, sf_orig)
+    blob, sf = fmt.prepare(q, sf_orig)
+
+    act0 = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    act1 = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    ref0 = act0.float() @ w_deq.T
+    ref1 = act1.float() @ w_deq.T
+    pt0 = act0 @ w_deq.to(torch.bfloat16).T
+    pt1 = act1 @ w_deq.to(torch.bfloat16).T
+
+    # Warm compile/cache first
+    _ = gemm_w4a16(act0, blob, sf, wformat="int4", split_k=2)
+    torch.cuda.synchronize()
+
+    s0 = torch.cuda.Stream()
+    s1 = torch.cuda.Stream()
+    for _ in range(6):
+        with torch.cuda.stream(s0):
+            out0 = gemm_w4a16(act0, blob, sf, wformat="int4", split_k=2)
+        with torch.cuda.stream(s1):
+            out1 = gemm_w4a16(act1, blob, sf, wformat="int4", split_k=2)
+        s0.synchronize()
+        s1.synchronize()
+        _assert_close_vs_fp32(out0, ref0, pt0, eps=2e-3)
+        _assert_close_vs_fp32(out1, ref1, pt1, eps=2e-3)
+
+
+def test_sm100_blockscaled_cluster_m2_splitk():
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap not in (10, 11):
+        pytest.skip("SM100/SM110 2-CTA vs 1-CTA blockscaled split-K regression test")
+
+    from quack.blockscaled.operand import BlockScaledFormat, BlockScaledOperand
+    from quack.blockscaled.utils import blockscaled_quantize
+
+    torch.manual_seed(53)
+    # M=192 with tile_m=128, cluster_m=2: dense 2-CTA would use cta_tile_m=64 (m_pad=192),
+    # whereas blockscaled uses 1-CTA MMA with cta_tile_m=128 (requiring m_pad=256).
+    M, N, K = 192, 256, 512
+    a_hp = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    w_hp = torch.randn(N, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    qa, sfa = blockscaled_quantize(a_hp, "mxfp8_e4m3")
+    qw, sfw = blockscaled_quantize(w_hp, "mxfp8_e4m3")
+    fmt = BlockScaledFormat.from_name("mxfp8_e4m3")
+    A_bs = BlockScaledOperand.from_parts(qa, sfa, fmt)
+    B_bs = BlockScaledOperand.from_parts(qw, sfw, fmt).mT
+
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        tile_k=None,
+        cluster_m=2,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=True,
+        device_capacity=cap,
+    )
+    out = gemm(A_bs, B_bs, config=cfg, split_k=2, tuned=False)
+    ref_fp32 = gemm_blockscaled_ref(A_bs, B_bs, out_dtype=torch.float32)
+    ref_bf16 = ref_fp32.to(torch.bfloat16)
+    _assert_close_vs_fp32(out, ref_fp32, ref_bf16, eps=2e-3)
+
+
+def test_unified_host_dispatcher():
+    """Verify quack.gemm and quack.gemm_symmetric share GemmEpiPlan / _compile_gemm_epi,
+    hit epi_static when all epilogue ops are absent or staged to split-K reduce,
+    and preserve exact numerical behavior."""
+    import quack.gemm as gemm_mod
+    import quack.gemm_symmetric as sym_mod
+    from quack.gemm_config import SplitKMode
+    from quack.gemm_runtime.host import GemmEpiPlan
+
+    torch.manual_seed(71)
+    M, N, K = 256, 256, 512
+    A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    B = torch.randn(N, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    D = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+    plan_plain = gemm_mod.gemm(
+        A, B, D, None, None, tile_M=128, tile_N=128, cluster_M=1, cluster_N=1
+    )
+    assert isinstance(plan_plain, GemmEpiPlan)
+    assert plan_plain.epi_static is not None
+    ref_plain = A.float() @ B.float().T
+    _assert_close_vs_fp32(D, ref_plain, A @ B.T, eps=1e-3)
+
+    # Staged SEPARATE split-K with alpha + bias + add_to_output routes epilogue to reduce
+    A3 = A.unsqueeze(0)
+    B3 = B.unsqueeze(0)
+    D0 = torch.randn(1, M, N, device="cuda", dtype=torch.bfloat16) * 0.25
+    D_sep = D0.clone()
+    bias = torch.randn(1, N, device="cuda", dtype=torch.bfloat16) * 0.1
+    plan_sep = gemm_mod.gemm(
+        A3,
+        B3,
+        D_sep,
+        None,
+        None,
+        tile_M=128,
+        tile_N=128,
+        cluster_M=1,
+        cluster_N=1,
+        alpha=0.75,
+        rowvec_bias=bias,
+        add_to_output=True,
+        split_k=2,
+        split_k_mode=SplitKMode.SEPARATE,
+    )
+    assert isinstance(plan_sep, GemmEpiPlan)
+    assert plan_sep.epi_static is not None
+    assert plan_sep.staged_split_k and plan_sep.staged_add_to_output
+    ref_sep_fp32 = D0.float() + 0.75 * (A3.float() @ B3.float().mT) + bias.float().unsqueeze(1)
+    ref_sep_bf16 = D0 + (0.75 * (A3 @ B3.mT) + bias.unsqueeze(1)).to(torch.bfloat16)
+    _assert_close_vs_fp32(D_sep, ref_sep_fp32, ref_sep_bf16, eps=2e-3)
+
+    # Symmetric GEMM returns GemmEpiPlan with epi_static on SM90+
+    D_sym = torch.empty(M, M, device="cuda", dtype=torch.bfloat16)
+    plan_sym = sym_mod.gemm_symmetric(
+        A, A, D_sym, None, None, tile_M=128, tile_N=128, cluster_M=1, cluster_N=1
+    )
+    assert isinstance(plan_sym, GemmEpiPlan)
+    assert plan_sym.epi_static is not None
+    ref_sym_fp32 = A.float() @ A.float().T
+    _assert_close_vs_fp32(D_sym, ref_sym_fp32, A @ A.T, eps=1e-3)
+    torch.testing.assert_close(D_sym, D_sym.T, atol=0, rtol=0)
+
+
+@gemm_epilogue(reduces={"rmax": ColVecReduce("rmax", combine="max", check_oob=False)})
+def _nocheck_max_epi(acc):
+    return {"D": acc, "rmax": acc}
+
+
+def test_compile_fallback_nocheck_sink_and_packed_weight():
+    """Verify compile_call fallback config selection filters by device arch,
+    checks check_oob=False divisibility on exact N (N=1408 = 11*128, not divisible
+    by SM90 default tile_n=192, SM100 default tile_n=256, or bucketed 1536), and
+    honors non-pingpong rules + single-bin reuse for PackedWeight + m_bins."""
+    import torch._dynamo.testing
+
+    torch.manual_seed(83)
+    M, N, K = 128, 1408, 256
+    A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    B = torch.randn(K, N, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+
+    @torch.compile(fullgraph=True, dynamic=True)
+    def run_rmax(a, b):
+        res = _nocheck_max_epi(a, b, tuned=True, m_bins=(64, 256))
+        return res["D"], res["rmax"]
+
+    d_out, rmax_out = run_rmax(A, B)
+    ref = A.float() @ B.float()
+    _assert_close_vs_fp32(d_out, ref, A @ B, eps=1e-3)
+    torch.testing.assert_close(rmax_out, ref.amax(dim=-1), atol=2e-2, rtol=1e-2)
+
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap in (9, 12):
+        from quack.operand_transform.formats import decode_format
+
+        fmt = decode_format("int4")
+        w_ref = torch.randn(256, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+        q, sf = fmt.quantize_reference(w_ref)
+        w_deq = fmt.dequant_reference(q, sf)
+        pw = PackedWeight.from_quantized(q, sf, format="int4")
+
+        with pytest.raises(NotImplementedError, match="PackedWeight"):
+            gemm_act(A, pw, activation="silu")
+        with pytest.raises(NotImplementedError, match="TransformedOperand"):
+            u = torch.randn(K // 64, M, device="cuda", dtype=torch.bfloat16)
+            gemm_add(TransformedOperand(A, _scale_a_ktile, u=u), B, d_out)
+
+        cnt_pw = torch._dynamo.testing.CompileCounterWithBackend("inductor")
+
+        @torch.compile(backend=cnt_pw, fullgraph=True, dynamic=True)
+        def run_pw_mbins(a):
+            return gemm(a, pw, tuned=True, m_bins=(32, 128))
+
+        # M=48, 96, 112 straddle pick_w4_cfg's internal m<=64 threshold while
+        # staying inside a single (32, 128) m_bin -> zero recompiles after first call.
+        run_pw_mbins(A[:48])
+        frames_first = cnt_pw.frame_count
+        assert frames_first >= 1
+        for m_dyn in (48, 96, 112):
+            a_dyn = A[:m_dyn]
+            out_pw = run_pw_mbins(a_dyn)
+            _assert_close_vs_fp32(
+                out_pw,
+                a_dyn.float() @ w_deq.T,
+                a_dyn @ w_deq.to(torch.bfloat16).T,
+                eps=2e-3,
+            )
+        assert cnt_pw.frame_count == frames_first, (
+            f"expected 0 recompiles across M=48,96,112, got {cnt_pw.frame_count - frames_first}"
+        )
+
+
+def test_batched_shared_1d_bias():
+    torch.manual_seed(91)
+    L, M, N, K = 3, 128, 256, 256
+    A_b = torch.randn(L, M, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    B_b = torch.randn(L, K, N, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    bias_1d = torch.randn(N, device="cuda", dtype=torch.bfloat16) * 0.25
+    ref_b_fp32 = A_b.float() @ B_b.float() + bias_1d.float()
+    ref_b_bf16 = A_b @ B_b + bias_1d
+    for _ in range(2):
+        out_b = gemm(A_b, B_b, bias=bias_1d, tuned=False)
+        _assert_close_vs_fp32(out_b, ref_b_fp32, ref_b_bf16, eps=1e-3)
+
+
+def test_staged_split_k_concat_layout_and_scalar_validation():
+    import quack.gemm as gemm_mod
+    from quack.gemm_config import SplitKMode
+    from quack.gemm_interface import gemm_add_ref
+
+    torch.manual_seed(92)
+    M, N = 128, 256
+    A_c = torch.randn(2, M, 512, device="cuda", dtype=torch.bfloat16) / math.sqrt(512)
+    B_c = torch.randn(2, 512, N, device="cuda", dtype=torch.bfloat16) / math.sqrt(512)
+    C_c = torch.randn(2, M, N, device="cuda", dtype=torch.bfloat16) * 0.5
+    for concat in (("C", "bias"), ("C", "out")):
+        for bias_dt in (torch.float32, torch.bfloat16) if "bias" in concat else (None,):
+            bias_c = (
+                torch.randn(N, device="cuda", dtype=bias_dt) * 0.2 if bias_dt is not None else None
+            )
+            out_c = gemm_add(
+                A_c,
+                B_c,
+                C_c,
+                bias=bias_c,
+                alpha=0.8,
+                beta=0.6,
+                concat_layout=concat,
+                split_k=2,
+                split_k_mode=SplitKMode.SEPARATE,
+                tuned=False,
+            )
+            ref_c_fp32 = gemm_add_ref(
+                A_c.float(),
+                B_c.float(),
+                C_c.float(),
+                bias=bias_c.float() if bias_c is not None else None,
+                alpha=0.8,
+                beta=0.6,
+                out_dtype=torch.float32,
+                concat_layout=concat,
+            )
+            ref_c_bf16 = gemm_add_ref(
+                A_c,
+                B_c,
+                C_c,
+                bias=bias_c,
+                alpha=0.8,
+                beta=0.6,
+                out_dtype=torch.bfloat16,
+                concat_layout=concat,
+            )
+            _assert_close_vs_fp32(out_c, ref_c_fp32, ref_c_bf16, eps=2e-3)
+
+    D_s = torch.empty(1, M, N, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="CUDA"):
+        gemm_mod.gemm(
+            A_c[:1],
+            B_c[:1].mT.contiguous(),
+            D_s,
+            None,
+            None,
+            128,
+            128,
+            1,
+            1,
+            alpha=torch.tensor([0.5], dtype=torch.float32, device="cpu"),
+            split_k=2,
+            split_k_mode=SplitKMode.SEPARATE,
+        )
+    with pytest.raises(TypeError, match="float32"):
+        gemm_mod.gemm(
+            A_c[:1],
+            B_c[:1].mT.contiguous(),
+            D_s,
+            None,
+            None,
+            128,
+            128,
+            1,
+            1,
+            alpha=torch.tensor([0.5], dtype=torch.float16, device="cuda"),
+            split_k=2,
+            split_k_mode=SplitKMode.SEPARATE,
+        )
+
+
+def test_split_k_one_mode_disk_key_normalized(monkeypatch):
+    import pickle
+    import quack.gemm as gemm_mod
+    import quack.gemm_runtime.host as host_mod
+    from quack.gemm_config import SplitKMode
+
+    class _Seen(Exception):
+        pass
+
+    seen_keys = []
+
+    def spy(*args, **kwargs):
+        seen_keys.append(pickle.dumps((args, kwargs)))
+        raise _Seen
+
+    A = torch.empty(1, 128, 256, device="cuda", dtype=torch.bfloat16)
+    B = torch.empty(1, 256, 256, device="cuda", dtype=torch.bfloat16)
+    D = torch.empty(1, 128, 256, device="cuda", dtype=torch.bfloat16)
+    monkeypatch.setattr(host_mod, "_compile_gemm_epi", spy)
+    for sk_mode in (SplitKMode.SERIAL, 0, SplitKMode.SEPARATE):
+        monkeypatch.setattr(gemm_mod, "_gemm_plan_cache", {})
+        with pytest.raises(_Seen):
+            gemm_mod.gemm(A, B, D, None, None, 128, 128, 1, 1, split_k=1, split_k_mode=sk_mode)
+    assert seen_keys[0] == seen_keys[1] == seen_keys[2]
+
+
+def test_epilogue_from_class_rejects_local_class():
+    import quack.gemm as gemm_mod
+
+    class _LocalGemm(gemm_mod.GemmDefaultSm90):
+        pass
+
+    with pytest.raises(ValueError, match="module-level"):
+        epilogue_from_class(_LocalGemm)
+
+
+def test_epimod_asymmetric_5d_6d_sf():
+    from quack.cute_dsl_utils import get_compile_target_capacity
+
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
+        pytest.skip("SM100/SM120 blockscaled")
+    from quack.blockscaled.operand import BlockScaledFormat, BlockScaledOperand
+    from quack.blockscaled.utils import blockscaled_quantize
+
+    torch.manual_seed(93)
+    M, N, K = 128, 256, 256
+    a2 = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    w2 = torch.randn(N, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    qa, sfa5 = blockscaled_quantize(a2, "mxfp8_e4m3")
+    qw, sfb5 = blockscaled_quantize(w2, "mxfp8_e4m3")
+    sfb6 = sfb5.unsqueeze(0)
+    D_bs = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+    linear_d_mod().gemm(
+        qa,
+        qw,
+        D_bs,
+        None,
+        tile_M=128,
+        tile_N=128,
+        cluster_M=1,
+        cluster_N=1,
+        epi_args={},
+        SFA=sfa5,
+        SFB=sfb6,
+        bs_format_a="mxfp8_e4m3",
+        bs_format_b="mxfp8_e4m3",
+    )
+    fmt = BlockScaledFormat.from_name("mxfp8_e4m3")
+    ref_bs_fp32 = gemm_blockscaled_ref(
+        BlockScaledOperand.from_parts(qa, sfa5, fmt),
+        BlockScaledOperand.from_parts(qw, sfb5, fmt).mT,
+        out_dtype=torch.float32,
+    )
+    _assert_close_vs_fp32(D_bs, ref_bs_fp32, ref_bs_fp32.to(torch.bfloat16), eps=2e-3)
+
+
+# ── EpiMod plan()/run(), reduce sinks, varlen_m, swap_ab, StaticEpi ─────────
+
+_CLUSTER_M = (
+    2
+    if torch.cuda.is_available() and get_device_capacity(torch.device("cuda"))[0] in (9, 10, 11)
+    else 1
+)
+_IFACE_CFG = GemmConfig(
+    tile_m=128,
+    tile_n=256,
+    tile_k=None,
+    pingpong=False,
+    is_dynamic_persistent=False,
+    cluster_m=_CLUSTER_M,
+    cluster_n=1,
+)
+_IFACE_CFG_CM1 = GemmConfig(
+    tile_m=128,
+    tile_n=256,
+    tile_k=None,
+    pingpong=False,
+    is_dynamic_persistent=False,
+    cluster_m=1,
+    cluster_n=1,
+)
+_IFACE_CFG_SWAP = GemmConfig(
+    tile_m=128,
+    tile_n=256,
+    tile_k=None,
+    pingpong=False,
+    is_dynamic_persistent=False,
+    cluster_m=_CLUSTER_M,
+    cluster_n=1,
+    swap_ab=True,
+)
+
+
+@gemm_epilogue(outputs=("doubled",))
+def _bias_double(acc, bias):
+    y = acc + bias
+    return {"D": y, "doubled": y * 2.0}
+
+
+@gemm_epilogue(reduces={"sq": ColVecReduce("sq", scaled=True)})
+def _sq_reduce(acc):
+    return {"D": acc, "sq": (acc, acc)}
+
+
+@gemm_epilogue(reduces={"colsum": RowVecReduce("colsum")})
+def _colsum(acc):
+    return {"D": acc, "colsum": acc}
+
+
+def _iface_inputs(m=512, n=768, k=256, dtype=torch.bfloat16):
+    A = torch.randn(m, k, device="cuda", dtype=dtype) / 8
+    B = torch.randn(k, n, device="cuda", dtype=dtype) / 8
+    return A, B
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_epi_out_buffers_and_store_d(dtype):
+    torch.manual_seed(0)
+    A, B = _iface_inputs(dtype=dtype)
+    bias = torch.randn(1, B.shape[-1], device="cuda", dtype=torch.float32)
+    dbl = torch.empty(A.shape[0], B.shape[-1], device="cuda", dtype=torch.float32)
+    res = _bias_double(A, B, config=_IFACE_CFG, bias=bias, out={"doubled": dbl}, store_d=False)
+    assert "D" not in res and res["doubled"] is dbl
+    ref = 2 * ((A.float() @ B.float()) + bias)
+    torch.testing.assert_close(dbl, ref, atol=4e-2, rtol=2e-2)
+
+
+def test_epi_scaled_colvec_and_rowvec_reduces():
+    torch.manual_seed(0)
+    A, B = _iface_inputs()
+    ref_d = A.float() @ B.float()
+
+    res_sq = _sq_reduce(A, B, config=_IFACE_CFG)
+    torch.testing.assert_close(res_sq["D"].float(), ref_d, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res_sq["sq"], ref_d.square().sum(-1), rtol=1e-3, atol=1e-2)
+
+    # RowVecReduce across both cluster_m=1 and cluster_m=2 (SM100 2-CTA per-CTA tile=64)
+    for cfg in ({1: (_IFACE_CFG_CM1,)}).get(_CLUSTER_M, (_IFACE_CFG_CM1, _IFACE_CFG)):
+        res_col = _colsum(A, B, config=cfg)
+        torch.testing.assert_close(res_col["colsum"], ref_d.sum(0), rtol=1e-3, atol=1e-1)
+
+
+def test_epi_plan_run_and_reduce_scratch():
+    torch.manual_seed(0)
+    A, B = _iface_inputs()
+    bias = torch.randn(1, B.shape[-1], device="cuda", dtype=torch.float32)
+
+    # 1. plan() must never launch or write output buffers
+    poison = {
+        "D": torch.full((512, 768), 7.0, device="cuda", dtype=torch.bfloat16),
+        "doubled": torch.full((512, 768), 7.0, device="cuda", dtype=torch.bfloat16),
+    }
+    plan = _bias_double.plan(A, B, out=poison, config=_IFACE_CFG, bias=bias)
+    torch.cuda.synchronize()
+    assert (poison["D"] == 7.0).all() and (poison["doubled"] == 7.0).all()
+
+    # 2. plan.run() matches eager bit-for-bit across fresh inputs
+    eager = _bias_double(A, B, config=_IFACE_CFG, bias=bias)
+    plan.run(A, B, out=poison, bias=bias)
+    assert torch.equal(poison["D"], eager["D"])
+    assert torch.equal(poison["doubled"], eager["doubled"])
+    A2, B2 = _iface_inputs()
+    plan.run(A2, B2, out=poison, bias=bias)
+    eager2 = _bias_double(A2, B2, config=_IFACE_CFG, bias=bias)
+    assert torch.equal(poison["D"], eager2["D"])
+
+    # 3. plan-attached scratch carries reduce partials
+    eager_sq = _sq_reduce(A, B, config=_IFACE_CFG)
+    out_sq = {"D": torch.empty_like(eager_sq["D"])}
+    plan_sq = _sq_reduce.plan(A, B, out=out_sq, config=_IFACE_CFG)
+    plan_sq.run(A, B, out=out_sq)
+    torch.testing.assert_close(plan_sq.scratch["sq"].sum(-1), eager_sq["sq"], rtol=1e-5, atol=1e-5)
+    assert torch.equal(out_sq["D"], eager_sq["D"])
+
+
+def test_epi_tuned_and_compiled_reduce_sinks():
+    torch.manual_seed(0)
+    A, B = _iface_inputs(m=256, n=512, k=256)
+    ref_d = A.float() @ B.float()
+
+    # Eager tuned worst-case sink allocation + warm replay
+    res = _sq_reduce(A, B)
+    torch.testing.assert_close(res["sq"], ref_d.square().sum(-1), rtol=1e-3, atol=1e-2)
+    res2 = _sq_reduce(A, B)
+    assert torch.equal(res2["D"], res["D"])
+
+    # Traced reduce-sink finalization under torch.compile
+    def f(a, b):
+        r = _sq_reduce(a, b, config=_IFACE_CFG)
+        return r["D"], r["sq"]
+
+    eager_d, eager_sq = f(A, B)
+    comp_d, comp_sq = torch.compile(f, fullgraph=True, dynamic=False)(A, B)
+    assert torch.equal(comp_d, eager_d)
+    torch.testing.assert_close(comp_sq, eager_sq, rtol=1e-5, atol=1e-5)
+
+
+def test_epilogue_from_class_static():
+    import quack.gemm as gemm_mod
+
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    cls_map = {
+        9: gemm_mod.GemmDefaultSm90,
+        10: gemm_mod.GemmDefaultSm100,
+        11: gemm_mod.GemmDefaultSm100,
+        12: gemm_mod.GemmDefaultSm120,
+    }
+    if cap not in cls_map:
+        pytest.skip("SM90+ class")
+    torch.manual_seed(0)
+    A, B = _iface_inputs()
+    D = torch.empty(A.shape[0], B.shape[-1], device="cuda", dtype=torch.bfloat16)
+    epi = epilogue_from_class(cls_map[cap])
+    plan = epi.plan(A, B.mT, D, epi_args={}, config=_IFACE_CFG)
+    assert plan.gemm_plan.epi_static is not None
+    plan.run(A, B.mT, out={"D": D})
+    torch.testing.assert_close(D.float(), A.float() @ B.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_epi_varlen_m_and_2d_b_rejected():
+    torch.manual_seed(0)
+    total_m, n, k = 768, 512, 256
+    cu = torch.tensor([0, 128, 448, 768], device="cuda", dtype=torch.int32)
+    A = torch.randn(total_m, k, device="cuda", dtype=torch.bfloat16) / 8
+    B_2d = torch.randn(k, n, device="cuda", dtype=torch.bfloat16) / 8
+    with pytest.raises(ValueError, match="per-sequence"):
+        _bias_double(A, B_2d, config=_IFACE_CFG, cu_seqlens_m=cu)
+
+    B_3d = B_2d.unsqueeze(0).expand(3, -1, -1)
+    bias = torch.randn(1, n, device="cuda", dtype=torch.float32).expand(3, -1)
+    res = _bias_double(A, B_3d, config=_IFACE_CFG, bias=bias, cu_seqlens_m=cu)
+    ref = (A.float() @ B_3d[0].float()) + bias[0]
+    torch.testing.assert_close(res["D"].float(), ref, atol=2e-2, rtol=2e-2)
+
+
+@gemm_epilogue()
+def _scale_epi(acc, scale):
+    return {"D": acc * scale}
+
+
+def test_epi_swap_at_trace():
+    torch.manual_seed(0)
+    A, B = _iface_inputs()
+    bias = torch.randn(1, B.shape[-1], device="cuda", dtype=torch.float32)
+    res = _bias_double(A, B, config=_IFACE_CFG_SWAP, bias=bias)
+    ref = (A.float() @ B.float()) + bias
+    torch.testing.assert_close(res["D"].float(), ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["doubled"].float(), 2 * ref, atol=4e-2, rtol=2e-2)
+
+    out = {"D": torch.empty_like(res["D"]), "doubled": torch.empty_like(res["doubled"])}
+    plan = _bias_double.plan(A, B, out=out, config=_IFACE_CFG_SWAP, bias=bias)
+    plan.run(A, B, out=out, bias=bias)
+    assert torch.equal(out["D"], res["D"])
+
+    # Caller colvec becomes kernel rowvec under swap_ab
+    scale = torch.randn(1, A.shape[0], device="cuda", dtype=torch.float32).abs() + 0.5
+    res_sc = _scale_epi(A, B, config=_IFACE_CFG_SWAP, scale=scale)
+    torch.testing.assert_close(
+        res_sc["D"].float(), (A.float() @ B.float()) * scale[0, :, None], atol=2e-2, rtol=2e-2
+    )
+
+    with pytest.raises(ValueError, match="element-mode"):
+        _sq_reduce(A, B, config=_IFACE_CFG_SWAP)
+
+
+# ── Functional custom-op facades & FakeTensorMode ────────────────────────────
+
+
+def test_functional_custom_ops_and_fakes(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from quack.epilogue.library import sq_reduce_mod
+    from quack.gemm_runtime.torch_op import _cfg_to_tuple
+
+    if not torch.cuda.is_available() or get_device_capacity(torch.device("cuda"))[0] < 9:
+        pytest.skip("needs SM90+")
+    cap = get_device_capacity(torch.device("cuda"))[0]
+
+    torch.manual_seed(0)
+    m, k, n = 512, 512, 512
+    A = torch.randn(m, k, dtype=torch.bfloat16, device="cuda") / math.sqrt(k)
+    B = torch.randn(k, n, dtype=torch.bfloat16, device="cuda") / math.sqrt(k)
+    C_bf16 = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+    C_fp32 = torch.randn(m, n, dtype=torch.float32, device="cuda")
+    bias = torch.randn(n, dtype=torch.bfloat16, device="cuda")
+
+    torch.testing.assert_close(
+        torch.ops.quack.gemm(A, B, tuned=False), gemm(A, B, tuned=False), atol=1e-5, rtol=1e-5
+    )
+    torch.testing.assert_close(
+        torch.ops.quack.gemm_add(A, B, C_bf16, bias=bias, tuned=False),
+        gemm_add(A, B, C_bf16, bias=bias, tuned=False),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    out_fp32 = torch.ops.quack.gemm_add(A, B, C_fp32, out_dtype=torch.float32, tuned=False)
+    assert out_fp32.dtype == torch.float32
+    torch.testing.assert_close(
+        out_fp32, gemm_add(A, B, C_fp32, out_dtype=torch.float32, tuned=False), atol=1e-5, rtol=1e-5
+    )
+
+    from quack.gemm_interface import gemm_add_inplace
+
+    C_inp = C_bf16.clone()
+    compiled_inp = torch.compile(
+        lambda a, b, out_c: gemm_add_inplace(a, b, out_c, alpha=0.5, beta=0.75, tuned=False),
+        fullgraph=True,
+    )
+    compiled_inp(A, B, C_inp)
+    ref_inp_fp32 = 0.5 * (A.float() @ B.float()) + 0.75 * C_bf16.float()
+    ref_inp_bf16 = (0.5 * (A @ B).float() + 0.75 * C_bf16.float()).to(torch.bfloat16)
+    _assert_close_vs_fp32(C_inp, ref_inp_fp32, ref_inp_bf16, eps=1e-3)
+
+    with FakeTensorMode():
+        fA = torch.empty(64, 32, dtype=torch.bfloat16, device="cuda")
+        fB = torch.empty(32, 128, dtype=torch.bfloat16, device="cuda")
+        fC = torch.empty(64, 128, dtype=torch.float32, device="cuda")
+        f_add = torch.ops.quack.gemm_add(fA, fB, fC, out_dtype=torch.float32)
+        assert f_add.shape == (64, 128) and f_add.dtype == torch.float32
+        f_g = torch.ops.quack.gemm(fA, fB)
+        assert f_g.shape == (64, 128) and f_g.dtype == torch.bfloat16
+
+        # quack::gemm_epi_f fake with a reduce sink must NOT query real CUDA hardware
+        rmod = sq_reduce_mod()
+        cfg_t = _cfg_to_tuple(
+            GemmConfig(tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, device_capacity=cap)
+        )
+        meta_s = repr(
+            dict(
+                ins_names=("A", "B"),
+                out_names=(),
+                sink_names=tuple(rmod.sinks),
+                mut_op_names=(),
+                e8m0_ins=(),
+                e8m0_outs=(),
+                c_aliases_d=False,
+                store_d=True,
+                tuned=False,
+                dynamic_scheduler=False,
+                concat_layout=None,
+                config=cfg_t,
+                cap=cap,
+                rounding_mode=0,
+                bs_format_a=None,
+                bs_format_b=None,
+                const_ops={},
+                float_names=(),
+                int_names=(),
+                out_dtype=None,
+                locator=rmod._module_locator(),
+                transform=None,
+                add_to_output=False,
+            )
+        )
+        import quack.gemm_runtime.torch_op as torch_op_mod
+
+        def _forbid_gpu_query(*_a, **_kw):
+            raise RuntimeError("GPU query forbidden in fake")
+
+        monkeypatch.setattr(torch.cuda, "get_device_capability", _forbid_gpu_query)
+        monkeypatch.setattr(torch_op_mod, "get_device_capacity", _forbid_gpu_query)
+        f_outs = torch.ops.quack.gemm_epi_f(rmod.semantic_digest, [fA, fB], [], [], meta_s)
+        assert f_outs[0].shape == (64, 128) and f_outs[1].shape == (64, 1)
+
+
+@pytest.mark.long_running
+def test_gemm_interface_edge_regressions():
+    from quack.epilogue.library import gated_quant_mod
+    from quack.gemm_config import SplitKMode
+    from quack.gemm_interface import gemm_add_inplace, gemm_add_ref, gemm_ref
+
+    torch.manual_seed(107)
+    dev = torch.device("cuda")
+    cap = get_device_capacity(dev)[0]
+
+    # 1. Shared rank-1 fp32 concat bias across multiple varlen-M sequences
+    cu = torch.tensor([0, 128, 256], device=dev, dtype=torch.int32)
+    N_v, K_v = 256, 128
+    A_v = torch.randn(256, K_v, device=dev, dtype=torch.bfloat16) / math.sqrt(K_v)
+    B_v = torch.randn(2, K_v, N_v, device=dev, dtype=torch.bfloat16) / math.sqrt(K_v)
+    bias_backing = torch.full((2, N_v), 1e6, device=dev, dtype=torch.float32)
+    bias_backing[0] = torch.randn(N_v, device=dev, dtype=torch.float32) * 0.25
+    bias_shared = bias_backing[0]
+    out_v = gemm(A_v, B_v, bias=bias_shared, cu_seqlens_m=cu, concat_layout=("bias",), tuned=False)
+    ref_v_fp32 = gemm_ref(
+        A_v.float(),
+        B_v.float(),
+        bias=bias_shared,
+        cu_seqlens_m=cu,
+        out_dtype=torch.float32,
+        concat_layout=("bias",),
+    )
+    ref_v_bf16 = gemm_ref(
+        A_v,
+        B_v,
+        bias=bias_shared.to(torch.bfloat16),
+        cu_seqlens_m=cu,
+        out_dtype=torch.bfloat16,
+        concat_layout=("bias",),
+    )
+    _assert_close_vs_fp32(out_v, ref_v_fp32, ref_v_bf16, eps=1e-3)
+
+    # 2. Aliased C is out when only "out" is in concat_layout (single-pass & SEPARATE split-K)
+    A_al = torch.zeros(1, 128, 256, device=dev, dtype=torch.bfloat16)
+    B_al = torch.zeros(1, 256, 256, device=dev, dtype=torch.bfloat16)
+    C_init = (
+        torch.arange(128, device=dev, dtype=torch.bfloat16)
+        .view(1, 128, 1)
+        .expand(1, 128, 256)
+        .contiguous()
+    )
+    ref_al = gemm_add_ref(
+        A_al.float(), B_al.float(), C_init.float(), out_dtype=torch.bfloat16, concat_layout=("out",)
+    )
+    for sk, sk_mode in ((1, SplitKMode.SERIAL), (2, SplitKMode.SEPARATE)):
+        buf_add = C_init.clone()
+        gemm_add(
+            A_al,
+            B_al,
+            buf_add,
+            out=buf_add,
+            concat_layout=("out",),
+            split_k=sk,
+            split_k_mode=sk_mode,
+            tuned=False,
+        )
+        torch.testing.assert_close(buf_add, ref_al, atol=0, rtol=0)
+        buf_inp = C_init.clone()
+        gemm_add_inplace(
+            A_al,
+            B_al,
+            buf_inp,
+            concat_layout=("out",),
+            split_k=sk,
+            split_k_mode=sk_mode,
+            tuned=False,
+        )
+        torch.testing.assert_close(buf_inp, ref_al, atol=0, rtol=0)
+
+    # 3. _nocheck_max_epi with varlen_m + gather_A (cluster_n=1 constraint) + N=1408
+    A_pool = torch.randn(320, K_v, device=dev, dtype=torch.bfloat16) / math.sqrt(K_v)
+    A_idx = torch.randperm(320, device=dev, dtype=torch.int32)[:256]
+    B_g = torch.randn(2, K_v, 1408, device=dev, dtype=torch.bfloat16) / math.sqrt(K_v)
+
+    @torch.compile(fullgraph=True)
+    def run_gather_rmax(a_p, b_g, cu_m, idx):
+        r = _nocheck_max_epi(a_p, b_g, cu_seqlens_m=cu_m, A_idx=idx, tuned=True)
+        return r["D"], r["rmax"]
+
+    d_g, rmax_g = run_gather_rmax(A_pool, B_g, cu, A_idx)
+    ref_g = torch.cat(
+        [
+            A_pool[A_idx[:128]].float() @ B_g[0].float(),
+            A_pool[A_idx[128:]].float() @ B_g[1].float(),
+        ],
+        dim=0,
+    )
+    torch.testing.assert_close(d_g.float(), ref_g, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(rmax_g, ref_g.amax(dim=-1), atol=2e-2, rtol=2e-2)
+
+    # 4. Blockscaled no-OOB sink on SM100 (M=512, N=384 -> tile_n=128 legal fallback)
+    if cap in (10, 11):
+        from quack.blockscaled.operand import BlockScaledFormat, BlockScaledOperand
+        from quack.blockscaled.utils import blockscaled_quantize
+
+        a_bs_hp = torch.randn(512, 256, device=dev, dtype=torch.bfloat16) / 16
+        w_bs_hp = torch.randn(384, 256, device=dev, dtype=torch.bfloat16) / 16
+        qa_bs, sfa_bs = blockscaled_quantize(a_bs_hp, "mxfp8_e4m3")
+        qw_bs, sfw_bs = blockscaled_quantize(w_bs_hp, "mxfp8_e4m3")
+        fmt_bs = BlockScaledFormat.from_name("mxfp8_e4m3")
+        op_a = BlockScaledOperand.from_parts(qa_bs, sfa_bs, fmt_bs)
+        op_b = BlockScaledOperand.from_parts(qw_bs, sfw_bs, fmt_bs).mT
+
+        @torch.compile(fullgraph=True)
+        def run_bs_nocheck(qa_i, sfa_i, qw_i, sfw_i):
+            a_o = BlockScaledOperand.from_parts(qa_i, sfa_i, fmt_bs)
+            b_o = BlockScaledOperand.from_parts(qw_i, sfw_i, fmt_bs).mT
+            r = _nocheck_max_epi(a_o, b_o, tuned=True)
+            return r["D"], r["rmax"]
+
+        d_bs, rmax_bs = run_bs_nocheck(qa_bs, sfa_bs, qw_bs, sfw_bs)
+        ref_bs = gemm_blockscaled_ref(op_a, op_b, out_dtype=torch.float32)
+        torch.testing.assert_close(d_bs.float(), ref_bs, atol=5e-2, rtol=5e-2)
+        torch.testing.assert_close(rmax_bs, ref_bs.amax(dim=-1), atol=5e-2, rtol=5e-2)
+
+    # 5. Caller-supplied sink partial capacity (buf=(M, 2) -> wider tile_n than default)
+    n_cs = 384 if cap == 12 else 512
+    A_cs = torch.randn(128, 256, device=dev, dtype=torch.bfloat16) / 16
+    B_cs = torch.randn(256, n_cs, device=dev, dtype=torch.bfloat16) / 16
+    caller_part = torch.empty(128, 2, device=dev, dtype=torch.float32)
+
+    @torch.compile(fullgraph=True)
+    def run_caller_sink(a_in, b_in, part_buf):
+        return _sq_reduce(a_in, b_in, sq=part_buf, tuned=True)["D"]
+
+    d_cs = run_caller_sink(A_cs, B_cs, caller_part)
+    ref_cs = A_cs.float() @ B_cs.float()
+    torch.testing.assert_close(d_cs.float(), ref_cs, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        caller_part.sum(dim=-1), ref_cs.square().sum(dim=-1), atol=5e-2, rtol=2e-2
+    )
+
+    # 6. Shape-derived SymBool operand under dynamic=True across truth-value flip
+    @torch.compile(fullgraph=True, dynamic=True)
+    def run_symbool_scale(a_in, b_in):
+        return _scale_epi(a_in, b_in, scale=(a_in.shape[0] > 64), tuned=False)["D"]
+
+    out_sb_false = run_symbool_scale(A_cs[:48], B_cs)
+    out_sb_true = run_symbool_scale(A_cs[:96], B_cs)
+    torch.testing.assert_close(
+        out_sb_false.float(), torch.zeros_like(out_sb_false, dtype=torch.float32)
+    )
+    torch.testing.assert_close(
+        out_sb_true.float(), A_cs[:96].float() @ B_cs.float(), atol=2e-2, rtol=2e-2
+    )
+
+    # 8 & 9. PackedWeight strided activation/output slices + n_out=None empty-M fast path
+    if cap in (9, 12):
+        from quack.operand_transform.formats import decode_format
+
+        fmt_i4 = decode_format("int4")
+        w_i4 = torch.randn(256, 256, device=dev, dtype=torch.bfloat16) / 16
+        q_i4, sf_i4 = fmt_i4.quantize_reference(w_i4)
+        w_i4_deq = fmt_i4.dequant_reference(q_i4, sf_i4)
+        blob_i4, sf_prep = fmt_i4.prepare(q_i4, sf_i4)
+        pw_none = PackedWeight(blob_i4, sf_prep, format="int4")  # n_out=None
+        empty_out = gemm(torch.empty(0, 256, device=dev, dtype=torch.bfloat16), pw_none)
+        assert empty_out.shape == (0, 256)
+
+        act_padded = torch.randn(64, 256 + 16, device=dev, dtype=torch.bfloat16) / 16
+        act_slice = act_padded[:, :256]
+        out_padded = torch.full((64, 256 + 16), -99.0, device=dev, dtype=torch.bfloat16)
+        out_slice = out_padded[:, :256]
+        gemm(act_slice, pw_none, out=out_slice)
+        _assert_close_vs_fp32(
+            out_slice,
+            act_slice.float() @ w_i4_deq.T,
+            act_slice @ w_i4_deq.to(torch.bfloat16).T,
+            eps=2e-3,
+        )
+        assert (out_padded[:, 256:] == -99.0).all()
+
+    # 12. gemm_ref & gemm_add_ref with 2-D A/B and rank-2 (1, N) bias
+    bias_1xN = torch.randn(1, n_cs, device=dev, dtype=torch.bfloat16) * 0.2
+    C_2d = torch.randn(128, n_cs, device=dev, dtype=torch.bfloat16) * 0.3
+    torch.testing.assert_close(
+        gemm_ref(A_cs.float(), B_cs.float(), bias=bias_1xN.float()),
+        A_cs.float() @ B_cs.float() + bias_1xN.float(),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    torch.testing.assert_close(
+        gemm_add_ref(A_cs, B_cs, C_2d, bias=bias_1xN),
+        torch.addmm(C_2d, A_cs, B_cs) + bias_1xN,
+        atol=0,
+        rtol=0,
+    )
+    torch.testing.assert_close(
+        gemm_add_ref(A_cs.float(), B_cs.float(), C_2d.float(), bias=bias_1xN.float()),
+        A_cs.float() @ B_cs.float() + C_2d.float() + bias_1xN.float(),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+    # Missing coverage #1: AOT functionalization of e8m0 write through a slice view (SM100+/SM120+)
+    from quack.cute_dsl_utils import get_compile_target_capacity
+
+    if cap in (10, 11, 12) and get_compile_target_capacity()[0] >= 10:
+        qmod = gated_quant_mod("reglu")
+        A_q = torch.randn(1, 256, 128, dtype=torch.bfloat16, device=dev) / 8
+        B_q = torch.randn(1, 128, 512, dtype=torch.bfloat16, device=dev) / 8
+        qcfg = GemmConfig(tile_m=128, tile_n=256, cluster_m=1, cluster_n=1, device_capacity=cap)
+        post_e = torch.empty(1, 256, 256, dtype=torch.float8_e4m3fn, device=dev)
+        post_c = torch.empty_like(post_e)
+        sf_base_e = torch.full((3, 2, 2, 32, 4, 4), 0xAB, dtype=torch.uint8, device=dev).view(
+            torch.float8_e8m0fnu
+        )
+        sf_base_c = sf_base_e.clone()
+
+        def run_q_epi(a_in, b_in, p_out, sf_slice):
+            qmod(
+                a_in,
+                b_in,
+                out={"postact": p_out},
+                store_d=False,
+                postact_sf=sf_slice,
+                config=qcfg,
+                tuned=False,
+            )
+
+        run_q_epi(A_q, B_q, post_e, sf_base_e[1:2])
+        torch.compile(run_q_epi, fullgraph=True)(A_q, B_q, post_c, sf_base_c[1:2])
+        assert torch.equal(post_c.view(torch.uint8), post_e.view(torch.uint8))
+        assert torch.equal(sf_base_c.view(torch.uint8)[1:2], sf_base_e.view(torch.uint8)[1:2])
+        assert (sf_base_c.view(torch.uint8)[0] == 0xAB).all()
+        assert (sf_base_c.view(torch.uint8)[2] == 0xAB).all()
+
+
+def test_config_valid_and_unified_gemm_mods():
+    """Verify the single ``config_valid`` predicate and unified ``_DEFAULT_GEMM_MOD`` /
+    ``_SYMMETRIC_GEMM_MOD`` ``torch.compile`` paths (functional ``out=None`` and
+    mutating ``out=...``, ``K=0`` ``add_to_output`` with bias, and symmetric config checks)."""
+    from quack.gemm_interface import (
+        gemm_add_inplace,
+        gemm_add_ref,
+        gemm_ref,
+    )
+    from quack.gemm_runtime.autotune import (
+        config_valid,
+        sfd_config_valid,
+        symmetric_config_valid,
+    )
+
+    # 1. Pure config_valid structural checks across SM90 / SM100 / SM120
+    assert not config_valid(
+        GemmConfig(tile_m=128, tile_n=208, cluster_m=1, cluster_n=1),
+        device_capacity=9,
+        gather_A=True,
+    )
+    assert not config_valid(
+        GemmConfig(tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, is_dynamic_persistent=True),
+        device_capacity=9,
+        gather_A=True,
+    )
+    # User-constructed GemmConfig (default device_capacity=9) validated against actual SM100/120
+    assert not sfd_config_valid(
+        GemmConfig(tile_m=128, tile_n=128, cluster_m=2, cluster_n=1),
+        device_capacity=10,
+    )
+    assert sfd_config_valid(
+        GemmConfig(tile_m=256, tile_n=128, cluster_m=2, cluster_n=1),
+        device_capacity=10,
+    )
+    assert sfd_config_valid(
+        GemmConfig(tile_m=128, tile_n=128, cluster_m=2, cluster_n=1),
+        device_capacity=10,
+        blockscaled=True,
+    )
+    assert not sfd_config_valid(
+        GemmConfig(tile_m=192, tile_n=128, cluster_m=1, cluster_n=1),
+        device_capacity=12,
+    )
+    assert not config_valid(
+        GemmConfig(tile_m=128, tile_n=128, tile_k=None, cluster_m=2, cluster_n=1),
+        device_capacity=12,
+        blockscaled=True,
+    )
+    assert not config_valid(
+        GemmConfig(tile_m=128, tile_n=128, tile_k=None, cluster_m=1, cluster_n=1, cluster_k=2),
+        device_capacity=10,
+        blockscaled=True,
+    )
+    assert not config_valid(
+        GemmConfig(tile_m=128, tile_n=128, tile_k=None, cluster_m=3, cluster_n=1),
+        device_capacity=10,
+        blockscaled=True,
+    )
+    # SM110 (Jetson Thor): max_cluster_size is 8 (4x4=16 rejected, 4x2=8 accepted)
+    # and config_capacity maps 11 <-> 10 symmetrically.
+    assert not config_valid(
+        GemmConfig(tile_m=128, tile_n=128, tile_k=None, cluster_m=4, cluster_n=4),
+        device_capacity=11,
+        blockscaled=True,
+    )
+    assert config_valid(
+        GemmConfig(
+            tile_m=128, tile_n=128, tile_k=None, cluster_m=4, cluster_n=2, device_capacity=10
+        ),
+        device_capacity=11,
+        match_device_capacity=True,
+        blockscaled=True,
+    )
+    assert config_valid(
+        GemmConfig(
+            tile_m=128, tile_n=128, tile_k=None, cluster_m=4, cluster_n=2, device_capacity=11
+        ),
+        device_capacity=10,
+        match_device_capacity=True,
+        blockscaled=True,
+    )
+    assert not symmetric_config_valid(
+        GemmConfig(tile_m=128, tile_n=128, cluster_m=2, cluster_n=2),
+        device_capacity=12,
+    )
+    assert symmetric_config_valid(
+        GemmConfig(tile_m=128, tile_n=256, cluster_m=2, cluster_n=1),
+        device_capacity=9,
+    )
+    assert not symmetric_config_valid(
+        GemmConfig(tile_m=128, tile_n=256, cluster_m=2, cluster_n=1),
+        device_capacity=10,  # 2-CTA halves cta_tile_m -> 64*2=128 != 256
+    )
+
+    # 2. K=0 gemm_add(out=C, bias=bias), varlen_m bias (incl. fp32 C non-mutation), and concat_layout
+    C_k0 = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+    bias_k0 = torch.randn(64, device="cuda", dtype=torch.float32)
+    expected_k0 = (C_k0.float() + bias_k0).to(torch.bfloat16)
+    A_k0 = torch.empty(32, 0, device="cuda", dtype=torch.bfloat16)
+    B_k0 = torch.empty(0, 64, device="cuda", dtype=torch.bfloat16)
+    out_k0 = gemm_add(A_k0, B_k0, C_k0, out=C_k0, bias=bias_k0)
+    assert out_k0 is C_k0
+    torch.testing.assert_close(out_k0, expected_k0, atol=0, rtol=0)
+
+    cu_k0 = torch.tensor([0, 0, 10, 32], device="cuda", dtype=torch.int32)
+    B_var_k0 = torch.empty(3, 0, 64, device="cuda", dtype=torch.bfloat16)
+    bias_var_k0 = torch.randn(3, 64, device="cuda", dtype=torch.bfloat16)
+    out_var_k0 = gemm(A_k0, B_var_k0, bias=bias_var_k0, cu_seqlens_m=cu_k0)
+    torch.testing.assert_close(
+        out_var_k0,
+        gemm_ref(A_k0, B_var_k0, bias=bias_var_k0, cu_seqlens_m=cu_k0),
+        atol=0,
+        rtol=0,
+    )
+    C_fp32_var = torch.randn(32, 64, device="cuda", dtype=torch.float32)
+    C_fp32_orig = C_fp32_var.clone()
+    A_fp32_k0 = torch.empty(32, 0, device="cuda", dtype=torch.float32)
+    B_fp32_var_k0 = torch.empty(3, 0, 64, device="cuda", dtype=torch.float32)
+    bias_fp32_var = torch.randn(3, 64, device="cuda", dtype=torch.float32)
+    out_fp32_var = torch.compile(
+        lambda a, b, c, bs, cu: gemm_add(a, b, c, bias=bs, cu_seqlens_m=cu), fullgraph=True
+    )(A_fp32_k0, B_fp32_var_k0, C_fp32_var, bias_fp32_var, cu_k0)
+    torch.testing.assert_close(C_fp32_var, C_fp32_orig, atol=0, rtol=0)
+    torch.testing.assert_close(
+        out_fp32_var,
+        gemm_add_ref(A_fp32_k0, B_fp32_var_k0, C_fp32_var, bias=bias_fp32_var, cu_seqlens_m=cu_k0),
+        atol=0,
+        rtol=0,
+    )
+
+    bias_cat = torch.arange(64, device="cuda", dtype=torch.bfloat16)
+    out_cat_k0 = gemm(A_k0, B_k0, bias=bias_cat, concat_layout=("bias",))
+    torch.testing.assert_close(
+        out_cat_k0,
+        gemm_ref(A_k0, B_k0, bias=bias_cat, concat_layout=("bias",)),
+        atol=0,
+        rtol=0,
+    )
+    C_cat_k0 = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+    out_add_cat_k0 = gemm_add(A_k0, B_k0, C_cat_k0, bias=bias_cat, concat_layout=("bias", "out"))
+    torch.testing.assert_close(
+        out_add_cat_k0,
+        gemm_add_ref(A_k0, B_k0, C_cat_k0, bias=bias_cat, concat_layout=("bias", "out")),
+        atol=0,
+        rtol=0,
+    )
+    # K=0 mixed-precision fp32 accumulation (256.0 + -255.5 -> 0.5) & fullgraph compile
+    C_mp = torch.full((8, 16), 256.0, device="cuda", dtype=torch.bfloat16)
+    bias_mp = torch.full((16,), -255.5, device="cuda", dtype=torch.float32)
+    out_mp = torch.compile(lambda a, b, c, bs: gemm_add(a, b, c, bias=bs), fullgraph=True)(
+        torch.empty(8, 0, device="cuda", dtype=torch.bfloat16),
+        torch.empty(0, 16, device="cuda", dtype=torch.bfloat16),
+        C_mp,
+        bias_mp,
+    )
+    torch.testing.assert_close(out_mp, torch.full_like(C_mp, 0.5), atol=0, rtol=0)
+
+    # 3. Unified functional (out=None) & mutating (out=...) torch.compile for plain/add/symmetric
+    torch.manual_seed(131)
+    M, N, K = 128, 128, 128
+    A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    B = torch.randn(K, N, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    C = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn(N, device="cuda", dtype=torch.float32) * 0.1
+
+    out_fn = torch.compile(
+        lambda a, b, bs: gemm(a, b, bias=bs, alpha=0.5, tuned=False), fullgraph=True
+    )(A, B, bias)
+    _assert_close_vs_fp32(
+        out_fn,
+        gemm_ref(A.float(), B.float(), bias=bias, alpha=0.5),
+        gemm_ref(A, B, bias=bias.to(A.dtype), alpha=0.5),
+        eps=1e-3,
+    )
+    # dynamic=True + fullgraph=True with default alpha=1.0, runtime alpha, split_k, and m_bins
+    out_dyn_def = torch.compile(lambda a, b: gemm(a, b, tuned=False), dynamic=True, fullgraph=True)(
+        A, B
+    )
+    _assert_close_vs_fp32(
+        out_dyn_def,
+        gemm_ref(A.float(), B.float()),
+        gemm_ref(A, B),
+        eps=1e-3,
+    )
+    out_dyn_args = torch.compile(
+        lambda a, b, al, sk, bins: gemm(a, b, alpha=al, split_k=sk, m_bins=bins, tuned=False),
+        dynamic=True,
+        fullgraph=True,
+    )(A, B, 1.0, 1, (32, 128, 256))
+    _assert_close_vs_fp32(
+        out_dyn_args,
+        gemm_ref(A.float(), B.float()),
+        gemm_ref(A, B),
+        eps=1e-3,
+    )
+
+    out_add_fn = torch.compile(
+        lambda a, b, c, bs: gemm_add(a, b, c, bias=bs, alpha=0.5, beta=0.25, tuned=False),
+        fullgraph=True,
+    )(A, B, C, bias)
+    _assert_close_vs_fp32(
+        out_add_fn,
+        gemm_add_ref(A.float(), B.float(), C.float(), bias=bias, alpha=0.5, beta=0.25),
+        gemm_add_ref(A, B, C, bias=bias.to(A.dtype), alpha=0.5, beta=0.25),
+        eps=1e-3,
+    )
+
+    C_inplace_1 = C.clone()
+    torch.compile(
+        lambda a, b, c, bs: gemm_add_inplace(a, b, c, bias=bs, alpha=0.5, beta=1.0, tuned=False),
+        fullgraph=True,
+    )(A, B, C_inplace_1, bias)
+    _assert_close_vs_fp32(
+        C_inplace_1,
+        gemm_add_ref(A.float(), B.float(), C.float(), bias=bias, alpha=0.5, beta=1.0),
+        gemm_add_ref(A, B, C, bias=bias.to(A.dtype), alpha=0.5, beta=1.0),
+        eps=1e-3,
+    )
+
+    # Symmetric functional (out=None) under torch.compile + invalid config rejection
+    A_sym = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    C_sym = (0.5 * (C.float() + C.float().mT)).to(torch.bfloat16)
+    out_sym = torch.compile(
+        lambda a, c: gemm_symmetric(a, a.mT, C=c, alpha=0.5, beta=0.25),
+        fullgraph=True,
+    )(A_sym, C_sym)
+    ref_sym_fp32 = gemm_add_ref(
+        A_sym.float(), A_sym.float().mT, C_sym.float(), alpha=0.5, beta=0.25
+    )
+    ref_sym_bf16 = gemm_add_ref(A_sym, A_sym.mT, C_sym, alpha=0.5, beta=0.25)
+    _assert_close_vs_fp32(out_sym, ref_sym_fp32, ref_sym_bf16, eps=1e-3)
+    torch.testing.assert_close(out_sym, out_sym.mT, atol=0, rtol=0)
+
+    bad_sym_cfg = GemmConfig(tile_m=128, tile_n=192, cluster_m=1, cluster_n=1)
+    with pytest.raises(Exception, match="square cluster footprint"):
+        torch.compile(lambda a: gemm_symmetric(a, a.mT, config=bad_sym_cfg), fullgraph=True)(A_sym)
+
+    # 4. Positional argument compatibility, _module_locator resolution, split_k<=0 guard, and 64-row W4
+    pos_sym = gemm_symmetric(A_sym, A_sym.mT, C_sym, None, None, False, 0.5, 0.25)
+    _assert_close_vs_fp32(pos_sym, ref_sym_fp32, ref_sym_bf16, eps=1e-3)
+
+    from quack.gemm_interface import _DEFAULT_GEMM_MOD, _SYMMETRIC_GEMM_MOD
+    from quack.gemm_runtime.identity import MODS_BY_DIGEST
+    from quack.gemm_runtime.torch_op import _resolve
+
+    for builtin_mod in (_DEFAULT_GEMM_MOD, _SYMMETRIC_GEMM_MOD):
+        loc = builtin_mod._module_locator()
+        assert loc is not None
+        saved = MODS_BY_DIGEST.pop(builtin_mod.semantic_digest, None)
+        try:
+            assert _resolve(builtin_mod.semantic_digest, loc) is builtin_mod
+        finally:
+            if saved is not None:
+                MODS_BY_DIGEST[builtin_mod.semantic_digest] = saved
+
+    with pytest.raises(ValueError, match="split_k"):
+        gemm(A, B, m_bins=(128, 256), split_k=0)
+
+    cap_major = get_device_capacity(A.device)[0]
+    if cap_major in (9, 12):
+        w_q64 = torch.randint(-128, 127, (64, K), device="cuda", dtype=torch.int8)
+        pw64 = PackedWeight.from_quantized(w_q64, format="int8")
+        out_w64 = gemm(A, pw64, tuned=True)
+        ref_w64_fp32 = A.float() @ w_q64.float().mT
+        ref_w64_bf16 = A @ w_q64.to(A.dtype).mT
+        _assert_close_vs_fp32(out_w64, ref_w64_fp32, ref_w64_bf16, eps=1e-3)
+
+
+def test_fused_wrappers_k0_semantics():
+    """K == 0 fast paths in gemm_act, gemm_dact, gemm_rms, and gemm_norm_act must
+    evaluate the epilogue on C/bias/PreAct rather than zero-filling."""
+    from quack.gemm_interface import (
+        gemm_act_ref,
+        gemm_dact_ref,
+        gemm_norm_act_ref,
+        gemm_rms_ref,
+    )
+
+    torch.manual_seed(7)
+    M, N = 16, 32
+    A = torch.empty((M, 0), device="cuda", dtype=torch.bfloat16)
+    B = torch.empty((0, N), device="cuda", dtype=torch.bfloat16)
+    C = torch.randn((M, N), device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn((N,), device="cuda", dtype=torch.bfloat16)
+
+    # gemm_act (unary & gated)
+    for act in ("silu", "swiglu"):
+        pre, post = gemm_act(A, B, C=C, bias=bias, activation=act, store_preact=True, tuned=False)
+        pre_ref, post_ref = gemm_act_ref(
+            A.float(), B.float(), C=C.float(), bias=bias.float(), activation=act, store_preact=True
+        )
+        torch.testing.assert_close(pre, pre_ref.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(post, post_ref.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
+
+    # gemm_dact (unary & gated) with PreAct, colvec_scale, colvec_reduce
+    col_scale = torch.randn((M,), device="cuda", dtype=torch.float32)
+    for act in ("silu", "swiglu"):
+        pre_in = (
+            torch.randn((M, 2 * N), device="cuda", dtype=torch.bfloat16)
+            if act == "swiglu"
+            else torch.randn((M, N), device="cuda", dtype=torch.bfloat16)
+        )
+        dx, post, red = gemm_dact(
+            A, B, pre_in, activation=act, colvec_scale=col_scale, colvec_reduce=True, tuned=False
+        )
+        dx_ref, post_ref = gemm_dact_ref(A.float(), B.float(), pre_in.float(), activation=act)
+        torch.testing.assert_close(dx, torch.zeros_like(dx), atol=0, rtol=0)
+        torch.testing.assert_close(
+            post,
+            (post_ref * col_scale.unsqueeze(-1)).to(torch.bfloat16),
+            atol=2e-2,
+            rtol=2e-2,
+        )
+        torch.testing.assert_close(red, torch.zeros((M,), device="cuda", dtype=torch.float32))
+
+    # gemm_rms with C, norm_weight, premult_out
+    w = torch.randn((N,), device="cuda", dtype=torch.bfloat16)
+    premult = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    out_rms, rstd = gemm_rms(A, B, C=C, norm_weight=w, premult_out=premult, eps=1e-5, tuned=False)
+    ref_rms, ref_rstd = gemm_rms_ref(
+        A.float(), B.float(), C=C.float(), norm_weight=w.float(), eps=1e-5
+    )
+    torch.testing.assert_close(premult, C, atol=0, rtol=0)
+    torch.testing.assert_close(out_rms, ref_rms.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(rstd, ref_rstd, atol=1e-5, rtol=1e-5)
+
+    # gemm_norm_act (unary & gated) with C and rstd
+    rstd_in = torch.rand((M,), device="cuda", dtype=torch.float32) + 0.5
+    for act in ("silu", "swiglu"):
+        pre_n, post_n = gemm_norm_act(
+            A, B, rstd=rstd_in, C=C, activation=act, store_preact=True, tuned=False
+        )
+        pre_nr, post_nr = gemm_norm_act_ref(
+            A.float(), B.float(), rstd=rstd_in, C=C.float(), activation=act, store_preact=True
+        )
+        torch.testing.assert_close(pre_n, pre_nr.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(post_n, post_nr.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
+
+
+def test_config_valid_and_library_registry():
+    """Verify transform arch legality in config_valid, explicit config validation on
+    EpiMod, is_2cta_sm100 parity, and pre-registered gated_quant_mod / W4_FORMATS locators."""
+    from quack.activation import gate_fn_map
+    from quack.epilogue.library import gated_quant_mod, identity_epi
+    from quack.gemm_config import cta_tile_shape_m, is_2cta_sm100
+    from quack.gemm_runtime.autotune import config_valid
+    from quack.gemm_runtime.identity import MODS_BY_DIGEST
+    from quack.gemm_runtime.torch_op import _resolve
+    from quack.operand_transform.formats import W4_FORMATS, decode_format
+
+    # is_2cta_sm100 <-> cta_tile_shape_m parity
+    for tm in (64, 128, 256):
+        for cm in (1, 2, 4):
+            for bs in (False, True):
+                expected = tm // 2 if is_2cta_sm100(tm, cm, bs) else tm
+                assert cta_tile_shape_m(tm, cm, 10, bs) == expected
+                assert cta_tile_shape_m(tm, cm, 11, bs) == expected
+
+    # Transform arch legality (SM90/SM120 only, and promoting int4sm is SM90-only)
+    fmt = decode_format("int4")
+    w4_cfg = GemmConfig(tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, pingpong=False)
+    assert config_valid(w4_cfg, device_capacity=9, transform_a=fmt)
+    assert config_valid(w4_cfg, device_capacity=12, transform_a=fmt)
+    assert not config_valid(w4_cfg, device_capacity=10, transform_a=fmt)
+    assert not config_valid(w4_cfg, device_capacity=8, transform_a=fmt)
+
+    fmt_promote = decode_format("int4sm")
+    assert config_valid(w4_cfg, device_capacity=9, transform_a=fmt_promote)
+    assert not config_valid(w4_cfg, device_capacity=12, transform_a=fmt_promote)
+
+    # SM120 gated MX aux SF requires tile_n % 64 (vec=32 * acc_mult=2); tile_n=160 must fail.
+    from quack.gemm_runtime.autotune import active_sfd_flags
+
+    gq_mod = gated_quant_mod("swiglu")
+    sf_e8m0 = torch.empty((1, 1, 1, 32, 4, 4), device="cuda", dtype=torch.float8_e8m0fnu)
+    sfd_f, sfd_col_f, min_tn = active_sfd_flags(gq_mod, {"postact_sf": sf_e8m0})
+    assert (sfd_f, sfd_col_f, min_tn) == (True, False, 64)
+    assert not config_valid(
+        GemmConfig(tile_m=128, tile_n=160, cluster_m=1, cluster_n=1, device_capacity=12),
+        device_capacity=12,
+        mod=gq_mod,
+        sfd=sfd_f,
+        sfd_col=sfd_col_f,
+        sfd_min_tile_n=min_tn,
+    )
+    assert config_valid(
+        GemmConfig(tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, device_capacity=12),
+        device_capacity=12,
+        mod=gq_mod,
+        sfd=sfd_f,
+        sfd_col=sfd_col_f,
+        sfd_min_tile_n=min_tn,
+    )
+
+    # Explicit invalid config rejected fail-fast on EpiMod.__call__ and EpiMod.plan
+    A = torch.randn((128, 128), device="cuda", dtype=torch.bfloat16)
+    B = torch.randn((128, 128), device="cuda", dtype=torch.bfloat16)
+    D = torch.empty((128, 128), device="cuda", dtype=torch.bfloat16)
+    bad_cfg = GemmConfig(tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, cluster_k=2)
+    with pytest.raises(ValueError, match="Invalid GemmConfig"):
+        identity_epi(A, B, config=bad_cfg)
+    with pytest.raises(ValueError, match="Invalid GemmConfig"):
+        identity_epi.plan(A, B, out={"D": D}, config=bad_cfg)
+
+    # Pre-registered gated_quant_mod and W4_FORMATS cross-process locators
+    for gate_k in gate_fn_map:
+        mod = gated_quant_mod(gate_k)
+        loc = mod._module_locator()
+        assert loc is not None
+        saved = MODS_BY_DIGEST.pop(mod.semantic_digest, None)
+        try:
+            assert _resolve(mod.semantic_digest, loc) is mod
+        finally:
+            if saved is not None:
+                MODS_BY_DIGEST[mod.semantic_digest] = saved
+
+    for name, fobj in W4_FORMATS.items():
+        loc = fobj._module_locator()
+        assert loc is not None, f"W4_FORMATS[{name!r}] missing _module_locator"
+        saved = MODS_BY_DIGEST.pop(fobj.semantic_digest, None)
+        try:
+            assert _resolve(fobj.semantic_digest, loc, "transform") is fobj
+        finally:
+            if saved is not None:
+                MODS_BY_DIGEST[fobj.semantic_digest] = saved
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_plain_gemm_swap_ab_trace(batched):
+    """Plain gemm / gemm_add with swap_ab=True uses trace-time relabeling on SM90+
+    (both cold and warm _call_cache replay) and matches fp32 reference."""
+    from quack.gemm_interface import gemm_add_ref
+
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap < 9:
+        pytest.skip("trace-time swap_ab requires SM90+")
+    torch.manual_seed(13)
+    L, M, N, K = 2, 128, 256, 256
+    shape_a = (L, M, K) if batched else (M, K)
+    shape_b = (L, K, N) if batched else (K, N)
+    shape_c = (L, M, N) if batched else (M, N)
+    A = torch.randn(shape_a, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    B = torch.randn(shape_b, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    C = torch.randn(shape_c, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn((N,), device="cuda", dtype=torch.float32)
+
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=cap >= 10,
+        swap_ab=True,
+        device_capacity=cap,
+    )
+    # Cold + warm replay on fresh tensors
+    for _ in range(2):
+        out = gemm_add(A, B, C, bias=bias, alpha=0.5, beta=0.25, config=cfg, tuned=False)
+        ref_fp32 = gemm_add_ref(A.float(), B.float(), C.float(), bias=bias, alpha=0.5, beta=0.25)
+        ref_bf16 = gemm_add_ref(A, B, C, bias=bias.to(A.dtype), alpha=0.5, beta=0.25)
+        _assert_close_vs_fp32(out, ref_fp32, ref_bf16, eps=1e-3)
+
+    # Size-1 N regression: B=(..., K, 1) and C/D=(..., M, 1) have stride(-1) == stride(-2) == 1;
+    # dim -2 is the non-trivial contiguous dim, so trace-time swap_ab must not force div-by-8 on it.
+    A1 = torch.zeros((1, 168, 8) if batched else (168, 8), device="cuda", dtype=torch.float16)
+    A1[..., :, 0] = torch.arange(168, device="cuda", dtype=torch.float16) / 1000
+    B1 = torch.zeros((1, 8, 1) if batched else (8, 1), device="cuda", dtype=torch.float16)
+    B1[..., 0, 0] = 1
+    C1 = torch.zeros((1, 168, 1) if batched else (168, 1), device="cuda", dtype=torch.float16)
+    out1 = gemm_add(A1, B1, C1, beta=0.0, config=cfg, tuned=False)
+    torch.testing.assert_close(out1.float(), A1.float() @ B1.float(), atol=0, rtol=0)
+
+
+def test_transform_a_split_k_and_compile_string_format():
+    """W4 PackedWeight supports split_k in gemm() / EpiMod.__call__ (both explicit
+    and auto via default_config), and bare string transform_a='int4' works under torch.compile."""
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap not in (9, 12):
+        pytest.skip("A-operand transforms require SM90/SM120")
+    from quack.epilogue.library import identity_epi
+    from quack.operand_transform.formats import decode_format
+
+    torch.manual_seed(19)
+    M, N, K = 32, 256, 4096
+    A = torch.randn((M, K), device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    W = torch.randn((N, K), device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
+    fmt = decode_format("int4")
+    q, sf = fmt.quantize_reference(W)
+    W_dq = fmt.dequant_reference(q, sf).to(torch.float32)
+    pw = PackedWeight.from_quantized(q, sf, format="int4")
+
+    # Verify the W4 heuristic actually selects split_k > 1 for this starved K=4096 shape
+    # and that plan() / __call__(split_k=None) preserve it.
+    heur_cfg = fmt.default_config(A, pw.blob)
+    assert heur_cfg.split_k > 1, f"expected heuristic split_k > 1, got {heur_cfg}"
+    D_plan = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    ep = identity_epi.plan(A, pw, out={"D": D_plan}, split_k=None)
+    assert ep.gemm_plan.split_k == heur_cfg.split_k
+
+    ref_fp32 = A.float() @ W_dq.mT
+    ref_bf16 = A @ W_dq.to(torch.bfloat16).mT
+
+    # Explicit split_k=2 and auto split_k=None (inherits pick_w4_cfg split_k)
+    for sk in (2, None):
+        out_sk = gemm(A, pw, split_k=sk, tuned=False)
+        _assert_close_vs_fp32(out_sk, ref_fp32, ref_bf16, eps=1e-2)
+
+    # Bare string transform_a="int4" under torch.compile
+    def fn(act, blob, sfb):
+        return identity_epi(act, blob, transform_a="int4", transform_sf=sfb, tuned=False)["D"]
+
+    eager = fn(A, pw.blob, pw.sf)
+    comp = torch.compile(fn, fullgraph=True, dynamic=False)(A, pw.blob, pw.sf)
+    torch.testing.assert_close(comp, eager, atol=0, rtol=0)
+    _assert_close_vs_fp32(comp, ref_fp32, ref_bf16, eps=1e-2)
+
+
+def test_fp4_splitk_k0_and_compile_edge_cases():
+    """Regressions for fp4 split-K, K=0 edge cases, and compile split-K sync:
+    1. alloc_split_k_kernel_buffers sizes packed fp4 D in logical N (before transpose).
+    2. gemm_dact(K=0, dx_out=PreAct) preserves PreAct for postact; m-major (2M, N) PreAct packs M.
+    3. K=0 fused stores pack torch.float4_e2m1fn_x2 nibbles rather than failing .to(fp4).
+    4. gemm_rms returns NaN rstd for M>0, N=0 and keeps batch dim for broadcast C at K=0.
+    5. Compiled EpiMod keeps explicit split_k under tuned=True+m_bins and avoids auto split_k>1 under RS.
+    6. Split-K-unsupported fused wrappers ignore config.split_k>1.
+    """
+    from quack.blockscaled.quantize import dequant_operand
+    from quack.epilogue.library import identity_epi
+    from quack.gemm_config import SplitKMode
+    from quack.gemm_interface import gemm_act, gemm_dact, gemm_norm_act, gemm_rms, gemm_rms_ref
+    from quack.gemm_runtime.host import alloc_split_k_kernel_buffers
+    from quack.gemm_runtime.torch_op import resolve_bucketed_config
+    from quack.rounding import RoundingMode
+
+    dev = torch.device("cuda")
+    cap = get_device_capacity(dev)[0]
+
+    # 1. Packed fp4 D split-K scratch uses logical N (512 -> 4 tiles, not 2)
+    D_fp4 = torch.empty((256, 256), device=dev, dtype=torch.float4_e2m1fn_x2)  # logical (256, 512)
+    sem, ws = alloc_split_k_kernel_buffers(
+        D_fp4, SplitKMode.SERIAL, 128, 128, 1, 1, cap, d_transposed=False
+    )
+    assert sem.shape == (2, 4, 1) and ws.shape == (128 * 128, 2, 4, 1)
+    sem_t, ws_t = alloc_split_k_kernel_buffers(
+        D_fp4, SplitKMode.SERIAL, 128, 128, 1, 1, cap, d_transposed=True
+    )
+    assert sem_t.shape == (4, 2, 1) and ws_t.shape == (128 * 128, 4, 2, 1)
+    if cap >= 10:
+        from quack.cute_dsl_utils import get_compile_target_capacity
+
+        if get_compile_target_capacity()[0] >= 10:
+            torch.manual_seed(31)
+            A_f4 = torch.randn((256, 512), device=dev, dtype=torch.bfloat16) / math.sqrt(512)
+            B_f4 = torch.randn((512, 512), device=dev, dtype=torch.bfloat16) / math.sqrt(512)
+            cfg_f4 = GemmConfig(
+                tile_m=128,
+                tile_n=128,
+                cluster_m=1,
+                cluster_n=1,
+                pingpong=False,
+                is_dynamic_persistent=True,
+                device_capacity=cap,
+            )
+            d_fp4_1 = identity_epi(
+                A_f4, B_f4, out_dtype=torch.float4_e2m1fn_x2, config=cfg_f4, split_k=1
+            )["D"]
+            d_fp4_2 = identity_epi(
+                A_f4, B_f4, out_dtype=torch.float4_e2m1fn_x2, config=cfg_f4, split_k=2
+            )["D"]
+            assert d_fp4_2.shape == (256, 256)
+            torch.testing.assert_close(
+                dequant_operand(d_fp4_2), dequant_operand(d_fp4_1), atol=0.5, rtol=0.0
+            )
+            # Also verify every tile column matches fp32 matmul quantized to fp4
+            ref_f4 = A_f4.float() @ B_f4.float()
+            assert (dequant_operand(d_fp4_2) - ref_f4).abs().mean().item() < 0.35
+
+    # 2. gemm_dact(K=0) aliasing dx_out=PreAct (fp32, activation=None) + m-major (2M, N) dgated
+    A_k0 = torch.empty((16, 0), device=dev, dtype=torch.bfloat16)
+    B_k0 = torch.empty((0, 32), device=dev, dtype=torch.bfloat16)
+    pre_alias = torch.ones((16, 32), device=dev, dtype=torch.float32) * 2.5
+    dx_a, post_a = gemm_dact(A_k0, B_k0, pre_alias, activation=None, dx_out=pre_alias)
+    assert dx_a is pre_alias
+    assert torch.equal(dx_a, torch.zeros_like(dx_a))
+    assert torch.equal(post_a, torch.full((16, 32), 2.5, device=dev, dtype=torch.float32))
+
+    pre_m = torch.randn((32, 32), device=dev, dtype=torch.bfloat16).t().contiguous().t()
+    assert pre_m.stride(-2) == 1 and pre_m.stride(-1) != 1
+    dx_m, post_m, red_m = gemm_dact(A_k0, B_k0, pre_m, activation="swiglu", colvec_reduce=True)
+    assert dx_m.shape == (32, 32) and torch.equal(dx_m, torch.zeros_like(dx_m))
+    assert red_m.shape == (16,) and torch.equal(red_m, torch.zeros(16, device=dev))
+    exp_post_m = (F.silu(pre_m.float()[::2, :]) * pre_m.float()[1::2, :]).to(torch.bfloat16)
+    torch.testing.assert_close(post_m, exp_post_m, atol=1e-2, rtol=1e-2)
+
+    # 3. K=0 fused stores with torch.float4_e2m1fn_x2 pack nibbles correctly
+    vals = torch.tensor([0.5, 1.0, 1.5, 2.0, -0.5, -1.0, 3.0, 4.0], device=dev, dtype=torch.float32)
+    C_fp4_src = vals.repeat(4, 4)  # (4, 32), all exact FP4 E2M1FN values
+    A_k0_s = torch.empty((4, 0), device=dev, dtype=torch.bfloat16)
+    B_k0_s = torch.empty((0, 32), device=dev, dtype=torch.bfloat16)
+    pre_fp4, post_fp4 = gemm_act(
+        A_k0_s,
+        B_k0_s,
+        C=C_fp4_src,
+        activation=None,
+        out_dtype=torch.float4_e2m1fn_x2,
+        postact_dtype=torch.float4_e2m1fn_x2,
+        store_preact=True,
+    )
+    assert pre_fp4.shape == (4, 16) and post_fp4.shape == (4, 16)
+    torch.testing.assert_close(dequant_operand(pre_fp4), C_fp4_src, atol=0, rtol=0)
+    torch.testing.assert_close(dequant_operand(post_fp4), C_fp4_src, atol=0, rtol=0)
+
+    out_rms_fp4, _ = gemm_rms(A_k0_s, B_k0_s, C=C_fp4_src, out_dtype=torch.float4_e2m1fn_x2)
+    assert out_rms_fp4.shape == (4, 16)
+    torch.testing.assert_close(dequant_operand(out_rms_fp4), C_fp4_src, atol=0, rtol=0)
+
+    _, post_na_fp4 = gemm_norm_act(
+        A_k0_s, B_k0_s, C=C_fp4_src, activation=None, postact_dtype=torch.float4_e2m1fn_x2
+    )
+    assert post_na_fp4.shape == (4, 16)
+    torch.testing.assert_close(dequant_operand(post_na_fp4), C_fp4_src, atol=0, rtol=0)
+
+    # 4. gemm_rms M>0, N=0 -> NaN rstd; batched A with broadcast (M, N) C keeps batch dim
+    out_n0, rstd_n0 = gemm_rms(
+        torch.randn((8, 16), device=dev, dtype=torch.bfloat16),
+        torch.empty((16, 0), device=dev, dtype=torch.bfloat16),
+    )
+    assert out_n0.shape == (8, 0) and rstd_n0.shape == (8,) and torch.isnan(rstd_n0).all()
+
+    A_bk0 = torch.empty((3, 8, 0), device=dev, dtype=torch.bfloat16)
+    B_bk0 = torch.empty((3, 0, 16), device=dev, dtype=torch.bfloat16)
+    C_bcast = torch.randn((8, 16), device=dev, dtype=torch.bfloat16)
+    out_br, rstd_br = gemm_rms(A_bk0, B_bk0, C=C_bcast)
+    ref_br_d, ref_br_r = gemm_rms_ref(A_bk0.float(), B_bk0.float(), C_bcast.float())
+    assert out_br.shape == (3, 8, 16) and rstd_br.shape == (3, 8)
+    torch.testing.assert_close(out_br.float(), ref_br_d, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(rstd_br, ref_br_r, atol=1e-4, rtol=1e-4)
+
+    # 5. Compiled EpiMod split_k preservation (explicit > 1) and auto split_k=None + RS -> 1
+    A_sk = torch.randn((128, 512), device=dev, dtype=torch.bfloat16) / math.sqrt(512)
+    B_sk = torch.randn((512, 128), device=dev, dtype=torch.bfloat16) / math.sqrt(512)
+    _, sk_res = resolve_bucketed_config(
+        identity_epi,
+        A_sk,
+        B_sk,
+        None,
+        tuned=True,
+        m_bins=(128, 256),
+        split_k=2,
+        split_k_mode=SplitKMode.PARALLEL,
+    )
+    assert sk_res == 2
+
+    def comp_sk_fn(a, b):
+        return identity_epi(
+            a, b, tuned=True, m_bins=(128, 256), split_k=2, split_k_mode=SplitKMode.PARALLEL
+        )["D"]
+
+    out_csk = torch.compile(comp_sk_fn, fullgraph=True, dynamic=False)(A_sk, B_sk)
+    _assert_close_vs_fp32(out_csk, A_sk.float() @ B_sk.float(), A_sk @ B_sk, eps=1e-3)
+
+    if cap in (9, 12):
+        from quack.operand_transform.formats import decode_format
+
+        fmt = decode_format("int4")
+        A_w4 = torch.randn((32, 4096), device=dev, dtype=torch.bfloat16) / math.sqrt(4096)
+        W_w4 = torch.randn((256, 4096), device=dev, dtype=torch.bfloat16) / math.sqrt(4096)
+        q4, sf4 = fmt.quantize_reference(W_w4)
+        pw4 = PackedWeight.from_quantized(q4, sf4, format="int4")
+        _, sk_rs = resolve_bucketed_config(
+            identity_epi,
+            A_w4,
+            pw4.blob,
+            None,
+            tuned=True,
+            m_bins=(32, 128),
+            transform_a=fmt,
+            rounding_mode=RoundingMode.RS,
+            split_k=None,
+        )
+        assert sk_rs == 1
+
+    # 6. Fused wrappers ignore config.split_k=2 (enforce split_k=1)
+    cfg_sk2 = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=cap >= 10,
+        split_k=2,
+        device_capacity=cap,
+    )
+    A_fw = torch.randn((128, 256), device=dev, dtype=torch.bfloat16) / math.sqrt(256)
+    B_fw = torch.randn((256, 128), device=dev, dtype=torch.bfloat16) / math.sqrt(256)
+    _, post_fw = gemm_act(A_fw, B_fw, activation="silu", config=cfg_sk2, tuned=False)
+    ref_fw = F.silu(A_fw.float() @ B_fw.float())
+    _assert_close_vs_fp32(post_fw, ref_fw, F.silu(A_fw @ B_fw), eps=1e-3)
+
+
+def test_call_cache_keys_pinned_config_by_value(monkeypatch):
+    """Regression test for issue #262: eager _call_cache must key pinned GemmConfig
+    by value, not id(). Equal fresh configs share one entry, and a different config
+    allocated at a freed config's address launches its own kernel plan."""
+    import gc
+    import quack.epilogue.frontend as epi_frontend
+    import quack.gemm as gemm_mod
+    import quack.gemm_interface as gi
+    import quack.gemm_runtime.host as gemm_host
+    from quack.epilogue.library import identity_epi
+    from quack.gemm_runtime.host import BoundedPlanCache
+
+    dev = torch.device("cuda")
+    cap = get_device_capacity(dev)[0]
+    torch.manual_seed(262)
+    M, N, K = 256, 384, 256
+    A = torch.randn((M, K), device=dev, dtype=torch.bfloat16) / math.sqrt(K)
+    B = torch.randn((K, N), device=dev, dtype=torch.bfloat16) / math.sqrt(K)
+    ref_fp32 = A.float() @ B.float()
+    ref_bf16 = A @ B
+
+    def mk(tile_n: int) -> GemmConfig:
+        return GemmConfig(
+            tile_m=128,
+            tile_n=tile_n,
+            cluster_m=1,
+            cluster_n=1,
+            pingpong=False,
+            is_dynamic_persistent=False,
+            device_capacity=cap,
+        )
+
+    launched_plans = []
+    orig_run = gemm_host.run_gemm_epi_plan
+
+    def spy_run(plan, *args, **kwargs):
+        launched_plans.append(plan)
+        return orig_run(plan, *args, **kwargs)
+
+    for mod_ns in (gemm_host, gemm_mod, epi_frontend, gi):
+        monkeypatch.setattr(mod_ns, "run_gemm_epi_plan", spy_run)
+
+    epi_cache = BoundedPlanCache()
+    default_cache = BoundedPlanCache()
+    monkeypatch.setattr(identity_epi, "_call_cache", epi_cache)
+    monkeypatch.setattr(gi._DEFAULT_GEMM_MOD, "_call_cache", default_cache)
+
+    cases = [
+        (
+            "identity_epi",
+            epi_cache,
+            lambda cfg, out: identity_epi(A, B, out={"D": out}, tuned=False, config=cfg)["D"],
+        ),
+        (
+            "gemm",
+            default_cache,
+            lambda cfg, out: gemm(A, B, out=out, tuned=False, config=cfg),
+        ),
+    ]
+
+    for label, cache, run_fn in cases:
+        out = torch.empty((M, N), device=dev, dtype=A.dtype)
+
+        # 1. Populate with a temporary 128x192 config, verify equal fresh instance
+        #    shares the exact same cache entry (different id(), same value).
+        tmp = mk(192)
+        freed_id = id(tmp)
+        launched_plans.clear()
+        res = run_fn(tmp, out)
+        _assert_close_vs_fp32(res, ref_fp32, ref_bf16, eps=1e-3)
+        plan_192 = launched_plans[-1]
+        assert plan_192.tile_N == 192, f"{label}: expected tile_N=192, got {plan_192.tile_N}"
+        assert len(cache) == 1
+
+        same_val = mk(192)
+        assert same_val == tmp and id(same_val) != freed_id
+        launched_plans.clear()
+        res_same = run_fn(same_val, out)
+        _assert_close_vs_fp32(res_same, ref_fp32, ref_bf16, eps=1e-3)
+        assert len(cache) == 1, f"{label}: equal GemmConfig must share one _call_cache entry"
+        assert launched_plans[-1] is plan_192
+
+        # 2. Key holds the GemmConfig by value, not its id(). Delete tmp and try
+        #    to reclaim its address with a different config (under id()-keying,
+        #    tmp is freed immediately and CPython reuses freed_id within dozens
+        #    of allocations; under value-keying, the cache pins tmp and freed_id
+        #    cannot be reused while cached).
+        assert all(freed_id not in k and same_val in k for k in cache), (
+            f"{label}: expected GemmConfig value (not id()) in _call_cache key"
+        )
+        del tmp
+        gc.collect()
+        hold, reused = [], None
+        for _ in range(4_000):
+            c = mk(128)
+            if id(c) == freed_id:
+                reused = c
+                break
+            hold.append(c)
+
+        # 3. Calling with the different config (on the reused address if freed)
+        #    must dispatch a 128x128 plan rather than hitting the 128x192 entry.
+        cfg_128 = reused if reused is not None else mk(128)
+        launched_plans.clear()
+        res_128 = run_fn(cfg_128, out)
+        _assert_close_vs_fp32(res_128, ref_fp32, ref_bf16, eps=1e-3)
+        plan_128 = launched_plans[-1]
+        assert plan_128.tile_N == 128, (
+            f"{label}: stale _call_cache hit on reused id(): "
+            f"expected tile_N=128, got {plan_128.tile_N}"
+        )
+        assert plan_128.compiled_fn is not plan_192.compiled_fn
+        assert len(cache) == 2
+        del hold

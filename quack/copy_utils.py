@@ -9,10 +9,11 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 
 from cutlass import Int32, Int16, Boolean, const_expr
 from cutlass.base_dsl.enums import Arch
+from cutlass.block import block_copy
 from cutlass.cute.nvgpu import cpasync, tcgen05, warp
 from cutlass.cute.nvgpu.tcgen05.mma import CtaGroup  # noqa
 from cutlass.cutlass_dsl import dsl_user_op
-from cutlass.utils import LayoutEnum, block_copy
+from cutlass.tensor_utils import LayoutEnum
 import cutlass.pipeline
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
@@ -21,6 +22,7 @@ from cutlass.experimental import primitives as prims
 
 from quack import layout_utils
 from quack.utils import make_vector
+from quack.cute_dsl_utils import append_s2t_broadcast_mode
 
 
 Sm100MmaPeerBitMask = 0xFEFFFFFF
@@ -434,7 +436,7 @@ def predicate_k(tAcA: cute.Tensor, limit: Int32) -> cute.Tensor:
 #   — the shifted pointer must land in physically mapped GPU memory.
 #
 # ptr_shift=False: 2-extra-dim approach (adds 2 dims, supports up to 3D input):
-#   Shape:  (*before, big_int, *after, max_int, max_int)
+#   Shape:  (*before, big_int, *after, big_int + 1, T.shape[ragged_dim] + 1)
 #   Stride: (*before_strides, stride_r, *after_strides, 2^34 - stride_r, stride_r)
 #   No pointer shift. Uses 64-bit address wraparound to cancel the ragged offset.
 #   Let W = 2^34 - stride_r. Address for coords (big_int - length) in ragged dim,
@@ -476,8 +478,17 @@ def create_ragged_tensor_for_tma(
     else:
         assert rank <= 3, "non-ptr_shift ragged tensor only supports up to 3 dimensions"
         stride_r = T.stride[ragged_dim]
+        # Keep the extra-dim extents tight: extra dim 0 is only ever indexed at big_int and
+        # extra dim 1 at offset + length <= T.shape[ragged_dim]. With MAX_INT extents, a TMA
+        # load whose box is partially OOB in the ragged dim also touches ~128 KiB starting at
+        # the base address (measured on B200 and B300), faulting when T sits near the end of a
+        # mapping (issue #243). The tight extents still cover every extra-dim coordinate we
+        # issue; the address math (64-bit wraparound) is unchanged.
         new_shape = (
-            T.shape[:ragged_dim] + (BIG_INT,) + T.shape[ragged_dim + 1 :] + (MAX_INT, MAX_INT)
+            T.shape[:ragged_dim]
+            + (BIG_INT,)
+            + T.shape[ragged_dim + 1 :]
+            + (BIG_INT + 1, T.shape[ragged_dim] + 1)
         )
         new_stride = (
             T.stride[:ragged_dim]
@@ -559,7 +570,7 @@ def partition_S_position_independent(thr_copy: cute.ThrCopy, tensor: cute.Tensor
 
 @dsl_user_op
 def sm90_get_smem_load_op(
-    layout_c: cutlass.utils.LayoutEnum,
+    layout_c: LayoutEnum,
     elem_ty_c: Type[cutlass.Numeric],
     *,
     loc=None,
@@ -1305,6 +1316,8 @@ def s2t_get_copy_fn(
     copy_atom = cute.make_copy_atom(tcgen05.Cp4x32x128bOp(cta_group), dst_tensor.element_type)
     tiled_copy = tcgen05.make_s2t_copy(copy_atom, dst_compact)
     thr_copy = tiled_copy.get_slice(0)
+    # Make the copy's SMEM->TMEM replication explicit in the source layout.
+    src_compact = append_s2t_broadcast_mode(copy_atom.op, src_compact)
     # ((ATOM_V, REST_V), Rest_Tiler, MMA_MN, MMA_K, STAGE)
     src_partition = tcgen05.get_s2t_smem_desc_tensor(tiled_copy, thr_copy.partition_S(src_compact))
     # ((ATOM_V, REST_V), Rest_Tiler, MMA_MN, MMA_K)

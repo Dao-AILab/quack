@@ -286,7 +286,11 @@ def online_softmax_reduce(
         dtype=Float32,
     )
     log2_e = math.log2(math.e)
-    exp_x = cute.math.exp2(x * log2_e - (max_x * log2_e), fastmath=True)
+    # Guard all-masked / empty-CTA warps where max_x == -inf: subtracting -inf
+    # from -inf would produce NaN and poison the block/cluster reduction.
+    # Scale before subtracting so the per-element op compiles to a single FFMA.
+    max_x_safe = Float32(0.0) if max_x == -Float32.inf else max_x
+    exp_x = cute.math.exp2(x * log2_e - (max_x_safe * log2_e), fastmath=True)
     sum_exp_x = cute.arch.warp_reduction(
         exp_x.reduce(cute.ReductionOp.ADD, init_val=0.0, reduction_profile=0),
         operator.add,
@@ -316,10 +320,11 @@ def online_softmax_reduce(
                         reduction_buffer[row_idx, lane_idx]
                     )
                 max_x_final = warp_reduce(max_x_single_warp, cute.arch.fmax, dtype=Float32)
-                sum_exp_x *= cute.math.exp(max_x_single_warp - max_x_final, fastmath=True)
+                max_x_final_safe = Float32(0.0) if max_x_final == -Float32.inf else max_x_final
+                sum_exp_x *= cute.math.exp(max_x_single_warp - max_x_final_safe, fastmath=True)
                 sum_exp_x = cute.arch.warp_reduction(sum_exp_x, operator.add)
                 if const_expr(return_exp_x):
-                    exp_x *= cute.math.exp(max_x - max_x_final, fastmath=True)
+                    exp_x *= cute.math.exp(max_x - max_x_final_safe, fastmath=True)
                 max_x = max_x_final
             else:
                 cta_rank_in_cluster = cute.arch.block_idx_in_cluster()
@@ -355,14 +360,15 @@ def online_softmax_reduce(
                     cute.ReductionOp.MAX, init_val=-Float32.inf, reduction_profile=0
                 )
                 max_x_final = warp_reduce(max_x_final, cute.arch.fmax, dtype=Float32)
+                max_x_final_safe = Float32(0.0) if max_x_final == -Float32.inf else max_x_final
                 sum_exp_x = 0.0
                 for i in cutlass.range_constexpr(num_iter):
                     sum_exp_x += sum_exp_x_single_warp[i] * cute.math.exp(
-                        max_x_single_warp[i] - max_x_final, fastmath=True
+                        max_x_single_warp[i] - max_x_final_safe, fastmath=True
                     )
                 sum_exp_x = cute.arch.warp_reduction(sum_exp_x, operator.add)
                 if const_expr(return_exp_x):
-                    exp_x *= cute.math.exp(max_x - max_x_final, fastmath=True)
+                    exp_x *= cute.math.exp(max_x - max_x_final_safe, fastmath=True)
                 max_x = max_x_final
     return max_x, sum_exp_x, (exp_x if const_expr(return_exp_x) else None)
 
