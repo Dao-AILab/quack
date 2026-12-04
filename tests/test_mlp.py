@@ -272,7 +272,7 @@ def test_mlp_concat_layout_bias_fwd(dtype, activation, has_bias1, has_bias2, bia
         tuned=False,
         concat_layout=True,
     )
-    # Override bias dtype to test both bf16 (Python permute) and fp32 (kernel layout permute)
+    # Override bias dtype to test both bf16 and fp32 in-kernel concat layout
     if has_bias1:
         mlp.fc1.bias = torch.nn.Parameter(mlp.fc1.bias.to(bias_dtype))
     if has_bias2:

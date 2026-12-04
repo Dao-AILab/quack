@@ -1261,6 +1261,33 @@ def test_gemm_interface_edge_regressions():
     )
     _assert_close_vs_fp32(out_v, ref_v_fp32, ref_v_bf16, eps=1e-3)
 
+    # 1b. Direct EpiMod call with 16-bit concat bias (handled in-kernel by VecLoad)
+    from quack.epilogue.library import linear_act_mod
+
+    bias_bf16 = bias_shared.to(torch.bfloat16)
+    res_mod_bias = linear_act_mod("swiglu", gated=True)(
+        A_v[:128],
+        B_v[0],
+        mRowVecBroadcast=bias_bf16,
+        concat_layout=("mRowVecBroadcast",),
+        tuned=False,
+    )
+    ref_mb_fp32 = gemm_ref(
+        A_v[:128].float(),
+        B_v[0].float(),
+        bias=bias_bf16.float(),
+        out_dtype=torch.float32,
+        concat_layout=("bias",),
+    )
+    ref_mb_bf16 = gemm_ref(
+        A_v[:128],
+        B_v[0],
+        bias=bias_bf16,
+        out_dtype=torch.bfloat16,
+        concat_layout=("bias",),
+    )
+    _assert_close_vs_fp32(res_mod_bias["D"], ref_mb_fp32, ref_mb_bf16, eps=1e-3)
+
     # 2. Aliased C is out when only "out" is in concat_layout (single-pass & SEPARATE split-K)
     A_al = torch.zeros(1, 128, 256, device=dev, dtype=torch.bfloat16)
     B_al = torch.zeros(1, 256, 256, device=dev, dtype=torch.bfloat16)

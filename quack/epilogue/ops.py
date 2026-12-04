@@ -730,20 +730,30 @@ class VecLoad(EpiOp):
         return param[ctx.batch_idx, None]
 
     @cute.jit
+    def _tile_limit(self, mVec, coord_idx, tile_dim, ctx):
+        return min(cute.size(mVec, mode=[0]) - coord_idx * tile_dim, tile_dim)
+
+    @cute.jit
     def begin(self, gemm, param, smem_tensor, ctx):
         dtype = param.element_type
-        num_copy_elems = const_expr(max(32, dtype.width)) // dtype.width
-        thr_copy = copy_utils.tiled_copy_1d(
-            dtype, ctx.num_epi_threads, num_copy_elems, is_async=True
-        ).get_slice(ctx.tidx)
         mVec = self._get_gmem_vec(param, ctx)
+        # Concat-interleaved vectors have hierarchical mode 0 ((2, half), (half, 1)):
+        # adjacent logical elements are `half` apart, so sub-32-bit dtypes cannot use
+        # 32-bit cp.async (num_copy_elems >= 2). Fall back to elementwise CopyUniversalOp
+        # into flat interleaved smem; the existing epilogue barrier orders the writes.
+        is_concat = const_expr(isinstance(mVec.shape[0], tuple))
+        use_async = const_expr(not (is_concat and dtype.width < 32))
+        num_copy_elems = const_expr(max(32, dtype.width) // dtype.width if use_async else 1)
+        thr_copy = copy_utils.tiled_copy_1d(
+            dtype, ctx.num_epi_threads, num_copy_elems, is_async=use_async
+        ).get_slice(ctx.tidx)
         tile_dim = self._tile_dim(ctx)
         coord_idx = ctx.tile_coord_mnkl[self._coord_idx()]
         gVec = cute.local_tile(mVec, (tile_dim,), (coord_idx,))
         tVgV = thr_copy.partition_S(gVec)
         tVsV = thr_copy.partition_D(smem_tensor)
         tVcV = thr_copy.partition_S(cute.make_identity_tensor(tile_dim))
-        limit = min(cute.size(mVec, mode=[0]) - coord_idx * tile_dim, tile_dim)
+        limit = self._tile_limit(mVec, coord_idx, tile_dim, ctx)
         for m in cutlass.range(cute.size(tVsV.shape[1]), unroll_full=True):
             if tVcV[0, m] < tile_dim:  # Guard to avoid writing beyond the smem we've allocated
                 pred = cute.make_rmem_tensor(1, Boolean)
@@ -815,41 +825,11 @@ class ColVecLoad(VecLoad):
         return mVec
 
     @cute.jit
-    def begin(self, gemm, param, smem_tensor, ctx):
-        dtype = param.element_type
-        num_copy_elems = const_expr(max(32, dtype.width)) // dtype.width
-        thr_copy = copy_utils.tiled_copy_1d(
-            dtype, ctx.num_epi_threads, num_copy_elems, is_async=True
-        ).get_slice(ctx.tidx)
-        mVec = self._get_gmem_vec(param, ctx)
-        tile_dim = self._tile_dim(ctx)
-        coord_idx = ctx.tile_coord_mnkl[self._coord_idx()]
-        gVec = cute.local_tile(mVec, (tile_dim,), (coord_idx,))
-        tVgV = thr_copy.partition_S(gVec)
-        tVsV = thr_copy.partition_D(smem_tensor)
-        tVcV = thr_copy.partition_S(cute.make_identity_tensor(tile_dim))
-        # ColVec uses varlen-aware limit
-        limit = min(
+    def _tile_limit(self, mVec, coord_idx, tile_dim, ctx):
+        return min(
             ctx.varlen_manager.len_m(ctx.batch_idx) - coord_idx * tile_dim,
             tile_dim,
         )
-        for m in cutlass.range(cute.size(tVsV.shape[1]), unroll_full=True):
-            if tVcV[0, m] < tile_dim:  # Guard to avoid writing beyond the smem we've allocated
-                pred = cute.make_rmem_tensor(1, Boolean)
-                pred[0] = tVcV[0, m] < limit
-                cute.copy(thr_copy, tVgV[None, m], tVsV[None, m], pred=pred)
-        tDsV = ctx.partition_for_epilogue_fn(
-            cute.make_tensor(
-                smem_tensor.iterator,
-                cute.make_layout((ctx.tile_M, ctx.tile_N), stride=self._broadcast_stride()),
-            )
-        )
-        if const_expr(ctx.tiled_copy_t2r is not None):
-            tDsV = ctx.tiled_copy_r2s.retile(tDsV)
-        # Pre-allocate register tensor reused across begin_loop calls
-        tDsV_sub = cute.group_modes(tDsV, 3, cute.rank(tDsV))[None, None, None, 0]
-        tDrV_cvt = cute.make_rmem_tensor(tDsV_sub.layout, gemm.acc_dtype)
-        return [tDsV, tDrV_cvt]
 
 
 ColVec = ColVecLoad

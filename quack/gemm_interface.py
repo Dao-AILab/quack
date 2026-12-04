@@ -669,10 +669,8 @@ def _gemm_execute(
         if dynamic_scheduler and capacity <= 9
         else None
     )
-    # Handle bias concat layout: transform "bias" key to kernel-level key or permute data.
-    # Rank-1 (N,) bias stays rank-1 (shared across all batches/sequences with zero host views;
-    # concat_to_interleave dispatches on cute.rank(d[key]) == 1 -> dim=0).
-    bias, concat_layout = _act_concat_bias(bias, concat_layout, False)
+    # Map public "bias" concat key to the kernel's broadcast port (strip when bias is None).
+    concat_layout = _resolve_bias_concat_key(bias, concat_layout)
     # When swap_ab, A↔B (out/C stay, but .mT flips their strides so the kernel
     # auto-detects the correct non-contiguous dim).
     swap = config.swap_ab
@@ -766,10 +764,7 @@ def _gemm_act_call(
     from quack.epilogue.library import linear_act_mod
 
     if concat_layout:
-        # A 16-bit concat bias is materialized interleaved; a wide bias keeps
-        # its broadcast port with the concat relabel applied there. Swap is
-        # structurally excluded on the concat path (it vetoes b_kn).
-        bias, concat_layout = _act_concat_bias(bias, concat_layout, False)
+        concat_layout = _resolve_bias_concat_key(bias, concat_layout)
         concat_layout = tuple(sorted(concat_layout)) if concat_layout else None
     has_alpha = scalar_mode(alpha) != 0
     mod = linear_act_mod(activation, gated=activation in gated_to_pytorch_fn_map)
@@ -804,21 +799,15 @@ def _gemm_act_call(
     )
 
 
-def _act_concat_bias(bias, concat_layout, swap_ab):
-    """Resolve the bias leg of a concat [gate; up] weight layout.
-
-    A wide (fp32) bias rides its broadcast port with the concat relabel
-    applied there; a 16-bit bias is materialized interleaved instead (the
-    epilogue reads it through the packed F2 contract)."""
+def _resolve_bias_concat_key(bias, concat_layout):
+    """Map public ``"bias"`` in ``concat_layout`` to ``"mRowVecBroadcast"`` (or strip if no bias)."""
     if concat_layout and "bias" in concat_layout:
-        if bias is not None and bias.dtype.itemsize >= 4:
-            bias_key = "mColVecBroadcast" if swap_ab else "mRowVecBroadcast"
-            concat_layout = tuple(bias_key if k == "bias" else k for k in concat_layout)
-        else:
-            concat_layout = tuple(k for k in concat_layout if k != "bias")
-            if bias is not None:
-                bias = _concat_interleave_bias(bias)
-    return bias, concat_layout
+        return tuple(
+            "mRowVecBroadcast" if k == "bias" else k
+            for k in concat_layout
+            if k != "bias" or bias is not None
+        )
+    return concat_layout
 
 
 ## ── gemm_dact / gemm_dgated ─────────────────────────────────────────────────

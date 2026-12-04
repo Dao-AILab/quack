@@ -247,14 +247,13 @@ Every PyTorch view (`.mT`, `.unsqueeze(0)`, `.permute()`) crosses the C++ dispat
 |---|---|---|---|
 | **Caller `B` `(K, N)` / `(L, K, N)` / `varlen_k` `(total_K, N)`** | `GemmBase.rotate_batch_last` (`select(mB, [1, 0])` or `[1, 0, 2]`) | `cap >= 9`, `not concat_layout`, and (on plain `gemm`) either non-swapped or trace-time `swap_ab` | Host `B.mT` on SM80, `concat_layout`, or host-swapped plain `gemm` (`split_k > 1` / blockscaled / varlen). |
 | **Unbatched 2D dense operands** | `GemmBase.rotate_batch_last(..., append_batch_if_2d=True)` | `cap >= 9`, 2D dense, `not varlen`, `split_k == 1`, `not concat_layout`, `batch_idx_permute is None` | Up to 4× `.unsqueeze(0)` (plus 5D→6D SFs) when `dense_2d` is false. |
-| **Shared rank-1 `(N,)` bias** | `VecLoad._get_gmem_vec` & `concat_to_interleave(..., dim=0)` on `cute.rank == 1` | Always (batched, 2D, and `varlen_m`) | None (avoids `.unsqueeze(0)` and `L > 1` shape bugs). |
+| **Shared rank-1 `(N,)` bias** | `VecLoad._get_gmem_vec` & `concat_to_interleave(..., dim=0)` on `cute.rank == 1` (sub-32-bit concat vectors load elementwise into flat interleaved smem via `CopyUniversalOp`) | Always (batched, 2D, and `varlen_m`; fp32 and 16-bit) | None (avoids `.unsqueeze(0)`, `L > 1` shape bugs, and host bias permutes). |
 | **Performance `swap_ab`** | `GemmBase` (`a_transposed`, `cd_transposed`) + row/col vec flip | Dense SM90+ non-concat non-blockscaled `split_k=1` (both `EpiMod` element sink-less and plain `gemm`/`gemm_add`) | Host `.mT` fallback on plain `gemm` when `split_k > 1`, `concat_layout`, or SM80. |
 | **Symmetric mirror `mAuxOut = D^T`** | `GemmSymmetricMixin.rotate_batch_last` (`select(mD, [1, 0, 2])`) | `cap >= 9` | Host `D.mT` on SM80. On SM90+, also avoids a `torch.compile` read/write alias lie. |
 | **W4 `PackedWeight` `(blob, sf)` to 6D/5D TMA boxes** | `TransformAW4.make_a_tma` & `AuxKTileStrip.make_tma` (`recast_ptr` + `make_layout`); host uses metadata-only `_cell_contiguous_and_elems` | Always on W4 (eliminates 6 host views/permutes per call) | Per-call 16B `data_ptr()` check. |
 | **Split-K semaphore & workspace** | `alloc_split_k_kernel_buffers` allocates via `torch.empty_strided` in kernel stride order | Always for `SERIAL` / `PARALLEL` split-K (eliminates 2× `.permute()`) | Per-launch `zero_()` memsets (semaphore always; workspace in `PARALLEL`). |
 
 **Explicit host materializations that remain by necessity:**
-- 16-bit `concat_layout` bias interleaving (packed `F2` contract requires physical data shuffle).
 - `C.clone()` in `run_gemm_epi_plan` when `C.data_ptr() == D.data_ptr()` and `concat_layout` marks only one of `"C"` or `"out"` (preventing read-after-write corruption during layout conversion).
 - `SplitKMode.SEPARATE` 16B-padded f32 workspace allocation (and `C.contiguous()` when `C` and `D` have opposite majorness).
 - `F.pad` on row/tile operands and `out[..., :n_out]` slicing when `PackedWeight` has `n_out < n_full`.
