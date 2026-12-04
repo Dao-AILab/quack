@@ -32,7 +32,7 @@ from quack.cache import jit_cache
 from quack.compile_utils import div_for_dtype, make_fake_tensor
 from quack.cute_dsl_utils import get_max_active_clusters, torch2cute_dtype_map
 from quack.gemm_config import SplitKMode, cta_tile_shape_m
-from quack.epilogue.ops import EpiOp
+from quack.epilogue.ops import EpiOp, TileLoad, TileStore, VecLoad
 from quack.split_k_reduce import split_k_reduce
 from quack.gemm_tvm_ffi_utils import (
     compile_gemm_kernel,
@@ -490,7 +490,7 @@ class GemmEpiPlan(NamedTuple):
     staged_add_to_output: bool = False
     staged_concat_layout: tuple = ()
     use_d_as_c: bool = False
-    clone_aliased_c: bool = False
+    alias_clone_pairs: tuple = ()
 
 
 def _last_dim_contiguous(t) -> bool:
@@ -510,6 +510,136 @@ def _last_dim_contiguous(t) -> bool:
 
 def _get_major(t, m_label, n_label):
     return n_label if _last_dim_contiguous(t) else m_label
+
+
+def _resolve_concat_layout(
+    concat_layout,
+    *,
+    A,
+    B,
+    D,
+    C,
+    epi_values,
+    ops,
+    a_major,
+    b_major,
+    d_major,
+    c_major,
+    varlen_m: bool,
+    varlen_k: bool,
+    blockscaled: bool = False,
+    has_ag: bool = False,
+    swap_ab: bool = False,
+) -> tuple[tuple[str, int], ...]:
+    """Validate ``concat_layout`` keys and resolve each active operand to its
+    explicit kernel mode index ``(slot_name, mode)``.
+
+    Single source of truth for per-operand concat legality: raises ``ValueError``
+    for unknown keys, odd extents, contiguous explicit modes, ragged varlen
+    dimensions, blockscaled A/B, quantized outputs, or AllGather-sharded A.
+    Active keys whose tensor is ``None`` (e.g. ``"C"`` under ``add_to_output``)
+    are omitted.
+    """
+    if not concat_layout:
+        return ()
+    main_slots = {
+        "A": (A, 0 if a_major == "k" else 1),
+        "B": (B, 0 if b_major == "k" else 1),
+        "out": (D, 0 if d_major == "n" else 1),
+        "C": (C, 0 if c_major == "n" else 1),
+    }
+    vec_ops = {name: op for name, op in ops.items() if isinstance(op, VecLoad)}
+    tile_ops = {name: op for name, op in ops.items() if isinstance(op, (TileLoad, TileStore))}
+    quantized_outs = {
+        op.quant_output
+        for op in ops.values()
+        if getattr(op, "quant_output", None) is not None
+        and epi_values
+        and epi_values.get(op.name) is not None
+    }
+    valid_keys = set(main_slots) | set(vec_ops) | set(tile_ops)
+    resolved = []
+    seen = set()
+    for item in concat_layout:
+        if not isinstance(item, str):
+            raise TypeError(f"concat_layout entries must be strings, got {item!r}")
+        key = item
+        if key not in valid_keys:
+            raise ValueError(
+                f"Unknown concat_layout key {key!r}; valid keys are {sorted(valid_keys)}"
+            )
+        if key in seen:
+            continue
+        seen.add(key)
+        if key in main_slots:
+            tensor, mode = main_slots[key]
+            if tensor is None:
+                continue
+            if blockscaled and key in ("A", "B"):
+                raise ValueError(f"blockscaled GEMM does not support concat_layout on {key!r}")
+            if key == "out" and "D" in quantized_outs:
+                raise ValueError("quantized output does not support concat_layout on 'out'")
+            if has_ag and key == "A" and mode == 0:
+                raise ValueError(
+                    "AllGather+GEMM does not support concat_layout on 'A' along the sharded M dim"
+                )
+            if varlen_m and key in ("A", "out", "C") and mode == 0:
+                raise ValueError(
+                    f"concat_layout on {key!r} cannot interleave the ragged varlen_m dimension"
+                )
+            if varlen_k and key in ("A", "B") and mode == 1:
+                raise ValueError(
+                    f"concat_layout on {key!r} cannot interleave the ragged varlen_k dimension"
+                )
+            extent = tensor.shape[-2] if _last_dim_contiguous(tensor) else tensor.shape[-1]
+            if extent % 2 != 0:
+                raise ValueError(
+                    f"concat_layout on {key!r} requires even extent along the interleaved "
+                    f"dimension, got {extent}"
+                )
+            resolved.append((key, mode))
+        elif key in vec_ops:
+            tensor = epi_values.get(key) if epi_values else None
+            if tensor is None:
+                continue
+            op = vec_ops[key]
+            if varlen_m and getattr(op, "dim", None) == 0:
+                raise ValueError(
+                    f"concat_layout on {key!r} cannot interleave the ragged varlen_m dimension"
+                )
+            mode = 0 if tensor.ndim == 1 else 1
+            extent = tensor.shape[-1]
+            if extent % 2 != 0:
+                raise ValueError(
+                    f"concat_layout on {key!r} requires even vector length, got {extent}"
+                )
+            resolved.append((key, mode))
+        else:
+            tensor = epi_values.get(key) if epi_values else None
+            if tensor is None:
+                continue
+            if key in quantized_outs:
+                raise ValueError(
+                    f"quantized epilogue output {key!r} does not support concat_layout"
+                )
+            t_major = (
+                ("m" if _last_dim_contiguous(tensor) else "n")
+                if swap_ab
+                else _get_major(tensor, "m", "n")
+            )
+            mode = 0 if t_major == "n" else 1
+            if varlen_m and mode == 0:
+                raise ValueError(
+                    f"concat_layout on {key!r} cannot interleave the ragged varlen_m dimension"
+                )
+            extent = tensor.shape[-2] if _last_dim_contiguous(tensor) else tensor.shape[-1]
+            if extent % 2 != 0:
+                raise ValueError(
+                    f"concat_layout on {key!r} requires even extent along the interleaved "
+                    f"dimension, got {extent}"
+                )
+            resolved.append((key, mode))
+    return tuple(sorted(resolved))
 
 
 def build_gemm_epi_plan(
@@ -613,6 +743,41 @@ def build_gemm_epi_plan(
 
     split_k_mode = SplitKMode.SERIAL if split_k == 1 else SplitKMode(split_k_mode)
     ops = _ops_by_name(GemmCls)
+    resolved_concat = _resolve_concat_layout(
+        concat_layout,
+        A=A,
+        B=B,
+        D=D,
+        C=C,
+        epi_values=epi_values,
+        ops=ops,
+        a_major=a_major,
+        b_major=b_major,
+        d_major=d_major,
+        c_major=c_major,
+        varlen_m=varlen_m,
+        varlen_k=varlen_k,
+        blockscaled=sf_dtype is not None,
+        has_ag=has_ag,
+        swap_ab=swap_ab,
+    )
+    resolved_concat_map = dict(resolved_concat)
+    tile_in_names = (("C",) if C is not None else ()) + tuple(
+        op.name
+        for op in ops.values()
+        if isinstance(op, TileLoad) and epi_values and epi_values.get(op.name) is not None
+    )
+    tile_out_names = (("out",) if D is not None else ()) + tuple(
+        op.name
+        for op in ops.values()
+        if isinstance(op, TileStore) and epi_values and epi_values.get(op.name) is not None
+    )
+    alias_clone_pairs = tuple(
+        (in_name, out_name)
+        for in_name in tile_in_names
+        for out_name in tile_out_names
+        if resolved_concat_map.get(in_name) != resolved_concat_map.get(out_name)
+    )
     staged_split_k = split_k > 1 and split_k_mode == SplitKMode.SEPARATE
     staged_add_to_output = False
     staged_concat_layout = ()
@@ -632,12 +797,12 @@ def build_gemm_epi_plan(
         d_dtype = Float32
         c_dtype, c_major = None, None
         epi_keys = ()
-        if concat_layout:
+        if resolved_concat:
             epi_concat_keys = {"C", "mRowVecBroadcast", "mColVecBroadcast"}
             staged_concat_layout = tuple(
-                k for k in concat_layout if k in epi_concat_keys or k == "out"
+                k for k, _ in resolved_concat if k in epi_concat_keys or k == "out"
             )
-            concat_layout = tuple(k for k in concat_layout if k not in epi_concat_keys)
+            resolved_concat = tuple((k, m) for k, m in resolved_concat if k not in epi_concat_keys)
         if post_init_attrs:
             staged_add_to_output = any(
                 attr == "add_to_output" and bool(val) for attr, val in post_init_attrs
@@ -677,7 +842,7 @@ def build_gemm_epi_plan(
         epi_keys,
         swap_ab=swap_ab,
         use_tma_gather=use_tma_gather,
-        concat_layout=concat_layout,
+        concat_layout=resolved_concat,
         sf_dtype=sf_dtype,
         sf_vec_size=sf_vec_size,
         sf_batched=sf_batched,
@@ -758,9 +923,7 @@ def build_gemm_epi_plan(
         staged_add_to_output=staged_add_to_output,
         staged_concat_layout=staged_concat_layout,
         use_d_as_c=use_d_as_c,
-        clone_aliased_c=bool(
-            concat_layout and (("C" in concat_layout) != ("out" in concat_layout))
-        ),
+        alias_clone_pairs=alias_clone_pairs,
     )
 
 
@@ -789,14 +952,25 @@ def run_gemm_epi_plan(
     passed ``None`` — they are baked into the compiled kernel."""
     if plan.use_d_as_c:
         C = D
-    elif (
-        plan.clone_aliased_c
-        and C is not None
-        and D is not None
-        and C.data_ptr() == D.data_ptr()
-        and not plan.staged_split_k
-    ):
-        C = C.clone()
+    elif plan.alias_clone_pairs and not plan.staged_split_k:
+        cloned_ev = None
+        for in_name, out_name in plan.alias_clone_pairs:
+            cur_ev = cloned_ev if cloned_ev is not None else epi_values
+            t_in = C if in_name == "C" else (cur_ev.get(in_name) if cur_ev else None)
+            t_out = D if out_name == "out" else (cur_ev.get(out_name) if cur_ev else None)
+            if (
+                t_in is not None
+                and t_out is not None
+                and t_in.untyped_storage().data_ptr() == t_out.untyped_storage().data_ptr()
+            ):
+                if in_name == "C":
+                    C = C.clone()
+                else:
+                    if cloned_ev is None:
+                        cloned_ev = dict(epi_values)
+                    cloned_ev[in_name] = t_in.clone()
+        if cloned_ev is not None:
+            epi_values = cloned_ev
     D_gemm, C_gemm = D, C
     staged_ws = None
     if plan.staged_split_k:

@@ -235,7 +235,6 @@ def config_valid(
     varlen_m: bool = False,
     varlen_k: bool = False,
     blockscaled: bool = False,
-    has_concat: bool = False,
     b_kn: bool = True,
     sfd: bool = False,
     sfd_col: bool = False,
@@ -264,7 +263,7 @@ def config_valid(
     if c.use_tma_gather and not (allow_tma_gather and gather_A and device_capacity in (10, 11)):
         return False
     if blockscaled:
-        if gather_A or has_concat or not blockscaled_config_ok(c, device_capacity=device_capacity):
+        if gather_A or not blockscaled_config_ok(c, device_capacity=device_capacity):
             return False
     if (sfd or sfd_col) and not sfd_config_valid(
         c,
@@ -292,7 +291,6 @@ def config_valid(
                 or varlen_m
                 or varlen_k
                 or gather_A
-                or has_concat
                 or mod.mode != "element"
                 or bool(active_sinks)
             ):
@@ -469,7 +467,6 @@ def select_valid_config(
     gather_A: bool = False,
     varlen_m: bool = False,
     varlen_k: bool = False,
-    has_concat: bool = False,
     sfd: bool = False,
     sfd_col: bool = False,
     sfd_min_tile_n: int = 32,
@@ -515,7 +512,6 @@ def select_valid_config(
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             blockscaled=blockscaled,
-            has_concat=has_concat,
             sfd=sfd,
             sfd_col=sfd_col,
             sfd_min_tile_n=sfd_min_tile_n,
@@ -642,7 +638,6 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
     caller_sinks = {name: kwargs[name] for name in active_sinks if kwargs.get(name) is not None}
     b_kn_call = kwargs.get("b_kn", False)
     blockscaled = kwargs.get("SFA") is not None
-    has_concat = bool(kwargs.get("concat_layout"))
     varlen_k = kwargs.get("cu_seqlens_k") is not None
     sfd, sfd_col, sfd_min_tile_n = active_sfd_flags(mod, kwargs)
     return [
@@ -663,7 +658,6 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             blockscaled=blockscaled,
-            has_concat=has_concat,
             b_kn=b_kn_call,
             sfd=sfd,
             sfd_col=sfd_col,

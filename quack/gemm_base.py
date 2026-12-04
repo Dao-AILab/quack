@@ -116,6 +116,10 @@ class GemmBase:
     # contiguous N dim; "m": along the contiguous M dim (the AB-swapped-caller
     # layout). Replaces the per-call torch .view(float32) host views.
     cd_packed = None
+    # Explicit kernel-mode concat relabels ((slot_name, mode), ...), applied at
+    # trace time in rotate_batch_last (main operands) and _epi_ops_to_params_dict
+    # (epilogue vec operands).
+    concat_layout = ()
 
     def _recast_packed_cd(self, mT):
         """Trace-time f32 view of a kernel-order 16-bit packed tensor: halve
@@ -175,6 +179,14 @@ class GemmBase:
                 mD = self._recast_packed_cd(mD)
             if const_expr(mC is not None):
                 mC = self._recast_packed_cd(mC)
+        if const_expr(self.concat_layout):
+            concat_map = dict(self.concat_layout)
+            mA, mB, mD, mC = (
+                layout_utils.concat_to_interleave(mT, concat_map[name])
+                if const_expr(name in concat_map and mT is not None)
+                else mT
+                for name, mT in (("A", mA), ("B", mB), ("out", mD), ("C", mC))
+            )
         return mA, mB, mD, mC, self.permute_batch_last_epi_args(epilogue_args, append_batch_if_2d)
 
     def permute_batch_last(
@@ -210,6 +222,7 @@ class GemmBase:
         epi_ops = getattr(self, "_epi_ops", ())
         tile_fields = {op.name for op in epi_ops if isinstance(op, (TileLoad, TileStore))}
         reduce_fields = {op.name for op in epi_ops if isinstance(op, VecReduce)}
+        concat_map = dict(self.concat_layout) if const_expr(self.concat_layout) else {}
         rotated = {}
         for name, v in zip(epilogue_args._fields, epilogue_args):
             if not isinstance(v, cute.Tensor):
@@ -221,6 +234,10 @@ class GemmBase:
                     rotated[name] = layout_utils.expand(v, 2, 1)
                 if const_expr(self.cd_transposed) and name in rotated:
                     rotated[name] = layout_utils.select(rotated[name], [1, 0, 2])
+                if const_expr(name in concat_map):
+                    rotated[name] = layout_utils.concat_to_interleave(
+                        rotated.get(name, v), concat_map[name]
+                    )
             elif name in reduce_fields and append_batch_if_2d and cute.rank(v) == 2:
                 rotated[name] = layout_utils.expand(v, 0, 1)
         return epilogue_args._replace(**rotated) if rotated else epilogue_args
@@ -841,7 +858,7 @@ class GemmBase:
             tile_sched_args = VarlenMTileSchedulerArguments(
                 problem_shape_ntile_mnl=problem_shape_ntile_mnl,
                 total_m=(
-                    mD.shape[0]
+                    cute.size(mD, mode=[0])
                     if mD is not None
                     else (
                         varlen_args.mAIdx.shape[0]

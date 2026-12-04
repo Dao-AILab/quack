@@ -81,6 +81,12 @@ def _same_c_out_concat(concat_layout) -> bool:
     )
 
 
+def _deinterleave_concat(t: Tensor, ref_strides_like: Tensor) -> Tensor:
+    if ref_strides_like.stride(-1) == 1:
+        return torch.cat([t[..., ::2, :], t[..., 1::2, :]], dim=-2)
+    return torch.cat([t[..., ::2], t[..., 1::2]], dim=-1)
+
+
 def _empty_k_matmul_into(
     out: Tensor,
     *,
@@ -128,10 +134,7 @@ def _empty_k_matmul_into(
         else:
             acc = acc + _broadcast_bias(bias.float(), out.ndim)
     if deinterleave_out:
-        if out.stride(-1) == 1:
-            acc = torch.cat([acc[..., ::2, :], acc[..., 1::2, :]], dim=-2)
-        else:
-            acc = torch.cat([acc[..., ::2], acc[..., 1::2]], dim=-1)
+        acc = _deinterleave_concat(acc, out)
     _store_logical_into(out, acc)
 
 
@@ -396,7 +399,6 @@ def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
     varlen_m = kwargs.get("cu_seqlens_m") is not None
     varlen_k = kwargs.get("cu_seqlens_k") is not None
     blockscaled = kwargs.get("SFA") is not None
-    has_concat = bool(kwargs.get("concat_layout"))
     sfd = kwargs.get("SFD") is not None
     sfd_col = kwargs.get("SFDCol") is not None
     rounding = int(kwargs.get("rounding_mode", RoundingMode.RN))
@@ -411,7 +413,6 @@ def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             blockscaled=blockscaled,
-            has_concat=has_concat,
             sfd=sfd,
             sfd_col=sfd_col,
             allow_tma_gather=True,
@@ -512,7 +513,6 @@ def gemm_tuned(
                     gather_A=gather_A,
                     varlen_m=varlen_m,
                     varlen_k=varlen_k,
-                    has_concat=bool(concat_layout),
                     sfd=SFD is not None,
                     sfd_col=SFDCol is not None,
                 )
@@ -527,7 +527,6 @@ def gemm_tuned(
         varlen_m=varlen_m,
         varlen_k=varlen_k,
         blockscaled=blockscaled,
-        has_concat=bool(concat_layout),
         sfd=SFD is not None,
         sfd_col=SFDCol is not None,
         allow_tma_gather=True,
@@ -615,13 +614,12 @@ def _gemm_execute(
         config.swap_ab
         and sm90_plus
         and not varlen
-        and not concat_layout
         and SFA is None
         and SFD is None
         and SFDCol is None
         and split_k == 1
     )
-    b_kn = sm90_plus and not config.swap_ab and not concat_layout
+    b_kn = sm90_plus and not config.swap_ab
     if not b_kn and not swap_at_trace:
         B = B.mT  # (N, K) or (L, N, K) or (N, total_K)
     dense_2d = (
@@ -631,7 +629,6 @@ def _gemm_execute(
         and (C is None or C.ndim == 2)
         and not varlen
         and split_k == 1
-        and not concat_layout
         and batch_idx_permute is None
         and sm90_plus
     )
@@ -1030,7 +1027,6 @@ class _DefaultGemmMod(GemmMod):
             and cu_seqlens_k is None
             and A_idx is None
             and batch_idx_permute is None
-            and not concat_layout
             and m_bins is None
         ):
             ck = (
@@ -1059,6 +1055,7 @@ class _DefaultGemmMod(GemmMod):
                 scalar_mode(alpha),
                 scalar_mode(beta),
                 isinstance(sr_seed, Tensor),
+                tuple(sorted(concat_layout)) if concat_layout else (),
             )
             entry = self._call_cache.get(ck)
             if entry is not None:
@@ -1446,7 +1443,13 @@ def gemm(
         assert cu_seqlens_m is None and cu_seqlens_k is None and A_idx is None, (
             "out_transposed quantized output does not support varlen/gather"
         )
-        assert batch_idx_permute is None and not concat_layout
+        assert batch_idx_permute is None
+        swapped_concat = None
+        if concat_layout:
+            if "out" in concat_layout:
+                raise ValueError("quantized output does not support concat_layout on 'out'")
+            _swap = {"A": "B", "B": "A"}
+            swapped_concat = tuple(_swap.get(k, k) for k in concat_layout)
         return gemm(
             B.mT,
             A.mT,
@@ -1461,6 +1464,7 @@ def gemm(
             m_bins=m_bins,
             rounding_mode=rounding_mode,
             sr_seed=sr_seed,
+            concat_layout=swapped_concat,
             split_k=split_k,
             split_k_mode=split_k_mode,
         )
@@ -1477,7 +1481,6 @@ def gemm(
     out_shape = _gemm_out_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx)
     if fmt_d is not None:
         assert out_quant_dim in (-1, -2), f"out_quant_dim must be -1 or -2, got {out_quant_dim}"
-        assert not concat_layout, "quantized output does not support concat_layout"
         assert split_k in (1, None), "quantized output does not support split_k yet"
         split_k = 1
         if out_quant_dim == -2:
@@ -1544,6 +1547,7 @@ def gemm(
             config=config,
             tuned=tuned,
             dynamic_scheduler=dynamic_scheduler,
+            concat_layout=concat_layout,
             cu_seqlens_m=cu_seqlens_m,
             cu_seqlens_k=cu_seqlens_k,
             A_idx=A_idx,
@@ -2134,29 +2138,32 @@ def gemm_act(
     if postact_out.numel() == 0:
         return preact_out, postact_out
     if A.numel() == 0 or B.numel() == 0:
-        eff_concat = concat_layout if is_gated else None
         preact = torch.empty(out_shape, dtype=torch.float32, device=A.device)
+        base_concat = (
+            tuple(k for k in concat_layout if k not in ("out", "mAuxOut"))
+            if concat_layout
+            else None
+        )
         _empty_k_matmul_into(
             preact,
             C=C,
             bias=bias,
             cu_seqlens_m=cu_seqlens_m,
-            concat_layout=tuple(k for k in eff_concat if k != "out") if eff_concat else None,
+            concat_layout=base_concat,
         )
         if preact_out is not None:
-            preact_save = preact
-            if eff_concat and "out" in eff_concat:
-                if preact_out.stride(-1) == 1:
-                    preact_save = torch.cat(
-                        [preact_save[..., ::2, :], preact_save[..., 1::2, :]], dim=-2
-                    )
-                else:
-                    preact_save = torch.cat([preact_save[..., ::2], preact_save[..., 1::2]], dim=-1)
+            preact_save = (
+                _deinterleave_concat(preact, preact_out)
+                if (concat_layout and "out" in concat_layout)
+                else preact
+            )
             _store_logical_into(preact_out, preact_save)
         if is_gated:
             postact = gated_to_pytorch_fn_map[activation](preact[..., ::2], preact[..., 1::2])
         else:
             postact = act_to_pytorch_fn_map[activation](preact)
+        if concat_layout and "mAuxOut" in concat_layout:
+            postact = _deinterleave_concat(postact, postact_out)
         _store_logical_into(postact_out, postact)
         return preact_out, postact_out
     _gemm_act_call(
@@ -2173,7 +2180,7 @@ def gemm_act(
         SFB=SFB,
         bs_format_a=bs_format_a,
         bs_format_b=bs_format_b,
-        concat_layout=concat_layout if is_gated else None,
+        concat_layout=concat_layout,
         dynamic_scheduler=dynamic_scheduler,
         alpha=alpha,
         tuned=tuned,
@@ -2203,6 +2210,9 @@ def gemm_act_ref(
     is_gated = activation in gated_to_pytorch_fn_map
     out_dtype = A.dtype if out_dtype is None else out_dtype
     postact_dtype = A.dtype if postact_dtype is None else postact_dtype
+    base_concat = (
+        tuple(k for k in concat_layout if k not in ("out", "mAuxOut")) if concat_layout else None
+    )
     if C is None:
         preact = gemm_ref(
             A,
@@ -2211,7 +2221,7 @@ def gemm_act_ref(
             alpha=alpha,
             cu_seqlens_m=cu_seqlens_m,
             A_idx=A_idx,
-            concat_layout=concat_layout,
+            concat_layout=base_concat,
         )
     else:
         preact = gemm_add_ref(
@@ -2222,7 +2232,7 @@ def gemm_act_ref(
             alpha=alpha,
             cu_seqlens_m=cu_seqlens_m,
             A_idx=A_idx,
-            concat_layout=concat_layout,
+            concat_layout=base_concat,
         )
     if is_gated:
         # With concat=("B",), gemm_ref already interleaves the output columns,
@@ -2232,6 +2242,10 @@ def gemm_act_ref(
         postact = gated_to_pytorch_fn_map[activation](gate, up).to(postact_dtype)
     else:
         postact = act_to_pytorch_fn_map[activation](preact).to(postact_dtype)
+    if concat_layout and "out" in concat_layout:
+        preact = torch.cat([preact[..., ::2, :], preact[..., 1::2, :]], dim=-2)
+    if concat_layout and "mAuxOut" in concat_layout:
+        postact = torch.cat([postact[..., ::2, :], postact[..., 1::2, :]], dim=-2)
     return preact.to(out_dtype) if store_preact else None, postact
 
 

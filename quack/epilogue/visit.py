@@ -11,7 +11,6 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, const_expr
 
-import quack.layout_utils as layout_utils
 from quack.epilogue.math import F2, F16Lanes, Pair
 from quack.epilogue.mixin import ComposableEpiMixin
 from quack.rounding import RoundingMode
@@ -48,10 +47,6 @@ class _EpiModMixinBase(ComposableEpiMixin):
         # asserted by each TileStore op in to_params; the store path itself is
         # the generic ComposableEpiMixin/TileStore one.
         d = self._epi_ops_to_params_dict(args)
-        for key in getattr(self, "concat_layout", None) or ():
-            if key in d:
-                dim = 0 if cute.rank(d[key]) == 1 else 1
-                d[key] = layout_utils.concat_to_interleave(d[key], dim)
         d["split_k_semaphore"] = getattr(args, "split_k_semaphore", None)
         d["split_k_workspace"] = getattr(args, "split_k_workspace", None)
         return self.EpilogueParams(**d)

@@ -804,7 +804,7 @@ class EpiMod(GemmMod):
         if swap_ab:
             if not b_kn:
                 raise ValueError("swap_ab requires b_kn=True (B passed (k, n))")
-            if varlen_m or gather_A or blockscaled or concat_key:
+            if varlen_m or gather_A or blockscaled:
                 raise ValueError("swap_ab: dense non-blockscaled only")
             if self.mode != "element" or active_sink_names_pre:
                 raise ValueError("swap_ab supports element-mode sink-less epilogues only")
@@ -895,8 +895,6 @@ class EpiMod(GemmMod):
         if blockscaled:
             if varlen_m or gather_A:
                 raise ValueError("blockscaled GEMM does not support varlen/gather yet")
-            if concat_key:
-                raise ValueError("blockscaled GEMM does not support concat_layout")
             if tile_K is not None:
                 raise ValueError("blockscaled GEMM derives tile_K from the MMA instruction")
         if varlen_m:
@@ -1067,7 +1065,15 @@ class EpiMod(GemmMod):
                 if name in self.optional_operands:
                     continue
                 raise ValueError(f"missing epilogue operand '{name}'")
-            kind = "pinned" if name in pins else _infer_kind(name, val, m_i, n_i, varlen_m)
+            if name in pins:
+                kind = "pinned"
+            else:
+                # Infer tile/vec kinds against caller (m, n_gemm) first — TileLoad
+                # tensors cross caller-oriented and are transposed at trace time —
+                # then flip inferred row/col vector kinds into kernel coordinates.
+                kind = _infer_kind(name, val, m, n_gemm, varlen_m)
+                if flipped and kind in ("row", "col"):
+                    kind = "col" if kind == "row" else "row"
             visit_kind = _pinned_visit_kind(pins[name]) if kind == "pinned" else kind
             if varlen_m and (visit_kind == "tile" or isinstance(pins.get(name), TileLoad)):
                 raise ValueError(f"operand '{name}': TileLoad does not support varlen_m yet")
@@ -1238,6 +1244,12 @@ class EpiMod(GemmMod):
         else:
             mint_key = (*base_mint_key, active_outputs, active_sinks)
         GemmCls = self._mint(*mint_key)
+        _slot_swap = {"A": "B", "B": "A"}
+        slot_concat = (
+            tuple(sorted(_slot_swap.get(k, k) for k in concat_key))
+            if swap_ab and concat_key
+            else concat_key
+        )
         plan = build_gemm_epi_plan(
             GemmCls,
             device_capacity,
@@ -1265,7 +1277,7 @@ class EpiMod(GemmMod):
             swap_ab=swap_ab,
             transform_a=transform_a,
             use_tma_gather=use_tma_gather,
-            concat_layout=concat_key,
+            concat_layout=slot_concat,
             sf_dtype=sf_dtype,
             sf_vec_size=sf_vec_size,
             sf_batched=SFA.ndim == 6 if blockscaled else True,
@@ -1397,6 +1409,7 @@ class EpiMod(GemmMod):
             epi_args=epi_args,
             b_kn=b_kn,
             dynamic_scheduler=dynamic_scheduler,
+            concat_layout=concat_layout,
         )
         return res.config, 1
 
@@ -1769,7 +1782,7 @@ class EpiMod(GemmMod):
 
         # ── Eager warm fast path: one metadata key -> captured launch recipe.
         ck = None
-        if concat_layout is None and not needs_transform_operands:
+        if not needs_transform_operands:
             all_ops_map = self._all_ops_map
             packed_parity = (
                 (
@@ -1826,6 +1839,7 @@ class EpiMod(GemmMod):
                 add_to_output,
                 split_k,
                 int(SplitKMode.SERIAL if split_k == 1 else split_k_mode),
+                tuple(sorted(concat_layout)) if concat_layout else (),
             )
             entry = self._call_cache.get(ck)
             if entry is not None:
@@ -1877,7 +1891,7 @@ class EpiMod(GemmMod):
                 return result
 
         varlen_m = cu_seqlens_m is not None
-        b_kn = get_device_capacity(A.device)[0] >= 9 and not concat_layout
+        b_kn = get_device_capacity(A.device)[0] >= 9
         B_d = B if (b_kn or owned_fmt is not None) else B.mT
         n_override = transform_a.padded_n(B) if transform_a is not None else None
         out = self._alloc_outputs(
@@ -2006,7 +2020,6 @@ class EpiMod(GemmMod):
                     cu_seqlens_m=cu_seqlens_m,
                     A_idx=A_idx,
                     SFA=SFA,
-                    concat_layout=concat_layout,
                     b_kn=b_kn,
                     sfd=sfd_active,
                     sfd_col=sfd_col_active,
@@ -2032,7 +2045,6 @@ class EpiMod(GemmMod):
                     blockscaled=SFA is not None,
                     gather_A=A_idx is not None,
                     varlen_m=varlen_m,
-                    has_concat=bool(concat_layout),
                     sfd=sfd_active,
                     sfd_col=sfd_col_active,
                     sfd_min_tile_n=sfd_min_tile_n,
@@ -2084,7 +2096,6 @@ class EpiMod(GemmMod):
         cu_seqlens_m,
         A_idx,
         SFA,
-        concat_layout=None,
         b_kn,
         sfd,
         sfd_col,
@@ -2110,7 +2121,6 @@ class EpiMod(GemmMod):
             gather_A=A_idx is not None,
             varlen_m=cu_seqlens_m is not None,
             blockscaled=SFA is not None,
-            has_concat=bool(concat_layout),
             b_kn=b_kn,
             sfd=sfd,
             sfd_col=sfd_col,
@@ -2148,6 +2158,7 @@ class EpiMod(GemmMod):
         bs_format_b=None,
         rounding_mode=RoundingMode.RN,
         epi_key_overrides=None,
+        concat_layout=None,
         transform_a=None,  # A-operand transform (see EpiMod.gemm); with a
         transform_sf=None,  # layout-owning transform, B is the repacked blob
         transform_operands=None,  # {name: tensor}, as in __call__ (bundle built here)
@@ -2288,6 +2299,7 @@ class EpiMod(GemmMod):
             bs_format_b=bs_format_b,
             rounding_mode=rounding_mode,
             epi_key_overrides=epi_key_overrides,
+            concat_layout=concat_layout,
             transform_a=transform_a,
             transform_sf=transform_sf,
             add_to_output=add_to_output,

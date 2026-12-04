@@ -577,14 +577,6 @@ class GemmSm90(GemmTmaBase):
             mA, mB, mD, mC, epilogue_args = self.rotate_batch_last(
                 mA, mB, mD, mC, epilogue_args, append_batch_if_2d=const_expr(varlen_args is None)
             )
-
-            # Concat layout: interleave the non-contiguous dim (detected via leading_dim).
-            mA, mB, mD, mC = [
-                layout_utils.concat_to_interleave(mT, 1 - mT.leading_dim)
-                if const_expr(name in self.concat_layout and mT is not None)
-                else mT
-                for name, mT in [("A", mA), ("B", mB), ("out", mD), ("C", mC)]
-            ]
         else:
             # Layout-owning transform: mA (the storage blob) and mAuxA cross
             # kernel-native and untouched; B/D/C are ordinary operands and

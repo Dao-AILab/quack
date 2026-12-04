@@ -739,13 +739,6 @@ class GemmSm100(GemmTmaBase):
         mA, mB, mD, mC, epilogue_args = self.rotate_batch_last(
             mA, mB, mD, mC, epilogue_args, append_batch_if_2d=const_expr(varlen_args is None)
         )
-        # Concat layout: interleave the non-contiguous dim (detected via leading_dim).
-        mA, mB, mD, mC = [
-            layout_utils.concat_to_interleave(mT, 1 - mT.leading_dim)
-            if const_expr(name in self.concat_layout and mT is not None)
-            else mT
-            for name, mT in [("A", mA), ("B", mB), ("out", mD), ("C", mC)]
-        ]
         # Packed 6-bit operands cross the FFI boundary as raw bytes (torch has
         # no fp6 dtype): reinterpret (mn, 3k/4[, l]) Uint8 as (mn, k[, l]) fp6.
         # The fp6-typed gmem tensor is what selects the U6_UNPACK_U8 unpack
@@ -876,9 +869,13 @@ class GemmSm100(GemmTmaBase):
             )
             a_gather_op = cpasync.CopyBulkTensor2DGather4G2SOp(self.cta_group)
             gI_layout = (
-                cute.make_layout((varlen_args.mAIdx.shape[0], mA.shape[1]), stride=(1, 0))
+                cute.make_layout(
+                    (varlen_args.mAIdx.shape[0], cute.size(mA, mode=[1])), stride=(1, 0)
+                )
                 if const_expr(varlen_m)
-                else cute.make_layout((mA.shape[0], varlen_args.mAIdx.shape[0]), stride=(0, 1))
+                else cute.make_layout(
+                    (cute.size(mA, mode=[0]), varlen_args.mAIdx.shape[0]), stride=(0, 1)
+                )
             )
             gI = cute.make_tensor(varlen_args.mAIdx.iterator, gI_layout)
             tma_atom_a, tma_tensor_a = cpasync.make_tiled_tma_atom(

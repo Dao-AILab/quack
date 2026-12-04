@@ -254,7 +254,7 @@ def _cold_resolve_config(
                 elif kind == "tile":
                     epi_args[name] = torch.randn(*lead, n_b, device=dev, dtype=getattr(torch, dt_s))
 
-            b_kn = sm90_plus and not concat_layout
+            b_kn = sm90_plus
             B_pass = B_syn if (b_kn or not getattr(mod, "swap_at_trace", True)) else B_syn.mT
             cfg_win, sk_win = mod._autotune_synthetic(
                 A_syn,
@@ -287,7 +287,6 @@ def _cold_resolve_config(
                 m_b,
                 n_b,
                 active_sink_list,
-                has_concat=bool(concat_repr),
             )
             return (*_cfg_to_tuple(cfg_fb), sk_default), True
 
@@ -639,7 +638,6 @@ def resolve_bucketed_config(
             gather_A=A_idx is not None,
             varlen_m=cu_seqlens_m is not None,
             varlen_k=cu_seqlens_k is not None,
-            has_concat=bool(concat_layout),
             sfd=sfd_fb,
             sfd_col=sfd_col_fb,
             sfd_min_tile_n=sfd_min_tile_n,
@@ -676,8 +674,7 @@ def resolve_bucketed_config(
         and (
             not is_fn_mod
             or (
-                concat_layout is None
-                and int(rounding_mode) == int(RoundingMode.RN)
+                int(rounding_mode) == int(RoundingMode.RN)
                 and not add_to_output
                 and (split_k is None or sk_resolved == 1)
             )

@@ -390,7 +390,6 @@ def _build_gemm_plan(
         a_mma_dtype = fmt_a.to_cutlass_dtype()
         b_mma_dtype = fmt_b.to_cutlass_dtype()
         assert not gather_A, "Blockscaled GEMM does not support gather_A yet"
-        assert not concat_layout, "Blockscaled GEMM does not support concat_layout"
         assert tile_K is None, "Blockscaled GEMM derives tile_K from the MMA instruction"
         if varlen_m:
             num_batches = cu_seqlens_m.shape[0] - 1
@@ -497,24 +496,21 @@ def _build_gemm_plan(
         )
         assert device_capacity[0] in [9, 10, 11, 12], "2D (unbatched) operands require SM90+"
         assert split_k == 1, "2D (unbatched) operands do not support split_k"
-        assert not concat_layout, "2D (unbatched) operands do not support concat_layout"
         assert batch_idx_permute is None, "2D (unbatched) operands do not support batch_idx_permute"
     if b_kn:
         assert device_capacity[0] in [9, 10, 11, 12], "b_kn requires SM90+"
-        assert not concat_layout, "b_kn does not support concat_layout"
     if swap_ab:
         assert device_capacity[0] in [9, 10, 11, 12], "swap_ab at trace requires SM90+"
         assert not (
             b_kn
             or varlen
             or gather_A
-            or concat_layout
             or blockscaled
             or SFD is not None
             or SFDCol is not None
             or split_k > 1
             or has_ag
-        ), "swap_ab at trace requires dense non-blockscaled non-concat split_k=1 GEMM"
+        ), "swap_ab at trace requires dense non-blockscaled split_k=1 GEMM"
 
     post_init_attrs = []
     if rounding_mode != RoundingMode.RN:

@@ -2300,3 +2300,466 @@ def test_call_cache_keys_pinned_config_by_value(monkeypatch):
         assert plan_128.compiled_fn is not plan_192.compiled_fn
         assert len(cache) == 2
         del hold
+
+
+def test_concat_layout_validation_and_fast_paths():
+    """Verify concat_layout boundary validation, trace-time fast paths (2D, b_kn,
+    swap_at_trace), and _call_cache hits across _DefaultGemmMod and EpiMod."""
+    from dataclasses import replace
+    import quack.gemm_interface as gi
+    from quack.epilogue.library import linear_act_mod
+    from quack.gemm_interface import default_config, gemm_act_ref, gemm_ref
+
+    dev = torch.device("cuda")
+    torch.manual_seed(2026)
+
+    # 1. Fail-loud boundary validation
+    A = torch.randn(128, 256, device=dev, dtype=torch.bfloat16) / math.sqrt(256)
+    W = torch.randn(256, 256, device=dev, dtype=torch.bfloat16) / math.sqrt(256)
+    B = W.T  # (256, 256), k-major
+    bias = torch.randn(256, device=dev, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="Unknown concat_layout key"):
+        gemm(A, B, concat_layout=("D",), tuned=False)
+    with pytest.raises(ValueError, match="Unknown concat_layout key"):
+        gemm(A, B, concat_layout=("bogus",), tuned=False)
+
+    # Odd extent on non-contiguous matrix dim (B is k-major -> N=255 is non-contiguous)
+    B_odd = torch.randn(255, 256, device=dev, dtype=torch.bfloat16).T
+    with pytest.raises(ValueError, match="requires even extent"):
+        gemm(A, B_odd, concat_layout=("B",), tuned=False)
+
+    # Odd vector length on concat bias
+    bias_odd = torch.randn(255, device=dev, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="requires even vector length"):
+        gemm(A, B_odd, bias=bias_odd, concat_layout=("bias",), tuned=False)
+
+    # Non-string concat_layout entries rejected at public API boundary
+    with pytest.raises(TypeError, match="must be strings"):
+        gemm(A, B, concat_layout=(("B", 1),), tuned=False)
+
+    # Ragged varlen_m / varlen_k dims rejected
+    cu = torch.tensor([0, 64, 128], device=dev, dtype=torch.int32)
+    B_grp = torch.randn(2, 256, 256, device=dev, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="ragged varlen_m"):
+        gemm(A, B_grp, cu_seqlens_m=cu, concat_layout=("A",), tuned=False)
+    with pytest.raises(ValueError, match="ragged varlen_m"):
+        gemm(A, B_grp, cu_seqlens_m=cu, concat_layout=("out",), tuned=False)
+    A_vk = torch.randn(128, 128, device=dev, dtype=torch.bfloat16).T.contiguous().T  # m-major
+    B_vk = torch.randn(128, 256, device=dev, dtype=torch.bfloat16)  # n-major
+    with pytest.raises(ValueError, match="ragged varlen_k"):
+        gemm(A_vk, B_vk, cu_seqlens_k=cu, concat_layout=("B",), tuned=False)
+
+    # 2. _DefaultGemmMod: 2D + b_kn / swap_at_trace + _call_cache warm replay
+    base_cfg = default_config(dev)
+    for swap_ab in (False, True):
+        cfg = replace(base_cfg, swap_ab=swap_ab)
+        cache = gi._DEFAULT_GEMM_MOD._call_cache
+        cache.clear()
+        A1 = torch.randn(256, 256, device=dev, dtype=torch.bfloat16) / math.sqrt(256)
+        B1 = (torch.randn(512, 256, device=dev, dtype=torch.bfloat16) / math.sqrt(256)).T
+        b1 = torch.randn(512, device=dev, dtype=torch.bfloat16)
+        out1 = gemm(A1, B1, bias=b1, config=cfg, tuned=False, concat_layout=("B", "bias"))
+        assert len(cache) == 1
+        entry = next(iter(cache.values()))
+        # entry = (dplan, out_shape, out_dtype, b_kn_c, dense_2d_c, swap_c, swap_at_trace_c, sem_dyn)
+        assert entry[3] == (not swap_ab)  # b_kn enabled when not swapped
+        assert entry[4] is True  # dense_2d enabled for 2D concat
+        assert entry[6] == swap_ab  # swap_at_trace enabled when swapped
+
+        # Second call with fresh pointers must hit _call_cache and match reference
+        A2 = torch.randn(256, 256, device=dev, dtype=torch.bfloat16) / math.sqrt(256)
+        B2 = (torch.randn(512, 256, device=dev, dtype=torch.bfloat16) / math.sqrt(256)).T
+        b2 = torch.randn(512, device=dev, dtype=torch.bfloat16)
+        out2 = gemm(A2, B2, bias=b2, config=cfg, tuned=False, concat_layout=("B", "bias"))
+        assert len(cache) == 1
+        for a_t, b_t, bias_t, out_t in ((A1, B1, b1, out1), (A2, B2, b2, out2)):
+            ref_fp32 = gemm_ref(
+                a_t.float(),
+                b_t.float(),
+                bias=bias_t.float(),
+                out_dtype=torch.float32,
+                concat_layout=("B", "bias"),
+            )
+            ref_bf16 = gemm_ref(
+                a_t, b_t, bias=bias_t, out_dtype=torch.bfloat16, concat_layout=("B", "bias")
+            )
+            _assert_close_vs_fp32(out_t, ref_fp32, ref_bf16, eps=1e-3)
+
+    # 3. EpiMod: swap_at_trace + b_kn + _call_cache with concat_layout
+    mod = linear_act_mod("silu", gated=False)
+    for swap_ab in (False, True):
+        cfg = replace(base_cfg, swap_ab=swap_ab)
+        mod._call_cache.clear()
+        A1 = torch.randn(256, 256, device=dev, dtype=torch.bfloat16) / math.sqrt(256)
+        B1 = (torch.randn(512, 256, device=dev, dtype=torch.bfloat16) / math.sqrt(256)).T
+        b1 = torch.randn(512, device=dev, dtype=torch.bfloat16)
+        res1 = mod(
+            A1,
+            B1,
+            mRowVecBroadcast=b1,
+            config=cfg,
+            tuned=False,
+            concat_layout=("B", "mRowVecBroadcast"),
+        )
+        assert len(mod._call_cache) == 1
+        A2 = torch.randn(256, 256, device=dev, dtype=torch.bfloat16) / math.sqrt(256)
+        B2 = (torch.randn(512, 256, device=dev, dtype=torch.bfloat16) / math.sqrt(256)).T
+        b2 = torch.randn(512, device=dev, dtype=torch.bfloat16)
+        res2 = mod(
+            A2,
+            B2,
+            mRowVecBroadcast=b2,
+            config=cfg,
+            tuned=False,
+            concat_layout=("B", "mRowVecBroadcast"),
+        )
+        assert len(mod._call_cache) == 1
+        for a_t, b_t, bias_t, res_t in ((A1, B1, b1, res1), (A2, B2, b2, res2)):
+            pre_fp32, post_fp32 = gemm_act_ref(
+                a_t.float(),
+                b_t.float(),
+                bias=bias_t.float(),
+                activation="silu",
+                out_dtype=torch.float32,
+                postact_dtype=torch.float32,
+                concat_layout=("B", "bias"),
+            )
+            pre_bf16, post_bf16 = gemm_act_ref(
+                a_t,
+                b_t,
+                bias=bias_t,
+                activation="silu",
+                out_dtype=torch.bfloat16,
+                postact_dtype=torch.bfloat16,
+                concat_layout=("B", "bias"),
+            )
+            _assert_close_vs_fp32(res_t["D"], pre_fp32, pre_bf16, eps=1e-3)
+            _assert_close_vs_fp32(res_t["mAuxOut"], post_fp32, post_bf16, eps=1e-3)
+
+
+def test_concat_layout_generalized():
+    """Verify lifted concat_layout generalizations: non-gated gemm_act, EpiMod.plan,
+    epilogue TileStore, blockscaled GEMM on out/C/bias, and quantized output on A/B/bias."""
+    from quack.cute_dsl_utils import get_compile_target_capacity
+    from quack.epilogue.library import gated_quant_mod, linear_act_mod
+    from quack.gemm_interface import (
+        gemm_act,
+        gemm_act_ref,
+        gemm_add_inplace,
+        gemm_blockscaled_ref,
+        gemm_ref,
+    )
+
+    dev = torch.device("cuda")
+    cap = get_device_capacity(dev)[0]
+    torch.manual_seed(2027)
+
+    # 1. Non-gated gemm_act honors concat_layout (no longer silently dropped)
+    A = torch.randn(256, 256, device=dev, dtype=torch.bfloat16) / math.sqrt(256)
+    B = (torch.randn(512, 256, device=dev, dtype=torch.bfloat16) / math.sqrt(256)).T
+    bias = torch.randn(512, device=dev, dtype=torch.bfloat16)
+    pre, post = gemm_act(
+        A, B, bias=bias, activation="silu", tuned=False, concat_layout=("B", "bias")
+    )
+    pre_f32, post_f32 = gemm_act_ref(
+        A.float(),
+        B.float(),
+        bias=bias.float(),
+        activation="silu",
+        out_dtype=torch.float32,
+        postact_dtype=torch.float32,
+        concat_layout=("B", "bias"),
+    )
+    pre_bf16, post_bf16 = gemm_act_ref(
+        A,
+        B,
+        bias=bias,
+        activation="silu",
+        out_dtype=torch.bfloat16,
+        postact_dtype=torch.bfloat16,
+        concat_layout=("B", "bias"),
+    )
+    _assert_close_vs_fp32(pre, pre_f32, pre_bf16, eps=1e-3)
+    _assert_close_vs_fp32(post, post_f32, post_bf16, eps=1e-3)
+
+    # 2. EpiMod.plan() with concat_layout (decode / CUDA-graph replay)
+    gmod = linear_act_mod("swiglu", gated=True)
+    d_buf = torch.empty(256, 512, device=dev, dtype=torch.bfloat16)
+    p_buf = torch.empty(256, 256, device=dev, dtype=torch.bfloat16)
+    plan = gmod.plan(
+        A,
+        B,
+        out={"D": d_buf, "mAuxOut": p_buf},
+        mRowVecBroadcast=bias,
+        concat_layout=("B", "mRowVecBroadcast"),
+    )
+    plan.run(A, B, out={"D": d_buf, "mAuxOut": p_buf}, mRowVecBroadcast=bias)
+    g_pre_f32, g_post_f32 = gemm_act_ref(
+        A.float(),
+        B.float(),
+        bias=bias.float(),
+        activation="swiglu",
+        out_dtype=torch.float32,
+        postact_dtype=torch.float32,
+        concat_layout=("B", "bias"),
+    )
+    g_pre_bf16, g_post_bf16 = gemm_act_ref(
+        A,
+        B,
+        bias=bias,
+        activation="swiglu",
+        out_dtype=torch.bfloat16,
+        postact_dtype=torch.bfloat16,
+        concat_layout=("B", "bias"),
+    )
+    _assert_close_vs_fp32(d_buf, g_pre_f32, g_pre_bf16, eps=1e-3)
+    _assert_close_vs_fp32(p_buf, g_post_f32, g_post_bf16, eps=1e-3)
+
+    # 3. Epilogue TileStore concat (mAuxOut written in concat order along M),
+    #    aliased C == postact_out with mismatched concat, and K=0 parity
+    smod = linear_act_mod("silu", gated=False)
+    res_tile = smod(A, B, tuned=False, concat_layout=("mAuxOut",))
+    _, post_cat_f32 = gemm_act_ref(
+        A.float(),
+        B.float(),
+        activation="silu",
+        out_dtype=torch.float32,
+        postact_dtype=torch.float32,
+        concat_layout=("mAuxOut",),
+    )
+    _, post_cat_bf16 = gemm_act_ref(
+        A,
+        B,
+        activation="silu",
+        out_dtype=torch.bfloat16,
+        postact_dtype=torch.bfloat16,
+        concat_layout=("mAuxOut",),
+    )
+    _assert_close_vs_fp32(res_tile["mAuxOut"], post_cat_f32, post_cat_bf16, eps=1e-3)
+
+    # 3b. Aliased C == postact_out when only mAuxOut is concat (cold + warm _call_cache hit)
+    A_zero = torch.zeros(128, 64, device=dev, dtype=torch.bfloat16)
+    B_zero = torch.zeros(64, 256, device=dev, dtype=torch.bfloat16)
+    C_rows = (
+        torch.arange(128, device=dev, dtype=torch.bfloat16).view(128, 1).expand(128, 256).clone()
+    )
+    _, ref_alias_f32 = gemm_act_ref(
+        A_zero.float(),
+        B_zero.float(),
+        C=C_rows.float(),
+        activation="relu",
+        out_dtype=torch.float32,
+        postact_dtype=torch.float32,
+        concat_layout=("mAuxOut",),
+    )
+    for _ in range(2):  # 1st cold, 2nd warm _call_cache hit
+        buf_alias = C_rows.clone()
+        _, out_alias = gemm_act(
+            A_zero,
+            B_zero,
+            C=buf_alias,
+            postact_out=buf_alias,
+            store_preact=False,
+            activation="relu",
+            tuned=False,
+            concat_layout=("mAuxOut",),
+        )
+        torch.testing.assert_close(out_alias.float(), ref_alias_f32, atol=0, rtol=0)
+
+    # 3c. K == 0 gemm_act with concat_layout=("mAuxOut",) and ("out",) vs non-empty zero GEMM
+    A_k0 = torch.empty(128, 0, device=dev, dtype=torch.bfloat16)
+    B_k0 = torch.empty(0, 256, device=dev, dtype=torch.bfloat16)
+    for cl in (("mAuxOut",), ("out",), ("out", "mAuxOut")):
+        pre_k0, post_k0 = gemm_act(
+            A_k0, B_k0, C=C_rows, activation="relu", tuned=False, concat_layout=cl
+        )
+        pre_nz, post_nz = gemm_act(
+            A_zero, B_zero, C=C_rows, activation="relu", tuned=False, concat_layout=cl
+        )
+        pre_r, post_r = gemm_act_ref(
+            A_zero.float(),
+            B_zero.float(),
+            C=C_rows.float(),
+            activation="relu",
+            out_dtype=torch.bfloat16,
+            postact_dtype=torch.bfloat16,
+            concat_layout=cl,
+        )
+        torch.testing.assert_close(pre_k0, pre_nz, atol=0, rtol=0)
+        torch.testing.assert_close(post_k0, post_nz, atol=0, rtol=0)
+        torch.testing.assert_close(pre_k0, pre_r, atol=0, rtol=0)
+        torch.testing.assert_close(post_k0, post_r, atol=0, rtol=0)
+
+    # 3d. Actual TileLoad concat + unpinned rectangular TileLoad under swap_ab=False and True
+    from dataclasses import replace
+    from quack.epilogue import gemm_epilogue
+    from quack.gemm_interface import default_config
+
+    @gemm_epilogue()
+    def _add_tile_epi(acc, tile_in):
+        return {"D": acc + tile_in}
+
+    A_rect = torch.randn(2, 128, 256, device=dev, dtype=torch.bfloat16) / math.sqrt(256)
+    B_rect = (torch.randn(2, 256, 256, device=dev, dtype=torch.bfloat16) / math.sqrt(256)).mT
+    T_rect = torch.randn(2, 128, 256, device=dev, dtype=torch.bfloat16)
+    T_il = T_rect.unflatten(-2, (2, 64)).transpose(-3, -2).flatten(-3, -2)
+    base_cfg = default_config(dev)
+    for swap_ab in (False, True):
+        cfg = replace(base_cfg, swap_ab=swap_ab)
+        res_tl = _add_tile_epi(
+            A_rect, B_rect, tile_in=T_rect, config=cfg, tuned=False, concat_layout=("tile_in",)
+        )
+        ref_tl_f32 = torch.bmm(A_rect.float(), B_rect.float()) + T_il.float()
+        ref_tl_bf16 = (torch.bmm(A_rect, B_rect) + T_il).to(torch.bfloat16)
+        _assert_close_vs_fp32(res_tl["D"], ref_tl_f32, ref_tl_bf16, eps=1e-3)
+
+    # 3e. torch.compile trace-time synthetic autotuning on EpiMod with concat_layout
+    @torch.compile(fullgraph=True)
+    def run_compiled_concat(a_in, b_in, bias_in):
+        return gmod(
+            a_in,
+            b_in,
+            mRowVecBroadcast=bias_in,
+            m_bins=(256, 512),
+            tuned=True,
+            concat_layout=("B", "mRowVecBroadcast"),
+        )["mAuxOut"]
+
+    post_comp = run_compiled_concat(A, B, bias)
+    _assert_close_vs_fp32(post_comp, g_post_f32, g_post_bf16, eps=1e-3)
+
+    # 4. Blockscaled GEMM + quantized output (SM100/110/120)
+    if cap in (10, 11, 12) and get_compile_target_capacity()[0] >= 10:
+        from quack.blockscaled.operand import BlockScaledFormat, BlockScaledOperand
+        from quack.blockscaled.utils import blockscaled_quantize
+
+        M_bs, N_bs, K_bs = 256, 256, 512
+        a_hp = torch.randn(M_bs, K_bs, device=dev, dtype=torch.bfloat16) / math.sqrt(K_bs)
+        w_hp = torch.randn(N_bs, K_bs, device=dev, dtype=torch.bfloat16) / math.sqrt(K_bs)
+        qa, sfa = blockscaled_quantize(a_hp, "mxfp8_e4m3")
+        qw, sfw = blockscaled_quantize(w_hp, "mxfp8_e4m3")
+        fmt = BlockScaledFormat.from_name("mxfp8_e4m3")
+        A_bs = BlockScaledOperand.from_parts(qa, sfa, fmt)
+        B_bs = BlockScaledOperand.from_parts(qw, sfw, fmt).mT
+        bias_bs = torch.randn(N_bs, device=dev, dtype=torch.bfloat16)
+
+        # 4a. Blockscaled GEMM with concat on out/C/bias (SwiGLU bwd dW1)
+        out_bs = gemm(A_bs, B_bs, bias=bias_bs, concat_layout=("out", "bias"), tuned=False)
+        ref_bs_raw = (
+            gemm_blockscaled_ref(A_bs, B_bs, out_dtype=torch.float32)
+            + torch.stack(
+                [bias_bs[: N_bs // 2].float(), bias_bs[N_bs // 2 :].float()], dim=-1
+            ).flatten()
+        )
+        ref_bs = torch.cat([ref_bs_raw[::2], ref_bs_raw[1::2]], dim=0)
+        _assert_close_vs_fp32(out_bs, ref_bs, ref_bs.to(torch.bfloat16), eps=2e-3)
+
+        acc_bs = torch.randn(M_bs, N_bs, device=dev, dtype=torch.bfloat16)
+        acc_init = acc_bs.clone()
+        gemm_add_inplace(A_bs, B_bs, acc_bs, concat_layout=("C", "out"), tuned=False)
+        ref_raw_nb = gemm_blockscaled_ref(A_bs, B_bs, out_dtype=torch.float32)
+        ref_acc = acc_init.float() + torch.cat([ref_raw_nb[::2], ref_raw_nb[1::2]], dim=0)
+        _assert_close_vs_fp32(acc_bs, ref_acc, ref_acc.to(torch.bfloat16), eps=2e-3)
+
+        with pytest.raises(ValueError, match="blockscaled GEMM does not support concat_layout"):
+            gemm(A_bs, B_bs, concat_layout=("B",), tuned=False)
+
+        # 4b. Quantized output (SFD and out_transposed) with concat on B/bias (SwiGLU fwd)
+        out_q = gemm(
+            A, B, bias=bias, out_dtype="mxfp8_e4m3", concat_layout=("B", "bias"), tuned=False
+        )
+        out_q_dq = out_q.dequantize(torch.float32)
+        ref_q_f32 = gemm_ref(
+            A.float(),
+            B.float(),
+            bias=bias.float(),
+            out_dtype=torch.float32,
+            concat_layout=("B", "bias"),
+        )
+        ref_q_q, ref_q_sf = blockscaled_quantize(ref_q_f32.to(torch.bfloat16), "mxfp8_e4m3")
+        ref_q_dq = BlockScaledOperand.from_parts(ref_q_q, ref_q_sf, fmt).dequantize(torch.float32)
+        _assert_close_vs_fp32(out_q_dq, ref_q_f32, ref_q_dq, eps=2e-2)
+
+        out_qt = gemm(
+            A,
+            B,
+            out_dtype="mxfp8_e4m3",
+            out_quant_dim=-2,
+            out_transposed=True,
+            concat_layout=("B",),
+            tuned=False,
+        )
+        out_qt_dq = out_qt.dequantize(torch.float32)
+        ref_qt_f32 = gemm_ref(
+            A.float(), B.float(), out_dtype=torch.float32, concat_layout=("B",)
+        ).mT
+        ref_qt_q, ref_qt_sf = blockscaled_quantize(
+            ref_qt_f32.contiguous().to(torch.bfloat16), "mxfp8_e4m3"
+        )
+        ref_qt_dq = BlockScaledOperand.from_parts(ref_qt_q, ref_qt_sf, fmt).dequantize(
+            torch.float32
+        )
+        _assert_close_vs_fp32(out_qt_dq, ref_qt_f32, ref_qt_dq, eps=2e-2)
+
+        # Non-transposed column-direction SFDCol with concat B
+        out_qc = gemm(
+            A,
+            B,
+            out_dtype="mxfp8_e4m3",
+            out_quant_dim=-2,
+            out_transposed=False,
+            concat_layout=("B",),
+            tuned=False,
+        )
+        out_qc_dq = out_qc.dequantize(torch.float32)
+        _assert_close_vs_fp32(out_qc_dq, ref_qt_f32.mT, ref_qt_dq.mT, eps=2e-2)
+
+        with pytest.raises(ValueError, match="quantized output does not support concat_layout"):
+            gemm(A, B, out_dtype="mxfp8_e4m3", concat_layout=("out",), tuned=False)
+
+        # 4c. gated_quant_mod with concat B (quantized SwiGLU postact from concat weight)
+        qmod = gated_quant_mod("swiglu")
+        A_gq = torch.randn(1, 256, 256, dtype=torch.bfloat16, device=dev) / math.sqrt(256)
+        B_gq = (torch.randn(1, 512, 256, dtype=torch.bfloat16, device=dev) / math.sqrt(256)).mT
+        qcfg = GemmConfig(tile_m=128, tile_n=256, cluster_m=1, cluster_n=1, device_capacity=cap)
+        post_q = torch.empty(1, 256, 256, dtype=torch.float8_e4m3fn, device=dev)
+        sf_q = torch.empty((1, 2, 2, 32, 4, 4), dtype=torch.float8_e8m0fnu, device=dev)
+        qmod(
+            A_gq,
+            B_gq,
+            out={"postact": post_q},
+            store_d=False,
+            postact_sf=sf_q,
+            config=qcfg,
+            tuned=False,
+            concat_layout=("B",),
+        )
+        post_q_dq = BlockScaledOperand.from_parts(
+            post_q.squeeze(0), sf_q.squeeze(0), fmt
+        ).dequantize(torch.float32)
+        _, gq_ref_f32 = gemm_act_ref(
+            A_gq.squeeze(0).float(),
+            B_gq.squeeze(0).float(),
+            activation="swiglu",
+            out_dtype=torch.float32,
+            postact_dtype=torch.float32,
+            concat_layout=("B",),
+        )
+        gq_ref_q, gq_ref_sf = blockscaled_quantize(gq_ref_f32.to(torch.bfloat16), "mxfp8_e4m3")
+        gq_ref_dq = BlockScaledOperand.from_parts(gq_ref_q, gq_ref_sf, fmt).dequantize(
+            torch.float32
+        )
+        _assert_close_vs_fp32(post_q_dq, gq_ref_f32, gq_ref_dq, eps=2e-2)
+
+        with pytest.raises(ValueError, match="quantized epilogue output 'postact'"):
+            qmod(
+                A_gq,
+                B_gq,
+                out={"postact": post_q},
+                store_d=False,
+                postact_sf=sf_q,
+                config=qcfg,
+                tuned=False,
+                concat_layout=("postact",),
+            )
