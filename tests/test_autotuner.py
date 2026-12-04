@@ -202,6 +202,9 @@ def test_bench_capture_tolerates_cuda_calls_from_another_thread():
 
     x = torch.randn(1024, 1024, device="cuda")
     arg_sets, kwarg_sets = [(x.clone(),) for _ in range(4)], [{} for _ in range(4)]
+    # Handshake with the side thread once graph capture is actually open so its CUDA
+    # calls are guaranteed to overlap capture. A free-running background loop misses the
+    # ~1-2 ms capture window (vs ~150 ms of replay) and false-passes even in global mode.
     in_capture, worker_done = threading.Event(), threading.Event()
     captured = False
     errors = []
