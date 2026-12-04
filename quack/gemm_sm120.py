@@ -1129,8 +1129,8 @@ class GemmSm120(GemmSm90):
                 self.blockscaled and self.b_dtype.width == 8 and self.b_layout.is_n_major_b()
             ):
                 # n-major fp8 B: transposing b8 ldmatrix with a hand-built TV
-                # layout (make_tiled_copy_B's auto-derived pairing fetches the
-                # wrong k — see _nmajor_b_tiled_copy)
+                # layout (make_tiled_copy_B hits an np/h mode-order mismatch
+                # against m16n8k32's B layout — see _nmajor_b_tiled_copy)
                 smem_tiled_copy_B = self._nmajor_b_tiled_copy()
             else:
                 if const_expr(self.use_mxf8f6f4_op and self.b_dtype.width < 8):
@@ -1568,55 +1568,52 @@ class GemmSm120(GemmSm90):
         hand-built TV layout, so partition_S / cute.copy work exactly like
         every other B copy (only retile is replaced — see _retile_b).
 
-        The DSL atom's trait describes the SOURCE correctly (lane l provides
-        the 16-byte n-row at k = l) but its DST value layout is provably wrong
-        vs hardware — 12 of 16 slots per lane; byte-level repro in
-        AI/cute_dsl_ldmatrix16x16x8b_trans_bug_report.md. Compositions that
-        consult the broken Dst therefore mis-place bytes unless the error
-        happens to cancel: ``make_tiled_copy_A`` for m-major A does cancel
-        (verified), ``make_tiled_copy_B`` does not (it fetches the wrong k).
-        This construction never consults the Dst: partition_S composes only
-        the (correct) Src side, and _retile_b's fragment regroup encodes the
-        MEASURED delivery (per the C++ SM100_U8x16_LDSM_T trait, cute/atom/
-        copy_traits_sm100.hpp): lane (a, b) = (l%4, l//4) receives bytes
-        (kb, np, h) at n = wn*n_run + b + 8*np, k = 4a + kb + 16h (h = the
-        x2-matrix mode = the k16 half). M-warps duplicate (stride 0). A
-        widened warp run (mma_n_warp_run 32, vec-32 SFD) issues the atom
-        n_run/16 times per warp, each repetition 16 columns further along N.
-        If a DSL upgrade fixes the trait, the bit-exact n-major-vs-k-major
-        tests (test_blockscaled_gemm_b_n_major_bitwise, test_sm120_b_n_major_tiles,
-        test_quant_out_b_n_major) will catch any placement change."""
+        Since cutlass-dsl 4.8.1 (verified on 4.8.1 and 4.9.0), the atom's
+        Dst layout ``((4,8),(1,4,2,2)):((64,1),(1,16,8,256))`` matches hardware
+        delivery 16/16: lane ``(a, b) = (l%4, l//4)`` receives bytes
+        ``(kb, np, h)`` at ``n = wn*n_run + b + 8*np, k = 4a + kb + 16h``
+        (``h`` = the x2-matrix mode = the k16 half). However, ``m16n8k32``'s
+        tiled B layout orders ``h`` inner to ``np`` — ``((kb:4, h:2), np:2)``
+        because each MMA atom covers N=8, K=32 — whereas the 16x16x2 ldmatrix
+        orders ``np`` inner to ``h`` (matching A's 16x32 atom, which is why
+        ``make_tiled_copy_A`` works directly). Passing ``tv_layout_B_tiled``
+        through ``make_tiled_copy_B`` therefore transposes ``np`` (8B along N)
+        with ``h`` (16 rows along K) in ``layout_src_tv``, producing a
+        non-contiguous 64-bit-aligned ``tCsB`` that fails MLIR IR verification
+        (128-bit alignment required). Building ``layout_tv`` in the atom's own
+        ``(kb, np, h)`` order keeps ``partition_S`` contiguous; M-warps
+        duplicate (stride 0), and a widened warp run (``mma_n_warp_run=32`` for
+        vec-32 SFD) repeats the atom ``n_run/16`` times along N, 16 columns
+        apart. Tested bit-exact against k-major B by
+        ``test_blockscaled_gemm_b_n_major_bitwise``,
+        ``test_sm120_b_n_major_tiles``, and ``test_quant_out_b_n_major``."""
         atom = cute.make_copy_atom(
             warp.LdMatrix16x16x8bOp(transpose=True, num_matrices=2), self.b_dtype
         )
         atom_m, atom_n, _ = self.atom_layout_mnk
         n_run = self.mma_n_warp_run  # consecutive N per warp (16, or 32 for SFD)
         n_span = n_run * atom_n  # the tiled-mma N span
-        if n_run == 16:
-            layout_tv = cute.make_layout(
-                ((4, 8, atom_m, atom_n), (4, 2, 2)),
-                stride=((4 * n_span, 1, 0, 16), (n_span, 8, 16 * n_span)),
-            )
-        else:
-            # Two atom invocations per warp along N, 16 columns apart; the
-            # value modes stay atom-major so each invocation's 16 bytes are
-            # contiguous in mode order.
-            layout_tv = cute.make_layout(
-                ((4, 8, atom_m, atom_n), ((4, 2, 2), n_run // 16)),
-                stride=((4 * n_span, 1, 0, n_run), ((n_span, 8, 16 * n_span), 16)),
-            )
+        # n_run/16 atom invocations per warp along N, 16 columns apart; value
+        # modes stay atom-major so each invocation's 16 bytes are contiguous.
+        layout_tv = cute.make_layout(
+            ((4, 8, atom_m, atom_n), ((4, 2, 2), n_run // 16)),
+            stride=((4 * n_span, 1, 0, n_run), ((n_span, 8, 16 * n_span), 16)),
+        )
         return cute.make_tiled_copy(atom, layout_tv, (n_span, 32))
 
     def _retile_b(self, smem_tiled_copy_B, tCrB):
         """``smem_tiled_copy_B.retile(tCrB)``, except for the hand-built
-        n-major fp8 B copy: the DSL retile consults the atom trait's Dst value
-        layout, which is wrong vs hardware (see _nmajor_b_tiled_copy) — with
-        the custom TV it pairs the copy's 16-value mode with (fragment-V x
-        next-K-BLOCK) instead of (fragment-V x n-pair). Regroup the fragment
-        by its own modes instead, in the MEASURED delivery order: (V=(kb,h),
-        N=(np,g...), K) -> ((kb, np, h), (g...), K). Strides come from the
-        fragment layout itself, so the tile_n 256 N-rest split around K
-        carries through untouched."""
+        n-major fp8 B copy: ``tCrB`` has MMA fragment order
+        ``(V=(kb:4, h:2), N=(np, g...), K)``, where ``h`` (stride 4) sits
+        inside ``np`` (stride 8), whereas ``ldmatrix.m16n16.x2.trans.b8``
+        delivers ``(kb:4, np:2, h:2)``. On cutlass-dsl 4.8.1 and 4.9.0,
+        ``smem_tiled_copy_B.retile(tCrB)`` cannot permute across the V/N modes
+        — it groups ``(fragment-V x next-K-block)`` instead of
+        ``(kb, np, h)``, failing ``cute.copy`` mode-1 shape matching. Regroup
+        ``tCrB`` by its own modes into ``((kb, np, h), (g...), K)`` instead
+        (zero-cost register renaming). Strides come from the fragment layout
+        itself, so the ``tile_n=256`` N-rest split around K carries through
+        untouched."""
         if const_expr(
             not (self.blockscaled and self.b_dtype.width == 8 and self.b_layout.is_n_major_b())
         ):
@@ -1627,26 +1624,16 @@ class GemmSm120(GemmSm90):
         assert np_size == self.mma_n_warp_run // 8, (
             f"n-major fp8 B fragment np mode ({np_size}) != warp run {self.mma_n_warp_run} / 8"
         )
-        if const_expr(self.mma_n_warp_run == 16):
-            # profile ((V, rest_v), N, K), congruent with partition_S's
-            # ((16,1), N, K)
-            layout = cute.make_layout(
-                (((kb_s, np_size, h_s), 1), n_shp[1:] if len(n_shp) > 1 else (1,), k_shp),
-                stride=(((kb_d, np_d, h_d), 0), n_std[1:] if len(n_std) > 1 else (0,), k_std),
-            )
-        else:
-            # Widened run: congruent with partition_S's ((16, n_run/16), N, K).
-            # V = one atom invocation's (kb, np-pair, h) bytes; rest_v = the
-            # per-warp atom repetitions along N — np splits (in-atom pair,
-            # repetition) with strides (np_d, 2 * np_d).
-            layout = cute.make_layout(
-                (((kb_s, 2, h_s), np_size // 2), n_shp[1:] if len(n_shp) > 1 else (1,), k_shp),
-                stride=(
-                    ((kb_d, np_d, h_d), 2 * np_d),
-                    n_std[1:] if len(n_std) > 1 else (0,),
-                    k_std,
-                ),
-            )
+        # Profile ((V, rest_v), N, K), congruent with partition_S's
+        # ((16, n_run/16), N, K): V = one atom invocation's (kb, np-pair, h)
+        # bytes; rest_v = per-warp atom repetitions along N.
+        reps = np_size // 2
+        n_rest_s = n_shp[1:] if len(n_shp) > 1 else (1,)
+        n_rest_d = n_std[1:] if len(n_std) > 1 else (0,)
+        layout = cute.make_layout(
+            (((kb_s, 2, h_s), reps), n_rest_s, k_shp),
+            stride=(((kb_d, np_d, h_d), 2 * np_d if reps > 1 else 0), n_rest_d, k_std),
+        )
         return cute.make_tensor(tCrB.iterator, layout)
 
     @cute.jit
