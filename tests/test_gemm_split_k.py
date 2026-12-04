@@ -262,17 +262,35 @@ def test_gemm_split_k_one_matches_baseline():
         assert torch.equal(out_base, out1)
 
 
-def test_gemm_split_k_serial_staged_f32_bitwise_equal():
-    """Both modes sum raw f32 partials in ascending split order (serial: turnstile-ordered
-    red.add.f32 into the workspace + the finalizer's register add; staged: the reduction
-    kernel's register adds) and run the identical shared epilogue once, so f32 outputs
-    must agree bitwise. (red.add.f32 flushes subnormals where FADD does not — randn
-    inputs keep everything normal.)"""
-    m, n, k, split_k = 192, 480, 8192, 4
+@pytest.mark.parametrize(
+    "m, n, k, one_wave",
+    [(192, 480, 8192, True), (2048, 2048, 4096, False)],
+    ids=["sliced", "turnstile"],
+)
+def test_gemm_split_k_serial_staged_f32_bitwise_equal(m, n, k, one_wave, monkeypatch):
+    """Both modes sum raw f32 partials in ascending split order (serial: per-split
+    workspace slices summed by the finalizer when the grid is one wave, else
+    turnstile-ordered red.add.f32 into one region, then the finalizer's register add;
+    staged: the reduction kernel's register adds) and run the identical shared epilogue
+    once, so f32 outputs must agree bitwise. (red.add.f32 flushes subnormals where FADD
+    does not — randn inputs keep everything normal.) The two shapes cover both serial
+    commit protocols."""
+    import quack.gemm_runtime.host as host
+
+    split_k = 4
+    alloc, waves = host.alloc_split_k_kernel_buffers, []
+
+    def spy(*args, **kwargs):
+        sem, ws = alloc(*args, **kwargs)
+        waves.append(sem.numel() * split_k <= kwargs["max_resident_ctas"])
+        return sem, ws
+
+    monkeypatch.setattr(host, "alloc_split_k_kernel_buffers", spy)
     A, B = _make_inputs(m, n, k, None, torch.bfloat16)
     out_serial = gemm(
         A, B, out_dtype=torch.float32, tuned=False, split_k=split_k, split_k_mode=SplitKMode.SERIAL
     )
+    assert waves == [one_wave]
     out_staged = gemm(
         A,
         B,

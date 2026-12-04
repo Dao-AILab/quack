@@ -2026,11 +2026,11 @@ def test_fp4_splitk_k0_and_compile_edge_cases():
     # 1. Packed fp4 D split-K scratch uses logical N (512 -> 4 tiles, not 2)
     D_fp4 = torch.empty((256, 256), device=dev, dtype=torch.float4_e2m1fn_x2)  # logical (256, 512)
     sem, ws = alloc_split_k_kernel_buffers(
-        D_fp4, SplitKMode.SERIAL, 128, 128, 1, 1, cap, d_transposed=False
+        D_fp4, 2, SplitKMode.SERIAL, 128, 128, 1, 1, cap, d_transposed=False
     )
     assert sem.shape == (2, 4, 1) and ws.shape == (128 * 128, 2, 4, 1)
     sem_t, ws_t = alloc_split_k_kernel_buffers(
-        D_fp4, SplitKMode.SERIAL, 128, 128, 1, 1, cap, d_transposed=True
+        D_fp4, 2, SplitKMode.SERIAL, 128, 128, 1, 1, cap, d_transposed=True
     )
     assert sem_t.shape == (4, 2, 1) and ws_t.shape == (128 * 128, 4, 2, 1)
     if cap >= 10:

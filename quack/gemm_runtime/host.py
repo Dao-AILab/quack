@@ -104,6 +104,7 @@ def _has_m_fold_sink(ops, epi_keys):
 
 def alloc_split_k_kernel_buffers(
     D: torch.Tensor,
+    split_k: int,
     split_k_mode: int,
     tile_M: int,
     tile_N: int,
@@ -112,10 +113,20 @@ def alloc_split_k_kernel_buffers(
     device_capacity_major: int,
     blockscaled: bool = False,
     d_transposed: bool = False,
+    max_resident_ctas: int = 0,
 ):
     """Allocate (semaphore, workspace) directly in kernel stride order
-    ((ntile_m, ntile_n, L) and (tile_elems, ntile_m, ntile_n, L)) with zero
-    host .permute() view dispatches."""
+    ((ntile_m, ntile_n, L) and (slices * tile_elems, ntile_m, ntile_n, L)) with zero
+    host .permute() view dispatches.
+
+    The workspace size selects the SERIAL commit protocol (the kernel reads it):
+    when every split of every tile is resident at once (ntiles * split_k <=
+    max_resident_ctas, one wave), each non-finalizing split gets its own slice
+    (slices = split_k - 1) and commits concurrently; otherwise the splits share
+    one slice through the turnstile (measured faster once CTAs process several
+    tiles: the finalizer's fold of split_k - 1 slices then sits on every wave).
+    PARALLEL always shares one zero-filled slice. A caller-provided
+    ``split_k_buffers`` pair selects the protocol the same way."""
     num_l = D.shape[0] if D.ndim == 3 else 1
     # Logical (M, N) before any trace-time transpose: packed fp4 stores two
     # elements per byte along N, while the tile scheduler counts logical tiles.
@@ -127,7 +138,9 @@ def alloc_split_k_kernel_buffers(
     ntile_n = (len_n + tile_N - 1) // tile_N
     ntile_m = (ntile_m + cluster_M - 1) // cluster_M * cluster_M
     ntile_n = (ntile_n + cluster_N - 1) // cluster_N * cluster_N
-    tile_elems = cta_tile_m * tile_N
+    one_wave = ntile_m * ntile_n * num_l * split_k <= max_resident_ctas
+    slices = split_k - 1 if split_k_mode == SplitKMode.SERIAL and one_wave else 1
+    tile_elems = cta_tile_m * tile_N * slices
 
     sem = torch.empty_strided(
         (ntile_m, ntile_n, num_l),
@@ -143,7 +156,8 @@ def alloc_split_k_kernel_buffers(
         device=D.device,
     )
     if split_k_mode != SplitKMode.SERIAL:
-        # SERIAL: Split 0's in-order plain store initializes each region.
+        # SERIAL: every slice is initialized by a plain store (its own split's, or
+        #   split 0's in the turnstile).
         # PARALLEL: every split red.adds in arrival order; no initializing store.
         ws.zero_()
     return sem, ws
@@ -993,6 +1007,7 @@ def run_gemm_epi_plan(
             if split_k_buffers is None:
                 sem, ws = alloc_split_k_kernel_buffers(
                     D,
+                    plan.split_k,
                     plan.split_k_mode,
                     plan.tile_M,
                     plan.tile_N,
@@ -1001,6 +1016,7 @@ def run_gemm_epi_plan(
                     plan.device_capacity_major,
                     blockscaled=plan.blockscaled,
                     d_transposed=plan.d_transposed,
+                    max_resident_ctas=plan.max_active_clusters * plan.cluster_M * plan.cluster_N,
                 )
             else:
                 sem, ws = split_k_buffers
