@@ -22,9 +22,11 @@ under GPU contention on unmodified main, independent of fallback support. The
 forced tests launch at the fallback shape (size <= 2), so they additionally
 cover a 2-CTA preferred (2,2) whose fallback is the intact (2,1) pair.
 
-The retirement drain (``cancel_pending_tail``) runs in preferred-shaped clusters
-only, so no forced test exercises it; the mixed-launch tests do, for whichever
-clusters the driver launches preferred-shaped.
+The retirement drain (``cancel_pending_tail``) is compiled in only when
+``grid_may_exceed_work`` (``varlen_m``) and runs in preferred-shaped clusters
+only, so dense mixed-launch tests and forced-fallback tests do not execute it;
+``test_gemm_mixed_cluster_varlen_m`` exercises that path with a padding-heavy
+ragged ``cu_seqlens_m``.
 """
 
 import math
@@ -38,6 +40,11 @@ from cutlass import BFloat16, Float32, Int32
 from cutlass.cute.runtime import from_dlpack
 
 import quack.gemm as gemm_module
+from quack.blockscaled.utils import (
+    create_blockscaled_operand_quantized,
+    create_blockscaled_operand_tensor,
+    scale_view_for_kernel,
+)
 from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
 from quack.gemm import gemm as quack_gemm
 from quack.gemm_sm100 import GemmSm100
@@ -307,23 +314,45 @@ def test_gemm_forced_fallback_varlen_m(force_fallback):
 
 
 @requires_sm100
-@pytest.mark.parametrize("cluster_M,cluster_N", [(4, 2), (2, 4)])
-def test_gemm_forced_fallback_blockscaled(force_fallback, cluster_M, cluster_N):
-    """Forced fallback path with MXFP8 blockscaled operands: the only
-    execution of the fallback SFA/SFB atoms (the size-8 rows in
-    test_gemm_sm100_blockscaled run static/preferred, and the dense forced
-    tests have no SF loads). (4,2)->(2,1) shrinks both multicast extents, so
-    SFA and the chunk-granular SFB both take their fallback atom/mask;
-    (2,4)->(2,1) keeps cluster M, so B/SFB reuse the preferred copy while
-    A/SFA fall back."""
-    from quack.blockscaled.utils import (
-        create_blockscaled_operand_quantized,
-        create_blockscaled_operand_tensor,
-        scale_view_for_kernel,
-    )
-
+@pytest.mark.parametrize("tile_M,tile_N,cluster_M,cluster_N", CONFIGS)
+def test_gemm_mixed_cluster_varlen_m(tile_M, tile_N, cluster_M, cluster_N):
+    """Real mixed-launch varlen_m with heavy grid padding so preferred clusters
+    retire on decoded phantoms and execute ``cancel_pending_tail``."""
     torch.manual_seed(4)
-    l, m, n, k, sf_vec = 4, 2048, 1536, 512, 32  # 384 CTAs: steals active
+    num_groups, n, k = 64, 1024, 512
+    lens = [32, 96, 160, 224, 64, 192, 128, 48] * 8  # ragged, heavy grid padding
+    cu_seqlens_m = torch.tensor([0] + list(torch.tensor(lens).cumsum(0)), dtype=torch.int32).cuda()
+    total_m = sum(lens)
+    A = torch.randn(total_m, k, dtype=DTYPE, device="cuda") / math.sqrt(k)
+    B = torch.randn(num_groups, n, k, dtype=DTYPE, device="cuda") / math.sqrt(k)
+    D = torch.full((total_m, n), float("nan"), dtype=DTYPE, device="cuda")
+    _run_gemm(A, B, D, tile_M, tile_N, cluster_M, cluster_N, cu_seqlens_m=cu_seqlens_m)
+    ref_parts = []
+    for i in range(num_groups):
+        s, e = cu_seqlens_m[i].item(), cu_seqlens_m[i + 1].item()
+        ref_parts.append(A[s:e].float() @ B[i].float().T)
+    ref = torch.cat(ref_parts).to(DTYPE)
+    torch.testing.assert_close(D, ref, atol=ATOL, rtol=RTOL)
+
+
+BLOCKSCALED_FORCED_CONFIGS = [
+    (128, 128, 2, 1, 1024, 1024),  # 1-CTA, fallback (1,1), B/SFB mcast changes
+    (256, 192, 2, 2, 2048, 1536),  # 2-CTA, fallback (2,1), A/SFA mcast changes + 192-N SFB window
+    (256, 256, 4, 1, 2048, 1536),  # 2-CTA, fallback (2,1), B/SFB mcast changes (4 -> 2)
+    (256, 256, 4, 2, 2048, 1536),  # 2-CTA, fallback (2,1), both A/SFA and B/SFB mcast change
+    (256, 256, 2, 4, 2048, 1536),  # 2-CTA, fallback (2,1), A/SFA fall back while B/SFB reuse pref
+]
+
+
+@requires_sm100
+@pytest.mark.parametrize("tile_M,tile_N,cluster_M,cluster_N,m,n", BLOCKSCALED_FORCED_CONFIGS)
+def test_gemm_forced_fallback_blockscaled(
+    force_fallback, tile_M, tile_N, cluster_M, cluster_N, m, n
+):
+    """Forced fallback path with MXFP8 blockscaled operands: deterministically
+    exercises fallback SFA/SFB multicast TMA descriptors with CLC steals active."""
+    torch.manual_seed(4)
+    l, k, sf_vec = 4, 512, 32  # >= 384 CTAs: steals active
     a_ref, mA, a_sc = create_blockscaled_operand_quantized(l, m, k, False, sf_vec)
     b_ref, mB, b_sc = create_blockscaled_operand_quantized(l, n, k, False, sf_vec)
     _, mD = create_blockscaled_operand_tensor(l, m, n, False, BFloat16, init="empty")
@@ -331,8 +360,8 @@ def test_gemm_forced_fallback_blockscaled(force_fallback, cluster_M, cluster_N):
         mA.permute(2, 0, 1),
         mB.permute(2, 0, 1),
         mD.permute(2, 0, 1),
-        tile_M=256,
-        tile_N=256,
+        tile_M=tile_M,
+        tile_N=tile_N,
         cluster_M=cluster_M,
         cluster_N=cluster_N,
         SFA=scale_view_for_kernel(a_sc, m, k // sf_vec, l),
