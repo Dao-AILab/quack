@@ -85,6 +85,9 @@ def active_row_sfd_reqs(epi_ops, epilogue_args):
 
 class _SfdRowState(NamedTuple):
     tDgSFD: cute.Tensor  # partitioned gmem SF view, (CPY, CPY_M, CPY_N, EPI_M, EPI_N)
+    # None when CTA-tiled (whole SF atoms along N); else (em_base, en_base) subtile
+    # origin in the epi-divided logical SF tensor (fractional-atom tiles, e.g. tile_n=192).
+    epi_base: Optional[tuple]
     tDrSFD: cute.Tensor  # whole-tile SF-byte registers, same partitioning
     tDrAmax: cute.Tensor  # per-subtile fp32 amax scratch (broadcast slot layout)
     tDrScale: cute.Tensor  # per-subtile fp32 rescale scratch
@@ -105,6 +108,7 @@ class _SfdRowState(NamedTuple):
 
 class _SfdColState(NamedTuple):
     tDgSFD: cute.Tensor
+    epi_base: Optional[tuple]
     tDcSFD: cute.Tensor  # partitioned (m, n) coordinate tensor for bounds
     limit_m: Int32
     limit_n: Int32
@@ -442,16 +446,20 @@ class BlockScaleFactorStore(EpiOp):
         return getattr(storage_epi, f"s_{self.name}_xw").get_tensor(cute.make_layout(shape))
 
     @cute.jit
-    def _sfd_gmem_view(self, gemm, param, ctx, atom_cols):
-        """Partitioned CTA-tile view of the logical (M_pad, N_pad, L) SF
-        tensor plus the padded-extent limits — shared by the slot-machinery
-        ``begin`` and the SM100 col ``_begin_col``. CTA-tiles directly when
-        the tile covers whole SF atoms along N (``atom_cols``: 4 * vec for
-        row, 128 transposed-atom columns for col) so a fully in-bounds tile
-        can flush with one autovec copy; otherwise (a fractional atom, e.g.
-        tile_n 192 vs 128 columns) shifts the origin (domain_offset only
-        evaluates the layout, no division) and lets partition_for_epilogue
-        tile by epi_tile, with per-subtile bounds checks at the stores.
+    def _sfd_gmem_view(self, gemm, param, ctx, atom_rows, atom_cols):
+        """Partitioned view of the logical (M_pad, N_pad, L) SF tensor plus
+        its subtile base coordinate and padded-extent limits — shared by the
+        slot-machinery ``begin`` and the SM100 col ``_begin_col``.
+
+        CTA-tiles directly when the tile factors cleanly into SF atoms along
+        both axes (``atom_rows`` / ``atom_cols``: 128 x 4*vec for row,
+        4*vec x 128 for col) so a fully in-bounds row tile can flush with one
+        autovec copy (``epi_base = None``). Otherwise (a fractional atom along
+        either axis, e.g. tile_n 192 vs 128 columns), partitions ``mSFD_mn``
+        directly at ``epi_tile`` granularity (avoiding ``domain_offset``,
+        which is not affine across SF atom boundaries) and returns
+        ``epi_base = (tile_m * cnt_m, tile_n * cnt_n)`` so each epilogue
+        subtile indexes cleanly into the divided SF layout.
         Limits are vs the padded SF extents: M is all-or-nothing per CTA
         (tile grid and pad are both 128-quantized; for varlen_m the extent is
         this batch's tile-aligned padded region, same convention as input
@@ -464,13 +472,27 @@ class BlockScaleFactorStore(EpiOp):
             mSFD_mn = ctx.varlen_manager.offset_batch_SFA(param, ctx.batch_idx)
         else:
             mSFD_mn = param[None, None, ctx.batch_idx]
-        if const_expr(tile_N % atom_cols == 0):
+        cta_tile_ok = const_expr(
+            (tile_M % atom_rows == 0 or atom_rows % tile_M == 0) and tile_N % atom_cols == 0
+        )
+        if const_expr(cta_tile_ok):
             gSFD = cute.local_tile(
                 mSFD_mn, (tile_M, tile_N), (ctx.tile_coord_mnkl[0], ctx.tile_coord_mnkl[1])
             )
+            epi_base = None
         else:
-            gSFD = cute.domain_offset(
-                (ctx.tile_coord_mnkl[0] * tile_M, ctx.tile_coord_mnkl[1] * tile_N), mSFD_mn
+            epi_m_size = cute.size(ctx.epi_tile[0])
+            epi_n_size = cute.size(ctx.epi_tile[1])
+            assert atom_rows % epi_m_size == 0 or epi_m_size % atom_rows == 0, (
+                f"SFD epi_tile M ({epi_m_size}) incompatible with SF atom height ({atom_rows})"
+            )
+            assert atom_cols % epi_n_size == 0, (
+                f"SFD epi_tile N ({epi_n_size}) must divide SF atom width ({atom_cols})"
+            )
+            gSFD = mSFD_mn
+            epi_base = (
+                Int32(ctx.tile_coord_mnkl[0] * (tile_M // epi_m_size)),
+                Int32(ctx.tile_coord_mnkl[1] * (tile_N // epi_n_size)),
             )
         # (CPY, CPY_M, CPY_N, EPI_M, EPI_N); un-retiled t2r partitions index
         # element-wise compatibly with tRS_rD (same TV layout; see VecReduce).
@@ -482,7 +504,7 @@ class BlockScaleFactorStore(EpiOp):
             m_extent = cute.size(mSFD_mn, mode=[0])
         limit_m = Int32(m_extent - ctx.tile_coord_mnkl[0] * tile_M)
         limit_n = Int32(cute.size(mSFD_mn, mode=[1]) - ctx.tile_coord_mnkl[1] * tile_N)
-        return tDgSFD, limit_m, limit_n
+        return tDgSFD, epi_base, limit_m, limit_n
 
     @cute.jit
     def begin(self, gemm, param, smem_tensor, ctx):
@@ -500,8 +522,12 @@ class BlockScaleFactorStore(EpiOp):
         ax = const_expr(0 if self.direction == "col" else 1)
         vec = getattr(gemm, self._vec_attr())
         tile_M, tile_N = ctx.tile_M, ctx.tile_N
-        tDgSFD, limit_m, limit_n = self._sfd_gmem_view(
-            gemm, param, ctx, atom_cols=const_expr(128 if ax == 0 else 4 * vec)
+        tDgSFD, epi_base, limit_m, limit_n = self._sfd_gmem_view(
+            gemm,
+            param,
+            ctx,
+            atom_rows=const_expr(4 * vec if ax == 0 else 128),
+            atom_cols=const_expr(128 if ax == 0 else 4 * vec),
         )
         # Register SF-slot tensor: same partitioning of a broadcast layout whose
         # codomain is the per-tile SF slot index, so vec elements alias one slot.
@@ -582,6 +608,7 @@ class BlockScaleFactorStore(EpiOp):
         tDrScale = cute.make_rmem_tensor(sub_layout, Float32)
         return _SfdRowState(
             tDgSFD,
+            epi_base,
             tDrSFD,
             tDrAmax,
             tDrScale,
@@ -615,9 +642,11 @@ class BlockScaleFactorStore(EpiOp):
             "stripe; reducing across warps would need smem (unsupported — use a larger "
             "tile_m or a 16-row SF vector)"
         )
-        tDgSFD, limit_m, limit_n = self._sfd_gmem_view(gemm, param, ctx, atom_cols=128)
+        tDgSFD, epi_base, limit_m, limit_n = self._sfd_gmem_view(
+            gemm, param, ctx, atom_rows=const_expr(4 * vec), atom_cols=128
+        )
         tDcSFD = ctx.partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, tile_N)))
-        return _SfdColState(tDgSFD, tDcSFD, limit_m, limit_n, norm_const)
+        return _SfdColState(tDgSFD, epi_base, tDcSFD, limit_m, limit_n, norm_const)
 
     @cute.jit
     def begin_loop(self, gemm, state, epi_coord):
@@ -625,9 +654,10 @@ class BlockScaleFactorStore(EpiOp):
         consumes it via epi_loop_tensors (no epi_coord there) in
         :meth:`quantize`."""
         if const_expr(self._col_redux_path(gemm.arch)):
-            tDgSFD_cur = cute.group_modes(state.tDgSFD, 3, cute.rank(state.tDgSFD))[
-                None, None, None, epi_coord
-            ]
+            em, en = epi_coord
+            if const_expr(state.epi_base is not None):
+                em, en = state.epi_base[0] + em, state.epi_base[1] + en
+            tDgSFD_cur = state.tDgSFD[None, None, None, em, en]
             tDcSFD_cur = cute.group_modes(state.tDcSFD, 3, cute.rank(state.tDcSFD))[
                 None, None, None, epi_coord
             ]
@@ -760,7 +790,7 @@ class BlockScaleFactorStore(EpiOp):
             cute.autovec_copy(tDr_flt, tDg_flt)
 
     @cute.jit
-    def _flush_per_subtile(self, gemm, tDgSFD, tDrSFD, epi_tile, limit_m, limit_n):
+    def _flush_per_subtile(self, gemm, tDgSFD, tDrSFD, epi_tile, limit_m, limit_n, epi_base=None):
         """Per-subtile flush with a uniform bounds check. Every epi subtile
         width divides the SF atom coverage along both axes (epi_m divides the
         128-row pad, epi tile N divides the 4*vec atom columns), so each
@@ -774,7 +804,9 @@ class BlockScaleFactorStore(EpiOp):
             for en in cutlass.range_constexpr(cnt_n):
                 if (em + 1) * epi_m_size <= limit_m and (en + 1) * epi_n_size <= limit_n:
                     tDrSFD_cur = tDrSFD_g[None, None, None, (em, en)]
-                    tDgSFD_cur = cute.filter_zeros(tDgSFD[None, None, None, em, en])
+                    g_em = em if const_expr(epi_base is None) else epi_base[0] + em
+                    g_en = en if const_expr(epi_base is None) else epi_base[1] + en
+                    tDgSFD_cur = cute.filter_zeros(tDgSFD[None, None, None, g_em, g_en])
                     self._sf_packed_copy(
                         cute.filter_zeros(tDrSFD_cur),
                         tDgSFD_cur,
@@ -814,9 +846,9 @@ class BlockScaleFactorStore(EpiOp):
         if const_expr(state.warp_span > 1):
             is_leader = is_leader & (state.warp_member == 0)
         # Whole-tile autovec flush only when begin() CTA-tiled the gmem view
-        # (row direction, tile_N covering whole atoms); the col transposed
-        # atom stores per byte anyway, so per-subtile costs nothing extra.
-        whole_tile_ok = const_expr(self.direction == "row" and tile_N % (4 * vec) == 0)
+        # (row direction, tile factoring cleanly into SF atoms); the col
+        # transposed atom stores per byte anyway, so per-subtile costs nothing extra.
+        whole_tile_ok = const_expr(self.direction == "row" and state.epi_base is None)
         if is_leader and limit_m > 0:
             if const_expr(whole_tile_ok):
                 if limit_m >= gemm.cta_tile_shape_mnk[0] and limit_n >= tile_N:
@@ -828,9 +860,13 @@ class BlockScaleFactorStore(EpiOp):
                         cute.filter_zeros(tDrSFD), tDgSFD_flt, self._sf_pack_width(tDgSFD_flt)
                     )
                 else:
-                    self._flush_per_subtile(gemm, tDgSFD, tDrSFD, epi_tile, limit_m, limit_n)
+                    self._flush_per_subtile(
+                        gemm, tDgSFD, tDrSFD, epi_tile, limit_m, limit_n, state.epi_base
+                    )
             else:
-                self._flush_per_subtile(gemm, tDgSFD, tDrSFD, epi_tile, limit_m, limit_n)
+                self._flush_per_subtile(
+                    gemm, tDgSFD, tDrSFD, epi_tile, limit_m, limit_n, state.epi_base
+                )
 
 
 @cute.jit
