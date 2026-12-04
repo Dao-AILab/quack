@@ -188,3 +188,57 @@ def test_autotuning_does_not_pollute_selective_checkpoint_cache():
     torch.testing.assert_close(actual, expected)
     for actual_grad, expected_grad in zip(actual_grads, expected_grads):
         torch.testing.assert_close(actual_grad, expected_grad)
+
+
+@pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="needs a GPU")
+def test_bench_capture_tolerates_cuda_calls_from_another_thread():
+    """Autotuning can start inside a training loop whose DataLoader pin-memory thread keeps
+    making CUDA calls. The timing graph capture must not make those calls fail."""
+    import threading
+
+    import torch
+
+    from quack.bench.bench_utils import bench_cuda_graph_l2_rotate
+
+    x = torch.randn(1024, 1024, device="cuda")
+    arg_sets, kwarg_sets = [(x.clone(),) for _ in range(4)], [{} for _ in range(4)]
+    # Handshake with the side thread once graph capture is actually open so its CUDA
+    # calls are guaranteed to overlap capture. A free-running background loop misses the
+    # ~1-2 ms capture window (vs ~150 ms of replay) and false-passes even in global mode.
+    in_capture, worker_done = threading.Event(), threading.Event()
+    captured = False
+    errors = []
+
+    def pin_and_copy():
+        side = torch.cuda.Stream()
+        in_capture.wait()
+        if not captured:
+            return
+        try:
+            host = torch.empty(1 << 20, dtype=torch.uint8).pin_memory()
+            with torch.cuda.stream(side):
+                host.to("cuda", non_blocking=True)
+            side.synchronize()
+        except Exception as e:  # reported by the main thread below
+            errors.append(e)
+        finally:
+            worker_done.set()
+
+    def fn(a):
+        nonlocal captured
+        if torch.cuda.is_current_stream_capturing() and not captured:
+            captured = True
+            in_capture.set()
+            assert worker_done.wait(timeout=10.0), "side thread timed out during capture"
+        return a.mul_(1.0)
+
+    worker = threading.Thread(target=pin_and_copy)
+    worker.start()
+    try:
+        ms = bench_cuda_graph_l2_rotate(fn, arg_sets, kwarg_sets, warmup=1.0, rep=1.0)
+    finally:
+        in_capture.set()
+        worker.join(timeout=10.0)
+    assert captured, "bench_cuda_graph_l2_rotate never entered CUDA graph capture"
+    assert not errors, f"the side thread failed during graph capture: {errors[0]}"
+    assert ms > 0
