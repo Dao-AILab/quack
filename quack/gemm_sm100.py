@@ -136,7 +136,6 @@ class _LoadMcastGeometry:
     b_cta_layout: cute.Layout
     a_mcast_mask: Optional[cutlass.Int16]
     b_mcast_mask: Optional[cutlass.Int16]
-    sfa_mcast_mask: Optional[cutlass.Int16]
     sfb_mcast_mask: Optional[cutlass.Int16]
     sfb_coord_vmnk: Optional[tuple]
     sfb_cta_layout: Optional[cute.Layout]
@@ -2199,11 +2198,11 @@ class GemmSm100(GemmTmaBase):
             )
             sfb_coord_vmnk = cluster_layout_sfb_vmnk.get_flat_coord(cta_rank_in_cluster)
             # SFB multicast: same-N across all cluster-M CTAs (the atom's
-            # num_multicast = cluster_m splits the chunk window across the group).
+            # num_multicast = cluster_m splits the SF tile across the group).
             sfb_cta_layout = cute.make_layout(
                 cute.slice_(cluster_layout_sfb_vmnk, (0, None, 0, 0)).shape
             )
-        a_mcast_mask, b_mcast_mask, sfa_mcast_mask, sfb_mcast_mask = None, None, None, None
+        a_mcast_mask, b_mcast_mask, sfb_mcast_mask = None, None, None
         if const_expr(num_mcast_ctas_a > 1 or num_mcast_ctas_b > 1 or self.use_2cta_instrs):
             a_mcast_mask = cpasync.create_tma_multicast_mask(
                 cluster_layout_vmnk, coord_vmnk, mcast_mode=2
@@ -2212,7 +2211,6 @@ class GemmSm100(GemmTmaBase):
                 cluster_layout_vmnk, coord_vmnk, mcast_mode=1
             )
             if const_expr(self.blockscaled):
-                sfa_mcast_mask = a_mcast_mask
                 sfb_mcast_mask = cpasync.create_tma_multicast_mask(
                     cluster_layout_sfb_vmnk, sfb_coord_vmnk, mcast_mode=1
                 )
@@ -2222,7 +2220,6 @@ class GemmSm100(GemmTmaBase):
             b_cta_layout=cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape),
             a_mcast_mask=a_mcast_mask,
             b_mcast_mask=b_mcast_mask,
-            sfa_mcast_mask=sfa_mcast_mask,
             sfb_mcast_mask=sfb_mcast_mask,
             sfb_coord_vmnk=sfb_coord_vmnk,
             sfb_cta_layout=sfb_cta_layout,
@@ -2293,7 +2290,7 @@ class GemmSm100(GemmTmaBase):
                 src_tensor=thr_mma.partition_A(gSFA_mkl),
                 dst_tensor=sSFA,
                 filter_zeros=True,
-                mcast_mask=geo.sfa_mcast_mask,
+                mcast_mask=geo.a_mcast_mask,
             )
         if const_expr(tma_atom_sfb is not None):
             # (bN_sf, bK, RestK)
