@@ -1056,10 +1056,7 @@ class GemmSm120(GemmSm90):
                         )
                         # (bN, bK, RestK). SFB is K-padded for varlen_k (same
                         # tile-offset formula as SFA); per-batch otherwise.
-                        if const_expr(varlen_k):
-                            mSFB_nk = varlen_manager.offset_batch_SFA(mSFB_nkl, batch_idx)
-                        else:
-                            mSFB_nk = mSFB_nkl[None, None, batch_idx]
+                        mSFB_nk = varlen_manager.offset_batch_SFB(mSFB_nkl, batch_idx)
                         gSFB_nk = cute.local_tile(
                             mSFB_nk,
                             cute.select(self.cta_tile_shape_mnk, [1, 2]),

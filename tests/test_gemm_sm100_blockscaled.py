@@ -464,9 +464,9 @@ def test_direct_quantized_generator_rejects_packed_fp6():
         # straddles past the last allocated SF atom (ceil(448/128)=4).
         # Regression: the old overlapped-window TMA remap presented atoms in
         # groups of 4 and zero-filled past the presented extent, silently
-        # zeroing the last 64 output columns; the chunk-granular SFB load
-        # bounds-checks the atom-n dim and zero-fills only the truly
-        # out-of-range atom.
+        # zeroing the last 64 output columns; domain_offset on the logical
+        # (N, K, L) SF layout keeps the true allocated atom-n extent and
+        # hardware-zero-fills only the truly out-of-range atom.
         (
             cutlass.Float8E4M3FN,
             cutlass.Float8E8M0FNU,
@@ -476,6 +476,47 @@ def test_direct_quantized_generator_rejects_packed_fp6():
             (1, 1),
             256,
             448,
+            256,
+            1,
+        ),
+        # tile_n=64 with multiple N-tiles + M-multicast: exercises shared SF
+        # atoms and odd-tile TMEM +2 col offset across >1 N-tiles.
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (128, 64),
+            (2, 1),
+            256,
+            320,
+            256,
+            1,
+        ),
+        # tile_n=192 with 4-way cluster-M SFB multicast across 2-CTA pairs and
+        # straddling tail atom.
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (256, 192),
+            (4, 1),
+            512,
+            448,
+            256,
+            1,
+        ),
+        # tile_n=192 with N=64 (RN=1 < 2-atom SFB TMA window).
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (128, 192),
+            (1, 1),
+            256,
+            64,
             256,
             1,
         ),
@@ -633,6 +674,66 @@ def test_blockscaled_mxfp8_quantized(mma_tiler_mn, cluster_shape_mn, m, n, k):
     torch.testing.assert_close(
         mD.squeeze(-1), out_cublas, rtol=torch.finfo(mD.dtype).eps, atol=1e-7
     )
+
+
+@requires_sm100
+@pytest.mark.parametrize(
+    "mma_tiler_mn,cluster_shape_mn,n",
+    [
+        ((128, 192), (1, 1), 448),
+        ((256, 192), (2, 1), 448),
+        ((128, 64), (1, 1), 320),
+    ],
+)
+def test_blockscaled_varlen_k_non128_tile_n_pitched_sfb(mma_tiler_mn, cluster_shape_mn, n):
+    """varlen_k across multiple experts with tile_n in {64, 192}, odd N-tiles,
+    and a pitched (non-packed) SFB buffer — exercises offset_batch_SFB +
+    domain_offset on the outer 128-N atom mode + TMEM +2 col shift together."""
+    from quack.blockscaled.utils import create_blockscaled_varlen_k_operands
+
+    seqlens_k = [96, 160, 128]
+    m, sf_vec = 256, 32
+    torch.manual_seed(0)
+    a_ref_list, b_ref_list, qa, qb, SFA, SFB, cu_seqlens_k = create_blockscaled_varlen_k_operands(
+        len(seqlens_k),
+        0,
+        m,
+        n,
+        sf_vec,
+        cutlass.Float8E4M3FN,
+        seqlens_k=seqlens_k,
+        sf_pad_byte=0xFF,
+    )
+    # Embed SFB in a larger buffer so both RN and RK strides are non-packed (512-B multiples).
+    big_sfb = torch.zeros(
+        (SFB.shape[0], SFB.shape[1] + 2, SFB.shape[2] + 3, 32, 4, 4),
+        dtype=SFB.dtype,
+        device=SFB.device,
+    )
+    big_sfb[:, : SFB.shape[1], : SFB.shape[2]] = SFB
+    SFB_pitched = big_sfb[:, : SFB.shape[1], : SFB.shape[2]]
+
+    out = torch.empty((len(seqlens_k), m, n), dtype=torch.bfloat16, device="cuda")
+    gemm(
+        qa,
+        qb,
+        out,
+        None,
+        None,
+        tile_M=mma_tiler_mn[0],
+        tile_N=mma_tiler_mn[1],
+        cluster_M=cluster_shape_mn[0],
+        cluster_N=cluster_shape_mn[1],
+        is_dynamic_persistent=True,
+        cu_seqlens_k=cu_seqlens_k,
+        SFA=SFA,
+        SFB=SFB_pitched,
+        bs_format_a="mxfp8_e4m3",
+        bs_format_b="mxfp8_e4m3",
+    )
+    ref = torch.stack([a_ref_list[i] @ b_ref_list[i].T for i in range(len(seqlens_k))])
+    err = (out.float() - ref.to(torch.bfloat16).float()).abs().max().item()
+    assert err < 5e-3, f"max_err={err}"
 
 
 def test_mma_kind_mirrors_kernel_kind():
