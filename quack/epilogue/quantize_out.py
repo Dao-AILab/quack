@@ -164,12 +164,15 @@ class BlockScaleFactorStore(EpiOp):
 
     Bounds: SF storage is padded to 128-row x 4-slot atoms, so M is either
     fully covered or fully out for a CTA (tile_M and the padded extent are both
-    multiples of 128 per CTA). Along N: when tile_N covers whole SF atom
-    columns (tile_N % (4 * vec) == 0), the gmem view is CTA-tiled and a fully
-    in-bounds tile flushes with one autovec copy; otherwise (or for a partial
-    last N tile) the flush runs per epi subtile with a uniform bounds check —
-    every epi subtile N width divides the atom coverage, so each subtile is
-    either fully inside or fully outside the padded SF extent.
+    multiples of 128 per CTA). When the CTA tile factors cleanly into SF atoms
+    along both axes (e.g. row direction with tile_N % (4 * vec) == 0), the gmem
+    view is CTA-tiled and a fully in-bounds tile flushes with one autovec copy.
+    Otherwise the gmem view is partitioned at epi_tile granularity with an
+    explicit subtile base; full in-bounds odd half-atom row tiles (e.g.
+    tile_N=192 or 64 for MXFP8) pack complete atoms into STG.32 + STG.16, and
+    partial / remaining tiles flush per epi subtile with a uniform bounds check
+    — every epi subtile divides the atom coverage, so each subtile is either
+    fully inside or fully outside the padded SF extent.
     """
 
     is_mutated = True
@@ -481,6 +484,14 @@ class BlockScaleFactorStore(EpiOp):
             )
             epi_base = None
         else:
+            # Fractional-atom tiles (e.g. tile_n=192): skip domain_offset and
+            # pass the unshifted mSFD_mn straight into partition_for_epilogue_fn,
+            # which runs cute.flat_divide(mSFD_mn, epi_tile). E.g. for epi_n=64
+            # (or 32) on ((32, 4), rk) : ((0, 1), 512), the outer N-subtile mode
+            # becomes (2, rk) : (2, 512) (or (4, rk) : (1, 512)) — (subtile-in-
+            # atom, atom). Indexing with epi_base = (pid_m * cnt_m, pid_n * cnt_n)
+            # (e.g. cnt_n = 192 // 64 = 3) lets CuTe's divided layout resolve
+            # atom boundaries directly (g_en = 3, 4, 5 -> 514, 1024, 1026).
             epi_m_size = cute.size(ctx.epi_tile[0])
             epi_n_size = cute.size(ctx.epi_tile[1])
             assert atom_rows % epi_m_size == 0 or epi_m_size % atom_rows == 0, (
@@ -813,6 +824,39 @@ class BlockScaleFactorStore(EpiOp):
                         self._sf_pack_width(tDgSFD_cur),
                     )
 
+    @staticmethod
+    @cute.jit
+    def _store_packed_chunks(tDgSFD, tDr_u8, em_base, en_base, epi_per_half, chunks):
+        """Store static (slot, count) chunks (count in {2, 4}) as aligned
+        STG.16/STG.32. Scalar byte reads keep tDrSFD scalarized in registers."""
+        for slot, count in chunks:
+            wide = cutlass.Uint32 if count == 4 else cutlass.Uint16
+            v = cutlass.Uint32(0)
+            for i in cutlass.range_constexpr(count):
+                v = v | (cutlass.Uint32(tDr_u8[slot + i]) << (8 * i))
+            ptr = cute.filter_zeros(
+                tDgSFD[None, None, None, em_base, en_base + (slot // 2) * epi_per_half]
+            ).iterator
+            cute.recast_tensor(cute.make_tensor(ptr.align(count), cute.make_layout(count)), wide)[
+                0
+            ] = wide(v)
+
+    @cute.jit
+    def _flush_half_atom_packed(
+        self, tDgSFD, tDrSFD_flt, em_base, en_base, tile_n_idx, epi_per_half, half_atoms
+    ):
+        """Pack an odd-half-atom in-bounds row tile (e.g. tile_n=192 -> STG.32 + STG.16,
+        tile_n=64 -> STG.16) into full 4-byte atoms plus one 2-byte half-atom."""
+        tDr_u8 = cute.recast_tensor(tDrSFD_flt, cutlass.Uint8)
+        even = tuple((4 * a, 4) for a in range(half_atoms // 2)) + ((2 * half_atoms - 2, 2),)
+        odd = ((0, 2),) + tuple((2 + 4 * a, 4) for a in range(half_atoms // 2))
+        if const_expr(half_atoms == 1):
+            self._store_packed_chunks(tDgSFD, tDr_u8, em_base, en_base, epi_per_half, even)
+        elif (tile_n_idx & 1) == 0:
+            self._store_packed_chunks(tDgSFD, tDr_u8, em_base, en_base, epi_per_half, even)
+        else:
+            self._store_packed_chunks(tDgSFD, tDr_u8, em_base, en_base, epi_per_half, odd)
+
     @cute.jit
     def end(
         self,
@@ -849,16 +893,40 @@ class BlockScaleFactorStore(EpiOp):
         # (row direction, tile factoring cleanly into SF atoms); the col
         # transposed atom stores per byte anyway, so per-subtile costs nothing extra.
         whole_tile_ok = const_expr(self.direction == "row" and state.epi_base is None)
+        tDrSFD_flt = cute.coalesce(cute.filter_zeros(tDrSFD))
+        epi_m_size = cute.size(epi_tile[0])
+        epi_n_size = cute.size(epi_tile[1])
+        # Partitioning row*(tile_N/vec)+slot with shape == tile_N//vec and
+        # stride == 1 guarantees each thread owns one full contiguous row of SF
+        # slots in N order (excluding multi-row SM120 and interleaved 16dp).
+        half_atom_ok = const_expr(
+            self.direction == "row"
+            and state.epi_base is not None
+            and gemm.cta_tile_shape_mnk[0] == epi_m_size
+            and tile_N % (2 * vec) == 0
+            and tile_N % (4 * vec) != 0
+            and (2 * vec) % epi_n_size == 0
+            and tDrSFD_flt.layout.shape == tile_N // vec
+            and tDrSFD_flt.layout.stride == 1
+        )
         if is_leader and limit_m > 0:
-            if const_expr(whole_tile_ok):
+            if const_expr(whole_tile_ok or half_atom_ok):
                 if limit_m >= gemm.cta_tile_shape_mnk[0] and limit_n >= tile_N:
-                    # Whole tile in bounds: vectorized stores (4 consecutive SF
-                    # slots of a row are consecutive bytes -> 4-byte stores,
-                    # when this thread's slots are actually adjacent).
-                    tDgSFD_flt = cute.filter_zeros(tDgSFD)
-                    self._sf_packed_copy(
-                        cute.filter_zeros(tDrSFD), tDgSFD_flt, self._sf_pack_width(tDgSFD_flt)
-                    )
+                    if const_expr(whole_tile_ok):
+                        tDgSFD_flt = cute.filter_zeros(tDgSFD)
+                        self._sf_packed_copy(
+                            cute.filter_zeros(tDrSFD), tDgSFD_flt, self._sf_pack_width(tDgSFD_flt)
+                        )
+                    else:
+                        self._flush_half_atom_packed(
+                            tDgSFD,
+                            tDrSFD_flt,
+                            state.epi_base[0],
+                            state.epi_base[1],
+                            tile_coord_mnkl[1],
+                            const_expr((2 * vec) // epi_n_size),
+                            const_expr(tile_N // (2 * vec)),
+                        )
                 else:
                     self._flush_per_subtile(
                         gemm, tDgSFD, tDrSFD, epi_tile, limit_m, limit_n, state.epi_base

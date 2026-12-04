@@ -711,9 +711,17 @@ def tile_n_exact_data():
     torch.manual_seed(0)
     m, n, k = 256, 1536, 1536
     A = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    # Scale alternating 32-col blocks so MXFP8 SF bytes alternate between <0x80
+    # and >=0x80, catching any sign-extension bug in packed u8 -> u16/u32 stores.
+    blk_scale = torch.where((torch.arange(k, device="cuda") // 32) % 2 == 0, 512.0, 1.0).to(
+        torch.bfloat16
+    )
+    A = A * blk_scale
     B = torch.eye(k, n, dtype=torch.bfloat16, device="cuda")
     ref = A.float()  # A @ eye == A exactly
     row_refs = {fmt: quant_ref(ref, fmt)[:2] for fmt in ("mxfp8_e4m3", "mxfp4", "nvfp4")}
+    sf_mx = row_refs["mxfp8_e4m3"][1]
+    assert (sf_mx >= 0x80).any() and (sf_mx < 0x80).any()
     q_col_t, sf_col_ref, _ = quant_ref(ref.T.contiguous(), "mxfp8_e4m3")
     col_ref = (q_col_t.T.contiguous(), sf_col_ref)
     post = ref[:, 0::2].relu() * ref[:, 1::2]
