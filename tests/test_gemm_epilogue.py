@@ -3687,3 +3687,57 @@ def test_epi_mod_varlen_rowvec_sink():
     from quack.epilogue.ops import RowVecReduce
 
     assert RowVecReduce("x", combine="max_abs").combine != "add"
+
+
+def _colsum_epi_fn(acc):
+    return {"D": acc, "colsum": acc}
+
+
+_colsum_mod = gemm_epilogue(reduces={"colsum": RowVecReduce("colsum")})(_colsum_epi_fn)
+
+
+@pytest.mark.parametrize("use_tma_gather", [False, True])
+def test_epi_mod_varlen_gather_rowvec_sink(use_tma_gather):
+    """varlen_m + gather_A + M-fold sink: OOB rows of a ragged tile must read
+    as zero, not A row 0 (cp.async loaded row 0 / TMA gather used the
+    zero-filled index), or the unpredicated fold adds copies of A[0] @ B.
+    Row 0 is scaled 100x and never gathered, so leakage is unmistakable."""
+    if use_tma_gather and get_device_capacity(torch.device("cuda"))[0] not in (10, 11):
+        pytest.skip("TMA gather is SM100/SM110 only")
+    device = "cuda"
+    torch.random.manual_seed(34)
+    lens = [200, 184]
+    m, n, k = sum(lens), 1024, 512
+    tile_M, tile_N = 128, 256
+    cu = torch.tensor([0, 200, 384], device=device, dtype=torch.int32)
+    A_src = torch.randn((m * 2, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    A_src[0] *= 100
+    A_idx = torch.arange(1, m + 1, device=device, dtype=torch.int32)
+    A = A_src[A_idx]
+    B = torch.randn((2, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    D = torch.empty((m, n), device=device, dtype=torch.bfloat16)
+    op = _colsum_mod.sinks["colsum"]
+    cta_m = cta_tile_shape_m(tile_M, 1, get_device_capacity(torch.device(device))[0])
+    colsum = torch.empty(
+        op.sink_alloc_shape((m,), n, cta_m, tile_N, num_seqs=2),
+        device=device,
+        dtype=torch.float32,
+    )
+    _colsum_mod.gemm(
+        A_src,
+        B,
+        D,
+        epi_args=dict(colsum=colsum),
+        cu_seqlens_m=cu,
+        A_idx=A_idx,
+        tile_M=tile_M,
+        tile_N=tile_N,
+        cluster_M=1,
+        cluster_N=1,
+        use_tma_gather=use_tma_gather,
+    )
+    seq = op.host_finalize_varlen(colsum, cu, cta_m)
+    refD = torch.cat([A[:200].float() @ B[0].float().mT, A[200:].float() @ B[1].float().mT])
+    _rel_check(D, refD, "D")
+    _rel_check(seq[0], refD[:200].sum(0), "colsum seq0", tol=1e-3)
+    _rel_check(seq[1], refD[200:].sum(0), "colsum seq1", tol=1e-3)

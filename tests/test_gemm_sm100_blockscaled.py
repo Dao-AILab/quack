@@ -667,7 +667,8 @@ def test_blockscaled_mxfp8_quantized(mma_tiler_mn, cluster_shape_mn, m, n, k):
     err = (mD.float() - d_ref).abs().max().item()
     assert err < 5e-3, f"quack vs dequant max_err={err}"
 
-    # Compare cuBLAS on identical operand bits and scale bytes, at BF16 precision.
+    # Compare cuBLAS on identical operand bits and scale bytes: bit-exact
+    # (same tcgen05 accumulation), so assert exact equality, not 1-ulp.
     from torch.nn.functional import scaled_mm as F_scaled_mm, ScalingType, SwizzleType
 
     a_cub = mA[:, :, 0].contiguous()
@@ -685,9 +686,7 @@ def test_blockscaled_mxfp8_quantized(mma_tiler_mn, cluster_shape_mn, m, n, k):
         swizzle_b=SwizzleType.SWIZZLE_32_4_4,
         output_dtype=torch.bfloat16,
     )
-    torch.testing.assert_close(
-        mD.squeeze(-1), out_cublas, rtol=torch.finfo(mD.dtype).eps, atol=1e-7
-    )
+    torch.testing.assert_close(mD.squeeze(-1), out_cublas, rtol=0, atol=0)
 
 
 @requires_sm100

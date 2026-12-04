@@ -6,7 +6,7 @@ from enum import IntEnum
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Uint32, Float32, Boolean, const_expr
+from cutlass import Int32, Int64, Uint32, Float32, Boolean, const_expr
 from cutlass.cute.experimental import iket
 from cutlass.experimental import primitives as prims
 
@@ -1411,8 +1411,15 @@ class VarlenMTileScheduler(TileScheduler):
         # achieved by adversarial lengths ≡ 1 (mod block), so no smaller grid is safe
         # without per-batch seqlens (a too-small grid = tiles with no work index =
         # wrong results under CLC). cancel_pending_tail makes the padding slots cheap.
-        total_clusters_m_max = (params.total_m + num_batch * (block_size - 1)) // block_size
-        total_clusters_max = total_clusters_m_max * params.problem_shape_ncluster_mnl[1]
+        # 64-bit numerator: at block_size=512 (cluster_M=4, cta tile_m=128),
+        # 2^22 one-row sequences give total_m + L*(block-1) = 2^31, which wraps
+        # Int32 negative even though the true cluster count (2^22) fits easily.
+        total_clusters_m_max = (Int64(params.total_m) + Int64(num_batch) * (block_size - 1)) // (
+            block_size
+        )
+        total_clusters_max = Int32(
+            total_clusters_m_max * Int64(params.problem_shape_ncluster_mnl[1])
+        )
         if const_expr(params.persistence_mode in [PersistenceMode.NONE, PersistenceMode.CLC]):
             return (
                 params.cluster_shape_mnk[0] * total_clusters_max,

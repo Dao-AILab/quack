@@ -1264,6 +1264,12 @@ class GemmSm90(GemmTmaBase):
             epi_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.epi_c_stage
             )
+            # PDL: the varlen initial-work scan reads cu_seqlens from gmem
+            # the predecessor may still be writing; decoding (and caching) a
+            # stale partition desyncs the math warps from the load warp.
+            # Varlen only: dense decode reads no gmem.
+            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
+                prims.griddepcontrol(prims.GridDepAction.WAIT)
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
             if const_expr(self.pingpong):

@@ -309,16 +309,15 @@ class GemmSm100(GemmTmaBase):
             self.mma_tiler = (*mma_tiler_mnk, 0)
         self.is_persistent = True
         self.use_clc_persistence = use_clc_persistence
-        # If a full cluster doesn't fit, CLC may launch the smallest cluster that
-        # keeps the MMA intact. It divides the preferred shape along each axis.
-        fallback_mnk = (2 if self.use_2cta_instrs else 1, 1, 1)
-        self.fallback_cluster_shape_mnk = (
-            fallback_mnk
-            if use_clc_persistence and tuple(cluster_shape_mnk) != fallback_mnk
-            else None
-        )
         # Tests can request a plain launch of the mixed kernel at the fallback shape.
         self._force_fallback_branch = False
+        # Host-specialized dense K=0 (build_gemm_epi_plan sets this via
+        # post_init_attrs when the contraction dim is statically 0): the
+        # epilogue zeroes the accumulator instead of loading stale TMEM.
+        # A runtime k_len==0 branch there costs ~0.5% on small dense GEMMs
+        # (branch + fill materialization in every epi subtile), so dense
+        # K>0 cubins stay identical to the pre-fix ones.
+        self._k_zero = False
         self.epi_m_major = True
         self.gather_A = gather_A
         self.concat_layout = concat_layout or ()
@@ -359,23 +358,6 @@ class GemmSm100(GemmTmaBase):
             barrier_id=int(NamedBarrierGemm.Epilogue),
             num_threads=self.num_epi_warps * cute.arch.WARP_SIZE,
         )
-        # CLC throttle: paces query issue to tile consumption so the multi-stage
-        # lookahead can't over-cancel the pending pool. Producer = CTA0 load warp
-        # (arrive per tile started), consumer = CTA0 scheduler warp (sync per
-        # query); 2 warps => 64 threads. Lives here (not the scheduler) because a
-        # NamedBarrier id is a whole-CTA resource coordinated by NamedBarrierGemm,
-        # and the participating-thread count is arch-specific (warp layout). A
-        # single barrier suffices: the dependency chain commit(k+1) <- fetch(k+1)
-        # <- query(k+1) <- sync(k) forces strict producer/consumer alternation, so
-        # <= 1 credit is ever outstanding; bar.sync also gives a hardware wakeup vs
-        # an mbarrier pipeline's PHASECHK + NANOSLEEP polling.
-        self.clc_throttle_barrier = (
-            pipeline.NamedBarrier(
-                barrier_id=int(NamedBarrierGemm.ClcThrottle), num_threads=2 * cute.arch.WARP_SIZE
-            )
-            if self.use_clc_persistence
-            else None
-        )
         # Register reallocation for gather_A (3 warp groups, 504 regs total, 168 per WG default).
         # Heavy epilogues (e.g. colvec_reduce in DGated) override these to avoid register spilling.
         # Without gather_A there are only 2 WGs (512 total, 256 per WG = max), no reallocation needed.
@@ -396,6 +378,44 @@ class GemmSm100(GemmTmaBase):
         )
         # Multiple of 4 warps to increase/decrease number of registers
         assert self.threads_per_cta % 128 == 0
+
+    # CLC-derived state is computed from the CURRENT use_clc_persistence on
+    # every access, never frozen in __init__: the public post_init_attrs hook
+    # setattr's knobs on the constructed gemm object pre-trace, and the
+    # scheduler mode resolves from the final value (gemm_base
+    # get_scheduler_arguments) — a frozen fallback/throttle would desync
+    # from it (static scheduler + fallback launch duplicates tiles and
+    # signals nonexistent peer ranks; CLC without the throttle over-cancels).
+
+    @property
+    def fallback_cluster_shape_mnk(self) -> Optional[Tuple[int, int, int]]:
+        # If a full cluster doesn't fit, CLC may launch the smallest cluster
+        # that keeps the MMA intact. It divides the preferred shape along
+        # each axis.
+        fallback_mnk = (2 if self.use_2cta_instrs else 1, 1, 1)
+        if self.use_clc_persistence and tuple(self.cluster_shape_mnk) != fallback_mnk:
+            return fallback_mnk
+        return None
+
+    @property
+    def clc_throttle_barrier(self) -> Optional[pipeline.NamedBarrier]:
+        # CLC throttle: paces query issue to tile consumption so the
+        # multi-stage lookahead can't over-cancel the pending pool. Producer
+        # = CTA0 load warp (arrive per tile started), consumer = CTA0
+        # scheduler warp (sync per query); 2 warps => 64 threads. Lives here
+        # (not the scheduler) because a NamedBarrier id is a whole-CTA
+        # resource coordinated by NamedBarrierGemm, and the
+        # participating-thread count is arch-specific (warp layout). A
+        # single barrier suffices: the dependency chain commit(k+1) <-
+        # fetch(k+1) <- query(k+1) <- sync(k) forces strict
+        # producer/consumer alternation, so <= 1 credit is ever outstanding;
+        # bar.sync also gives a hardware wakeup vs an mbarrier pipeline's
+        # PHASECHK + NANOSLEEP polling.
+        if not self.use_clc_persistence:
+            return None
+        return pipeline.NamedBarrier(
+            barrier_id=int(NamedBarrierGemm.ClcThrottle), num_threads=2 * cute.arch.WARP_SIZE
+        )
 
     def _mma_inst_bits_k(self, kind: MmaKind) -> int:
         """Operand bits per tcgen05 instruction along K: 256 on SM10x. sm_107 adds 512-bit
@@ -1684,6 +1704,10 @@ class GemmSm100(GemmTmaBase):
                 tAcAIdx = thr_copy_AIdx.partition_S(
                     cute.make_identity_tensor(tile_M if varlen_m else tile_K)
                 )
+                # PDL: initial_work_tile_info (varlen scan) and the A_idx
+                # prefetch read gmem the predecessor may still be writing.
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_wait()
                 # Persistent tile scheduling loop
                 tile_scheduler = TileSchedulerCls()
                 work_tile = tile_scheduler.initial_work_tile_info()
@@ -1880,6 +1904,13 @@ class GemmSm100(GemmTmaBase):
                 copy_s2t_sfa_base = copy_utils.s2t_get_copy_fn(sSFA, tCtSFA_base, self.cta_group)
                 copy_s2t_sfb_base = copy_utils.s2t_get_copy_fn(sSFB, tCtSFB_base, self.cta_group)
 
+            # PDL: the varlen initial-work scan reads cu_seqlens from gmem
+            # the predecessor may still be writing; decoding (and caching) a
+            # stale partition desyncs this warp from the load warp's tiles.
+            # Varlen only: dense decode reads no gmem, and the extra wait
+            # costs ~1% on small dense PDL chains.
+            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
+                cute.arch.griddepcontrol_wait()
             # Persistent tile scheduling loop
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
@@ -2004,6 +2035,10 @@ class GemmSm100(GemmTmaBase):
                     tiled_copy_t2r, self.c_layout, self.c_dtype, sC, tRS_rD.layout, epi_tidx
                 )
 
+            # PDL: see the MMA warp — the varlen initial-work scan must not
+            # read cu_seqlens before the predecessor's writes are visible.
+            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
+                cute.arch.griddepcontrol_wait()
             # Persistent tile scheduling loop
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
@@ -2057,7 +2092,11 @@ class GemmSm100(GemmTmaBase):
 
                 tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
                 k_len = varlen_manager.len_k(batch_idx)
-                clear_acc = varlen_k and k_len == 0
+                # Zero K (host-specialized dense K=0, or an empty varlen_k
+                # group): the MMA loop runs no iterations and never writes
+                # TMEM, so the epilogue must not load the accumulator (stale
+                # TMEM from a previous kernel/tile).
+                clear_acc = True if const_expr(self._k_zero) else (varlen_k and k_len == 0)
                 if const_expr(self.split_k > 1):
                     # An empty split (split_k > total k-tiles) still runs the epilogue with a
                     # zero contribution so the serial-semaphore turnstile advances.
@@ -2319,6 +2358,7 @@ class GemmSm100(GemmTmaBase):
                     sAIdx,
                     dma_warp_idx,
                     num_warps=self.num_ab_load_warps,
+                    limit_m=len_m - tile_coord_mnkl[0] * self.cta_tile_shape_mnk[0],
                 )
             elif const_expr(varlen_k):
                 copy_A, prefetch_A = copy_utils.gather_k_get_tma_copy_fn(

@@ -6,8 +6,7 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils
 
-from cutlass import Int32, Int16, Boolean, const_expr
-from cutlass.base_dsl.enums import Arch
+from cutlass import Arch, Int32, Uint32, Boolean, const_expr
 from cutlass.cute.nvgpu import cpasync, tcgen05, warp
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.tensor_utils import LayoutEnum
@@ -1335,21 +1334,26 @@ def gather_m_get_copy_fn(
     # Instead of comparing tAcA to limit_m, we instead compare t0AcA to limit_m - tAcA[0][0]
     # since we know that tAcA[m][0] = t0AcA[m][0] + tAcA[0][0].
     # This is so that when we do the comparison, t0AcA is known at compile time.
+    is_full_tile_m = limit_m >= tile_M
     limit_m = limit_m - tAcA[0][0]
     limit_k = limit_k - tAcA[0][1]
     # Read and cache indices for A
     rows_per_thread = const_expr(cute.size(tAcA.shape, mode=[1]))
     cols_per_thread = const_expr(cute.size(tAcA.shape, mode=[2]))
     tApA_m = cute.make_rmem_tensor(rows_per_thread, Boolean)
+    tApA_tile_m = cute.make_rmem_tensor(rows_per_thread, Boolean)
     for m in cutlass.range(rows_per_thread, unroll_full=True):
         tApA_m[m] = t0AcA[0, m, 0][0] < limit_m
+        tApA_tile_m[m] = t0AcA[0, m, 0][0] < tile_M - tAcA[0][0]
     m_idx = cute.make_rmem_tensor(rows_per_thread, Int32)
     for m in cutlass.range(rows_per_thread, unroll_full=True):
         row_idx = tAcA[0, m, 0][0]
         if tApA_m[m]:
             m_idx[m] = gsAIdx[row_idx]
         else:
-            m_idx[m] = 0  # It's ok to load row 0 in the case of OOB
+            # Safe address for the predicated-off copy below (cp.async
+            # zero-fills); the row itself is never loaded.
+            m_idx[m] = 0
 
     mA_k = cute.logical_divide(mA, (None, tile_K))
 
@@ -1361,19 +1365,32 @@ def gather_m_get_copy_fn(
             for k in cutlass.range(cols_per_thread, unroll_full=True):
                 tApA_k[k] = t0AcA[0, 0, k][1] < limit_k_cur
         mA_cur = mA_k[None, (None, src_idx)]
-        for m in cutlass.range_constexpr(tAcA.shape[1]):
-            # cute.tiled_divide(mA_cur[m_idx[m], None], (elems_per_load,)) would give shape
-            # ((elems_per_load), thread_per_row)
-            # But we actually want shape ((elems_per_load, 1), thread_per_row) to match tAsA
-            # So we append 1s to the last dimension and then do tiled_divide, then slice.
-            mA_row = cute.tiled_divide(
-                cute.append_ones(mA_cur[m_idx[m], None], up_to_rank=2), (elems_per_load, 1)
-            )[None, None, 0]
-            if const_expr(is_even_m_smem) or tApA_m[m]:
-                # There's only 1 load per row
-                assert cute.size(tAcA.shape, mode=[2]) == 1
-                ki = tAcA[0, 0, 0][1] // elems_per_load
-                cute.copy(thr_copy_A, mA_row[None, ki], tAsA[(None, m), dst_idx], pred=tApA_k)
+        # There's only 1 load per row
+        assert cute.size(tAcA.shape, mode=[2]) == 1
+        ki = tAcA[0, 0, 0][1] // elems_per_load
+        # Full tiles keep the unpredicated copy (predicated cp.async costs
+        # ~1% on SM120 gather); ragged tiles predicate on row validity so
+        # cp.async zero-fills OOB rows (the M-fold sink contract) instead of
+        # loading row 0 or leaving stale smem. Partition rows past tile_M
+        # (uneven tiler) are skipped — their smem slice may alias a valid row.
+        pred_k = tApA_k[0] if const_expr(pred) else Boolean(True)
+        if is_full_tile_m:
+            for m in cutlass.range_constexpr(tAcA.shape[1]):
+                mA_row = cute.tiled_divide(
+                    cute.append_ones(mA_cur[m_idx[m], None], up_to_rank=2), (elems_per_load, 1)
+                )[None, None, 0]
+                if const_expr(is_even_m_smem) or tApA_tile_m[m]:
+                    cute.copy(thr_copy_A, mA_row[None, ki], tAsA[(None, m), dst_idx], pred=tApA_k)
+        else:
+            for m in cutlass.range_constexpr(tAcA.shape[1]):
+                mA_row = cute.tiled_divide(
+                    cute.append_ones(mA_cur[m_idx[m], None], up_to_rank=2), (elems_per_load, 1)
+                )[None, None, 0]
+                if const_expr(is_even_m_smem) or tApA_tile_m[m]:
+                    pred_mk = cute.make_rmem_tensor(cols_per_thread, Boolean)
+                    for k in cutlass.range(cols_per_thread, unroll_full=True):
+                        pred_mk[k] = tApA_m[m] & pred_k
+                    cute.copy(thr_copy_A, mA_row[None, ki], tAsA[(None, m), dst_idx], pred=pred_mk)
 
     return copy_fn
 
@@ -1409,14 +1426,17 @@ def gather_k_get_copy_fn(
     # Instead of comparing tAcA to limit_m, we instead compare t0AcA to limit_m - tAcA[0][0]
     # since we know that tAcA[m][0] = t0AcA[m][0] + tAcA[0][0].
     # This is so that when we do the comparison, t0AcA is known at compile time.
+    is_full_tile_m = limit_m >= tile_shape_mk[0]
     limit_m = limit_m - tAcA[0][0]
     limit_k = limit_k - tAcA[0][1]
     # Read and cache indices for A
     rows_per_thread = const_expr(cute.size(tAcA.shape, mode=[1]))
     cols_per_thread = const_expr(cute.size(tAcA.shape, mode=[2]))
     tApA_m = cute.make_rmem_tensor(rows_per_thread, Boolean)
+    tApA_tile_m = cute.make_rmem_tensor(rows_per_thread, Boolean)
     for m in cutlass.range(rows_per_thread, unroll_full=True):
         tApA_m[m] = t0AcA[0, m, 0][0] < limit_m
+        tApA_tile_m[m] = t0AcA[0, m, 0][0] < tile_shape_mk[0] - tAcA[0][0]
     threads_per_col = const_expr(thr_copy_A.tiler_mn[0].shape // elems_per_load)
     # This is very convoluted but idk a better way
     # for tile_M=128, flat_divide gives (8, 16, K),
@@ -1469,19 +1489,43 @@ def gather_k_get_copy_fn(
         src_idx, dst_idx, k_idx_tApA_k: Tuple[cute.Tensor, cute.Tensor], pred: bool = False
     ):
         k_idx, tApA_k = k_idx_tApA_k
-        tApA_k_pred = None
-        if const_expr(pred):
-            tApA_k_pred = cute.prepend_ones(tApA_k, up_to_rank=2)  # (1, cols_per_thread)
-        for k in cutlass.range_constexpr(tAcA.shape[2]):
-            # copy_A(tAmA[None, None, k_idx[k]], tAsA[(None, None, k), smem_idx], pred=cute.prepend_ones(tApA_m, up_to_rank=2))
-            for m in cutlass.range_constexpr(tAcA.shape[1]):
-                if tApA_m[m]:
-                    cute.copy(
-                        thr_copy_A,
-                        tAmA[None, m, k_idx[k]],
-                        tAsA[(None, m, k), dst_idx],
-                        pred=None if const_expr(tApA_k_pred is None) else tApA_k_pred[None, k],
-                    )
+        tApA_k_pred = (
+            cute.prepend_ones(tApA_k, up_to_rank=2) if const_expr(pred) else None
+        )  # (1, cols_per_thread)
+        # Full tiles keep the base copy (k-predicate only); ragged tiles
+        # also predicate on M validity so cp.async zero-fills fully-OOB M
+        # chunks instead of leaving stale smem (see gather_m_get_copy_fn).
+        # Partition rows past tile_M are skipped (smem may alias).
+        pred_ks = [
+            tApA_k[k] if const_expr(pred) else Boolean(True)
+            for k in range(const_expr(cute.size(tAcA.shape, mode=[2])))
+        ]
+        pred_full_ks = [
+            tApA_k_pred[None, k] if const_expr(pred) else None
+            for k in range(const_expr(cute.size(tAcA.shape, mode=[2])))
+        ]
+        if is_full_tile_m:
+            for k in cutlass.range_constexpr(tAcA.shape[2]):
+                for m in cutlass.range_constexpr(tAcA.shape[1]):
+                    if const_expr(is_even_m_smem) or tApA_tile_m[m]:
+                        cute.copy(
+                            thr_copy_A,
+                            tAmA[None, m, k_idx[k]],
+                            tAsA[(None, m, k), dst_idx],
+                            pred=pred_full_ks[k],
+                        )
+        else:
+            for k in cutlass.range_constexpr(tAcA.shape[2]):
+                for m in cutlass.range_constexpr(tAcA.shape[1]):
+                    if const_expr(is_even_m_smem) or tApA_tile_m[m]:
+                        pred_mk = cute.make_rmem_tensor(1, Boolean)
+                        pred_mk[0] = tApA_m[m] & pred_ks[k]
+                        cute.copy(
+                            thr_copy_A,
+                            tAmA[None, m, k_idx[k]],
+                            tAsA[(None, m, k), dst_idx],
+                            pred=cute.prepend_ones(pred_mk, up_to_rank=2),
+                        )
 
     return copy_fn, prefetch_from_gmem_fn if const_expr(
         gAIdx is not None
@@ -1496,6 +1540,7 @@ def gather_m_get_tma_copy_fn(
     sAIdx: cute.Tensor,  # (tile_M,)
     warp_idx: Int32,
     num_warps: int,
+    limit_m: Int32,
 ) -> Callable:
     tile_M = cute.size(sAIdx, mode=[0])
     tile_K = cute.size(sA[None, None, 0]) // tile_M
@@ -1517,6 +1562,15 @@ def gather_m_get_tma_copy_fn(
     tSR_sAIdx = warp_copy_AIdx_s2r.partition_S(sAIdx)
     tSR_rAIdx = load_s2r(tSR_sAIdx)  # ((4, 1), m_per_warp), compact stride ((1, 4), 4)
     m_per_warp = cute.size(tSR_rAIdx, mode=[1])
+    # OOB rows (past limit_m in a ragged tile) must read as zero, not row 0
+    # (the prefetched index there is zero-filled): clamp their gather index
+    # to -1, an OOB TMA coordinate, which hardware zero-fills.
+    tSR_cAIdx = warp_copy_AIdx_s2r.partition_S(cute.make_identity_tensor(tile_M))
+    for m in cutlass.range(m_per_warp, unroll_full=True):
+        for v in range(4):
+            tSR_rAIdx[v, m] = Int32(
+                cutlass.select_(tSR_cAIdx[v, m] < limit_m, tSR_rAIdx[v, m], Int32(-1))
+            )
 
     # Partition sA into single-instruction (4, atom_K) sub-tiles and pair with
     # the warp's RMEM index broadcast view via CopyBulkTensor2DGather4G2SOp.

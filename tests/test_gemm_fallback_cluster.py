@@ -42,6 +42,7 @@ from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacit
 from quack.gemm import gemm as quack_gemm
 from quack.gemm_sm100 import GemmSm100
 from quack.tile_scheduler import (
+    PersistenceMode,
     RasterOrderOption,
     VarlenMTileScheduler,
     VarlenMTileSchedulerArguments,
@@ -123,6 +124,17 @@ def test_fallback_cluster_defaults():
     assert mk((128, 128), (1, 1, 1)).fallback_cluster_shape_mnk is None  # equal
     clc_off = mk((256, 128), (4, 2, 1), use_clc_persistence=False)
     assert clc_off.fallback_cluster_shape_mnk is None
+    # post_init_attrs setattr's use_clc_persistence after construction; the
+    # fallback and CLC throttle must follow the final value (the scheduler
+    # mode does), or a static-scheduler kernel launches with a fallback
+    # cluster (duplicate tiles, signals to nonexistent peer ranks).
+    flipped = mk((128, 256), (1, 2, 1), use_clc_persistence=True)
+    flipped.use_clc_persistence = False
+    assert flipped.fallback_cluster_shape_mnk is None
+    assert flipped.clc_throttle_barrier is None
+    flipped.use_clc_persistence = True
+    assert flipped.fallback_cluster_shape_mnk == (1, 1, 1)
+    assert flipped.clc_throttle_barrier is not None
 
 
 @cute.kernel
@@ -172,6 +184,45 @@ def test_fallback_grant_decode():
             ]
         ),
     )
+
+
+@cute.kernel
+def _store_grid_x(grid_x: Int32, out: cute.Tensor):
+    if cute.arch.lane_idx() == 0:
+        out[0] = grid_x
+
+
+@cute.jit
+def _launch_varlen_grid(cu: cute.Tensor, out: cute.Tensor, total_m: Int32, num_batch: Int32):
+    # cta tile_m=128, cluster (4,2,1): block_size=512, ncluster_n=1 (ntile_n=2)
+    params = VarlenMTileScheduler.to_underlying_arguments(
+        VarlenMTileSchedulerArguments(
+            (None, 2, num_batch),
+            total_m,
+            cu,
+            RasterOrderOption.AlongN,
+            Int32(1),
+            (128, 256),
+            (4, 2, 1),
+            persistence_mode=PersistenceMode.CLC,
+        )
+    )
+    grid = VarlenMTileScheduler.get_grid_shape(params, Int32(148))
+    _store_grid_x(Int32(grid[0]), out).launch(grid=(1, 1, 1), block=(32, 1, 1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("total_m,num_batch", [(2**22, 2**22), (1536, 3), (0, 10000)])
+def test_varlen_m_grid_no_int32_overflow(total_m, num_batch):
+    """get_grid_shape's bound numerator total_m + L*(block-1) is 2^31 at
+    block_size=512 with 2^22 one-row sequences: it must not wrap Int32
+    negative when the true cluster count fits (cluster_M=4 candidates)."""
+    cu = torch.zeros(2, dtype=torch.int32, device="cuda")
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    _launch_varlen_grid(from_dlpack(cu), from_dlpack(out), Int32(total_m), Int32(num_batch))
+    block = 512
+    expect = 4 * ((total_m + num_batch * (block - 1)) // block)
+    assert out.item() == expect
 
 
 @requires_sm100
@@ -292,3 +343,112 @@ def test_gemm_forced_fallback_blockscaled(force_fallback, cluster_M, cluster_N):
     ref = torch.einsum("mkl,nkl->mnl", a_ref, b_ref)
     err = (mD.float() - ref).abs().max().item()
     assert err < 5e-3, f"quack vs dequant max_err={err}"
+
+
+@requires_sm100
+@pytest.mark.parametrize("dynamic,flip", [(True, False), (False, True)])
+def test_post_init_use_clc_persistence_flip(dynamic, flip):
+    """EpiMod.gemm with post_init_attrs flipping use_clc_persistence: the
+    fallback launch, load atoms, sched stages and CLC throttle must all
+    follow the flipped value (regression: fallback/throttle were frozen in
+    GemmSm100.__init__, so dynamic=True + flip to False launched a static
+    scheduler with a fallback cluster)."""
+    from quack.epilogue.frontend import gemm_epilogue
+
+    @gemm_epilogue()
+    def ident(acc):
+        return {"D": acc}
+
+    torch.manual_seed(5)
+    m, n, k = 1024, 1536, 512
+    A = torch.randn(m, k, dtype=DTYPE, device="cuda") / math.sqrt(k)
+    B = torch.randn(k, n, dtype=DTYPE, device="cuda") / math.sqrt(k)
+    D = torch.empty(m, n, dtype=DTYPE, device="cuda")
+    ident.gemm(
+        A,
+        B,
+        D,
+        epi_args={},
+        tile_M=128,
+        tile_N=256,
+        cluster_M=1,
+        cluster_N=2,
+        is_dynamic_persistent=dynamic,
+        b_kn=True,
+        post_init_attrs=(("use_clc_persistence", flip),),
+    )
+    ref = (A.float() @ B.float()).to(DTYPE)
+    torch.testing.assert_close(D, ref, atol=ATOL, rtol=RTOL)
+
+
+@requires_sm100
+def test_gemm_dense_k0_clears_accumulator():
+    """Dense K=0 through the low-level gemm: the MMA loop runs no iterations,
+    so the epilogue must zero the accumulator instead of copying stale TMEM
+    (dirty it with a real GEMM first; sliced operands keep valid strides)."""
+    torch.manual_seed(6)
+    l, m, n, k = 2, 1024, 768, 512
+    A = torch.randn(l, m, k, dtype=DTYPE, device="cuda")
+    B = torch.randn(l, n, k, dtype=DTYPE, device="cuda")
+    D = torch.empty(l, m, n, dtype=DTYPE, device="cuda")
+    _run_gemm(A, B, D, tile_M=128, tile_N=256, cluster_M=1, cluster_N=2)
+    A0 = torch.randn(l, m, 8, dtype=DTYPE, device="cuda")[:, :, :0]
+    B0 = torch.randn(l, n, 8, dtype=DTYPE, device="cuda")[:, :, :0]
+    D0 = torch.full((l, m, n), 7.0, dtype=DTYPE, device="cuda")
+    _run_gemm(A0, B0, D0, tile_M=128, tile_N=256, cluster_M=1, cluster_N=2)
+    assert torch.equal(D0, torch.zeros_like(D0))
+
+
+@cute.kernel
+def _pdl_producer(cu: cute.Tensor, delay_iters: Int32):
+    # Launch dependents early, sleep, THEN write the real partition.
+    cute.arch.griddepcontrol_launch_dependents()
+    for _ in cutlass.range(delay_iters):
+        cute.arch.inline_ptx("nanosleep.u32 {$r0};", read_only_args=[Int32(10000)])
+    if cute.arch.thread_idx()[0] == 0 and cute.arch.block_idx()[0] == 0:
+        cu[1] = Int32(200)
+        cute.arch.fence_acq_rel_gpu()
+
+
+@cute.jit
+def _launch_pdl_producer(cu: cute.Tensor, delay_iters: Int32, stream):
+    _pdl_producer(cu, delay_iters).launch(
+        grid=(8, 1, 1), block=(128, 1, 1), stream=stream, use_pdl=True
+    )
+
+
+@requires_sm100
+def test_varlen_m_pdl_predecessor_writes_cu_seqlens():
+    """PDL predecessor triggers dependents, then rewrites cu_seqlens_m: every
+    warp's initial varlen scan must wait (griddepcontrol) or MMA/epilogue
+    warps cache the stale partition and desync from the load warp (hang).
+    Trial 0 warms the compile; warm trials overlap for real."""
+    import cuda.bindings.driver as cuda
+
+    torch.manual_seed(7)
+    m, n, k = 384, 1024, 512
+    A = torch.randn(m, k, dtype=DTYPE, device="cuda") / math.sqrt(k)
+    B = torch.randn(2, n, k, dtype=DTYPE, device="cuda") / math.sqrt(k)
+    ref = torch.cat([A[:200].float() @ B[0].float().mT, A[200:].float() @ B[1].float().mT]).to(
+        DTYPE
+    )
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    for _ in range(3):
+        cu = torch.tensor([0, 384, 384], dtype=torch.int32, device="cuda")  # stale
+        D = torch.full((m, n), float("nan"), dtype=DTYPE, device="cuda")
+        _launch_pdl_producer(from_dlpack(cu), Int32(500), stream)
+        quack_gemm(
+            A,
+            B,
+            D,
+            C=None,
+            tile_count_semaphore=None,
+            tile_M=128,
+            tile_N=256,
+            cluster_M=1,
+            cluster_N=1,
+            persistent=True,
+            is_dynamic_persistent=True,
+            cu_seqlens_m=cu,
+        )
+        torch.testing.assert_close(D, ref, atol=ATOL, rtol=RTOL)
