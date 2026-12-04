@@ -737,21 +737,23 @@ class GemmBase:
             )
 
             def load_acc_and_fold(tRS_rD_, epi_coord, **kwargs):
-                load_acc_subtile(tRS_rD_, epi_coord, **kwargs)
                 epi_idx = cute.crd2idx(epi_coord, epi_tile_layout)
                 frag_base = ws_ptr + epi_idx * num_epi_threads * cute.size(tRS_rD_)
                 if const_expr(sliced is not None) and sliced:
                     # Sum the S-1 slices in split order, then add the result to this
                     # split's partial: the same order of f32 adds as the turnstile, so
-                    # the result is bitwise deterministic.
+                    # the result is bitwise deterministic. The partial is loaded only
+                    # after the fold so that it isn't live across the slice loads.
                     tRS_rWs = cute.make_rmem_tensor(tRS_rD_.shape, self.acc_dtype)
                     self._frag_stripe_op("load", frag_base, tidx, num_epi_threads, tRS_rWs)
                     for sl in cutlass.range_constexpr(1, self.split_k - 1):
                         self._frag_stripe_op(
                             "load_add", frag_base + sl * tile_elems, tidx, num_epi_threads, tRS_rWs
                         )
+                    load_acc_subtile(tRS_rD_, epi_coord, **kwargs)
                     tRS_rD_.store(tRS_rD_.load() + tRS_rWs.load())
                 else:
+                    load_acc_subtile(tRS_rD_, epi_coord, **kwargs)
                     self._frag_stripe_op("load_add", frag_base, tidx, num_epi_threads, tRS_rD_)
 
             finalizer_load_acc = load_acc_and_fold
