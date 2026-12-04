@@ -126,6 +126,9 @@ Constraints:
 from quack.gemm_base import reinterpret_packed_fp6 as _reinterpret_packed_fp6  # noqa: E402
 
 
+_UNSET = object()
+
+
 @dataclass(frozen=True)
 class _LoadMcastGeometry:
     """TMA load geometry of ONE cluster shape: this CTA's coordinate in the cluster
@@ -308,6 +311,7 @@ class GemmSm100(GemmTmaBase):
             self.mma_tiler = (*mma_tiler_mnk, 0)
         self.is_persistent = True
         self.use_clc_persistence = use_clc_persistence
+        self._clc_throttle_barrier_override = _UNSET
         # Tests can request a plain launch of the mixed kernel at the fallback shape.
         self._force_fallback_branch = False
         # Host-specialized dense K=0 (build_gemm_epi_plan sets this via
@@ -378,13 +382,15 @@ class GemmSm100(GemmTmaBase):
         # Multiple of 4 warps to increase/decrease number of registers
         assert self.threads_per_cta % 128 == 0
 
-    # CLC-derived state is computed from the CURRENT use_clc_persistence on
-    # every access, never frozen in __init__: the public post_init_attrs hook
-    # setattr's knobs on the constructed gemm object pre-trace, and the
-    # scheduler mode resolves from the final value (gemm_base
-    # get_scheduler_arguments) — a frozen fallback/throttle would desync
-    # from it (static scheduler + fallback launch duplicates tiles and
-    # signals nonexistent peer ranks; CLC without the throttle over-cancels).
+    # CLC-derived state is computed from the CURRENT persistence settings
+    # (is_persistent and use_clc_persistence) on every access, never frozen in
+    # __init__: the public post_init_attrs hook setattr's knobs on the
+    # constructed gemm object pre-trace, and the scheduler mode resolves from
+    # the final values (gemm_base.get_scheduler_arguments -> PersistenceMode.NONE
+    # when not is_persistent, CLC only when is_persistent and use_clc_persistence)
+    # — a frozen fallback/throttle would desync from it (non-CLC scheduler +
+    # fallback launch duplicates tiles and signals nonexistent peer ranks; CLC
+    # without the throttle over-cancels).
 
     @property
     def fallback_cluster_shape_mnk(self) -> Optional[Tuple[int, int, int]]:
@@ -392,7 +398,11 @@ class GemmSm100(GemmTmaBase):
         # that keeps the MMA intact. It divides the preferred shape along
         # each axis.
         fallback_mnk = (2 if self.use_2cta_instrs else 1, 1, 1)
-        if self.use_clc_persistence and tuple(self.cluster_shape_mnk) != fallback_mnk:
+        if (
+            self.is_persistent
+            and self.use_clc_persistence
+            and tuple(self.cluster_shape_mnk) != fallback_mnk
+        ):
             return fallback_mnk
         return None
 
@@ -410,11 +420,17 @@ class GemmSm100(GemmTmaBase):
         # producer/consumer alternation, so <= 1 credit is ever outstanding;
         # bar.sync also gives a hardware wakeup vs an mbarrier pipeline's
         # PHASECHK + NANOSLEEP polling.
-        if not self.use_clc_persistence:
+        if self._clc_throttle_barrier_override is not _UNSET:
+            return self._clc_throttle_barrier_override
+        if not (self.is_persistent and self.use_clc_persistence):
             return None
         return pipeline.NamedBarrier(
             barrier_id=int(NamedBarrierGemm.ClcThrottle), num_threads=2 * cute.arch.WARP_SIZE
         )
+
+    @clc_throttle_barrier.setter
+    def clc_throttle_barrier(self, value: Optional[pipeline.NamedBarrier]) -> None:
+        self._clc_throttle_barrier_override = value
 
     def _mma_inst_bits_k(self, kind: MmaKind) -> int:
         """Operand bits per tcgen05 instruction along K: 256 on SM10x. sm_107 adds 512-bit

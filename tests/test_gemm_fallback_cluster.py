@@ -142,6 +142,17 @@ def test_fallback_cluster_defaults():
     flipped.use_clc_persistence = True
     assert flipped.fallback_cluster_shape_mnk == (1, 1, 1)
     assert flipped.clc_throttle_barrier is not None
+    # Disabling is_persistent resolves the scheduler to PersistenceMode.NONE
+    # before checking use_clc_persistence; fallback and throttle must disable too.
+    flipped.is_persistent = False
+    assert flipped.fallback_cluster_shape_mnk is None
+    assert flipped.clc_throttle_barrier is None
+    flipped.is_persistent = True
+    assert flipped.fallback_cluster_shape_mnk == (1, 1, 1)
+    assert flipped.clc_throttle_barrier is not None
+    # Explicit post_init_attrs override of clc_throttle_barrier stays supported.
+    flipped.clc_throttle_barrier = None
+    assert flipped.clc_throttle_barrier is None
 
 
 @cute.kernel
@@ -298,7 +309,7 @@ def test_gemm_forced_fallback_varlen_m(force_fallback):
     when a stolen work id regresses (fallback grids raster across rows)."""
     torch.manual_seed(2)
     num_groups, n, k = 16, 1024, 512
-    lens = [384, 1024, 128, 896, 640, 512, 768, 256] * 2  # ragged, not tile-aligned
+    lens = [350, 1000, 100, 850, 610, 490, 730, 220] * 2  # ragged, not tile-aligned
     cu_seqlens_m = torch.tensor([0] + list(torch.tensor(lens).cumsum(0)), dtype=torch.int32).cuda()
     total_m = sum(lens)
     A = torch.randn(total_m, k, dtype=DTYPE, device="cuda") / math.sqrt(k)
