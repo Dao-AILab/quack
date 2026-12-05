@@ -72,9 +72,12 @@ class AuxOperandA:
       - ``bytes_per_stage()``: smem bytes per pipeline stage (stage-count
         heuristic input; must match the staged layout below).
       - ``make_smem_layout_staged(ab_stage)``: the (…, ab_stage) smem layout.
-      - ``make_tma(mAux)``: TMA atom + tma tensor for the gmem operand.
+      - ``make_tma(mAux)``: TMA atom + tma tensor for the gmem operand. The
+        atom's multicast config is baked in, so it must match ``multicast``
+        below: ``_make_tma_atoms_and_tensors`` with ``mcast_dim=cluster_N``
+        when multicasting, ``mcast_dim=1`` (non-multicast atom) otherwise.
       - ``gmem_slice(mAux, tile_coord_mnkl, batch_idx)``: the per-CTA-tile
-        gmem view whose last mode walks k-tiles (source for the block copy).
+        gmem view whose last mode walks k-tiles (source for the TMA copy).
       - ``multicast`` (optional, default True): False opts out of the A-side
         cluster multicast — small boxes (e.g. 128 B scale strips) load a full
         copy per CTA instead of splitting the box.

@@ -38,9 +38,8 @@ requires_sm100 = pytest.mark.skipif(
 )
 
 
-def _run_gemm(mA, mB, mD, mSFA, mSFB, fmt, mma_tiler_mn, cluster_shape_mn):
-    """quack.gemm.gemm on batch-last (mn, k, l) operands with an explicit tile and cluster,
-    on the CLC (dynamic persistent) scheduler."""
+def _run_gemm(mA, mB, mD, mSFA, mSFB, fmt, mma_tiler_mn, cluster_shape_mn, *, use_clc=True):
+    """quack.gemm.gemm on batch-last (mn, k, l) operands with an explicit tile and cluster."""
     gemm(
         mA.permute(2, 0, 1),
         mB.permute(2, 0, 1),
@@ -51,7 +50,7 @@ def _run_gemm(mA, mB, mD, mSFA, mSFB, fmt, mma_tiler_mn, cluster_shape_mn):
         tile_N=mma_tiler_mn[1],
         cluster_M=cluster_shape_mn[0],
         cluster_N=cluster_shape_mn[1],
-        is_dynamic_persistent=True,
+        is_dynamic_persistent=use_clc,
         SFA=mSFA,
         SFB=mSFB,
         bs_format_a=fmt,
@@ -633,6 +632,11 @@ def test_scale_layout_matches_cublas(mn, sf_k, l):
         ((256, 192), (2, 1), 256, 384, 256),
         ((256, 192), (2, 1), 512, 192, 512),
         ((256, 256), (2, 1), 512, 256, 512),
+        # Size-8 preferred shapes: test their multicast partitions without CLC stealing.
+        ((256, 256), (4, 2), 1024, 512, 512),
+        ((256, 128), (4, 2), 1024, 256, 512),
+        ((256, 256), (2, 4), 512, 1024, 512),
+        ((256, 128), (2, 4), 512, 512, 512),
     ],
 )
 def test_blockscaled_mxfp8_quantized(mma_tiler_mn, cluster_shape_mn, m, n, k):
@@ -646,14 +650,25 @@ def test_blockscaled_mxfp8_quantized(mma_tiler_mn, cluster_shape_mn, m, n, k):
     mSFA = scale_view_for_kernel(a_sc, m, k // sf_vec, l)
     mSFB = scale_view_for_kernel(b_sc, n, k // sf_vec, l)
 
-    _run_gemm(mA, mB, mD, mSFA, mSFB, "mxfp8_e4m3", mma_tiler_mn, cluster_shape_mn)
+    _run_gemm(
+        mA,
+        mB,
+        mD,
+        mSFA,
+        mSFB,
+        "mxfp8_e4m3",
+        mma_tiler_mn,
+        cluster_shape_mn,
+        use_clc=cluster_shape_mn not in ((4, 2), (2, 4)),
+    )
 
     # Reference: dequant matmul (a_ref/b_ref are already dequantized)
     d_ref = torch.einsum("mkl,nkl->mnl", a_ref, b_ref)
     err = (mD.float() - d_ref).abs().max().item()
     assert err < 5e-3, f"quack vs dequant max_err={err}"
 
-    # Compare cuBLAS on identical operand bits and scale bytes, at BF16 precision.
+    # Compare cuBLAS on identical operand bits and scale bytes: bit-exact
+    # (same tcgen05 accumulation), so assert exact equality, not 1-ulp.
     from torch.nn.functional import scaled_mm as F_scaled_mm, ScalingType, SwizzleType
 
     a_cub = mA[:, :, 0].contiguous()
@@ -671,9 +686,7 @@ def test_blockscaled_mxfp8_quantized(mma_tiler_mn, cluster_shape_mn, m, n, k):
         swizzle_b=SwizzleType.SWIZZLE_32_4_4,
         output_dtype=torch.bfloat16,
     )
-    torch.testing.assert_close(
-        mD.squeeze(-1), out_cublas, rtol=torch.finfo(mD.dtype).eps, atol=1e-7
-    )
+    torch.testing.assert_close(mD.squeeze(-1), out_cublas, rtol=0, atol=0)
 
 
 @requires_sm100
