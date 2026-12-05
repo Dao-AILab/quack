@@ -133,7 +133,8 @@ def _select_fwd_config(
       at ``tpr <= 32`` (1 warp/row = pure warp-shuffle reduction with no
       cross-warp smem barrier, beating ``tpr=64`` by up to 13% at ``N=1024`` on
       B200), while ``1024 < N <= 2048`` bumps to ``tpr=64`` (cutting elements
-      per thread from 64 to 32, +3-11% at ``N=2048``). Wider rows use 1 row/CTA
+      per thread from 64 to 32, +3-11% at ``N=2048``), except 16-bit LayerNorm
+      on SM10x, which stays at ``tpr=32`` (3-16% faster on B200). Wider rows use 1 row/CTA
       (128 threads when per-CTA ``tile_n < 16K``, 256 threads at ``>= 16K`` to
       cap per-thread elements and avoid LN spills on A100/RTX 4090 where 128
       threads at 16K LN is 1.10-1.17x slower).
@@ -172,7 +173,11 @@ def _select_fwd_config(
             # 1 warp/row: pure warp-shuffle reduction with no cross-warp smem barrier.
             nt, tpr = 128, 32
         elif N <= 2048:
-            nt, tpr = 128, 64
+            # 16-bit LayerNorm on SM10x stays at 1 warp/row: its two reductions
+            # make the cross-warp smem barrier of tpr=64 cost more than the
+            # halved elements per thread save (3-16% on B200).
+            nt = 128
+            tpr = 32 if arch_major == 10 and is_layernorm and dtype_width < 32 else 64
         else:
             tile_n_est = N // cn
             nt = tpr = 256 if tile_n_est >= 16 * 1024 else 128

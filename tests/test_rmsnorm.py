@@ -980,6 +980,24 @@ def test_rmsnorm_bwd_tuned_dispatch():
     torch.testing.assert_close(dw, dw_ref, atol=2 * TOLERANCES[dtype], rtol=1e-3)
 
 
+def test_rmsnorm_fwd_config_narrow_rows_tpr():
+    """1024 < N <= 2048: on SM10x, 16-bit LayerNorm keeps 1 warp/row; RMSNorm, fp32 and
+    other archs keep tpr=64."""
+
+    def tpr(N, width, arch_major, is_layernorm):
+        return RmsNormFwdConfig.from_analytical_heuristic(
+            N, width, arch_major=arch_major, arch_minor=0, is_layernorm=is_layernorm
+        ).threads_per_row
+
+    for N in (1152, 1536, 2048):
+        assert tpr(N, 16, 10, True) == 32
+        assert tpr(N, 16, 10, False) == 64
+        assert tpr(N, 32, 10, True) == 64
+        assert tpr(N, 16, 9, True) == 64
+    assert tpr(1024, 16, 10, True) == 32
+    assert tpr(2304, 16, 10, True) == 128
+
+
 def test_rmsnorm_fwd_tuned_requires_config():
     """rmsnorm_fwd_tuned.fn (bypassing autotune) must raise without a config."""
     _device_capacity_or_skip()
