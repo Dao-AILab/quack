@@ -168,13 +168,17 @@ def _rms_final_reduce_out(
         fill_val = float("inf") if eps == 0.0 else (float("nan") if eps < 0.0 else eps**-0.5)
         rstd.fill_(fill_val)
         return
-    x = ensure_last_dim_contiguous(x)
-    x_dtype = torch2cute_dtype_map[x.dtype]
     # Vector width must divide N (predicate_k is per-vector), row stride, base
     # pointer alignment (e.g. sliced sink views from autotuned gemm_rms where
     # worst-case allocation is wider than the winning config's n_tiles), and
     # the 16-byte load width.
-    vecsize = common_vecsize(N, x)
+    if x.is_contiguous() and not x.data_ptr() & 15:
+        # Common case (see fast_path_note in compile_utils).
+        vecsize = math.gcd(N, 16 // x.element_size())
+    else:
+        x = ensure_last_dim_contiguous(x)
+        vecsize = common_vecsize(N, x)
+    x_dtype = torch2cute_dtype_map[x.dtype]
     compiled_fn = _compile_rms_final_reduce(x_dtype, N, vecsize)
     compiled_fn(x, rstd, scale, eps)
 
