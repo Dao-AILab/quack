@@ -25,6 +25,7 @@ from cutlass import Int32, Uint32, Float32, Boolean, const_expr
 from cutlass.cutlass_dsl import if_generate, select_
 from cutlass.tensor_utils import LayoutEnum
 from cutlass.cute.experimental import iket, is_preferred_cluster
+from cutlass.experimental import primitives as prims
 
 
 from quack.pipeline import (
@@ -279,6 +280,12 @@ class GemmSm100(GemmTmaBase):
     @property
     def is_rubin(self) -> bool:
         return self.capacity_arch == (10, 7)
+
+    @property
+    def use_early_a(self) -> bool:
+        """Use a split A-empty mbarrier with tcgen05.commit
+        sync_restrict::shared::read::mma::a on Rubin (sm_107) TMA mainloops."""
+        return self.is_rubin and not self.gather_A
 
     EpilogueArguments = GemmTmaBase.EpilogueArguments
     EpilogueParams = GemmTmaBase.EpilogueParams
@@ -694,6 +701,7 @@ class GemmSm100(GemmTmaBase):
             self.occupancy,
             self.epi_smem_warp_shape_mnk(),
             tmem_alloc_cols(self.capacity_arch),
+            self.use_early_a,
         )
         # With CLC the try_cancel response lands directly in the consumer slot, so
         # the next query can only be issued once all consumers (cluster-wide)
@@ -1436,6 +1444,19 @@ class GemmSm100(GemmTmaBase):
             fallback_cluster_layout_vmnk=fallback_cluster_layout_vmnk,
             is_pref=is_pref,
         )
+        # Early-A: ONE combined full barrier (MMA waits once, producer
+        # arms expect_tx once), split only the empty side: an extra
+        # A-empty mbarrier array whose commit is
+        # sync_restrict::shared::read::mma::a. Same arrive count/mask as
+        # the combined empty (conservative). B/SFA/SFB release via the
+        # ordinary combined commit (UTCCP is tcgen05.cp, not tracked).
+        a_empty = None
+        if const_expr(self.use_early_a):
+            a_empty = pipeline.MbarrierArray(
+                pipeline.alloc_reserved_mbarrier(self.ab_stage, multiplier=1),
+                self.ab_stage,
+                (pipeline.PipelineOp.TCGen05Mma, ab_pipeline.sync_object_empty.cg),
+            )
         epi_pipeline = None
         if const_expr(has_epi_load):
             epi_pipeline = self.make_epi_pipeline(tx_count=self.epi_load_bytes_per_stage)
@@ -1674,7 +1695,17 @@ class GemmSm100(GemmTmaBase):
                     k_tile_total, split_idx
                 )
                 iket.range_push("tma_load")
-                if const_expr(not self.gather_A):
+                if const_expr(self.use_early_a):
+                    ab_producer_state = self.load_tma_early_a(
+                        ab_pipeline,
+                        ab_producer_state,
+                        a_empty,
+                        copy_A,
+                        [copy_B, copy_SFA, copy_SFB],
+                        k_tile_cnt,
+                        k_tile_start=k_tile_start,
+                    )
+                elif const_expr(not self.gather_A):
                     ab_producer_state = self.load_tma(
                         ab_pipeline,
                         ab_producer_state,
@@ -1717,6 +1748,18 @@ class GemmSm100(GemmTmaBase):
                 iket.range_pop()
             # Wait A/B buffer empty
             if warp_idx == self.ab_load_warp_id:
+                if const_expr(self.use_early_a):
+                    # Wait on all A-empty stages on every CTA before exiting,
+                    # mirroring PipelineTmaUmma.producer_tail: multicast
+                    # tcgen05.commit arrivals to a_empty across cluster peers
+                    # have no guaranteed ordering with each other or with
+                    # ab_pipeline's empty barriers. Clone ab_producer_state
+                    # because producer_tail advances it across all stages
+                    # (flipping phase).
+                    a_tail_state = ab_producer_state.clone()
+                    for _ in cutlass.range_constexpr(self.ab_stage):
+                        a_empty.wait(a_tail_state.index, a_tail_state.phase)
+                        a_tail_state.advance()
                 ab_pipeline.producer_tail(ab_producer_state)
 
         # Specialized scheduler warp
@@ -2059,6 +2102,7 @@ class GemmSm100(GemmTmaBase):
                     copy_s2t_sfa,
                     copy_s2t_sfb,
                     sf_valid_insts,
+                    a_empty=a_empty,
                 )
                 iket.range_pop()
                 # Advance to next tile
@@ -2566,6 +2610,52 @@ class GemmSm100(GemmTmaBase):
         return ab_producer_state, a_prefetch_consumer_state
 
     @cute.jit
+    def load_tma_early_a(
+        self,
+        ab_pipeline,
+        ab_producer_state,
+        a_empty,
+        copy_A,
+        rest_copy_fns,
+        k_tile_cnt: Int32,
+        k_tile_start: Int32 | int = 0,
+    ):
+        """Empty-split load loop: wait A-empty, arm the combined full
+        barrier + issue A, then wait rest-empty + issue B/SF. A TMA for
+        stage s issues as soon as the early commit frees it, without
+        waiting for the ordinary completion commit on the same index;
+        the MMA still waits one combined full barrier."""
+        peek_a_empty = Boolean(True)
+        peek_ab_empty = Boolean(True)
+        if 0 < k_tile_cnt:
+            peek_a_empty = a_empty.try_wait(ab_producer_state.index, ab_producer_state.phase)
+            peek_ab_empty = ab_pipeline.producer_try_acquire(ab_producer_state)
+        for k_tile in cutlass.range(k_tile_cnt, unroll=1):
+            if not peek_a_empty:
+                a_empty.wait(ab_producer_state.index, ab_producer_state.phase)
+            # Arm combined full (leader only, as producer_acquire does)
+            # before A TMA so its tx lands on the armed phase.
+            if ab_pipeline.is_leader_cta:
+                ab_pipeline.sync_object_full.arrive(
+                    ab_producer_state.index, ab_pipeline.producer_mask
+                )
+            tma_bar_ptr = ab_pipeline.producer_get_barrier(ab_producer_state)
+            copy_A(k_tile_start + k_tile, ab_producer_state.index, tma_bar_ptr=tma_bar_ptr)
+            if not peek_ab_empty:
+                ab_pipeline.sync_object_empty.wait(ab_producer_state.index, ab_producer_state.phase)
+            for copy_fn in rest_copy_fns:
+                if const_expr(copy_fn is not None):
+                    copy_fn(k_tile_start + k_tile, ab_producer_state.index, tma_bar_ptr=tma_bar_ptr)
+            ab_pipeline.producer_commit(ab_producer_state)
+            ab_producer_state.advance()
+            peek_a_empty = Boolean(True)
+            peek_ab_empty = Boolean(True)
+            if k_tile + 1 < k_tile_cnt:
+                peek_a_empty = a_empty.try_wait(ab_producer_state.index, ab_producer_state.phase)
+                peek_ab_empty = ab_pipeline.producer_try_acquire(ab_producer_state)
+        return ab_producer_state
+
+    @cute.jit
     def mma(
         self,
         ab_pipeline: cutlass.pipeline.PipelineAsync,
@@ -2584,6 +2674,7 @@ class GemmSm100(GemmTmaBase):
         copy_s2t_sfa: Optional[Callable] = None,
         copy_s2t_sfb: Optional[Callable] = None,
         sf_valid_insts_last_tile: Optional[Int32] = None,
+        a_empty=None,
     ) -> Tuple[cutlass.pipeline.PipelineState, cutlass.pipeline.PipelineState, cute.TiledMma]:
         blockscaled = const_expr(copy_s2t_sfa is not None)
         if const_expr(blockscaled):
@@ -2674,7 +2765,23 @@ class GemmSm100(GemmTmaBase):
                     else:
                         cute.gemm(tiled_mma, acc, tCrA[k_blk_coord], tCrB[k_blk_coord], acc)
                         tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
-                # Async arrive AB buffer empty
+                # Async arrive AB buffer empty. Early-A first: its
+                # sync_restrict commit fires when A reads finish; the
+                # ordinary rest commit (B/SF/UTCCP) tracks completion.
+                # Multiple commits over the same MMAs (AB + acc) are
+                # already the norm here.
+                if const_expr(self.use_early_a):
+                    with cute.arch.elect_one():
+                        prims.tcgen05_commit(
+                            a_empty.get_barrier(ab_consumer_state.index).to_llvm_ptr(),
+                            multicast_mask=ab_pipeline.consumer_mask,
+                            smem_a_read=True,
+                            group=(
+                                prims.CTAGroup.CTA_2
+                                if const_expr(self.use_2cta_instrs)
+                                else prims.CTAGroup.CTA_1
+                            ),
+                        )
                 ab_pipeline.consumer_release(ab_consumer_state)
             ab_consumer_state.advance()
             # Peek (try_wait) AB buffer full for k_tile = k_tile + 1
@@ -3113,6 +3220,7 @@ class GemmSm100(GemmTmaBase):
         occupancy: int,
         warp_shape_mnk: Tuple[int, int, int] | None = None,
         tmem_cols: int = 512,
+        early_a: bool = False,
     ) -> Tuple[int, int, int]:
         """Computes the number of stages for A/B/C operands based on heuristics.
 
@@ -3307,14 +3415,15 @@ class GemmSm100(GemmTmaBase):
             )
 
         # Account for stage-dependent overheads that depend on ab_stage/epi_stage:
-        # (1) RESERVED smem (mbarriers + sched/tmem helpers) exceeding the
-        # initial 1024 B quantum on high-stage small tiles, and
-        # (2) 1024 B alignment padding on sSFA / sSFB / sD / TileStore in
-        # SharedStorage when staged bytes are not 1024-aligned (e.g. odd stages
-        # of 512 B SF or gated aux tiles). Decrement stages only when slack is exceeded.
+        # (1) RESERVED smem (mbarriers + sched/tmem helpers, plus early_a
+        # a_empty barriers) exceeding the initial 1024 B quantum on high-stage
+        # small tiles, and (2) 1024 B alignment padding on sSFA / sSFB / sD /
+        # TileStore in SharedStorage when staged bytes are not 1024-aligned
+        # (e.g. odd stages of 512 B SF or gated aux tiles). Decrement stages
+        # only when slack is exceeded.
         def _stage_overhead(n_ab: int, n_epi: int) -> int:
             ov = (
-                cls._reserved_mbar_bytes(n_ab, num_acc_stage, epi_c_stage, prefetch_A_idx)
+                cls._reserved_mbar_bytes(n_ab, num_acc_stage, epi_c_stage, prefetch_A_idx, early_a)
                 - 1024
                 + _epi_align_pad(n_epi)
             )
@@ -3358,6 +3467,7 @@ class GemmSm100(GemmTmaBase):
         num_acc_stage: int,
         epi_c_stage: int,
         prefetch_A_idx: Literal[None, "varlen_m", "varlen_k"],
+        early_a: bool = False,
     ) -> int:
         """RESERVED-partition bytes rounded up to the 1024 B alignment quantum
         ahead of 1024-aligned USER buffers (always >= 1024)."""
@@ -3371,7 +3481,7 @@ class GemmSm100(GemmTmaBase):
             + 16
             + (32 if prefetch_A_idx == "varlen_m" else 0)
         )
-        per_ab_stage = 16 + (16 if prefetch_A_idx == "varlen_k" else 0)
+        per_ab_stage = 16 + (8 if early_a else 0) + (16 if prefetch_A_idx == "varlen_k" else 0)
         total = fixed + per_ab_stage * ab_stage
         return max(1024, ((total + 1023) // 1024) * 1024)
 

@@ -98,8 +98,11 @@ def test_num_acc_stage_upgrade(legacy, acc_cols, sf_cols, tmem_cols, expected):
 def test_reserved_mbar_bytes_bumps_above_1kb_only_when_needed():
     # Normal SM100/Rubin stage counts stay inside the legacy 1 KB reserved budget.
     assert GemmSm100._reserved_mbar_bytes(6, 2, 4, None) == 1024
-    # Large ab_stage on Rubin 334848 B smem (small tiles) pushes RESERVED past 1 KB.
+    assert GemmSm100._reserved_mbar_bytes(9, 2, 4, None, early_a=True) == 1024
+    # Large ab_stage on Rubin 334848 B smem (small tiles or early_a a_empty array)
+    # pushes RESERVED past 1 KB and reserves a second 1 KB quantum.
     assert GemmSm100._reserved_mbar_bytes(52, 2, 4, None) == 2048
+    assert GemmSm100._reserved_mbar_bytes(52, 2, 0, None, early_a=True) == 2048
 
 
 def test_compute_stages_accounts_for_blockscaled_sf_alignment_padding(monkeypatch):
