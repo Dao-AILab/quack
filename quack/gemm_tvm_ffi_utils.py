@@ -105,12 +105,13 @@ def validate_blockscaled_sf(
     (one instruction per SF block for mxfp8; see GemmSm100.mma), so the pad
     may be arbitrary bytes — torch.empty buffers are fine.
 
-    For dense ragged K, mxfp8 (any K) and mxfp4/nvfp4 (K % 64 == 0) likewise
-    skip all-pad instructions (falling back to narrow-K on Rubin when K ends
-    mid wide instruction), so arbitrary pad bytes are safe. Whenever a dense
-    call ends mid-MMA-instruction (fp4 K % 64 != 0), caller SF pad slots within
-    that final instruction must be finite (not e8m0 0xFF / e4m3 NaN); QuACK
-    quantizers and ``pack_scale_2d_to_blocked_contig`` zero-pad them.
+    For dense ragged K, non-breuse mxfp8 (any K) and mxfp4/nvfp4 (K % 64 == 0)
+    likewise skip all-pad instructions (falling back to narrow-K on Rubin when
+    K ends mid wide instruction), so arbitrary pad bytes are safe. Whenever a
+    dense call ends mid-MMA-instruction (fp4 K % 64 != 0, or explicit Rubin
+    breuse with K % wide_inst_k != 0), caller SF pad slots within that final
+    instruction must be finite (not e8m0 0xFF / e4m3 NaN); QuACK quantizers
+    and ``pack_scale_2d_to_blocked_contig`` zero-pad them.
     Returns (sf_dtype, sf_vec_size) as (cutlass dtype, int).
     """
     varlen_m = num_batches is not None and not varlen_k
@@ -661,8 +662,12 @@ def compile_gemm_kernel(
     cd_packed=None,
     a_mma_dtype=None,
     b_mma_dtype=None,
+    breuse=False,
 ):
     """Build GemmCls instance, apply SM90 partial, and cute.compile with TVM-FFI."""
+    assert not breuse or tuple(device_capacity) == (10, 7), (
+        f"breuse (collector::b) is Rubin sm_107-only, got capacity {device_capacity}"
+    )
     split_k_kwargs = {}
     if split_k != 1:
         assert device_capacity[0] in [9, 10, 11, 12], "split_k requires SM90/SM100/SM120"
@@ -705,6 +710,7 @@ def compile_gemm_kernel(
             sf_vec_size=sf_vec_size,
             a_mma_dtype=a_mma_dtype,
             b_mma_dtype=b_mma_dtype,
+            breuse=breuse,
             **split_k_kwargs,
         )
     gemm_obj = GemmCls(

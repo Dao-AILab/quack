@@ -8,7 +8,7 @@ import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils_og
 import cutlass.utils.rubin_helpers as rubin_helpers
 from cutlass.cutlass_dsl import Numeric, dsl_user_op
-from cutlass.cute.nvgpu import OperandMajorMode
+from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
 
 
 class MmaKind(Enum):
@@ -55,11 +55,30 @@ def make_tiled_mma(
     acc_dtype=cutlass.Float32,
     sf_dtype=None,
     sf_vec_size=None,
+    breuse=False,
 ) -> cute.TiledMma:
     """tcgen05 tiled MMA for one instruction shape (M, N, K). K, in operand bits, selects
-    the form: 256 on SM10x, 512 for sm_107's fp8/fp4 forms."""
+    the form: 256 on SM10x, 512 for sm_107's fp8/fp4 forms.
+
+    ``breuse`` (Rubin B-collector keep/reuse, tiler_M = 2*inst_M) returns
+    the Rubin wrapper whose ``with_bkeep()``/``with_breuse()`` derive the
+    FILL/LASTUSE pair. 2-CTA breuse needs the M permutation
+    ``(inst_M//2, 2, 2):(1, inst_M, inst_M//2)`` (per-CTA rows, CTA index,
+    REST_M half) so each CTA's two halves are one contiguous 256-row block
+    instead of interleaved; 1-CTA is already contiguous (CUTLASS Rubin
+    dense/blockscaled examples)."""
     k_bits = inst_mnk[2] * kind.k_element_bits
+    if breuse:
+        assert k_bits == 512, f"breuse requires the 512-bit wide-K form, got {k_bits}-bit"
     if k_bits == 512:
+        permutation_mnk = None
+        if breuse and cta_group is tcgen05.CtaGroup.TWO:
+            inst_m, inst_n, inst_k = inst_mnk
+            permutation_mnk = (
+                cute.make_layout((inst_m // 2, 2, 2), stride=(1, inst_m, inst_m // 2)),
+                inst_n,
+                inst_k,
+            )
         if kind is MmaKind.F8F6F4:
             fp8 = (cutlass.Float8E4M3FN, cutlass.Float8E5M2)
             assert a_dtype in fp8 and b_dtype in fp8, (
@@ -67,10 +86,25 @@ def make_tiled_mma(
                 f"got {a_dtype} x {b_dtype}"
             )
             return rubin_helpers.make_trivial_tiled_mma(
-                a_dtype, b_dtype, a_major, b_major, acc_dtype, cta_group, inst_mnk
+                a_dtype,
+                b_dtype,
+                a_major,
+                b_major,
+                acc_dtype,
+                cta_group,
+                inst_mnk,
+                permutation_mnk=permutation_mnk,
             )
         return rubin_helpers.make_blockscaled_trivial_tiled_mma(
-            a_dtype, b_dtype, a_major, b_major, sf_dtype, sf_vec_size, cta_group, inst_mnk
+            a_dtype,
+            b_dtype,
+            a_major,
+            b_major,
+            sf_dtype,
+            sf_vec_size,
+            cta_group,
+            inst_mnk,
+            permutation_mnk=permutation_mnk,
         )
     # 384-bit (K96 mxf4nvf4) exists in the DSL op but is deliberately not
     # selected anywhere; see GemmSm100._mma_inst_bits_k.

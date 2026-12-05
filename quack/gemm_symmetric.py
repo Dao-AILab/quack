@@ -289,7 +289,7 @@ def _build_gemm_symmetric_plan(
             "Dynamic persistent tile scheduler in SM90 requires a semaphore in GMEM"
         )
 
-    cta_tm = cta_tile_shape_m(tile_M, cluster_M, device_capacity[0], SFA is not None)
+    cta_tm = cta_tile_shape_m(tile_M, cluster_M, device_capacity[0], SFA is not None, False)
     assert cta_tm * cluster_M == tile_N * cluster_N, (
         f"gemm_symmetric requires a square cluster footprint (cta_tile_m * cluster_m == "
         f"tile_n * cluster_n), got {cta_tm * cluster_M} vs {tile_N * cluster_N}"

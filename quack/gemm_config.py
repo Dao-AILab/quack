@@ -103,24 +103,39 @@ class GemmConfig:
     device_capacity: int = 9
     # whether to use TMA gather (vs normal cp.async) for gather_A on SM100
     use_tma_gather: bool = False
+    # Rubin B-collector keep/reuse: tile_m is twice the MMA inst M (256 1CTA /
+    # 512 2CTA, per-CTA M=256), each B slab feeds a FILL->LASTUSE pair over
+    # two accumulator M-halves. Geometry alone cannot disambiguate
+    # tile256-1CTA-breuse from the tile256-2CTA default, hence the flag.
+    breuse: bool = False
 
 
-def is_2cta_sm100(tile_m: int, cluster_m: int, blockscaled: bool = False) -> bool:
+def is_2cta_sm100(
+    tile_m: int, cluster_m: int, blockscaled: bool = False, breuse: bool = False
+) -> bool:
     """Whether SM100/SM110 selects 2-CTA MMA instructions (splitting tile_m
     across the CTA pair): even cluster_m with tile_m in {128, 256} (dense) or
-    {256} only (blockscaled). Single source of truth shared by
-    ``GemmSm100.use_2cta_instrs`` and ``cta_tile_shape_m``."""
+    {256} only (blockscaled). Under breuse tile_m is twice inst M, so
+    tile512 is 2-CTA and tile256 is 1-CTA even with even cluster_m
+    (cluster parity for tile512 is enforced by validation). Single source
+    of truth shared by ``GemmSm100.use_2cta_instrs`` and ``cta_tile_shape_m``."""
+    if breuse:
+        return tile_m == 512
     valid_2cta_m = (256,) if blockscaled else (128, 256)
     return cluster_m % 2 == 0 and tile_m in valid_2cta_m
 
 
 def cta_tile_shape_m(
-    tile_m: int, cluster_m: int, device_capacity: int, blockscaled: bool = False
+    tile_m: int,
+    cluster_m: int,
+    device_capacity: int,
+    blockscaled: bool = False,
+    breuse: bool = False,
 ) -> int:
     """Per-CTA M tile. Tile schedulers, OOB limits, and reduce-sink partial
     slots all count M in this unit — host-side buffers sized per M tile must
     use it too."""
-    if device_capacity in (10, 11) and is_2cta_sm100(tile_m, cluster_m, blockscaled):
+    if device_capacity in (10, 11) and is_2cta_sm100(tile_m, cluster_m, blockscaled, breuse):
         return tile_m // 2
     return tile_m
 
@@ -131,9 +146,10 @@ def blockscaled_config_ok(
     """Can this config run a blockscaled GEMM (SM100 tcgen05 MMA, or SM120
     warp MMA)? THE single statement of the constraint set — all autotune and
     fallback paths call this. ``device_minor`` is the device's minor arch
-    (7 = Rubin); no blockscaled legality is minor-specific yet, but callers
-    thread it so Rubin-only shapes gate here when they land."""
+    (7 = Rubin); breuse shapes gate on it."""
     cap = c.device_capacity if device_capacity is None else device_capacity
+    if c.breuse and (cap, device_minor) != (10, 7):
+        return False
     if cap == 12:
         # SM120 warp-MMA blockscaled (MXFP8): the SF smem layouts and fragment
         # partition helpers are whole-128-tile granular, and SM120 has no TMA multicast.
@@ -150,8 +166,9 @@ def blockscaled_config_ok(
         cap in (10, 11)
         and not c.swap_ab  # untested with blockscaled; SFA/SFB would swap too
         and c.tile_k is None  # tile_k is derived from the MMA instruction
-        and c.tile_m in (128, 256)
-        and (c.tile_m != 256 or c.cluster_m % 2 == 0)
+        # breuse: tile_m = 2*inst_m (256 1CTA any cluster_m, 512 2CTA even)
+        and c.tile_m in ((256, 512) if c.breuse else (128, 256))
+        and (c.tile_m != (512 if c.breuse else 256) or c.cluster_m % 2 == 0)
         # SF tmem datapath is 64-N granular; tcgen05 MMA N is capped at 256
         and c.tile_n % 64 == 0
         and 64 <= c.tile_n <= 256
@@ -187,7 +204,25 @@ def config_supports(
     max_cluster = 16 if cap in (9, 10) else (8 if cap == 11 else 1)
     if cm * cn > max_cluster:
         return False
-    if cap in (10, 11) and config.tile_m == 256 and cm % 2 != 0:
+    if config.breuse:
+        # Rubin-only, wide-K fp8/blockscaled (dtype gate in config_valid and
+        # kernel), tiler_N == inst_N so 32 <= tile_n <= 256 (step 32 covers
+        # 2-CTA MN-major B too), tile_k wide-aligned, plain path only.
+        if (cap, device_minor) != (10, 7):
+            return False
+        if (
+            config.tile_m not in (256, 512)
+            or not (32 <= config.tile_n <= 256)
+            or config.tile_n % 32 != 0
+        ):
+            return False
+        if config.tile_k is not None and config.tile_k % 64 != 0:
+            return False
+        if config.tile_m == 512 and cm % 2 != 0:
+            return False
+        if config.swap_ab or gather_A or varlen_m or config.split_k != 1:
+            return False
+    if not config.breuse and cap in (10, 11) and config.tile_m == 256 and cm % 2 != 0:
         return False
     if (gather_A or varlen_m) and config.swap_ab:
         return False
@@ -307,7 +342,7 @@ def _get_sm100_configs(
     tile_mn_cluster_clc_vals = [
         (tmc, use_clc) for tmc in tile_mn_cluster_vals for use_clc in (True, False)
     ] + [(tmc, True) for tmc in tile_mn_cluster_vals_clc_only]
-    return [
+    configs = [
         GemmConfigCls(
             tile_m=m,
             tile_n=n,
@@ -322,6 +357,38 @@ def _get_sm100_configs(
             tile_mn_cluster_clc_vals, swap_ab_vals, use_tma_gather_vals
         )
     ]
+    # Rubin (10, 7) B-collector keep/reuse candidates (fp8/blockscaled only;
+    # pruned by config_valid on non-Rubin devices and unsupported dtypes/modes).
+    breuse_tile_n_vals = [64, 128, 160, 192, 224, 256]
+    breuse_cluster_vals = (
+        [(256, n, (1, 1)) for n in breuse_tile_n_vals]
+        + [(256, n, (1, 2)) for n in breuse_tile_n_vals]
+        + [(256, n, (2, 1)) for n in breuse_tile_n_vals]
+        + [(256, n, (2, 2)) for n in breuse_tile_n_vals]
+        + [(512, n, (2, 1)) for n in breuse_tile_n_vals]
+        + [(512, n, (2, 2)) for n in breuse_tile_n_vals]
+    )
+    breuse_clc_only = [(512, n, (4, 2)) for n in breuse_tile_n_vals] + [
+        (512, n, (2, 4)) for n in breuse_tile_n_vals
+    ]
+    breuse_clc_vals = [
+        (tmc, use_clc) for tmc in breuse_cluster_vals for use_clc in (True, False)
+    ] + [(tmc, True) for tmc in breuse_clc_only]
+    configs.extend(
+        GemmConfigCls(
+            tile_m=m,
+            tile_n=n,
+            cluster_m=cm,
+            cluster_n=cn,
+            swap_ab=False,
+            max_swizzle_size=8,
+            is_dynamic_persistent=use_clc,
+            use_tma_gather=False,
+            breuse=True,
+        )
+        for (m, n, (cm, cn)), use_clc in breuse_clc_vals
+    )
+    return configs
 
 
 def _get_sm120_configs(

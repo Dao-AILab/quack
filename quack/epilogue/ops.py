@@ -1116,23 +1116,26 @@ class TileStore(EpiOp):
             # Gated aux is half of D's N, but make_tiled_copy_S inherits D's full-N
             # tiler and over-emits 2x — harmless under (4,1) (stride-0 duplicate),
             # corrupting under (2,2) (cta_tile_m=64 + 2-CTA). Retile from aux's own
-            # tile: one thread per (M row, N warp) = the tmem_load ownership of regs.
-            cta_tile_aux_m = gemm.cta_tile_shape_mnk[0]
+            # epi subtile: one thread per (M row, N warp) = the tmem_load ownership
+            # of regs. Using epi_tile M (128 under breuse's EPI_M=2, equal to
+            # cta_tile_m otherwise) handles both EPI_M=1 and breuse EPI_M=2.
+            epi_tile_aux = getattr(params, self._epi_tile_key())
+            epi_tile_aux_m = cute.size(epi_tile_aux[0])
             _, num_n_warps, _ = gemm.epi_smem_warp_shape_mnk()
-            assert cta_tile_aux_m * num_n_warps == gemm.num_epi_warps * cute.arch.WARP_SIZE, (
+            assert epi_tile_aux_m * num_n_warps == gemm.num_epi_warps * cute.arch.WARP_SIZE, (
                 f"gated aux store on SM100 needs one M row per epilogue thread, but "
-                f"cta_tile_m={cta_tile_aux_m} x num_n_warps={num_n_warps} != "
+                f"epi_tile_m={epi_tile_aux_m} x num_n_warps={num_n_warps} != "
                 f"{gemm.num_epi_warps * cute.arch.WARP_SIZE} threads. tile_m=64 without 2-CTA "
                 f"gives 16 tmem datapaths per warp and is already wrong there without this "
                 f"branch too (pre-existing, unfixed). Use tile_m=128 or 256."
             )
             # Index [1] first: on SM100 both epi-tile modes are Layouts, not ints.
-            epi_tile_aux_n = cute.size(getattr(params, self._epi_tile_key())[1])
+            epi_tile_aux_n = cute.size(epi_tile_aux[1])
             assert epi_tile_aux_n % num_n_warps == 0, (
                 f"gated aux epi tile N={epi_tile_aux_n} must split evenly across "
                 f"{num_n_warps} N warps"
             )
-            thr_layout = cute.make_layout((cta_tile_aux_m, num_n_warps), stride=(1, cta_tile_aux_m))
+            thr_layout = cute.make_layout((epi_tile_aux_m, num_n_warps), stride=(1, epi_tile_aux_m))
             val_layout = cute.make_layout((1, epi_tile_aux_n // num_n_warps))
             return cute.make_tiled_copy_tv(copy_atom_r2s, thr_layout, val_layout)
         return cute.make_tiled_copy_S(copy_atom_r2s, tiled_copy_r2s)

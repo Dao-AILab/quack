@@ -403,7 +403,9 @@ def nvmmh_config(A, B, device_capacity):
 
 def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
     kwargs = named_args | kwargs
-    cap, device_minor = get_device_capacity(kwargs["A"].device)
+    A = kwargs["A"]
+    B = kwargs.get("B")
+    cap, device_minor = get_device_capacity(A.device)
     gather_A = kwargs.get("A_idx") is not None
     varlen_m = kwargs.get("cu_seqlens_m") is not None
     varlen_k = kwargs.get("cu_seqlens_k") is not None
@@ -411,6 +413,7 @@ def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
     sfd = kwargs.get("SFD") is not None
     sfd_col = kwargs.get("SFDCol") is not None
     rounding = int(kwargs.get("rounding_mode", RoundingMode.RN))
+    k_logical = A.shape[-1] * (2 if A.dtype == torch.float4_e2m1fn_x2 else 1)
     configs = [
         conf
         for conf in configs
@@ -419,10 +422,14 @@ def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
             device_capacity=cap,
             device_minor=device_minor,
             match_device_capacity=True,
+            k=k_logical,
             gather_A=gather_A,
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             blockscaled=blockscaled,
+            a_dtype=A.dtype,
+            b_dtype=B.dtype if B is not None else None,
+            concat_layout=bool(kwargs.get("concat_layout")),
             sfd=sfd,
             sfd_col=sfd_col,
             allow_tma_gather=True,
@@ -530,14 +537,21 @@ def gemm_tuned(
         split_k = config.split_k
     if gather_A:
         assert varlen_m or varlen_k, "gather_A requires either varlen_m or varlen_k"
+    k_logical = (
+        A.shape[-1] * (2 if A.dtype == torch.float4_e2m1fn_x2 else 1) if not varlen_k else None
+    )
     assert config_valid(
         config,
         device_capacity=cap,
         device_minor=device_minor,
+        k=k_logical,
         gather_A=gather_A,
         varlen_m=varlen_m,
         varlen_k=varlen_k,
         blockscaled=blockscaled,
+        a_dtype=A.dtype,
+        b_dtype=B.dtype,
+        concat_layout=bool(concat_layout),
         sfd=SFD is not None,
         sfd_col=SFDCol is not None,
         allow_tma_gather=True,
@@ -723,6 +737,7 @@ def _gemm_execute(
         rounding_mode=rounding_mode,
         sr_seed=sr_seed,
         use_tma_gather=config.use_tma_gather,
+        breuse=config.breuse,
         concat_layout=swapped_concat,
         num_warps=config.num_warps,
         tile_K=config.tile_k,
@@ -2765,9 +2780,7 @@ class _SymmetricGemmMod(GemmMod):
                 from quack.gemm_runtime.torch_op import get_device_capacity as _cap_const
 
                 cap, device_minor = _cap_const(A.device)
-                _validate_symmetric_config(
-                    config, cap, SFA is not None, device_minor=device_minor
-                )
+                _validate_symmetric_config(config, cap, SFA is not None, device_minor=device_minor)
             return compile_call(
                 self,
                 A,

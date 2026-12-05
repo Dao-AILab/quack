@@ -101,6 +101,7 @@ def alloc_split_k_kernel_buffers(
     cluster_N: int,
     device_capacity_major: int,
     blockscaled: bool = False,
+    breuse: bool = False,
     d_transposed: bool = False,
     max_resident_ctas: int = 0,
     num_varlen_m_seqs: Optional[int] = None,
@@ -123,7 +124,7 @@ def alloc_split_k_kernel_buffers(
     orig_m = D.shape[-2]
     orig_n = D.shape[-1] * (2 if D.dtype == torch.float4_e2m1fn_x2 else 1)
     len_m, len_n = (orig_n, orig_m) if d_transposed else (orig_m, orig_n)
-    cta_tile_m = cta_tile_shape_m(tile_M, cluster_M, device_capacity_major, blockscaled)
+    cta_tile_m = cta_tile_shape_m(tile_M, cluster_M, device_capacity_major, blockscaled, breuse)
     if num_varlen_m_seqs is not None:
         # Match GemmBase.epilogue_split_k's closed-form cluster-aligned per-sequence row offset:
         # (cu_seqlens_m[b] // (cta_tile_m * cluster_M) + b) * cluster_M + pid_m.
@@ -309,6 +310,7 @@ def _compile_gemm_epi(
     sfa_batched=None,
     sfb_batched=None,
     num_warps=None,
+    breuse=False,  # Rubin B-collector keep/reuse (sm_107-only)
 ):
     """Compile one epilogue-GEMM variant against fake symbolic tensors.
 
@@ -445,6 +447,7 @@ def _compile_gemm_epi(
         cd_packed=packed_cd,
         split_k=split_k,
         split_k_mode=split_k_mode,
+        breuse=breuse,
     )
 
 
@@ -487,6 +490,7 @@ class GemmEpiPlan(NamedTuple):
     d_transposed: bool = False
     device_capacity_major: int = 9
     blockscaled: bool = False
+    breuse: bool = False
     staged_split_k: bool = False
     staged_add_to_output: bool = False
     staged_concat_layout: tuple = ()
@@ -644,6 +648,84 @@ def _resolve_concat_layout(
     return tuple(sorted(resolved))
 
 
+def _validate_rubin_flags(
+    device_capacity,
+    *,
+    GemmCls=None,
+    A=None,
+    B=None,
+    epi_values=None,
+    tile_M=0,
+    tile_N=0,
+    tile_K=None,
+    cluster_M=1,
+    blockscaled=False,
+    a_mma_dtype=None,
+    b_mma_dtype=None,
+    varlen_m=False,
+    varlen_k=False,
+    gather_A=False,
+    swap_ab=False,
+    concat_layout=(),
+    has_ag=False,
+    split_k=1,
+    transform_a=None,
+    breuse=False,
+):
+    """Host contract for Rubin GEMM flags, shared by every plan builder.
+
+    The kernel asserts what it can see at trace time; this covers the
+    host-only context (swap, all-gather, transforms, quantized stores, dtypes,
+    tile geometry) in the one plan path the low-level, epilogue-mod, and
+    static-class frontends all reach.
+    """
+    if not breuse:
+        return
+    assert tuple(device_capacity) == (10, 7), "Rubin GEMM flags are sm_107-only"
+    unsupported = (
+        varlen_m or varlen_k or gather_A or swap_ab or concat_layout or has_ag or transform_a
+    )
+    quantized = any(
+        getattr(op, "quant_output", None) is not None
+        and (epi_values or {}).get(op.name) is not None
+        for op in getattr(GemmCls, "_epi_ops", ())
+    )
+    assert not unsupported and split_k == 1 and not quantized, (
+        "breuse is the plain path: no varlen/gather/swap/split_k/AG/"
+        "transform/concat/quantized output"
+    )
+    if tile_M or tile_N:
+        assert tile_M in (256, 512) and 32 <= tile_N <= 256 and tile_N % 32 == 0, (
+            f"breuse requires tile_M in (256, 512) and 32 <= tile_N <= 256 (step 32), "
+            f"got ({tile_M}, {tile_N})"
+        )
+        assert tile_M != 512 or cluster_M % 2 == 0, "breuse tile_M=512 requires even cluster_M"
+    if A is not None and B is not None:
+        fp8 = (torch.float8_e4m3fn, torch.float8_e5m2)
+        both_fp8 = A.dtype in fp8 and B.dtype in fp8
+        both_fp4 = A.dtype == torch.float4_e2m1fn_x2 and B.dtype == torch.float4_e2m1fn_x2
+        if blockscaled:
+            a_eff = a_mma_dtype if a_mma_dtype is not None else torch2cute_dtype_map[A.dtype]
+            b_eff = b_mma_dtype if b_mma_dtype is not None else torch2cute_dtype_map[B.dtype]
+            bs_fp8 = a_eff in (cutlass.Float8E4M3FN, cutlass.Float8E5M2) and b_eff in (
+                cutlass.Float8E4M3FN,
+                cutlass.Float8E5M2,
+            )
+            bs_fp4 = a_eff is cutlass.Float4E2M1FN and b_eff is cutlass.Float4E2M1FN and both_fp4
+            assert bs_fp8 or bs_fp4, (
+                f"breuse blockscaled requires wide-K fp8 or packed fp4, got {a_eff} x {b_eff}"
+            )
+            wide_inst_k = 128 if bs_fp4 else 64
+            assert tile_K is None or tile_K % wide_inst_k == 0, (
+                f"breuse requires tile_K % {wide_inst_k} == 0, got {tile_K}"
+            )
+        else:
+            assert both_fp8, f"breuse dense requires fp8 A/B, got {A.dtype} x {B.dtype}"
+            assert tile_K is None or tile_K % 64 == 0, (
+                f"breuse requires tile_K % 64 == 0, got {tile_K}"
+            )
+
+
 def build_gemm_epi_plan(
     GemmCls,
     device_capacity,
@@ -688,9 +770,33 @@ def build_gemm_epi_plan(
     split_k_mode=SplitKMode.SERIAL,
     transform_a=None,
     use_d_as_c=False,
+    breuse=False,
 ) -> GemmEpiPlan:
     """Derive majors/dtypes/epi keys from tensor metadata and compile (or hit
     the jit cache). Variant wrappers call this after their validation asserts."""
+    _validate_rubin_flags(
+        device_capacity,
+        GemmCls=GemmCls,
+        A=A,
+        B=B,
+        epi_values=epi_values,
+        tile_M=tile_M,
+        tile_N=tile_N,
+        tile_K=tile_K,
+        cluster_M=cluster_M,
+        blockscaled=sf_dtype is not None,
+        a_mma_dtype=a_mma_dtype,
+        b_mma_dtype=b_mma_dtype,
+        varlen_m=varlen_m,
+        varlen_k=varlen_k,
+        gather_A=gather_A,
+        swap_ab=swap_ab,
+        concat_layout=concat_layout,
+        has_ag=has_ag,
+        split_k=split_k,
+        transform_a=transform_a,
+        breuse=breuse,
+    )
     transform_mod, owned_fmt, transform_dims = None, None, None
     if transform_a is not None:
         from quack.operand_transform.host import as_transform_mod
@@ -769,6 +875,7 @@ def build_gemm_epi_plan(
         (tuple(device_capacity) == (10, 7) or compile_cap == (10, 7))
         and sf_dtype is not None
         and not varlen_k
+        and not breuse
         and owned_fmt is None
     ):
         # Wide-K blockscaled consumes 512 bits/inst (K=64 fp8, K=128 fp4).
@@ -903,6 +1010,7 @@ def build_gemm_epi_plan(
         sfa_batched=sfa_batched,
         sfb_batched=sfb_batched,
         num_warps=num_warps,
+        breuse=breuse,
     )
 
     cluster_size = cluster_M * cluster_N * cluster_K
@@ -965,6 +1073,7 @@ def build_gemm_epi_plan(
         d_transposed=swap_ab or owned_fmt is not None,
         device_capacity_major=device_capacity[0],
         blockscaled=sf_dtype is not None,
+        breuse=breuse,
         staged_split_k=staged_split_k,
         staged_add_to_output=staged_add_to_output,
         staged_concat_layout=staged_concat_layout,
@@ -1049,6 +1158,7 @@ def run_gemm_epi_plan(
                     plan.cluster_N,
                     plan.device_capacity_major,
                     blockscaled=plan.blockscaled,
+                    breuse=plan.breuse,
                     d_transposed=plan.d_transposed,
                     max_resident_ctas=(
                         plan.max_active_clusters * plan.cluster_M * plan.cluster_N * plan.occupancy
@@ -1062,7 +1172,11 @@ def run_gemm_epi_plan(
                 orig_n = D.shape[-1] * (2 if D.dtype == torch.float4_e2m1fn_x2 else 1)
                 len_m, len_n = (orig_n, orig_m) if plan.d_transposed else (orig_m, orig_n)
                 cta_tile_m = cta_tile_shape_m(
-                    plan.tile_M, plan.cluster_M, plan.device_capacity_major, plan.blockscaled
+                    plan.tile_M,
+                    plan.cluster_M,
+                    plan.device_capacity_major,
+                    plan.blockscaled,
+                    plan.breuse,
                 )
                 if num_varlen_m_seqs is not None:
                     block_m = cta_tile_m * plan.cluster_M
