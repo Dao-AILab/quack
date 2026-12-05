@@ -66,6 +66,87 @@ def test_jit_module_sees_live_flags():
     assert jit_module._state is quack.cache
 
 
+def test_fingerprint_canonicalizes_arch_env(monkeypatch):
+    """Async workers pin the arch env the parent left unset; the effective
+    compile target and dispatch arch are the same, so the fingerprint is."""
+    import cutlass
+
+    from quack.cache.jit import _compute_source_fingerprint
+
+    target = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+
+    def fingerprint(**env):
+        for name in ("CUTE_DSL_ARCH", "QUACK_ARCH"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        _compute_source_fingerprint.cache_clear()
+        return _compute_source_fingerprint()
+
+    try:
+        physical = fingerprint()
+        pinned = fingerprint(CUTE_DSL_ARCH=str(target), QUACK_ARCH=f"{target.major}{target.minor}")
+        assert pinned == physical
+        proxy = "100" if target.major == 12 else "120"
+        assert fingerprint(QUACK_ARCH=proxy) == fingerprint(QUACK_ARCH=f"sm_{proxy}")
+        assert fingerprint(QUACK_ARCH=proxy) != physical
+        # CUTE_DSL_ARCH without QUACK_ARCH still hashes the physical GPU as
+        # dispatch arch, so B200 and B300 sharing CUTE_DSL_ARCH=sm_100f do not
+        # collide and agree with _detect_arch_env().
+        import torch
+
+        from quack.cache.async_compile import _detect_arch_env
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: (10, 0))
+        fp_b200 = fingerprint(CUTE_DSL_ARCH=str(target))
+        assert _detect_arch_env() == ("100", str(target))
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: (10, 3))
+        fp_b300 = fingerprint(CUTE_DSL_ARCH=str(target))
+        assert _detect_arch_env() == ("103", str(target))
+        assert fp_b200 != fp_b300
+        assert fp_b300 == fingerprint(CUTE_DSL_ARCH=str(target), QUACK_ARCH="103")
+    finally:
+        _compute_source_fingerprint.cache_clear()
+
+
+def test_fingerprint_cpu_only_quack_arch_matches_async_worker():
+    """On a GPU-less host with QUACK_ARCH set and CUTE_DSL_ARCH unset,
+    the DSL singleton latches to QUACK_ARCH immediately (before any executor is
+    built), so synchronous compiles, parent fingerprints, and async workers agree."""
+    import subprocess
+    import sys
+
+    code = (
+        "import os, cutlass\n"
+        "from quack.cache.async_compile import _detect_arch_env, _make_executor, _pool_initializer\n"
+        "from quack.cache.jit import _compute_source_fingerprint\n"
+        "fp_before = _compute_source_fingerprint()\n"
+        "target_before = str(cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum())\n"
+        "assert target_before == 'sm_107a', target_before\n"
+        "ex = _make_executor(1, start_method='spawn')\n"
+        "try:\n"
+        "    parent_target = str(cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum())\n"
+        "    fp_parent = _compute_source_fingerprint()\n"
+        "    assert parent_target == 'sm_107a', parent_target\n"
+        "    assert fp_parent == fp_before\n"
+        "    # Worker computes fingerprint after _pool_initializer(*_detect_arch_env())\n"
+        "    _pool_initializer(*_detect_arch_env())\n"
+        "    assert _compute_source_fingerprint() == fp_parent\n"
+        "finally:\n"
+        "    ex.shutdown(wait=False, cancel_futures=True)\n"
+        "print('cpu-only-fp-ok')\n"
+    )
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["QUACK_ARCH"] = "107"
+    env.pop("CUTE_DSL_ARCH", None)
+    res = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120
+    )
+    assert res.returncode == 0 and "cpu-only-fp-ok" in res.stdout, res.stderr
+
+
 # ---------------------------------------------------------------------------
 # Regression: lock-before-compile prevents the cold-cache convoy
 # ---------------------------------------------------------------------------

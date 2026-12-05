@@ -52,7 +52,7 @@ from typing import NamedTuple, Optional
 import torch
 
 from quack.autotuner import AutotuneConfig, Autotuner
-from quack.cute_dsl_utils import get_device_capacity
+from quack.cute_dsl_utils import autotune_arch_key, get_device_capacity
 from quack.gemm_config import (
     GemmConfig,
     blockscaled_config_ok,
@@ -826,7 +826,10 @@ def _get_tuner(mod, epi_names, has_c, device, transform_a=None, ta_names=(), non
         mod.semantic_digest,
         epi_names,
         has_c,
-        get_device_capacity(device)[0],
+        # Full (major, minor) dispatch + compile-target when overridden:
+        # Rubin (10, 7) tunes a different config space / smem budget than
+        # B200 (10, 0) despite sharing the SM100 kernel.
+        autotune_arch_key(device),
         getattr(transform_a, "semantic_digest", None),
         ta_names,
         non_tensor_epi_key,

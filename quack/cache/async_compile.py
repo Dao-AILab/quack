@@ -153,16 +153,18 @@ def _detect_arch_env() -> tuple[Optional[str], Optional[str]]:
     """
     quack_arch = os.environ.get("QUACK_ARCH")
     cute_arch = os.environ.get("CUTE_DSL_ARCH")
-    if cute_arch is None:
-        try:
-            import torch
+    phys_cap = None
+    try:
+        import torch
 
-            if torch.cuda.is_available():
-                major, minor = torch.cuda.get_device_capability()
-                cc = f"{major}{minor}"
-                cute_arch = f"sm_{cc}a" if major >= 9 else f"sm_{cc}"
-        except Exception:
-            pass
+        if torch.cuda.is_available():
+            phys_cap = torch.cuda.get_device_capability()
+    except Exception:
+        pass
+    if cute_arch is None and phys_cap is not None:
+        major, minor = phys_cap
+        cc = f"{major}{minor}"
+        cute_arch = f"sm_{cc}a" if major >= 9 else f"sm_{cc}"
     if cute_arch is None and quack_arch is not None:
         # CPU-only box: the dispatch arch is the only target we have.
         from quack.cute_dsl_utils import _parse_arch_str
@@ -170,10 +172,16 @@ def _detect_arch_env() -> tuple[Optional[str], Optional[str]]:
         major, minor = _parse_arch_str(quack_arch)
         cc = f"{major}{minor}"
         cute_arch = f"sm_{cc}a" if major >= 9 else f"sm_{cc}"
-    if quack_arch is None and cute_arch is not None:
-        # No dispatch override: pin workers to the physical arch so their
-        # GPU-blind get_device_capacity agrees with the parent's detection.
-        quack_arch = cute_arch.removeprefix("sm_").removesuffix("a")
+    if quack_arch is None:
+        if phys_cap is not None:
+            # No dispatch override: pin workers to the physical arch so their
+            # GPU-blind get_device_capacity agrees with the parent's detection.
+            quack_arch = f"{phys_cap[0]}{phys_cap[1]}"
+        elif cute_arch is not None:
+            from quack.cute_dsl_utils import _parse_arch_str
+
+            major, minor = _parse_arch_str(cute_arch)
+            quack_arch = f"{major}{minor}"
     return quack_arch, cute_arch
 
 
@@ -195,6 +203,10 @@ def _pin_dsl_arch(cute_dsl_arch: Optional[str]) -> None:
         from cutlass.cutlass_dsl import CuTeDSL
 
         CuTeDSL._get_dsl().envar.arch = cute_dsl_arch
+        # Invalidate any fingerprint computed before the target was latched.
+        from quack.cache.jit import _compute_source_fingerprint
+
+        _compute_source_fingerprint.cache_clear()
     except Exception:
         # Singleton not built yet: its constructor reads CUTE_DSL_ARCH from
         # the env (already pinned by the caller), so nothing to re-latch.
@@ -277,11 +289,17 @@ def _make_executor(jobs: int, start_method: Optional[str] = None) -> ProcessPool
     ctx = get_context(start_method)
     if start_method == "forkserver":
         ctx.set_forkserver_preload(["quack.cache._pool_preload"])
+    initargs = _detect_arch_env()
+    # On a GPU-less host with QUACK_ARCH set and CUTE_DSL_ARCH unset, pin the
+    # parent's DSL singleton to the same target the workers get.
+    from quack.cute_dsl_utils import pin_cpu_only_dsl_arch
+
+    pin_cpu_only_dsl_arch()
     return ProcessPoolExecutor(
         max_workers=jobs,
         mp_context=ctx,
         initializer=_pool_initializer,
-        initargs=_detect_arch_env(),
+        initargs=initargs,
     )
 
 

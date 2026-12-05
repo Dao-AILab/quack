@@ -42,7 +42,13 @@ from quack.tile_scheduler import (
     ag_wait_m_tile,
 )
 from quack.varlen_utils import VarlenArguments, VarlenManager
-from quack.cute_dsl_utils import per_cta_smem_capacity
+from quack.cute_dsl_utils import (
+    per_cta_smem_capacity,
+    pin_cpu_only_dsl_arch,
+    round_tmem_alloc_cols,
+    smem_capacity_bytes,
+    tmem_alloc_cols,
+)
 from quack.gemm_base import GemmTmaBase, NamedBarrierGemm
 from quack.gemm_config import SplitKMode, is_2cta_sm100
 from quack import layout_utils
@@ -246,7 +252,33 @@ class GemmSm100(GemmTmaBase):
         >>> gemm(mA, mB, mD, max_active_clusters, stream)
     """
 
+    # Kernel-family discriminator (epilogue code branches on arch == 100 vs
+    # 90/120); the minor arch (103/107/110) is capacity_arch below, never
+    # folded into this value.
     arch = 100
+
+    @property
+    def capacity_arch(self) -> Tuple[int, int]:
+        """(major, minor) of the compile target, for capacity queries.
+
+        Derived from the process-global DSL arch enum (the ptxas target,
+        matching every other ``get_arch_enum()`` consumer in QuACK): a Rubin
+        target sizes stages against 576 TMEM cols and up to 334848 B smem
+        (capped at 261120 B on CuTeDSL < 4.9.1 for NVIDIA/cutlass#3986),
+        B200/B300/Thor against 232448 / 512. Proxy compiles of this kernel
+        for a non-SM10x target (CI legs) clamp to the family baseline (10, 0)
+        instead of querying a foreign arch. Heterogeneous multi-GPU processes
+        mixing architectures are not supported without per-device DSL targets.
+        """
+        pin_cpu_only_dsl_arch()
+        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+        if arch.major in (10, 11):
+            return (arch.major, arch.minor)
+        return (10, 0)
+
+    @property
+    def is_rubin(self) -> bool:
+        return self.capacity_arch == (10, 7)
 
     EpilogueArguments = GemmTmaBase.EpilogueArguments
     EpilogueParams = GemmTmaBase.EpilogueParams
@@ -305,6 +337,12 @@ class GemmSm100(GemmTmaBase):
         )
         self.cluster_shape_mnk = cluster_shape_mnk
         assert cluster_shape_mnk[2] == 1, "Cluster shape K must be 1"
+        # Rubin launches 32-CTA clusters, but every multicast mask here is
+        # 16-bit; reject instead of silently dropping ranks 16-31.
+        assert cluster_shape_mnk[0] * cluster_shape_mnk[1] <= 16, (
+            f"cluster {cluster_shape_mnk} exceeds 16 CTAs: 32b multicast masks "
+            "(.multicast::cluster::32b) are not plumbed yet"
+        )
         # K dimension: if user provides 3 values, use their K; otherwise default in _setup_attributes
         if len(mma_tiler_mnk) == 3:
             self.mma_tiler = tuple(mma_tiler_mnk)
@@ -436,9 +474,8 @@ class GemmSm100(GemmTmaBase):
     def _mma_inst_bits_k(self, kind: MmaKind) -> int:
         """Operand bits per tcgen05 instruction along K: 256 on SM10x. sm_107 adds 512-bit
         forms of the fp8/fp4 kinds at twice the rate, legal at 128 rows per CTA."""
-        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
         wide = (
-            (arch.major, arch.minor) == (10, 7)
+            self.is_rubin
             and kind in (MmaKind.F8F6F4, MmaKind.MXF8F6F4, MmaKind.MXF4NVF4)
             # varlen_k groups may end mid wide instruction, whose pad scale is arbitrary.
             and not (kind is MmaKind.MXF8F6F4 and self.varlen_k)
@@ -653,9 +690,10 @@ class GemmSm100(GemmTmaBase):
             self.c_layout,
             epilogue_args,
             prefetch_A_idx,
-            cutlass.memory.get_smem_capacity_in_bytes(f"sm_{self.arch}"),  # smem_capacity
+            smem_capacity_bytes(self.capacity_arch),
             self.occupancy,
             self.epi_smem_warp_shape_mnk(),
+            tmem_alloc_cols(self.capacity_arch),
         )
         # With CLC the try_cancel response lands directly in the consumer slot, so
         # the next query can only be issued once all consumers (cluster-wide)
@@ -727,13 +765,15 @@ class GemmSm100(GemmTmaBase):
         # Compute the number of tensor memory allocation columns
         if const_expr(not self.blockscaled):
             self.num_tmem_alloc_cols = self._compute_num_tmem_alloc_cols(
-                self.tiled_mma, self.mma_tiler, self.num_acc_stage
+                self.tiled_mma, self.mma_tiler, self.num_acc_stage, self.capacity_arch
             )
         else:
-            self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols("sm_100")
+            self.num_tmem_alloc_cols = tmem_alloc_cols(self.capacity_arch)
 
-        # Overlapping accumulator and scaling factor in TMEM (tile_n == 256):
-        # TMEM has 512 cols = two 256-col halves. Acc and SF ping-pong across
+        # Overlapping accumulator and scaling factor in TMEM (tile_n == 256
+        # on a 512-col arch; Rubin's 576 cols fit a true 2-stage acc pipeline
+        # plus SF, so _compute_stages selects num_acc_stage=2 there and this
+        # stays off): TMEM has 512 cols = two 256-col halves. Acc and SF ping-pong across
         # opposite halves: on even tiles Acc is in [0, 256) and SF in [256, 256+SF);
         # on odd tiles Acc is in [256, 512) and SF in [0, SF).
         # acc_pipeline stays 1-stage (producer cannot start tile t+1 until epilogue
@@ -1418,11 +1458,20 @@ class GemmSm100(GemmTmaBase):
             barrier_id=int(NamedBarrierGemm.TmemPtr),
             num_threads=cute.arch.WARP_SIZE * len((self.mma_warp_id, *self.epilog_warp_id)),
         )
-        # Tensor memory dealloc barrier init
+        # Tensor memory dealloc barrier init. The allocator defaults to
+        # arch="sm_100" (512-col cap, power-of-2 allocs); Rubin must pass
+        # sm_107 or its 576-col blockscaled allocation asserts. Thor
+        # (11, 0) is uncharted in the DSL TMEM table and shares SM100's.
+        tmem_arch = (
+            "sm_100"
+            if self.capacity_arch[0] == 11
+            else f"sm_{self.capacity_arch[0]}{self.capacity_arch[1]}"
+        )
         tmem = cutlass.memory.TmemAllocator(
             barrier_for_retrieve=tmem_alloc_barrier,
             allocator_warp_id=self.epilog_warp_id[0],
             is_two_cta=use_2cta_instrs,
+            arch=tmem_arch,
         )
 
         # Cluster arrive after barrier init
@@ -3063,6 +3112,7 @@ class GemmSm100(GemmTmaBase):
         smem_capacity: int,
         occupancy: int,
         warp_shape_mnk: Tuple[int, int, int] | None = None,
+        tmem_cols: int = 512,
     ) -> Tuple[int, int, int]:
         """Computes the number of stages for A/B/C operands based on heuristics.
 
@@ -3090,7 +3140,9 @@ class GemmSm100(GemmTmaBase):
         :rtype: tuple[int, int, int]
         """
         blockscaled = sf_dtype is not None
-        # Default ACC stages
+        # Default ACC stages (the 512-col TMEM rule; a wider TMEM, e.g.
+        # Rubin's 576 cols, upgrades 1 -> 2 below once the SF footprint is
+        # known, never the reverse, so SM100 cubins are unchanged).
         if const_expr(not blockscaled):
             num_acc_stage = 1 if mma_tiler_mnk[1] > 256 else 2
         else:
@@ -3145,15 +3197,52 @@ class GemmSm100(GemmTmaBase):
                 1,  # a tmp 1 stage is provided
             )
 
+        if const_expr(tmem_cols > 512 and num_acc_stage == 1):
+            # Wider TMEM (Rubin 576): a true 2-stage acc pipeline replaces
+            # the overlap_accum_sf ping-pong when both acc stages plus the
+            # fixed SF stage fit (blockscaled tile_n=256: 2*256 + SF <= 576
+            # iff SF <= 64 cols). Dense tile_n=512 needs 1024, stays 1.
+            acc_shape = tiled_mma.partition_shape_C(mma_tiler_mnk[:2])
+            acc_cols = tcgen05.find_tmem_tensor_col_offset(
+                tiled_mma.make_fragment_C(cute.append(acc_shape, 1))
+            )
+            sf_cols = 0
+            if const_expr(blockscaled):
+                tmem_null = cute.make_ptr(sf_dtype, 0, cutlass.AddressSpace.tmem)
+                sf_cols = tcgen05.find_tmem_tensor_col_offset(
+                    cute.make_tensor(
+                        tmem_null,
+                        blockscaled_utils.make_tmem_layout_sfa(
+                            tiled_mma,
+                            mma_tiler_mnk,
+                            sf_vec_size,
+                            cute.slice_(sfa_smem_layout_staged_one, (None, None, None, 0)),
+                        ),
+                    )
+                ) + tcgen05.find_tmem_tensor_col_offset(
+                    cute.make_tensor(
+                        tmem_null,
+                        blockscaled_utils.make_tmem_layout_sfb(
+                            tiled_mma,
+                            mma_tiler_mnk,
+                            sf_vec_size,
+                            cute.slice_(sfb_smem_layout_staged_one, (None, None, None, 0)),
+                        ),
+                    )
+                )
+            num_acc_stage = cls._num_acc_stage(num_acc_stage, acc_cols, sf_cols, tmem_cols)
+
         ab_bytes_per_stage = cute.size_in_bytes(
             a_dtype, a_smem_layout_staged_one
         ) + cute.size_in_bytes(b_dtype, b_smem_layout_staged_one)
         if const_expr(prefetch_A_idx == "varlen_k"):  # Need smem to prefetch A indices
             ab_bytes_per_stage += Int32.width // 8 * cta_tile_shape_mnk[2]
+        sfa_bytes_per_stage = 0
+        sfb_bytes_per_stage = 0
         if const_expr(blockscaled):
-            ab_bytes_per_stage += cute.size_in_bytes(
-                sf_dtype, sfa_smem_layout_staged_one
-            ) + cute.size_in_bytes(sf_dtype, sfb_smem_layout_staged_one)
+            sfa_bytes_per_stage = cute.size_in_bytes(sf_dtype, sfa_smem_layout_staged_one)
+            sfb_bytes_per_stage = cute.size_in_bytes(sf_dtype, sfb_smem_layout_staged_one)
+            ab_bytes_per_stage += sfa_bytes_per_stage + sfb_bytes_per_stage
         mbar_helpers_bytes = 1024
         if const_expr(prefetch_A_idx == "varlen_m"):
             mbar_helpers_bytes += Int32.width // 8 * cta_tile_shape_mnk[0] * 2
@@ -3162,6 +3251,7 @@ class GemmSm100(GemmTmaBase):
         )
         epi_bytes_per_stage = d_bytes_per_stage + epi_smem_bytes.d_stage
         epi_bytes = epi_smem_bytes.unstaged + epi_bytes_per_stage * epi_stage
+        c_bytes_per_stage = 0
         if const_expr(c_dtype is not None):
             c_bytes_per_stage = cute.size_in_bytes(c_dtype, c_smem_layout_staged_one)
             epi_bytes += c_bytes_per_stage * epi_c_stage
@@ -3172,17 +3262,26 @@ class GemmSm100(GemmTmaBase):
         # introduce up to 1024 B of alignment padding each: sAIdx (for gather_A) before
         # sD, and unstaged epi op smem (e.g. RowVecLoad) inside epi before TileStore/sA.
         # Reserve one quantum for each when it can be non-1024-aligned (matching
-        # GemmSm90._compute_stages; zero for plain kernels so their stage picks stay identical).
-        align_pad_bytes = (1024 if epi_smem_bytes.unstaged % 1024 else 0) + (
-            1024
-            if (
-                (prefetch_A_idx == "varlen_k" and (Int32.width // 8 * cta_tile_shape_mnk[2]) % 1024)
-                or (
-                    prefetch_A_idx == "varlen_m"
-                    and (Int32.width // 8 * cta_tile_shape_mnk[0] * 2) % 1024
+        # GemmSm90._compute_stages; zero for plain kernels so their stage picks stay identical),
+        # plus any 1024 B alignment padding after sC / staged TileLoad buffers.
+        align_pad_bytes = (
+            (1024 if epi_smem_bytes.unstaged % 1024 else 0)
+            + (
+                1024
+                if (
+                    (
+                        prefetch_A_idx == "varlen_k"
+                        and (Int32.width // 8 * cta_tile_shape_mnk[2]) % 1024
+                    )
+                    or (
+                        prefetch_A_idx == "varlen_m"
+                        and (Int32.width // 8 * cta_tile_shape_mnk[0] * 2) % 1024
+                    )
                 )
+                else 0
             )
-            else 0
+            + ((-epi_c_stage * c_bytes_per_stage) % 1024)
+            + ((-epi_c_stage * epi_smem_bytes.c_stage) % 1024)
         )
 
         # Calculate A/B/SFA/SFB stages:
@@ -3202,18 +3301,94 @@ class GemmSm100(GemmTmaBase):
                 f"({ab_bytes_per_stage} B) + epilogue/helpers"
             )
 
+        def _epi_align_pad(n_epi: int) -> int:
+            return ((-n_epi * d_bytes_per_stage) % 1024) + (
+                (-n_epi * epi_smem_bytes.d_stage) % 1024
+            )
+
+        # Account for stage-dependent overheads that depend on ab_stage/epi_stage:
+        # (1) RESERVED smem (mbarriers + sched/tmem helpers) exceeding the
+        # initial 1024 B quantum on high-stage small tiles, and
+        # (2) 1024 B alignment padding on sSFA / sSFB / sD / TileStore in
+        # SharedStorage when staged bytes are not 1024-aligned (e.g. odd stages
+        # of 512 B SF or gated aux tiles). Decrement stages only when slack is exceeded.
+        def _stage_overhead(n_ab: int, n_epi: int) -> int:
+            ov = (
+                cls._reserved_mbar_bytes(n_ab, num_acc_stage, epi_c_stage, prefetch_A_idx)
+                - 1024
+                + _epi_align_pad(n_epi)
+            )
+            if const_expr(blockscaled):
+                ov += (-n_ab * sfa_bytes_per_stage) % 1024 + (-n_ab * sfb_bytes_per_stage) % 1024
+            return ov
+
+        while (
+            ab_stage * ab_bytes_per_stage + _stage_overhead(ab_stage, epi_stage) > remaining_bytes
+        ):
+            if ab_stage > 1:
+                ab_stage -= 1
+            elif epi_stage > 1 and epi_bytes_per_stage > 0:
+                epi_stage -= 1
+                remaining_bytes += epi_bytes_per_stage
+            else:
+                raise ValueError(
+                    f"SMEM budget ({per_cta_smem} B at occupancy={occupancy}) cannot fit 1 AB stage "
+                    f"({ab_bytes_per_stage} B) + epilogue/helpers"
+                )
+        remaining_bytes -= _stage_overhead(ab_stage, epi_stage)
+
         # Refine epilogue stages:
         # Calculate remaining smem after allocating for A/B stages and reserved bytes
-        # Add remaining unused smem to epilogue
+        # Add remaining unused smem to epilogue (preserving 1024 B alignment padding)
         if epi_bytes_per_stage > 0:
-            epi_stage += (remaining_bytes - ab_bytes_per_stage * ab_stage) // epi_bytes_per_stage
+            slack = remaining_bytes - ab_bytes_per_stage * ab_stage
+            while True:
+                delta = (
+                    epi_bytes_per_stage + _epi_align_pad(epi_stage + 1) - _epi_align_pad(epi_stage)
+                )
+                if delta > slack:
+                    break
+                epi_stage += 1
+                slack -= delta
         return num_acc_stage, ab_stage, epi_stage, epi_c_stage
+
+    @staticmethod
+    def _reserved_mbar_bytes(
+        ab_stage: int,
+        num_acc_stage: int,
+        epi_c_stage: int,
+        prefetch_A_idx: Literal[None, "varlen_m", "varlen_k"],
+    ) -> int:
+        """RESERVED-partition bytes rounded up to the 1024 B alignment quantum
+        ahead of 1024-aligned USER buffers (always >= 1024)."""
+        # sched_data (<=80B) + sched_pipeline (<=48B) + acc_pipeline + epi_pipeline
+        # + TmemAllocator (16B) + varlen_m a_prefetch (32B).
+        fixed = (
+            80
+            + 48
+            + 16 * num_acc_stage
+            + 16 * epi_c_stage
+            + 16
+            + (32 if prefetch_A_idx == "varlen_m" else 0)
+        )
+        per_ab_stage = 16 + (16 if prefetch_A_idx == "varlen_k" else 0)
+        total = fixed + per_ab_stage * ab_stage
+        return max(1024, ((total + 1023) // 1024) * 1024)
+
+    @staticmethod
+    def _num_acc_stage(legacy: int, acc_cols: int, sf_cols: int, tmem_cols: int) -> int:
+        """Acc pipeline stages: the 512-col legacy rule, upgraded to 2 only
+        when a wider TMEM fits both acc stages plus the fixed SF stage."""
+        if legacy == 1 and tmem_cols > 512 and 2 * acc_cols + sf_cols <= tmem_cols:
+            return 2
+        return legacy
 
     @staticmethod
     def _compute_num_tmem_alloc_cols(
         tiled_mma: cute.TiledMma,
         mma_tiler: Tuple[int, int, int],
         num_acc_stage: int,
+        capacity_arch: Tuple[int, int] = (10, 0),
     ) -> int:
         """
         Compute the number of tensor memory allocation columns.
@@ -3224,14 +3399,16 @@ class GemmSm100(GemmTmaBase):
         :type mma_tiler: tuple[int, int, int]
         :param num_acc_stage: The stage of the accumulator tensor.
         :type num_acc_stage: int
+        :param capacity_arch: Compile-target (major, minor) for Rubin 576-col exclusive rounding.
+        :type capacity_arch: tuple[int, int]
 
         :return: The number of tensor memory allocation columns.
         :rtype: int
         """
         acc_shape = tiled_mma.partition_shape_C(mma_tiler[:2])
         tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, num_acc_stage))
-        num_tmem_alloc_cols = cutlass.memory.get_num_tmem_alloc_cols(tCtAcc_fake)
-        return num_tmem_alloc_cols
+        raw_cols = tcgen05.find_tmem_tensor_col_offset(tCtAcc_fake)
+        return round_tmem_alloc_cols(raw_cols, capacity_arch)
 
     @staticmethod
     def is_valid_dtypes(

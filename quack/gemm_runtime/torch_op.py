@@ -346,12 +346,15 @@ def _resolve_config_flat(
         split_k_req,
         split_k_mode_i,
     )
-    cached = _COMPILE_TUNE_CACHE.get(key)
+    from quack.cute_dsl_utils import autotune_arch_key
+
+    cache_key = (autotune_arch_key(torch.device("cuda", dev_idx)), *key)
+    cached = _COMPILE_TUNE_CACHE.get(cache_key)
     if cached is not None:
         return cached
     cfg_t, ok = _cold_resolve_config(*key)
     if ok:
-        _COMPILE_TUNE_CACHE[key] = cfg_t
+        _COMPILE_TUNE_CACHE[cache_key] = cfg_t
     return cfg_t
 
 
