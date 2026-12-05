@@ -31,7 +31,7 @@ from quack.bench.bench_utils import (
 )
 from quack.cache.disk import FileLock, atomic_output, autotune_cache_dir, key_digest
 from quack.cache.disk import default_cache_dir as default_cache_dir
-from quack.cute_dsl_utils import get_device_capacity
+from quack.cute_dsl_utils import autotune_arch_key
 
 
 _AUTOTUNE_LOCK_TIMEOUT_S = 600.0
@@ -493,7 +493,7 @@ class Autotuner:
             if isinstance(arg, Tensor):
                 if device is None and arg.is_cuda:
                     device = arg.device
-                    key.append(get_device_capacity(device))
+                    key.append(autotune_arch_key(device))
                 key.append(arg_names[idx] if idx < len(arg_names) else idx)
                 # tuple(arg.shape), not arg.shape: torch.Size would change the
                 # str() of the key and invalidate on-disk autotune caches.
@@ -506,7 +506,7 @@ class Autotuner:
             if isinstance(arg, Tensor):
                 if device is None and arg.is_cuda:
                     device = arg.device
-                    key.append(get_device_capacity(device))
+                    key.append(autotune_arch_key(device))
                 key.append(name)
                 key.append(tuple(arg.shape))
                 key.append(tuple([s if s < 2 else 2 for s in arg.stride()]))
