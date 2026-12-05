@@ -233,6 +233,29 @@ def _make_gated_quant_mod(activation):
     return gated_quant_epi
 
 
+def _make_gated_alpha_quant_mod(activation):
+    """:func:`_make_gated_quant_mod` with a pre-activation accumulator scale."""
+    act = gate_fn_map[activation]
+
+    @gemm_epilogue(
+        outputs=(
+            TileStore(
+                "postact",
+                gated=True,
+                quant=BlockScaleFactorStore("postact_sf", output="postact"),
+            ),
+        ),
+        ops={"alpha": Scalar("alpha")},
+        extra_ops=(Scalar("sfd_norm_const"),),
+        mode="acc_pair",
+    )
+    def gated_alpha_quant_epi(acc, alpha):
+        gate, up = unpack(acc * alpha)
+        return {"postact": act(gate, up)}
+
+    return gated_alpha_quant_epi
+
+
 def _register_global_mod(attr_name: str, mod):
     """Bind ``mod`` to a module-level global so ``GemmMod._module_locator()``
     finds ``(module, attr_name)`` at import time.
@@ -268,6 +291,22 @@ def gated_quant_mod(activation):
 
 
 swiglu_quant_mod = _GATED_QUANT_MODS["swiglu"]
+
+_GATED_ALPHA_QUANT_MODS = {
+    gate_k: _register_global_mod(
+        f"_mod_gated_alpha_quant_{_slug(gate_k)}", _make_gated_alpha_quant_mod(gate_k)
+    )
+    for gate_k in gate_fn_map
+}
+
+
+def gated_alpha_quant_mod(activation):
+    """:func:`gated_quant_mod` with a pre-activation accumulator scale ``alpha``
+    (``postact = act(alpha * acc)``, applied in fp32): the per-tensor dequant
+    factor ``scale_a * scale_b`` of nvfp4 operands (dequant = q * sf * scale),
+    which must be applied before the nonlinearity. ``alpha`` is a float or a
+    1-element CUDA tensor."""
+    return _GATED_ALPHA_QUANT_MODS[activation]
 
 
 @gemm_epilogue(outputs=("postact",), mode="acc_pair")

@@ -9,6 +9,8 @@ documented in ``docs/gemm_interface_design.md``.
 from functools import partial
 from typing import NamedTuple, Optional, Tuple, Literal
 
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import Tensor
@@ -2098,15 +2100,49 @@ def gemm_act(
     split_k: Optional[int] = 1,
     split_k_mode: int = SplitKMode.SERIAL,
     m_bins: Optional[tuple[int, ...]] = None,
-) -> Tuple[Optional[Tensor], Tensor]:
+    postact_per_tensor_scale: Optional[float | Tensor] = None,  # nvfp4 postact only
+    postact_sfd_norm_const: Optional[float | Tensor] = None,  # its reciprocal, as is
+) -> Tuple[Optional[Tensor], Tensor | BlockScaledOperand]:
     """GEMM with activation (or gated activation) and optional output tensors.
 
     ``alpha`` scales the accumulator before the activation
     (``postact = act(alpha * A @ B + C + bias)``). It is applied in fp32 and
     may be a float or a 1-element CUDA tensor; 1.0 keeps the alpha-free
-    epilogue."""
+    epilogue.
+
+    ``postact_dtype`` may name a BlockScaledFormat (e.g. ``"nvfp4"``,
+    ``"mxfp8_e4m3"``) for a gated activation: the epilogue then quantizes the
+    postact and writes its scale factors in the same kernel (SM100), and the
+    call returns ``(None, BlockScaledOperand)``, ready to be the A operand of
+    the next GEMM. ``postact_per_tensor_scale`` is the nvfp4 second-level scale
+    of that output (dequant = q * sf * scale). ``postact_out`` may be a
+    preallocated BlockScaledOperand to write into (its per_tensor_scale is used
+    when postact_per_tensor_scale is None). ``postact_sfd_norm_const`` may be
+    given instead: the reciprocal of that scale (the quantization-side
+    constant, as for :func:`gemm`'s ``sfd_norm_const``), passed to the kernel as
+    is, so a caller that holds it pays no reciprocal launch. A Python float
+    must be finite and > 0; the returned operand's per_tensor_scale is then
+    ``postact_out``'s if set, else 1/c. A tensor is not validated (no sync),
+    and the returned per_tensor_scale is ``postact_out``'s or None.
+    Not supported with preact output, C, bias, varlen, gather or split_k.
+
+    ``concat_layout=("B",)`` with a blockscaled B: B's values are in the concat
+    layout ``[gate; up]`` along N, and B's scale must be in the interleaved row
+    order - build it once with :func:`quack.blockscaled.interleave_gated_scale`.
+    """
     _reserve_blockscaled_out(out_dtype)
-    _reserve_blockscaled_out(postact_dtype)
+    fmt_post = _resolve_blockscaled_out(postact_dtype)
+    if fmt_post is not None:
+        return None, _gemm_act_quant_postact(
+            A, B, activation, alpha, fmt_post, postact_per_tensor_scale,
+            sfd_norm_const=postact_sfd_norm_const, C=C, bias=bias,
+            preact_out=preact_out, postact_out=postact_out, cu_seqlens_m=cu_seqlens_m,
+            A_idx=A_idx, tuned=tuned, config=config, concat_layout=concat_layout,
+            split_k=split_k,
+        )  # fmt: skip
+    assert postact_per_tensor_scale is None and postact_sfd_norm_const is None, (
+        "postact_per_tensor_scale / postact_sfd_norm_const require a blockscaled postact_dtype"
+    )
     _check_split_k_unsupported("gemm_act", split_k)
     opA, opB = _unpack_operand(A), _unpack_operand(B)
     A, B = opA.data, opB.data
@@ -2188,6 +2224,104 @@ def gemm_act(
         m_bins=m_bins,
     )
     return preact_out, postact_out
+
+
+def _gemm_act_quant_postact(
+    A, B, activation, alpha, fmt, per_tensor_scale, *, C, bias, preact_out, postact_out,
+    cu_seqlens_m, A_idx, tuned, config, concat_layout, split_k, sfd_norm_const=None,
+) -> BlockScaledOperand:  # fmt: skip
+    """gemm_act with a quantized (blockscaled) gated postact: one kernel through
+    :func:`quack.epilogue.library.gated_quant_mod` (or its alpha variant)."""
+    from quack.epilogue.library import gated_alpha_quant_mod, gated_quant_mod
+
+    if activation not in gated_to_pytorch_fn_map:
+        raise NotImplementedError(
+            f"quantized postact requires a gated activation, got {activation!r}"
+        )
+    if C is not None or bias is not None or cu_seqlens_m is not None or A_idx is not None:
+        raise NotImplementedError("quantized postact does not support C, bias, varlen or gather")
+    if preact_out is not None:
+        raise NotImplementedError("quantized postact has no preact output")
+    if postact_out is not None and not isinstance(postact_out, BlockScaledOperand):
+        raise TypeError("quantized postact_out must be a BlockScaledOperand (or None)")
+    if split_k not in (1, None):
+        raise NotImplementedError("quantized postact does not support split_k")
+    if torch.compiler.is_compiling():
+        raise NotImplementedError("gemm_act: quantized postact under torch.compile")
+    opA, opB = _unpack_operand(A), _unpack_operand(B)
+    SFA, SFB, bs_format_a, bs_format_b = _prep_blockscaled(opA, opB)
+    alpha = _fold_per_tensor_scales(alpha, opA, opB)
+    A, B = opA.data, opB.data
+    if A.ndim != 2:
+        raise NotImplementedError("quantized postact supports 2D (M, K) A only")
+    M, N = A.shape[0], B.shape[-1]
+    if postact_out is None:
+        q, sf = _alloc_blockscaled_out((M, N // 2), fmt, A.device)
+    else:
+        # Preallocated output, e.g. a caller's existing (qdata, blocked scale) buffers.
+        assert postact_out.format == fmt, f"postact_out format {postact_out.format.name}"
+        assert tuple(postact_out.shape) == (M, N // 2), (
+            f"postact_out shape {tuple(postact_out.shape)} != {(M, N // 2)}"
+        )
+        if postact_out.quant_dim != -1:
+            raise ValueError(
+                "quantized postact writes scales along N (quant_dim=-1); "
+                f"postact_out has quant_dim={postact_out.quant_dim}"
+            )
+        q, sf = postact_out.qdata, postact_out.scale
+        sf = sf if sf.ndim == 5 else sf.squeeze(0)
+        sf_shape = (-(-M // 128), -(-(N // 2) // (4 * fmt.sf_vec_size)), 32, 4, 4)
+        if tuple(sf.shape) != sf_shape:
+            raise ValueError(f"postact_out scale shape {tuple(sf.shape)} != {sf_shape}")
+        if per_tensor_scale is None and sfd_norm_const is None:
+            per_tensor_scale = postact_out.per_tensor_scale
+    if A.shape[1] == 0 and M * N > 0:
+        # Same contract as gemm's quantized output (no kernel for an empty contraction).
+        raise NotImplementedError("quantized postact does not support K == 0")
+    pts, kw = None, {}
+    if sfd_norm_const is not None:
+        assert per_tensor_scale is None, "pass postact_per_tensor_scale or its reciprocal, not both"
+        assert fmt.has_per_tensor_scale, f"{fmt.name} does not take postact_sfd_norm_const"
+        if isinstance(sfd_norm_const, Tensor):
+            # fp32 and one element: a view, no kernel launch. Not validated
+            # (that would sync); the result carries postact_out's scale or None.
+            kw["sfd_norm_const"] = sfd_norm_const.float().reshape(1)
+            if postact_out is not None:
+                pts = postact_out.per_tensor_scale
+        else:
+            norm = float(sfd_norm_const)
+            if not (math.isfinite(norm) and norm > 0):
+                raise ValueError(f"postact_sfd_norm_const must be finite and > 0, got {norm}")
+            kw["sfd_norm_const"] = norm
+            if postact_out is not None and postact_out.per_tensor_scale is not None:
+                pts = postact_out.per_tensor_scale
+            else:
+                pts = torch.full((1,), 1.0 / norm, dtype=torch.float32, device=A.device)
+    elif per_tensor_scale is not None:
+        assert fmt.has_per_tensor_scale, f"{fmt.name} does not take postact_per_tensor_scale"
+        if isinstance(per_tensor_scale, Tensor):
+            pts = per_tensor_scale.float().reshape(1)
+        else:
+            pts = torch.full((1,), float(per_tensor_scale), dtype=torch.float32, device=A.device)
+        kw["sfd_norm_const"] = pts.reciprocal()
+    elif fmt.has_per_tensor_scale:
+        kw["sfd_norm_const"] = 1.0
+    if SFA is not None:
+        SFA, SFB = _sf_batch_canonicalize(SFA, SFB, True)
+        kw.update(SFA=SFA, SFB=SFB, bs_format_a=bs_format_a, bs_format_b=bs_format_b)
+    if concat_layout:
+        kw["concat_layout"] = tuple(concat_layout)
+    if isinstance(alpha, float) and alpha == 1.0:
+        mod = gated_quant_mod(activation)
+    else:
+        mod, kw["alpha"] = gated_alpha_quant_mod(activation), alpha
+    if M * N > 0:  # empty output: nothing to launch
+        mod(
+            A.unsqueeze(0), B.unsqueeze(0), out={"postact": q.unsqueeze(0)}, store_d=False,
+            tuned=tuned if config is None else False, config=config,
+            postact_sf=sf.unsqueeze(0), **kw,
+        )  # fmt: skip
+    return BlockScaledOperand(qdata=q, scale=sf, format=fmt, per_tensor_scale=pts, quant_dim=-1)
 
 
 gemm_gated = gemm_act
