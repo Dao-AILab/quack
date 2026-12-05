@@ -678,7 +678,18 @@ def _select_sm90_plus_bwd_config(
         # The x reload for huge clustered tiles was measured only on SM110.
         huge_cluster_tile = arch_major == 11 and cn >= 2 and alloc_elems_per_thread >= 128
         if cn >= 2:
-            use_tma = not cp_async_clusters
+            # SM100: wide 16-bit clustered tiles load faster with cp.async than TMA on B200:
+            # LayerNorm above 64 B/thread 1.03-1.12x (bf16 80K-256K); RMSNorm 256-thread
+            # tiles from 96 B/thread 1.2-1.6x (bf16 256K). 128-thread RMSNorm tiles (bf16
+            # 96K-128K) were within +-5% either way, 256-thread RMSNorm tiles at 68-80
+            # B/thread were up to 16% slower, and fp32 tiles up to 1.65x slower: all keep TMA.
+            wide_16bit_tile = (
+                arch_major == 10
+                and max_bytes == 2
+                and bytes_per_thread_frag > 64
+                and (num_acc >= 2 or (threads_per_row >= 256 and bytes_per_thread_frag >= 96))
+            )
+            use_tma = not (cp_async_clusters or wide_16bit_tile)
         else:
             use_tma = (
                 (max_bytes >= 4 and row_bytes >= 16 * 1024) or num_acc >= 2 or row_bytes <= 8 * 1024
