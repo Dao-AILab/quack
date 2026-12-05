@@ -25,13 +25,18 @@ import threading
 from typing import NamedTuple, Optional
 
 import torch
+import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32
 
 from quack.cache import jit_cache
 from quack.cache.jit import _check_device
 from quack.compile_utils import div_for_dtype, make_fake_tensor
-from quack.cute_dsl_utils import get_max_active_clusters, torch2cute_dtype_map
+from quack.cute_dsl_utils import (
+    get_compile_target_capacity,
+    get_max_active_clusters,
+    torch2cute_dtype_map,
+)
 from quack.gemm_config import SplitKMode, cta_tile_shape_m
 from quack.epilogue.ops import EpiOp, TileLoad, TileStore, VecLoad
 from quack.rounding import RoundingMode
@@ -787,6 +792,29 @@ def build_gemm_epi_plan(
         if varlen_k:
             # Strides of (1, 1) don't say which dim is contiguous; varlen_k needs this one.
             a_major, b_major = "m", "n"
+    # GemmSm100.capacity_arch is the compile target, not the dispatch arch, so
+    # proxy runs (e.g. QUACK_ARCH=100 on Rubin hardware) fall back too.
+    if (
+        device_capacity[0] in (10, 11)
+        and get_compile_target_capacity() == (10, 7)
+        and sf_dtype is not None
+        and not varlen_k
+        and owned_fmt is None
+    ):
+        # Wide-K blockscaled consumes 512 bits/inst (K=64 fp8, K=128 fp4).
+        # A ragged dense K ending mid wide instruction would read caller SF
+        # pad bytes that narrow-K (K=32 fp8, K=64 fp4) skips whole — turning
+        # uninitialized/0xFF (NaN) pad into NaN output. Fall back to narrow-K
+        # there so Rubin matches SM100's pad-scale safety; aligned K stays wide.
+        a_eff = a_mma_dtype if a_mma_dtype is not None else a_dtype
+        b_eff = b_mma_dtype if b_mma_dtype is not None else b_dtype
+        both_fp4 = a_eff is cutlass.Float4E2M1FN and b_eff is cutlass.Float4E2M1FN
+        is_unpack = not both_fp4 and (a_eff.width < 8 or b_eff.width < 8)
+        if not is_unpack:
+            wide_inst_k = 128 if both_fp4 else 64
+            k_logical = B.shape[-2 if b_kn else -1] * (2 if both_fp4 else 1)
+            if k_logical % wide_inst_k != 0:
+                post_init_attrs = (*post_init_attrs, ("_force_narrow_k", True))
     ops = _ops_by_name(GemmCls)
     if varlen_m and epi_values:
         for name, op in ops.items():
