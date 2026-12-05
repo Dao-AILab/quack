@@ -214,6 +214,7 @@ class GemmSm100(GemmTmaBase):
         # the tensor dtype.
         a_mma_dtype: Optional[Type[cutlass.Numeric]] = None,
         b_mma_dtype: Optional[Type[cutlass.Numeric]] = None,
+        breuse: bool = False,
     ):
         """Configure the MMA tile and cluster. The tile spans both CTAs for 2-CTA MMA.
 
@@ -226,8 +227,22 @@ class GemmSm100(GemmTmaBase):
         self.sf_vec_size = sf_vec_size
         self.blockscaled = sf_vec_size is not None
         assert len(mma_tiler_mnk) in [2, 3], "MMA tiler must be (M, N) or (M, N, K)"
+        self.breuse = breuse
+        if breuse:
+            assert mma_tiler_mnk[0] in (256, 512), (
+                f"breuse tile_m must be 256 (1CTA) or 512 (2CTA), got {mma_tiler_mnk[0]}"
+            )
+            assert mma_tiler_mnk[1] <= 256, (
+                f"breuse requires tiler_N == inst_N <= 256, got {mma_tiler_mnk[1]}"
+            )
+            assert mma_tiler_mnk[0] != 512 or cluster_shape_mnk[0] % 2 == 0, (
+                "breuse tile_m=512 is 2-CTA: cluster_m must be even"
+            )
+            assert not gather_A and split_k == 1 and not concat_layout, (
+                "breuse is the plain dense path: no gather_A/split_k/concat_layout"
+            )
         self.use_2cta_instrs = is_2cta_sm100(
-            mma_tiler_mnk[0], cluster_shape_mnk[0], self.blockscaled
+            mma_tiler_mnk[0], cluster_shape_mnk[0], self.blockscaled, breuse
         )
         self.cluster_shape_mnk = cluster_shape_mnk
         assert cluster_shape_mnk[2] == 1, "Cluster shape K must be 1"
@@ -248,8 +263,8 @@ class GemmSm100(GemmTmaBase):
         # Tests can request a plain launch of the mixed kernel at the fallback shape.
         self._force_fallback_branch = False
         # Host-specialized narrow-K fallback (build_gemm_epi_plan sets this via
-        # post_init_attrs on Rubin for dense blockscaled GEMMs whose K ends mid
-        # wide-K instruction, so caller SF pad bytes are never read).
+        # post_init_attrs on Rubin for non-breuse dense blockscaled GEMMs whose
+        # K ends mid wide-K instruction, so caller SF pad bytes are never read).
         self._force_narrow_k = False
         self.epi_m_major = True
         self.gather_A = gather_A
@@ -403,7 +418,9 @@ class GemmSm100(GemmTmaBase):
             # 128 rows/CTA only: blockscaled Rubin ops are M=128/256-only and
             # CUTLASS's dense example rejects K=64 at M=64/CG2-M=128. Forced
             # M=64 wide compiles through DSL+ptxas but is unproven on HW.
-            and self.mma_tiler[0] == (256 if self.use_2cta_instrs else 128)
+            # Breuse tiler_M is twice inst_M, so check the instruction M.
+            and (self.mma_tiler[0] // 2 if self.breuse else self.mma_tiler[0])
+            == (256 if self.use_2cta_instrs else 128)
             and self.mma_tiler[2] % (512 // kind.k_element_bits) == 0
         )
         return 512 if wide else 256
@@ -423,10 +440,20 @@ class GemmSm100(GemmTmaBase):
 
         # Compute mma instruction shapes
         # (MMA_Tile_Shape_M, MMA_Tile_Shape_N, MMA_Inst_Shape_K)
+        # Breuse: tiler_M = 2*inst_M and tiler_N == inst_N (no N halving).
+        mma_inst_shape_m = self.mma_tiler[0] // 2 if self.breuse else self.mma_tiler[0]
         mma_inst_shape_n = self.mma_tiler[1] if self.mma_tiler[1] <= 256 else self.mma_tiler[1] // 2
         self.mma_inst_bits_k = self._mma_inst_bits_k(self.mma_kind)
+        if const_expr(self.breuse):
+            assert self.is_rubin, "breuse (collector::b) is sm_107-only"
+            assert self.mma_inst_bits_k == 512, (
+                "breuse requires the 512-bit wide-K form (fp8 dense or "
+                "blockscaled, no TMA-unpack/varlen_k); got kind "
+                f"{self.mma_kind} A={self.a_mma_dtype} B={self.b_mma_dtype}"
+            )
+            assert not (self.varlen_m or self.varlen_k), "breuse is dense-only (no varlen)"
         self.mma_inst_shape_mnk = (
-            self.mma_tiler[0],
+            mma_inst_shape_m,
             mma_inst_shape_n,
             self.mma_inst_bits_k // self.mma_kind.k_element_bits,
         )
@@ -469,6 +496,7 @@ class GemmSm100(GemmTmaBase):
             acc_dtype=self.acc_dtype,
             sf_dtype=self.sf_dtype,
             sf_vec_size=self.sf_vec_size,
+            breuse=self.breuse,
         )
 
         # Compute mma/cluster/tile shapes
@@ -612,6 +640,7 @@ class GemmSm100(GemmTmaBase):
             self.occupancy,
             self.epi_smem_warp_shape_mnk(),
             tmem_alloc_cols(self.capacity_arch),
+            self.breuse,
             self.use_early_a,
         )
         # With CLC the try_cancel response lands directly in the consumer slot, so
@@ -693,12 +722,18 @@ class GemmSm100(GemmTmaBase):
         # overlap the two Acc stages at [0, 256) and [256-SF, 512-SF), alternating
         # epilogue tile direction; ping-pong halves perform the same while keeping
         # forward epilogue order for composable epilogues and the C-load warp.)
-        self.overlap_accum_sf = self.blockscaled and self.num_acc_stage == 1
+        # Breuse never overlaps: its acc stage already spans both M-halves
+        # (2*tile_n cols) and SF fits Rubin's leftover cols fixed after it.
+        self.overlap_accum_sf = self.blockscaled and self.num_acc_stage == 1 and not self.breuse
         self.num_acc_tmem_stage = 2 if self.overlap_accum_sf else self.num_acc_stage
-        epi_tile_num = cute.size(
-            cute.zipped_divide(cute.make_layout(self.cta_tile_shape_mnk[:2]), self.epi_tile),
-            mode=[1],
-        )
+        epi_counts = cute.zipped_divide(
+            cute.make_layout(self.cta_tile_shape_mnk[:2]), self.epi_tile
+        ).shape[1]
+        epi_tile_num = cute.size(epi_counts)
+        # Last subtile under either epi walk order. EPI_M=2 under breuse
+        # (cta M=256, epi M=128); EPI_M=1 otherwise, where this reduces
+        # to (0, epi_tile_num - 1).
+        self.acc_release_epi_coord = (epi_counts[0] - 1, epi_counts[1] - 1)
         if const_expr(self.blockscaled):
             tmem_null = cute.make_ptr(self.sf_dtype, 0, cutlass.AddressSpace.tmem)
             sfa_tmem_layout, sfb_tmem_layout = self._make_sf_tmem_layouts(
@@ -716,20 +751,20 @@ class GemmSm100(GemmTmaBase):
                     f"(reduce tile_K={self.cta_tile_shape_mnk[2]})"
                 )
                 # Release acc_pipeline once the epilogue has read past the SF columns.
-                self.acc_release_epi_idx = (
+                acc_release_epi_idx = (
                     cute.ceil_div(num_sf_tmem_cols, cute.size(self.epi_tile[1])) - 1
                 )
-                assert 0 <= self.acc_release_epi_idx < epi_tile_num
+                assert 0 <= acc_release_epi_idx < epi_tile_num
+                self.acc_release_epi_coord = (0, acc_release_epi_idx)
             else:
                 acc_tmem_cols = self.num_acc_stage * self.cta_tile_shape_mnk[1]
+                if const_expr(self.breuse):
+                    acc_tmem_cols *= 2  # each acc stage spans both M-halves
                 assert acc_tmem_cols + num_sf_tmem_cols <= self.num_tmem_alloc_cols, (
                     f"Blockscaled TMEM overflow: acc ({acc_tmem_cols}) + SF ({num_sf_tmem_cols}) "
                     f"> {self.num_tmem_alloc_cols} cols (reduce tile_K={self.cta_tile_shape_mnk[2]} "
                     f"or tile_N={self.cta_tile_shape_mnk[1]})"
                 )
-                self.acc_release_epi_idx = epi_tile_num - 1
-        else:
-            self.acc_release_epi_idx = epi_tile_num - 1
 
     def _make_sf_tmem_layouts(
         self,
@@ -2596,10 +2631,11 @@ class GemmSm100(GemmTmaBase):
                 # decision, so this covers 2-CTA MMA too. fp4 has inst_k 64 (2
                 # SF blocks for mxfp4, 4 for nvfp4), but we don't do varlen_k
                 # for those formats. Wide forms skip only all-pad instructions;
-                # host dispatch falls back to narrow-K on Rubin when dense K
-                # ends mid-wide-instruction so caller SF pad bytes are never
-                # read. Callers whose K ends mid-instruction anyway (fp4
-                # K % 64 != 0) must provide finite pad scale bytes.
+                # host dispatch falls back to narrow-K on Rubin when non-breuse
+                # dense K ends mid-wide-instruction so caller SF pad bytes are
+                # never read. Callers whose K ends mid-instruction anyway (fp4
+                # K % 64 != 0, or explicit Rubin breuse with K % wide_inst_k != 0)
+                # must provide finite pad scale bytes.
                 # (The set/gemm sequence is duplicated below because the DSL
                 # rejects closures capturing staged values inside a dynamic if.)
                 if const_expr(skip_sf_pad_insts):
@@ -2608,7 +2644,67 @@ class GemmSm100(GemmTmaBase):
                         num_mma_insts = sf_valid_insts_last_tile
                 for k_blk_idx in cutlass.range(num_k_blocks, unroll_full=True):
                     k_blk_coord = (None, None, k_blk_idx, ab_consumer_state.index)
-                    if const_expr(blockscaled):
+                    if const_expr(self.breuse):
+                        # FILL->LASTUSE pair per k_block over the two acc
+                        # M-halves, same B slice; ragged-K skip wraps the
+                        # pair (never FILL without LASTUSE). Variants derive
+                        # from the base per k_block: ACCUMULATE is base state
+                        # copied by with_* (set True only after both halves),
+                        # SF pointers are not copied (set per variant: SFA
+                        # per-half, SFB shared). Inlined twice like the
+                        # blockscaled sequence below — a helper method breaks
+                        # DSL dominance under the dynamic skip if. Whole-stage
+                        # UTCCP stays (fp4 SFA0->SFB->SFA1 interleave is a
+                        # perf follow-up).
+                        if const_expr(skip_sf_pad_insts):
+                            if k_blk_idx < num_mma_insts:
+                                b_slice = tCrB[(None, 0, k_blk_idx, ab_consumer_state.index)]
+                                for half in cutlass.range_constexpr(2):
+                                    variant = (
+                                        tiled_mma.with_bkeep()
+                                        if half == 0
+                                        else tiled_mma.with_breuse()
+                                    )
+                                    if const_expr(blockscaled):
+                                        variant.set(
+                                            tcgen05.Field.SFA,
+                                            tCtSFA[(None, half, k_blk_idx)].iterator,
+                                        )
+                                        variant.set(
+                                            tcgen05.Field.SFB, tCtSFB[(None, 0, k_blk_idx)].iterator
+                                        )
+                                    acc_half = acc[(None, half, 0)]
+                                    cute.gemm(
+                                        variant,
+                                        acc_half,
+                                        tCrA[(None, half, k_blk_idx, ab_consumer_state.index)],
+                                        b_slice,
+                                        acc_half,
+                                    )
+                                tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                        else:
+                            b_slice = tCrB[(None, 0, k_blk_idx, ab_consumer_state.index)]
+                            for half in cutlass.range_constexpr(2):
+                                variant = (
+                                    tiled_mma.with_bkeep() if half == 0 else tiled_mma.with_breuse()
+                                )
+                                if const_expr(blockscaled):
+                                    variant.set(
+                                        tcgen05.Field.SFA, tCtSFA[(None, half, k_blk_idx)].iterator
+                                    )
+                                    variant.set(
+                                        tcgen05.Field.SFB, tCtSFB[(None, 0, k_blk_idx)].iterator
+                                    )
+                                acc_half = acc[(None, half, 0)]
+                                cute.gemm(
+                                    variant,
+                                    acc_half,
+                                    tCrA[(None, half, k_blk_idx, ab_consumer_state.index)],
+                                    b_slice,
+                                    acc_half,
+                                )
+                            tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                    elif const_expr(blockscaled):
                         # Set SFA/SFB tensor to tiled_mma
                         sf_kblock_coord = (None, None, k_blk_idx)
                         if const_expr(skip_sf_pad_insts):
@@ -2677,11 +2773,16 @@ class GemmSm100(GemmTmaBase):
             tRS_rD.store(tRS_rAcc.load())
         else:
             tRS_rD.fill(0.0)
-        assert epi_coord[0] == 0  # For Sm100, we assume epi_M = 1
+        # epi_M = 1 normally; breuse drains both accumulator M-halves
+        # (epi_M = 2) through the same subtile walk.
+        assert epi_coord[0] == 0 or self.breuse
         # no_release: the epilogue prepass (epi_needs_acc_prepass) re-reads the
         # accumulator in the store pass, so it must stay valid.
         if const_expr(not no_release):
-            if epi_coord[1] == self.acc_release_epi_idx:
+            if (
+                epi_coord[0] == self.acc_release_epi_coord[0]
+                and epi_coord[1] == self.acc_release_epi_coord[1]
+            ):
                 cute.arch.fence_view_async_tmem_load()
                 acc_pipeline.consumer_release(acc_consumer_state)
 
@@ -2719,8 +2820,26 @@ class GemmSm100(GemmTmaBase):
             epi_tile,
             use_2cta_instrs,
         )
-        # (EPI_TILE_M, EPI_TILE_N, EPI_M, EPI_N, STAGE)
-        tAcc_epi = cute.flat_divide(tAcc[((None, None), 0, 0, None)], epi_tile)
+        if const_expr(self.breuse):
+            # Acc is ((atomM, atomN), MMA_M=2, MMA_N=1, STAGE): regroup to
+            # ((atomM, MMA_M), (atomN, MMA_N), STAGE) so flat_divide by the
+            # epi tile (M=128) yields EPI_M=2 over both M-halves (second
+            # half at TMEM col +tile_n), as CUTLASS's shared epilogue does.
+            # Non-breuse keeps the MMA_M/MMA_N=0 slice (cubins unchanged;
+            # tile_n=512 relies on epi_n being affine in TMEM cols).
+            layout = tAcc.layout
+            shape, stride = layout.shape, layout.stride
+            tAcc = cute.make_tensor(
+                tAcc.iterator,
+                cute.make_layout(
+                    ((shape[0][0], shape[1]), (shape[0][1], shape[2]), *shape[3:]),
+                    stride=((stride[0][0], stride[1]), (stride[0][1], stride[2]), *stride[3:]),
+                ),
+            )
+            tAcc_epi = cute.flat_divide(tAcc, epi_tile)
+        else:
+            # (EPI_TILE_M, EPI_TILE_N, EPI_M, EPI_N, STAGE)
+            tAcc_epi = cute.flat_divide(tAcc[((None, None), 0, 0, None)], epi_tile)
         # (EPI_TILE_M, EPI_TILE_N)
         tiled_copy_t2r = tcgen05.make_tmem_copy(copy_atom_t2r, tAcc_epi[(None, None, 0, 0, 0)])
 
@@ -3058,6 +3177,7 @@ class GemmSm100(GemmTmaBase):
         occupancy: int,
         warp_shape_mnk: Tuple[int, int, int] | None = None,
         tmem_cols: int = 512,
+        breuse: bool = False,
         early_a: bool = False,
     ) -> Tuple[int, int, int]:
         """Computes the number of stages for A/B/C operands based on heuristics.
@@ -3088,11 +3208,16 @@ class GemmSm100(GemmTmaBase):
         blockscaled = sf_dtype is not None
         # Default ACC stages (the 512-col TMEM rule; a wider TMEM, e.g.
         # Rubin's 576 cols, upgrades 1 -> 2 below once the SF footprint is
-        # known, never the reverse, so SM100 cubins are unchanged).
+        # known, never the reverse, so SM100 cubins are unchanged). Breuse
+        # acc stages span both M-halves, so the rule sees effective N =
+        # 2*tile_n: dense 2 stages iff N<=128, blockscaled 1 iff N>=128
+        # (then the Rubin upgrade restores 2 at N=128 iff SF fits) —
+        # matching CUTLASS's Rubin examples.
+        eff_n = mma_tiler_mnk[1] * (2 if breuse else 1)
         if const_expr(not blockscaled):
-            num_acc_stage = 1 if mma_tiler_mnk[1] > 256 else 2
+            num_acc_stage = 1 if eff_n > 256 else 2
         else:
-            num_acc_stage = 1 if mma_tiler_mnk[1] >= 256 else 2
+            num_acc_stage = 1 if eff_n >= 256 else 2
 
         # Default D stages
         epi_stage = 4 if cute.size(epi_tile[1]) <= 16 else 2
@@ -3513,6 +3638,7 @@ class GemmSm100(GemmTmaBase):
         mma_tiler_mnk: Union[Tuple[int, int], Tuple[int, int, int]],
         cluster_shape_mn: Tuple[int, int],
         blockscaled: bool,
+        breuse: bool = False,
     ) -> bool:
         """
         Check if the mma tiler and cluster shape are valid
@@ -3527,7 +3653,11 @@ class GemmSm100(GemmTmaBase):
         """
         is_valid = True
         # Skip invalid mma tile shape
-        if not blockscaled:
+        if breuse:
+            # tiler_M = 2*inst_M, tiler_N == inst_N (no N halving)
+            if mma_tiler_mnk[0] not in [256, 512] or mma_tiler_mnk[1] > 256:
+                is_valid = False
+        elif not blockscaled:
             if mma_tiler_mnk[0] not in [64, 128, 256]:
                 is_valid = False
         else:
@@ -3549,7 +3679,7 @@ class GemmSm100(GemmTmaBase):
             # multiples of 32 (96, 160, 224) are unreachable.
             if mma_tiler_mnk[1] % 64 != 0 or not (64 <= mma_tiler_mnk[1] <= 256):
                 is_valid = False
-        if cluster_shape_mn[0] % (2 if mma_tiler_mnk[0] == 256 else 1) != 0:
+        if cluster_shape_mn[0] % (2 if mma_tiler_mnk[0] == (512 if breuse else 256) else 1) != 0:
             is_valid = False
         # Skip invalid cluster shape
         is_power_of_2 = lambda x: x > 0 and (x & (x - 1)) == 0

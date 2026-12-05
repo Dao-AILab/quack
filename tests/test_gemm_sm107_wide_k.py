@@ -147,7 +147,7 @@ def test_build_plan_forces_narrow_k_for_ragged_dense_blockscaled(monkeypatch):
         lambda *a, **kw: seen.append(dict(kw.get("post_init_attrs", ()))) or object(),
     )
 
-    def _plan(dtype, sf_dtype, vec, k_storage, *, varlen_k=False, cap=(10, 7)):
+    def _plan(dtype, sf_dtype, vec, k_storage, *, breuse=False, varlen_k=False, cap=(10, 7)):
         A = torch.empty((1, 256, k_storage), dtype=dtype)
         B = torch.empty((1, 256, k_storage), dtype=dtype)
         D = torch.empty((1, 256, 256), dtype=torch.bfloat16)
@@ -158,12 +158,13 @@ def test_build_plan_forces_narrow_k_for_ragged_dense_blockscaled(monkeypatch):
             B,
             D,
             epi_values={},
-            tile_M=256,
+            tile_M=512 if breuse else 256,
             tile_N=256,
             cluster_M=2,
             cluster_N=1,
             sf_dtype=sf_dtype,
             sf_vec_size=vec,
+            breuse=breuse,
             varlen_k=varlen_k,
         )
         return seen[-1].get("_force_narrow_k", False)
@@ -177,6 +178,8 @@ def test_build_plan_forces_narrow_k_for_ragged_dense_blockscaled(monkeypatch):
     assert _plan(torch.float4_e2m1fn_x2, cutlass.Float8E8M0FNU, 32, 160) is True
     assert _plan(torch.float4_e2m1fn_x2, cutlass.Float8E8M0FNU, 32, 192) is False
     assert _plan(torch.float4_e2m1fn_x2, cutlass.Float8E4M3FN, 16, 160) is True
+    # breuse always needs the wide-K form.
+    assert _plan(torch.float8_e4m3fn, cutlass.Float8E8M0FNU, 32, 288, breuse=True) is False
     # The compile target decides, not the dispatch arch (QUACK_ARCH=100 on Rubin).
     assert _plan(torch.float8_e4m3fn, cutlass.Float8E8M0FNU, 32, 288, cap=(10, 0)) is True
     assert _plan(torch.float8_e4m3fn, cutlass.Float8E8M0FNU, 32, 320, cap=(10, 0)) is False

@@ -36,6 +36,8 @@ def test_use_early_a_derivation(monkeypatch):
     monkeypatch.setattr(GemmSm100, "capacity_arch", (10, 7))
     op_plain = GemmSm100(cutlass.Float32, cutlass.BFloat16, (256, 256), (2, 1, 1))
     assert op_plain.use_early_a and op_plain.threads_per_cta == 256
+    op_breuse = GemmSm100(cutlass.Float32, cutlass.Float8E4M3FN, (512, 256), (2, 1, 1), breuse=True)
+    assert op_breuse.use_early_a
     op_splitk = GemmSm100(cutlass.Float32, cutlass.BFloat16, (256, 128), (2, 1, 1), split_k=2)
     assert op_splitk.use_early_a
     op_gather = GemmSm100(cutlass.Float32, cutlass.BFloat16, (256, 256), (2, 1, 1), gather_A=True)
