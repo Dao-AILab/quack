@@ -10,7 +10,7 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 import cutlass.pipeline as pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 import cutlass.utils.blackwell_helpers as sm100_utils
@@ -367,6 +367,10 @@ class GemmSm100(GemmTmaBase):
         # (branch + fill materialization in every epi subtile), so dense
         # K>0 cubins stay identical to the pre-fix ones.
         self._k_zero = False
+        # Host-specialized narrow-K fallback (build_gemm_epi_plan sets this via
+        # post_init_attrs on Rubin for dense blockscaled GEMMs whose K ends mid
+        # wide-K instruction, so caller SF pad bytes are never read).
+        self._force_narrow_k = False
         self.epi_m_major = True
         self.gather_A = gather_A
         self.concat_layout = concat_layout or ()
@@ -478,16 +482,53 @@ class GemmSm100(GemmTmaBase):
     def clc_throttle_barrier(self, value: Optional[pipeline.NamedBarrier]) -> None:
         self._clc_throttle_barrier_override = value
 
-    def _mma_inst_bits_k(self, kind: MmaKind) -> int:
+    def _mma_inst_bits_k(self, kind: MmaKind, a_dtype=None, b_dtype=None) -> int:
         """Operand bits per tcgen05 instruction along K: 256 on SM10x. sm_107 adds 512-bit
-        forms of the fp8/fp4 kinds at twice the rate, legal at 128 rows per CTA."""
+        forms of the fp8/fp4 kinds at twice the rate, legal at 128 rows per CTA.
+
+        The 384-bit K96 mxf4nvf4 form is deliberately not selected: tile_k is
+        SF-chunk aligned (128/256) on every blockscaled path, so K96 would
+        only serve a tile_k=192/384 shape nothing requests.
+        """
+        a_dtype = a_dtype if a_dtype is not None else getattr(self, "a_mma_dtype", None)
+        b_dtype = b_dtype if b_dtype is not None else getattr(self, "b_mma_dtype", None)
+        # Dense int8/uint8 map to kind::f8f6f4 by width, but the Rubin wide
+        # op is fp8-only (int is kind::i8; the DSL helper raises). Gate on
+        # the actual dtypes so int8 stays on the narrow SM100 form.
+        fp8 = (cutlass.Float8E4M3FN, cutlass.Float8E5M2)
+        inst_n = self.mma_tiler[1] if self.mma_tiler[1] <= 256 else self.mma_tiler[1] // 2
+        b_mn_step = 32 if self.use_2cta_instrs else 16
+        # Rubin 512-bit FP8 MMA with MN-major (transposed) B requires inst_N to
+        # be a multiple of 32 (2-CTA) / 16 (1-CTA); fall back to narrow-K
+        # otherwise (e.g. 2-CTA tile_n=16 from the SM100 autotune menu).
+        b_maj = getattr(self, "b_major_mode", None)
+        b_mn_wide_ok = not (
+            b_maj is not None
+            and b_maj == OperandMajorMode.MN
+            and b_dtype is not None
+            and b_dtype.width == 8
+            and inst_n % b_mn_step != 0
+        )
         wide = (
             self.is_rubin
+            and not self._force_narrow_k
+            and b_mn_wide_ok
             and kind in (MmaKind.F8F6F4, MmaKind.MXF8F6F4, MmaKind.MXF4NVF4)
-            # varlen_k groups may end mid wide instruction, whose pad scale is arbitrary.
-            and not (kind is MmaKind.MXF8F6F4 and self.varlen_k)
-            # TMA-unpacked fp4/fp6 operands give wrong results with the 512-bit forms.
+            and (kind is not MmaKind.F8F6F4 or (a_dtype in fp8 and b_dtype in fp8))
+            # varlen_k groups may end mid wide instruction, whose pad scale
+            # is arbitrary (e8m0 NaN would poison the accumulator); narrow
+            # mxfp8 inst_k == sf_vec, so pad instructions are skipped whole.
+            and not (kind in (MmaKind.MXF8F6F4, MmaKind.MXF4NVF4) and self.varlen_k)
+            # TMA-unpacked fp4/fp6: byte-container smem is the K=32 packing
+            # (padding after 16 elements); the K=64 wide form expects
+            # contiguously packed sub-byte elements with no padding
+            # (PTX ISA 9.7.18.10.4.4), so it reads the wrong bytes. Wide
+            # mixed/sub-byte needs packed smem (no TMA unpack; fp6 also
+            # needs circular-buffer addressing), which is not implemented.
             and not (self.a_unpack or self.b_unpack)
+            # 128 rows/CTA only: blockscaled Rubin ops are M=128/256-only and
+            # CUTLASS's dense example rejects K=64 at M=64/CG2-M=128. Forced
+            # M=64 wide compiles through DSL+ptxas but is unproven on HW.
             and self.mma_tiler[0] == (256 if self.use_2cta_instrs else 128)
             and self.mma_tiler[2] % (512 // kind.k_element_bits) == 0
         )
@@ -542,6 +583,18 @@ class GemmSm100(GemmTmaBase):
                 f"GemmSm100 blockscaled does not support A={self.a_mma_dtype} "
                 f"(storage {self.a_dtype}), B={self.b_mma_dtype} (storage {self.b_dtype}), "
                 f"SF={self.sf_dtype}, sf_vec_size={self.sf_vec_size}, D={self.d_dtype}"
+            )
+            # Sub-byte operands are K-major-only (mxf4nvf4 has no transpose;
+            # PTX Table 65 transpose is 8/16/32-bit only). can_implement
+            # says this but is not on the compile path, where MN-major fp4
+            # otherwise dies obscurely in layout construction.
+            assert not (
+                (self.a_mma_dtype.width < 8 and self.a_major_mode is not OperandMajorMode.K)
+                or (self.b_mma_dtype.width < 8 and self.b_major_mode is not OperandMajorMode.K)
+            ), (
+                f"sub-byte blockscaled operands must be K-major, got "
+                f"A={self.a_mma_dtype} {self.a_major_mode}, B={self.b_mma_dtype} "
+                f"{self.b_major_mode}"
             )
         self.tiled_mma = quack_sm100_utils.make_tiled_mma(
             self.mma_kind,
@@ -2738,8 +2791,11 @@ class GemmSm100(GemmTmaBase):
                 # NaN-scale products). Instruction issue is a leader-only
                 # decision, so this covers 2-CTA MMA too. fp4 has inst_k 64 (2
                 # SF blocks for mxfp4, 4 for nvfp4), but we don't do varlen_k
-                # for those formats. Wide forms skip only all-pad instructions; a dense K ending
-                # mid-instruction reads one pad scale block, which must be finite.
+                # for those formats. Wide forms skip only all-pad instructions;
+                # host dispatch falls back to narrow-K on Rubin when dense K
+                # ends mid-wide-instruction so caller SF pad bytes are never
+                # read. Callers whose K ends mid-instruction anyway (fp4
+                # K % 64 != 0) must provide finite pad scale bytes.
                 # (The set/gemm sequence is duplicated below because the DSL
                 # rejects closures capturing staged values inside a dynamic if.)
                 if const_expr(skip_sf_pad_insts):

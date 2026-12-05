@@ -25,6 +25,7 @@ import threading
 from typing import NamedTuple, Optional
 
 import torch
+import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32
 
@@ -751,6 +752,39 @@ def build_gemm_epi_plan(
         # A slot then holds caller B (k, n)).
         if A.shape[-2 if swap_ab else -1] == 0:
             post_init_attrs = (*post_init_attrs, ("_k_zero", True))
+    # Match GemmSm100.capacity_arch (compile target, not dispatch arch) so
+    # proxy runs (e.g. QUACK_ARCH=100 on Rubin hardware) still fall back to
+    # narrow-K instead of letting wide-K read uninitialized 0xFF SF pad bytes.
+    from quack.cute_dsl_utils import get_compile_target_capacity
+
+    try:
+        compile_cap = (
+            get_compile_target_capacity()
+            if tuple(device_capacity)[0] in (10, 11)
+            else tuple(device_capacity)
+        )
+    except RuntimeError:
+        compile_cap = tuple(device_capacity)
+    if (
+        (tuple(device_capacity) == (10, 7) or compile_cap == (10, 7))
+        and sf_dtype is not None
+        and not varlen_k
+        and owned_fmt is None
+    ):
+        # Wide-K blockscaled consumes 512 bits/inst (K=64 fp8, K=128 fp4).
+        # A ragged dense K ending mid wide instruction would read caller SF
+        # pad bytes that narrow-K (K=32 fp8, K=64 fp4) skips whole — turning
+        # uninitialized/0xFF (NaN) pad into NaN output. Fall back to narrow-K
+        # there so Rubin matches SM100's pad-scale safety; aligned K stays wide.
+        a_eff = a_mma_dtype if a_mma_dtype is not None else a_dtype
+        b_eff = b_mma_dtype if b_mma_dtype is not None else b_dtype
+        both_fp4 = a_eff is cutlass.Float4E2M1FN and b_eff is cutlass.Float4E2M1FN
+        is_unpack = not both_fp4 and (a_eff.width < 8 or b_eff.width < 8)
+        if not is_unpack:
+            wide_inst_k = 128 if both_fp4 else 64
+            k_logical = A.shape[-2 if swap_ab else -1] * (2 if both_fp4 else 1)
+            if k_logical % wide_inst_k != 0:
+                post_init_attrs = (*post_init_attrs, ("_force_narrow_k", True))
     ops = _ops_by_name(GemmCls)
     resolved_concat = _resolve_concat_layout(
         concat_layout,

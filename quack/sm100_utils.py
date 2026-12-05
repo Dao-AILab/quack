@@ -61,12 +61,19 @@ def make_tiled_mma(
     k_bits = inst_mnk[2] * kind.k_element_bits
     if k_bits == 512:
         if kind is MmaKind.F8F6F4:
+            fp8 = (cutlass.Float8E4M3FN, cutlass.Float8E5M2)
+            assert a_dtype in fp8 and b_dtype in fp8, (
+                f"512-bit kind::f8f6f4 is fp8-only (int8/uint8 are kind::i8), "
+                f"got {a_dtype} x {b_dtype}"
+            )
             return rubin_helpers.make_trivial_tiled_mma(
                 a_dtype, b_dtype, a_major, b_major, acc_dtype, cta_group, inst_mnk
             )
         return rubin_helpers.make_blockscaled_trivial_tiled_mma(
             a_dtype, b_dtype, a_major, b_major, sf_dtype, sf_vec_size, cta_group, inst_mnk
         )
+    # 384-bit (K96 mxf4nvf4) exists in the DSL op but is deliberately not
+    # selected anywhere; see GemmSm100._mma_inst_bits_k.
     assert k_bits == 256, f"no tcgen05 kind::{kind.value} form with {k_bits}-bit K"
     if kind is MmaKind.MXF4NVF4 and sf_vec_size == 32 and sf_dtype is not cutlass.Float8E8M0FNU:
         # The DSL's vec-32 op (MmaMXF4Op) hard-codes e8m0 scales and would silently use them.
