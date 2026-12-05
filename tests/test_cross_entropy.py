@@ -88,11 +88,12 @@ def test_cross_entropy(M, N, input_dtype, has_weight, use_compile):
     torch.testing.assert_close(dx_ig, dx_ref_ig.to(input_dtype), atol=atol, rtol=rtol)
 
 
-@pytest.mark.parametrize("input_dtype", [torch.bfloat16])
-@pytest.mark.parametrize("N", [128256])
-@pytest.mark.parametrize("M", [4096])
+@pytest.mark.parametrize(
+    "M,N,input_dtype,has_weight",
+    [(4096, 128256, torch.bfloat16, False), (20, 1024, torch.float32, True)],
+)
 @pytest.mark.parametrize("use_compile", [False, True])
-def test_cross_entropy_lse_partial(M, N, input_dtype, use_compile):
+def test_cross_entropy_lse_partial(M, N, input_dtype, has_weight, use_compile):
     """Test Cross Entropy forward pass against reference implementation."""
     assert N % 128 == 0, "N must be multiple of 128 for lse_partial"
     device = "cuda"
@@ -107,8 +108,9 @@ def test_cross_entropy_lse_partial(M, N, input_dtype, use_compile):
     target_ref = target.detach().clone()
     # Dispatch fwd + bwd before any numerical asserts.
     function = torch.compile(cross_entropy, fullgraph=True) if use_compile else cross_entropy
-    loss = function(x, target, lse_partial=lse_partial, reduction="none")
-    loss_ref = F.cross_entropy(x_ref.float(), target_ref, reduction="none")
+    weight = torch.rand(N * 2, device=device)[::2] if has_weight else None
+    loss = function(x, target, lse_partial=lse_partial, weight=weight, reduction="none")
+    loss_ref = F.cross_entropy(x_ref.float(), target_ref, weight=weight, reduction="none")
     dloss = torch.randn_like(loss)
     torch.cuda.synchronize()
     (dx,) = torch.autograd.grad(loss, x, grad_outputs=dloss)
@@ -336,10 +338,15 @@ def test_cross_entropy_bwd_empty():
 
 @pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("N", [1024, 32768, 128256])
-@pytest.mark.parametrize("M", [77, 289])
+@pytest.mark.parametrize(
+    "M,weight_dtype,weight_stride,ignore_index",
+    [(77, torch.float32, 1, -100), (289, torch.float16, 2, 2**32 + 3)],
+)
 @pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
 @pytest.mark.parametrize("use_compile", [False, True])
-def test_cross_entropy_weight_reduction(M, N, input_dtype, reduction, use_compile):
+def test_cross_entropy_weight_reduction(
+    M, N, input_dtype, weight_dtype, weight_stride, ignore_index, reduction, use_compile
+):
     """Test weighted cross entropy with different reduction modes."""
     major, _ = torch.cuda.get_device_capability()
     if major == 12 and input_dtype == torch.float32 and N > 131072:
@@ -349,15 +356,22 @@ def test_cross_entropy_weight_reduction(M, N, input_dtype, reduction, use_compil
     torch.random.manual_seed(0)
 
     x = (0.1 * torch.randn(M, N, device=device, dtype=input_dtype)).requires_grad_()
-    target = torch.randint(0, N, (M,), device=device, dtype=torch.int64)
-    weight = torch.rand(N, device=device, dtype=torch.float32) + 0.1
+    target = torch.randint(1, N, (M,), device=device, dtype=torch.int64)
+    target[::8] = ignore_index
+    target[1] = 3  # Remains a real class even when the ignore label wraps to 3 in int32.
+    weight = (torch.rand(N * weight_stride, device=device) + 0.1).to(weight_dtype)[::weight_stride]
+    if reduction == "mean" and weight_dtype == torch.float16:
+        weight *= 2048  # The summed weight exceeds the fp16 range.
+    weight[0] = torch.inf  # This class is never selected.
 
     x_ref = x.detach().clone().float().requires_grad_()
     target_ref = target.detach().clone()
 
     function = torch.compile(cross_entropy, fullgraph=True) if use_compile else cross_entropy
-    loss = function(x, target, weight=weight, reduction=reduction)
-    loss_ref = F.cross_entropy(x_ref, target_ref, weight=weight, reduction=reduction)
+    loss = function(x, target, weight=weight, ignore_index=ignore_index, reduction=reduction)
+    loss_ref = F.cross_entropy(
+        x_ref, target_ref, weight=weight.float(), ignore_index=ignore_index, reduction=reduction
+    )
 
     if reduction in ("mean", "sum"):
         loss.backward()
