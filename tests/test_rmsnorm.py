@@ -1804,11 +1804,11 @@ def test_rmsnorm_bwd_multiwave_mixed_sync_async_and_shifted_db(x_dtype, dout_dty
     torch.testing.assert_close(db_partial.sum(dim=0), b_ref.grad, atol=5e-3, rtol=2e-2)
 
 
-def test_rmsnorm_alignment_tuning_key_empty_and_overlap_edges():
+def test_rmsnorm_alignment_tuning_key_empty_and_overlap_edges(monkeypatch):
     """Verify: (1) alignment-sensitive autotune keys distinguish aligned vs shifted views
     that have different smem footprints; (2) empty M=0 bwd zeros dw/db_partial;
     (3) M>0,N=0 fwd raises; (4) overlapping outputs raise and singleton last-dim works."""
-    from quack.rmsnorm import _rmsnorm_bwd, _rmsnorm_fwd
+    from quack.rmsnorm import _compile_rmsnorm_bwd_kernel, _rmsnorm_bwd, _rmsnorm_fwd
     from quack.rmsnorm_config import prune_invalid_rmsnorm_bwd_configs, rmsnorm_bwd_tuning_key
 
     _device_capacity_or_skip()
@@ -1842,6 +1842,60 @@ def test_rmsnorm_alignment_tuning_key_empty_and_overlap_edges():
             prune_invalid_rmsnorm_bwd_configs(
                 [edge_cfg], dict(x=x_aligned, dout=dout_aligned, dx=dx_aligned)
             )
+        # Launching edge_cfg on x_shifted must succeed (speculative vec=8 resolution
+        # overflows smem, so the fast path must fall through to actual vec=1 resolution).
+        rstd_edge = torch.rsqrt(x_shifted.float().pow(2).mean(dim=-1) + 1e-6)
+        dx_shifted = torch.empty_like(dx_aligned)
+        rmsnorm_bwd_tuned.fn(
+            x_shifted,
+            None,
+            dout_aligned,
+            rstd_edge,
+            dx_shifted,
+            sm_count=16,
+            config=edge_cfg.kwargs["config"],
+        )
+        dx_ref, _ = rmsnorm_bwd_ref(x_shifted.contiguous(), None, dout_aligned, rstd_edge)
+        torch.testing.assert_close(dx_shifted, dx_ref, atol=TOLERANCES[torch.bfloat16], rtol=1e-3)
+
+        # Warm M=1 TMA cache entry must NOT be dispatched for an odd row stride on x or dout
+        # (TVM-FFI skips stride checks for extent-1 dims).
+        w_tma = torch.randn(4096, device=device, dtype=torch.float32)
+        x_m1 = torch.randn(1, 4096, device=device, dtype=torch.bfloat16)
+        d_m1 = torch.randn(1, 4096, device=device, dtype=torch.bfloat16)
+        r_m1 = torch.rand(1, device=device, dtype=torch.float32) + 0.5
+        rmsnorm_bwd(x_m1, w_tma, d_m1, r_m1)
+        tma_keys = [
+            k
+            for k in _compile_rmsnorm_bwd_kernel.cache
+            if k[0] == 4096 and k[-1] is True and k[-2].use_tma
+        ]
+        assert tma_keys, "Expected warmed N=4096 TMA backward kernel in cache"
+        for k in tma_keys:
+            orig_fn = _compile_rmsnorm_bwd_kernel.cache[k]
+
+            def _guarded_tma(x_arg, w_arg, d_arg, *rest, _fn=orig_fn):
+                assert (x_arg.stride(0) * x_arg.element_size()) % 16 == 0, x_arg.stride()
+                assert (d_arg.stride(0) * d_arg.element_size()) % 16 == 0, d_arg.stride()
+                return _fn(x_arg, w_arg, d_arg, *rest)
+
+            monkeypatch.setitem(_compile_rmsnorm_bwd_kernel.cache, k, _guarded_tma)
+
+        x_m1_odd = torch.randn(2 * 4097, device=device, dtype=torch.bfloat16).as_strided(
+            (1, 4096), (4097, 1)
+        )
+        d_m1_odd = torch.randn(2 * 4097, device=device, dtype=torch.bfloat16).as_strided(
+            (1, 4096), (4097, 1)
+        )
+        for x_case, d_case in ((x_m1_odd, d_m1), (x_m1, d_m1_odd)):
+            dx_odd, dw_odd, _, _ = rmsnorm_bwd(x_case, w_tma, d_case, r_m1)
+            dx_odd_ref, dw_odd_ref = rmsnorm_bwd_ref(
+                x_case.contiguous(), w_tma, d_case.contiguous(), r_m1
+            )
+            torch.testing.assert_close(
+                dx_odd, dx_odd_ref, atol=TOLERANCES[torch.bfloat16], rtol=1e-3
+            )
+            torch.testing.assert_close(dw_odd, dw_odd_ref, atol=1e-3, rtol=1e-3)
 
     # Empty M=0 bwd must zero non-empty dw_partial / db_partial through both direct and tuned paths.
     dw_p = torch.full((4, 16), 99.0, device=device, dtype=torch.float32)
