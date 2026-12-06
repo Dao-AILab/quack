@@ -612,11 +612,12 @@ def _select_sm90_plus_bwd_config(
       matches or edges out TMA on B300, and for clustered tiles on SM110/SM12x:
       there ``cp.async`` was 1.06x faster on average on the RTX 5090 (up to
       1.24x at bf16 64K-128K) and 1.03x on Thor (up to 1.44x, but 5-15% slower
-      at bf16 32K LayerNorm).
-      The SM90/SM100 TMA wins predate that measurement and have not been
-      re-measured since. The same 5090 sweep found the earlier SM120 "TMA wins"
-      result no longer held for clustered tiles, so re-check H100/B300 before
-      relying on these numbers.
+      at bf16 32K LayerNorm), and for wide 256-thread 16-bit clustered tiles
+      (``>= 96 B``/thread, e.g. bf16 256K RMSNorm and 192K-256K LayerNorm), where
+      TMA address math triggers register spills on both SM90 (1.4-1.6x RMSNorm
+      256K, 7.3-7.6x LayerNorm 256K, 1.16-1.25x LayerNorm 192K on H100) and
+      SM100 (1.26-1.76x RMSNorm 256K, 1.05-1.18x LayerNorm 192K-256K on B200).
+      Narrower tiles, 128-thread tiles, and fp32 tiles keep TMA on SM90/SM100.
     - **Reloading (``reload_wdy``, ``reload_x``):** Reload ``wdy`` from smem on
       clustered rows or ``>= 64 B``/thread fragments. Reload ``x`` only on wide
       single-CTA tiles (fp32 ``>= 64 B``/thread, or ``num_acc >= 2`` with
@@ -678,16 +679,12 @@ def _select_sm90_plus_bwd_config(
         # The x reload for huge clustered tiles was measured only on SM110.
         huge_cluster_tile = arch_major == 11 and cn >= 2 and alloc_elems_per_thread >= 128
         if cn >= 2:
-            # SM100: wide 16-bit clustered tiles load faster with cp.async than TMA on B200:
-            # LayerNorm above 64 B/thread 1.03-1.12x (bf16 80K-256K); RMSNorm 256-thread
-            # tiles from 96 B/thread 1.2-1.6x (bf16 256K). 128-thread RMSNorm tiles (bf16
-            # 96K-128K) were within +-5% either way, 256-thread RMSNorm tiles at 68-80
-            # B/thread were up to 16% slower, and fp32 tiles up to 1.65x slower: all keep TMA.
+            # Wide 256-thread 16-bit clustered tiles (>= 96 B/thread, e.g. bf16 256K RMSNorm
+            # and 192K-256K LayerNorm) spill under TMA on both SM90 (up to 1.6x RMSNorm, 7.6x
+            # LayerNorm 256K) and SM100 (up to 1.76x RMSNorm, 1.18x LayerNorm); cp.async avoids
+            # the spill. 128-thread tiles, narrower tiles, and fp32 tiles keep TMA.
             wide_16bit_tile = (
-                arch_major == 10
-                and max_bytes == 2
-                and bytes_per_thread_frag > 64
-                and (num_acc >= 2 or (threads_per_row >= 256 and bytes_per_thread_frag >= 96))
+                max_bytes == 2 and threads_per_row >= 256 and bytes_per_thread_frag >= 96
             )
             use_tma = not (cp_async_clusters or wide_16bit_tile)
         else:

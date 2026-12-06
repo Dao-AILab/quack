@@ -1176,8 +1176,9 @@ def test_rmsnorm_bwd_config_sm120_smem_budget():
             resolve_rmsnorm_fwd_config(4096, 32, vecsize=4, config=too_big_fwd_cfg)
 
 
-def test_rmsnorm_bwd_config_sm100_wide_16bit_cp_async():
-    """SM100 loads wide 16-bit clustered tiles with cp.async; everything else keeps TMA."""
+def test_rmsnorm_bwd_config_wide_16bit_cp_async():
+    """SM90/SM100 load wide 256-thread 16-bit clustered tiles (>= 96 B/thread) with cp.async;
+    128-thread, narrower, fp32, and mixed-width tiles keep TMA."""
 
     def cfg(N, width, num_acc=1, arch_major=10, dout_width=None):
         return RmsNormBwdConfig.from_analytical_heuristic(
@@ -1189,24 +1190,26 @@ def test_rmsnorm_bwd_config_sm100_wide_16bit_cp_async():
             is_layernorm=num_acc >= 2,
         )
 
-    # RMSNorm: cp.async only for 256-thread tiles above 64 B/thread (bf16 256K: 16K elems/CTA).
-    c = cfg(262144, 16)
-    assert c.cluster_n >= 2 and c.threads_per_row == 256 and not c.use_tma, c
-    # 128-thread RMSNorm tiles (bf16 80K-192K) keep TMA.
-    for N in (81920, 98304, 131072, 196608):
-        assert cfg(N, 16).use_tma, N
-    # LayerNorm (num_acc=2): cp.async above 64 B/thread.
-    for N in (81920, 98304, 196608, 262144):
-        c = cfg(N, 16, num_acc=2)
-        assert c.cluster_n >= 2 and not c.use_tma, (N, c)
-    # Exactly 64 B/thread (bf16 128K LN at 256 threads) and narrower tiles keep TMA.
-    assert cfg(131072, 16, num_acc=2).use_tma
-    assert cfg(65536, 16).use_tma and cfg(65536, 16, num_acc=2).use_tma
-    # fp32 and mixed-width tiles keep TMA on SM100, and SM90 is unchanged.
-    for N in (65536, 98304, 131072, 262144):
-        assert cfg(N, 32).use_tma and cfg(N, 32, num_acc=2).use_tma
-        assert cfg(N, 16, dout_width=32).use_tma
-        assert cfg(N, 16, arch_major=9).use_tma
+    for arch_major in (9, 10):
+        # 256-thread 16-bit clustered tiles >= 96 B/thread use cp.async.
+        for N, num_acc in ((262144, 1), (196608, 2), (262144, 2)):
+            c = cfg(N, 16, num_acc=num_acc, arch_major=arch_major)
+            assert c.cluster_n >= 2 and c.threads_per_row == 256 and not c.use_tma, (
+                arch_major,
+                N,
+                num_acc,
+                c,
+            )
+        # 128-thread tiles and <= 64 B/thread tiles keep TMA.
+        for N in (65536, 81920, 98304, 131072, 196608):
+            assert cfg(N, 16, num_acc=1, arch_major=arch_major).use_tma, (arch_major, N)
+        for N in (65536, 81920, 98304, 131072):
+            assert cfg(N, 16, num_acc=2, arch_major=arch_major).use_tma, (arch_major, N)
+        # fp32 and mixed-width tiles keep TMA.
+        for N in (65536, 98304, 131072, 262144):
+            assert cfg(N, 32, num_acc=1, arch_major=arch_major).use_tma
+            assert cfg(N, 32, num_acc=2, arch_major=arch_major).use_tma
+            assert cfg(N, 16, dout_width=32, arch_major=arch_major).use_tma
 
 
 @pytest.mark.parametrize(
@@ -1394,13 +1397,11 @@ def test_rmsnorm_smem_bytes_matches_compiled_kernel(kind, N, dtype, res_dtype, i
         (199, 16384, torch.bfloat16),  # row_bytes=32 KB
         (1024, 65536, torch.float32),  # SM120 single-stage fallback, multi-iter persistent loop
         (1024, 131072, torch.bfloat16),  # SM120 single-stage fallback, multi-iter persistent loop
-        (199, 81920, torch.bfloat16),  # SM100: LayerNorm cp.async (80 B/thread), RMSNorm TMA
-        (199, 98304, torch.bfloat16),  # SM100: LayerNorm cp.async (96 B/thread)
-        (199, 196608, torch.bfloat16),  # SM100: LayerNorm cp.async at 256 threads
+        (199, 196608, torch.bfloat16),  # SM90/SM100: LayerNorm cp.async (256 thr, 96 B/thr)
     ],
 )
 def test_rmsnorm_layernorm_bwd_smem_boundary_shapes(M, N, dtype):
-    """End-to-end numerical regression test on SM120 smem-boundary and SM100 cp.async shapes
+    """End-to-end numerical regression test on SM120 smem-boundary and SM90/SM100 cp.async shapes
     for RMSNorm & LayerNorm."""
     major = _device_capacity_or_skip()
     cap = _max_dynamic_smem_bytes()
