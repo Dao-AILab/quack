@@ -505,6 +505,7 @@ class GemmEpiPlan(NamedTuple):
     staged_concat_layout: tuple = ()
     use_d_as_c: bool = False
     alias_clone_pairs: tuple = ()
+    occupancy: int = 1
 
 
 def _last_dim_contiguous(t) -> bool:
@@ -915,6 +916,14 @@ def build_gemm_epi_plan(
         if not call_ops and (split_k == 1 or staged_split_k)
         else None
     )
+    occupancy = (
+        transform_mod.target_occupancy(device_capacity[0], tile_M, tile_N)
+        if transform_mod is not None
+        else 1
+    )
+    for attr, val in post_init_attrs:
+        if attr == "occupancy":
+            occupancy = val
     return GemmEpiPlan(
         compiled_fn=compiled_fn,
         gemm_cls=GemmCls,
@@ -946,6 +955,7 @@ def build_gemm_epi_plan(
         staged_concat_layout=staged_concat_layout,
         use_d_as_c=use_d_as_c,
         alias_clone_pairs=alias_clone_pairs,
+        occupancy=occupancy,
     )
 
 
@@ -1024,7 +1034,9 @@ def run_gemm_epi_plan(
                     plan.device_capacity_major,
                     blockscaled=plan.blockscaled,
                     d_transposed=plan.d_transposed,
-                    max_resident_ctas=plan.max_active_clusters * plan.cluster_M * plan.cluster_N,
+                    max_resident_ctas=(
+                        plan.max_active_clusters * plan.cluster_M * plan.cluster_N * plan.occupancy
+                    ),
                 )
             else:
                 sem, ws = split_k_buffers

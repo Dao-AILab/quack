@@ -24,6 +24,7 @@ from cutlass.tensor_utils import LayoutEnum
 
 from quack import layout_utils
 from quack import pipeline_checks
+from quack.cute_dsl_utils import per_cta_smem_capacity
 from quack.gemm_base import GemmTmaBase, NamedBarrierGemm, reinterpret_packed_fp6
 from quack.gemm_config import SplitKMode
 from quack.operand_transform.transform import TransformAOperand
@@ -2085,10 +2086,20 @@ class GemmSm90(GemmTmaBase):
             1024 if ab_extra_bytes_per_stage % 1024 else 0
         )
 
-        remaining_bytes = (
-            smem_capacity // occupancy - mbar_helpers_bytes - align_pad_bytes - epi_bytes
-        )
+        per_cta_smem = per_cta_smem_capacity(smem_capacity, occupancy)
+        remaining_bytes = per_cta_smem - mbar_helpers_bytes - align_pad_bytes - epi_bytes
         ab_stage = remaining_bytes // ab_bytes_per_stage
+        # If initial epi_stage leaves < 1 AB stage on a tight budget (e.g. SM120
+        # occupancy-2 with a large M tile), trade D stages down to 1 before rejecting.
+        while ab_stage < 1 and epi_stage > 1 and epi_bytes_per_stage > 0:
+            epi_stage -= 1
+            remaining_bytes += epi_bytes_per_stage
+            ab_stage = remaining_bytes // ab_bytes_per_stage
+        if ab_stage < 1:
+            raise ValueError(
+                f"SMEM budget ({per_cta_smem} B at occupancy={occupancy}) cannot fit 1 AB stage "
+                f"({ab_bytes_per_stage} B) + epilogue/helpers"
+            )
 
         # Refine epilogue stages with the smem left below one more A/B stage,
         # C first (one extra C stage measured ~2.6% on dgated at

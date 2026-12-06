@@ -2763,3 +2763,57 @@ def test_concat_layout_generalized():
                 tuned=False,
                 concat_layout=("postact",),
             )
+
+
+def test_per_cta_smem_capacity_and_stage_floor():
+    """Each resident CTA pays its own 1 KB CUDA SMEM reserve, and _compute_stages
+    trades initial epi_stage down to 1 before rejecting tight budgets (regression
+    for ab_stage=0 on SM120 occupancy-2 large-M tiles)."""
+    import cutlass
+    from quack.cute_dsl_utils import per_cta_smem_capacity
+    from quack.gemm_default_epi import GemmDefaultSm90
+    from quack.testing.trace import run_traced
+
+    for physical_kb in (100, 164, 228):
+        cap = (physical_kb - 1) * 1024
+        assert per_cta_smem_capacity(cap, 1) == cap
+        assert per_cta_smem_capacity(cap, 2) == (physical_kb // 2 - 1) * 1024
+        assert per_cta_smem_capacity(cap, 4) == (physical_kb // 4 - 1) * 1024
+
+    def _check_stages():
+        # SM120 (99 KiB reported) occupancy=2 -> 49 KiB usable/CTA.
+        # Tile (576, 16, 64) with 36,864 B A + 2,048 B B + 1,152 B aux = 40,064 B/stage:
+        # initial epi_stage=4 leaves 39,936 B (< 1 AB stage); trading to epi_stage=3 fits ab_stage=1.
+        epi_args = GemmDefaultSm90.EpilogueArguments()
+        ab_stage, epi_stage, epi_c_stage = GemmDefaultSm90._compute_stages(
+            cta_tile_shape_mnk=(576, 16, 64),
+            a_dtype=cutlass.BFloat16,
+            b_dtype=cutlass.BFloat16,
+            d_dtype=cutlass.BFloat16,
+            c_dtype=None,
+            epi_tile=(64, 16),
+            smem_capacity=99 * 1024,
+            occupancy=2,
+            epilogue_args=epi_args,
+            a_bytes_per_stage_override=36864,
+            ab_extra_bytes_per_stage=1152,
+        )
+        assert (ab_stage, epi_stage, epi_c_stage) == (1, 3, 0)
+
+        # Impossible budget raises ValueError instead of producing ab_stage == 0.
+        with pytest.raises(ValueError, match="cannot fit 1 AB stage"):
+            GemmDefaultSm90._compute_stages(
+                cta_tile_shape_mnk=(576, 16, 64),
+                a_dtype=cutlass.BFloat16,
+                b_dtype=cutlass.BFloat16,
+                d_dtype=cutlass.BFloat16,
+                c_dtype=None,
+                epi_tile=(64, 16),
+                smem_capacity=99 * 1024,
+                occupancy=2,
+                epilogue_args=epi_args,
+                a_bytes_per_stage_override=48 * 1024,
+                ab_extra_bytes_per_stage=0,
+            )
+
+    run_traced(_check_stages)

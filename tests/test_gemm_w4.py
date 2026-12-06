@@ -343,6 +343,62 @@ def test_occupancy2_persistent_grid_scales(case, m, tile_n, cluster_n, tmp_path)
     assert grid == expected_grid, f"{case}: expected grid {expected_grid}, got {grid}"
 
 
+def test_occupancy2_split_k_one_wave_uses_sliced_workspace(monkeypatch):
+    """Occupancy-2 W4 split-K with mac < ntiles * split_k <= 2 * mac fits in one
+    resident wave and must allocate the sliced (split_k - 1) serial workspace."""
+    import quack.gemm_runtime.host as host
+    from quack.cute_dsl_utils import get_max_active_clusters
+
+    torch.empty(1, device="cuda")
+    mac = get_max_active_clusters(1)
+    split_k = 4
+    # Smallest tile count strictly above mac; fits in <= 2*mac whenever mac >= split_k.
+    num_tiles_m = mac // split_k + 1
+    if not (mac < num_tiles_m * split_k <= 2 * mac):
+        pytest.skip(f"no integer tile count in (mac, 2*mac] for mac={mac}, split_k={split_k}")
+
+    seen = []
+    orig_alloc = host.alloc_split_k_kernel_buffers
+
+    def spy(*args, **kwargs):
+        sem, ws = orig_alloc(*args, **kwargs)
+        seen.append((kwargs["max_resident_ctas"], ws.shape[0]))
+        return sem, ws
+
+    monkeypatch.setattr(host, "alloc_split_k_kernel_buffers", spy)
+    fmt = W4_FORMATS["qtip2s"]
+    m, k = 16, 512
+    n = num_tiles_m * 64
+    torch.manual_seed(18)
+    act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    blob = torch.randint(0, 256, (num_tiles_m, k // 64, 128, 16), device="cuda", dtype=torch.uint8)
+    out = gemm_w4a16(act, blob, wformat="qtip2s", tile_m=64, tile_n=16, split_k=split_k)
+    ref = act.float() @ fmt.dequant_reference(blob, None).t()
+    atol = ref.abs().max().item() * 2**-7 + 1e-5
+    torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
+
+    assert len(seen) == 1
+    max_resident_ctas, ws_elems = seen[0]
+    assert max_resident_ctas == 2 * mac
+    assert ws_elems == 64 * 16 * (split_k - 1)
+
+
+@sm90_only
+def test_w4_tile_m192_small_n_stays_occupancy1():
+    """3-WG SM90 tile (192, 32) has 512 threads/CTA and must stay occupancy 1
+    instead of entering the 1-WG occupancy-2 register budget (setmaxnreg deadlock)."""
+    fmt = W4_FORMATS["qtip2s"]
+    assert fmt.target_occupancy(9, 192, 32) == 1
+    m, n, k = 32, 384, 256
+    torch.manual_seed(19)
+    act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    blob = torch.randint(0, 256, (n // 64, k // 64, 128, 16), device="cuda", dtype=torch.uint8)
+    out = gemm_w4a16(act, blob, wformat="qtip2s", tile_m=192, tile_n=32, split_k=1)
+    ref = act.float() @ fmt.dequant_reference(blob, None).t()
+    atol = ref.abs().max().item() * 2**-7 + 1e-5
+    torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
+
+
 # ── W4A8 (int4sm: promote / slow-accum format) ───────────────────────────────
 
 

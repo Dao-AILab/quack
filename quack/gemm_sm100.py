@@ -42,6 +42,7 @@ from quack.tile_scheduler import (
     ag_wait_m_tile,
 )
 from quack.varlen_utils import VarlenArguments, VarlenManager
+from quack.cute_dsl_utils import per_cta_smem_capacity
 from quack.gemm_base import GemmTmaBase, NamedBarrierGemm
 from quack.gemm_config import SplitKMode, is_2cta_sm100
 from quack import layout_utils
@@ -1149,6 +1150,10 @@ class GemmSm100(GemmTmaBase):
             mA, mB, mD, scheduler_args, varlen_args, epilogue_args
         )
         tile_sched_params = TileSchedulerCls.to_underlying_arguments(tile_sched_args)
+        assert self.occupancy == 1, (
+            "GemmSm100 requires occupancy == 1 "
+            "(TMEM allocation and setmaxnreg budgets assume 1 CTA/SM)"
+        )
         grid = TileSchedulerCls.get_grid_shape(
             tile_sched_params, scheduler_args.max_active_clusters
         )
@@ -3159,11 +3164,21 @@ class GemmSm100(GemmTmaBase):
             epi_bytes += epi_smem_bytes.c_stage * epi_c_stage
 
         # Calculate A/B/SFA/SFB stages:
-        # Start with total smem per CTA (capacity / occupancy)
+        # Start with usable per-CTA smem ((physical // occupancy) - 1 KB)
         # Subtract reserved bytes and initial C stages bytes
         # Divide remaining by bytes needed per A/B/SFA/SFB stage
-        remaining_bytes = smem_capacity // occupancy - mbar_helpers_bytes - epi_bytes
+        per_cta_smem = per_cta_smem_capacity(smem_capacity, occupancy)
+        remaining_bytes = per_cta_smem - mbar_helpers_bytes - epi_bytes
         ab_stage = remaining_bytes // ab_bytes_per_stage
+        while ab_stage < 1 and epi_stage > 1 and epi_bytes_per_stage > 0:
+            epi_stage -= 1
+            remaining_bytes += epi_bytes_per_stage
+            ab_stage = remaining_bytes // ab_bytes_per_stage
+        if ab_stage < 1:
+            raise ValueError(
+                f"SMEM budget ({per_cta_smem} B at occupancy={occupancy}) cannot fit 1 AB stage "
+                f"({ab_bytes_per_stage} B) + epilogue/helpers"
+            )
 
         # Refine epilogue stages:
         # Calculate remaining smem after allocating for A/B stages and reserved bytes

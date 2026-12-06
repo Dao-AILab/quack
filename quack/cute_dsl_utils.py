@@ -115,6 +115,17 @@ def max_full_gpu_cluster_size(arch_major: int) -> int:
     return 4 if arch_major == 11 else max_cluster_size(arch_major)
 
 
+def per_cta_smem_capacity(smem_capacity: int, occupancy: int) -> int:
+    """Usable per-CTA SMEM budget for ``occupancy`` resident CTAs/SM.
+
+    ``cutlass.memory.get_smem_capacity_in_bytes`` returns ``physical - 1024``
+    (subtracting the 1 KB CUDA driver reserve for 1 CTA). With ``occupancy > 1``
+    each resident CTA pays its own 1 KB reserve, so the usable per-CTA budget is
+    ``(physical // occupancy) - 1024``.
+    """
+    return (smem_capacity + 1024) // occupancy - 1024
+
+
 def _parse_arch_str(arch_str: str) -> Tuple[int, int]:
     """Parse arch string (e.g. 'sm_90', 'sm90', '90', 'sm_100a') to (major, minor) tuple."""
     match = re.match(r"^(?:sm_?)?(\d+)(\d)([af]?)$", arch_str.strip(), re.IGNORECASE)
