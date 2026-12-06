@@ -568,7 +568,7 @@ Huge thanks to the Nvidia Cutlass team for the awesome CuTe-DSL. Thanks to Yinwe
 
 [1] Hwu, W. M. W., Kirk, D. B., & Hajj, I. E. (2022). Programming Massively Parallel Processors: A Hands-on Approach, Fourth Edition. Elsevier. https://doi.org/10.1016/C2020-0-02969-5
 
-[2] https://docs.nvidia.com/cuda/cuda-c-programming-guide/#programming-model
+[2] https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html
 
 [3] https://fleetwood.dev/posts/domain-specific-architectures
 
