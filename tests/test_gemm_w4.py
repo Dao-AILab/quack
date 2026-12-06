@@ -254,6 +254,95 @@ def test_gemm_sf_split_k(split_k):
     assert torch.equal(out[:, :n], w_ref.t().contiguous())
 
 
+def _gemm_launch_grid(fn, trace_path):
+    """Launched CUDA grid (gx, gy, gz) of the single QuACK GEMM executed by fn().
+
+    Retries once if Kineto omits the kernel event under heavy CI load; returns
+    None if both captures miss so the caller can skip only the profiler check.
+    """
+    import json
+
+    for _ in range(2):
+        torch.cuda.synchronize()
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            fn()
+            torch.cuda.synchronize()
+        prof.export_chrome_trace(str(trace_path))
+        with open(trace_path) as f:
+            events = json.load(f)["traceEvents"]
+        grids = [
+            tuple(e["args"]["grid"])
+            for e in events
+            if e.get("cat") == "kernel"
+            and "grid" in e.get("args", {})
+            and "quack" in e.get("name", "").lower()
+            and "gemm" in e.get("name", "").lower()
+        ]
+        if grids:
+            assert len(grids) == 1, f"expected a single QuACK GEMM launch, got {grids}"
+            return grids[0]
+    return None
+
+
+@pytest.mark.parametrize(
+    "case,m,tile_n,cluster_n",
+    [
+        ("occ2_between_caps", 16, 16, 1),
+        ("occ2_capped", 16, 16, 1),
+        ("occ1_control", 16, 64, 1),
+        ("occ2_cluster_n2", 32, 16, 2),
+    ],
+)
+def test_occupancy2_persistent_grid_scales(case, m, tile_n, cluster_n, tmp_path):
+    """Occupancy-2 W4 decode kernels (tile_N <= 32, min_blocks_per_mp=2) must
+    scale their persistent grid cap by occupancy so 2 CTAs/SM actually launch,
+    while occupancy-1 kernels (tile_N > 32) remain capped at max_active_clusters."""
+    from quack.cute_dsl_utils import get_max_active_clusters
+
+    if cluster_n > 1 and _ARCH != 9:
+        pytest.skip("CTA clusters > 1x1x1 are SM90-only")
+    torch.empty(1, device="cuda")  # ensure live primary CUDA context before HardwareInfo query
+    mac = get_max_active_clusters(cluster_n)
+    if case == "occ2_between_caps":
+        # Strictly between mac and 2*mac for any mac >= 2 (and == 2*mac for mac == 1)
+        num_tiles_m = mac + max(1, mac // 2)
+        expected_grid = (1, 1, num_tiles_m)
+    elif case == "occ2_capped":
+        num_tiles_m = 2 * mac + max(1, mac // 2)
+        expected_grid = (1, 1, 2 * mac)
+    elif case == "occ1_control":
+        num_tiles_m = 2 * mac + max(1, mac // 2)
+        expected_grid = (1, 1, mac)
+    else:  # occ2_cluster_n2: m=32 -> 2 N-tiles = 1 cluster along N
+        num_tiles_m = 2 * mac + max(1, mac // 2)
+        expected_grid = (1, cluster_n, 2 * mac)
+
+    fmt = W4_FORMATS["qtip2s"]
+    k = 256
+    n = num_tiles_m * 64
+    torch.manual_seed(17)
+    act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    blob = torch.randint(0, 256, (num_tiles_m, k // 64, 128, 16), device="cuda", dtype=torch.uint8)
+    call = lambda: gemm_w4a16(
+        act,
+        blob,
+        wformat="qtip2s",
+        tile_m=64,
+        tile_n=tile_n,
+        cluster_n=cluster_n,
+        split_k=1,
+    )
+    out = call()
+    ref = act.float() @ fmt.dequant_reference(blob, None).t()
+    atol = ref.abs().max().item() * 2**-7 + 1e-5
+    torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
+
+    grid = _gemm_launch_grid(call, tmp_path / f"{case}.json")
+    if grid is None:
+        pytest.skip("profiler did not expose the QuACK GEMM grid")
+    assert grid == expected_grid, f"{case}: expected grid {expected_grid}, got {grid}"
+
+
 # ── W4A8 (int4sm: promote / slow-accum format) ───────────────────────────────
 
 
