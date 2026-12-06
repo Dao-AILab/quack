@@ -15,36 +15,40 @@ through f16, see cvt_f32x4_e2m1x4_rs_sw); on sm_100+ targets without hw .rs
 (sm_100f/110/120/121) the fp4 emulation swaps its integer nibble extraction
 for the direct cvt.rn.satfinite.e2m1x2.f32 closer, bit-identically
 (cvt_f32x4_e2m1x4_rs_direct). Both paths consume the same
-Philox-generated random bits, so 16-bit RS output is bitwise identical across
-architectures for a given seed (bf16/f16 probed straight on both sm_100a and
-sm_103a). The x4 narrow converts are NOT: sm_103a's f8x4/e2m1x4 instructions
-permute the rand bytes across values and consume the odd values' bytes
-bit-reversed (see cvt_f32x4_e2m1x4_rs), so fp8 hw output matches the sw
-emulation bitwise on sm_100a only (fp4's sm_100a rand order is unprobed) —
-still unbiased and statistically identical everywhere, but 8/4-bit seeds are
-not bit-portable across sm_100a/sm_103a/sw.
+Philox-generated random bits, so for identical f32 inputs and Philox
+(seed, tid) / lane order, stochastic rounding output is bitwise identical
+across architectures on all five supported dtypes (bf16, f16, e4m3, e5m2,
+e2m1 — probed on both sm_100a B200 and sm_103a GB300, which emit identical
+SASS and produce bit-identical results; whole-GEMM outputs can still differ
+across architectures if tile/thread/fragment mappings differ). The x4 narrow
+converts (f8x4/e2m1x4) read 16 random bits per value on both sm_100a and
+sm_103a — sharing each 16-bit pair of random bytes between two values, with
+the odd value consuming the pair bit-reversed (see cvt_f32x4_f8x4_rs and
+cvt_f32x4_e2m1x4_rs) — and the software emulations match that exact 16-rbit
+mapping via a single brev.b32 per quad (unbiased to 2^-16 ulp, matching hw
+bitwise across all architectures).
 """
 
 from enum import IntEnum
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Uint32, Uint64
-from cutlass import Arch
+from cutlass import Arch, Float32, Uint32, Uint64
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import arith, llvm, vector
+from cutlass._mlir_helpers.vector import Vector
 from cutlass.cutlass_dsl import dsl_user_op, Int32, T
 from cutlass.experimental import primitives as prims
 
 
 def _f32_bits(x: Float32) -> Uint32:
     """Reinterpret an f32 as its u32 bit pattern (no instruction generated)."""
-    return prims.mov_b32(Float32(x), target_type=Uint32)
+    return prims.mov_b32(Float32(x), target_type=Uint32)  # PTX: mov.b32
 
 
 def _bits_f32(x: Uint32) -> Float32:
     """Reinterpret a u32 bit pattern as f32 (no instruction generated)."""
-    return prims.mov_b32(Uint32(x), target_type=Float32)
+    return prims.mov_b32(Uint32(x), target_type=Float32)  # PTX: mov.b32
 
 
 def _asm(res_type, ptx: str, constraints: str, args):
@@ -58,10 +62,6 @@ def _asm(res_type, ptx: str, constraints: str, args):
     lowers to nvvm.inline_ptx, which is modeled as effectful (no CSE/DCE,
     ordered against other effectful ops incl. barriers); that is right for
     mbarrier/tensormap PTX, a pessimization for pure math.
-
-    Note for >= 4.9.0: cutlass-dsl 4.9.0 adds ``cute.arch.cvt_f32x4_to_{fp4,fp6,fp8}x4``
-    and ``cute.arch.cvt_f32x2_{bf16,f16,f8}x2_pzo``; evaluate replacing the matching
-    inline-asm converts here once QuACK requires >= 4.9.0 (verify purity/SASS).
     """
     return llvm.inline_asm(
         res_type, args, ptx, constraints, has_side_effects=False, is_align_stack=False
@@ -72,8 +72,8 @@ class RoundingMode(IntEnum):
     """Rounding modes for epilogue dtype downconversion.
 
     RN — Round to nearest even (default hardware behavior)
-    RS — Stochastic rounding (BF16/FP16 output; hw cvt.rs on SM100/SM103,
-         bit-exact software emulation elsewhere)
+    RS — Stochastic rounding (BF16/FP16/FP8/FP4 output; hw cvt.rs on
+         SM100/SM103, bit-exact software emulation elsewhere)
     """
 
     RN = 0
@@ -177,17 +177,18 @@ def cvt_f32x2_bf16x2_rs(
 
     Uses Blackwell PTX instruction: cvt.rs.satfinite.bf16x2.f32 dst, src_hi, src_lo, rand
     """
+    # PTX: cvt.rs.satfinite.bf16x2.f32 d, b, a, rand_bits
+    v = Vector.from_elements([Float32(b), Float32(a)], Float32, loc=loc, ip=ip)
     return cutlass.Int32(
-        _asm(
-            T.i32(),
-            "cvt.rs.satfinite.bf16x2.f32 $0, $2, $1, $3;",
-            "=r,f,f,r",
-            [
-                Float32(a).ir_value(loc=loc, ip=ip),
-                Float32(b).ir_value(loc=loc, ip=ip),
-                Uint32(rand_bits).ir_value(loc=loc, ip=ip),
-            ],
-        )
+        prims.convert(
+            v,
+            cutlass.BFloat16,
+            rnd=prims.FPRoundingMode.RS,
+            sat=prims.SaturationMode.SATFINITE,
+            random_bits=Uint32(rand_bits),
+            loc=loc,
+            ip=ip,
+        ).bitcast(Int32)[0]
     )
 
 
@@ -233,13 +234,17 @@ def cvt_f32x2_bf16x2_rz_satfinite(a: Float32, b: Float32, *, loc=None, ip=None) 
     (incl. Inf) -> sign|0x7F7F, the same special-value rules as the SM100
     cvt.rs.satfinite instruction.
     """
+    # PTX: cvt.rz.satfinite.bf16x2.f32 d, b, a
+    v = Vector.from_elements([Float32(b), Float32(a)], Float32, loc=loc, ip=ip)
     return cutlass.Int32(
-        _asm(
-            T.i32(),
-            "cvt.rz.satfinite.bf16x2.f32 $0, $2, $1;",
-            "=r,f,f",
-            [Float32(v).ir_value(loc=loc, ip=ip) for v in (a, b)],
-        )
+        prims.convert(
+            v,
+            cutlass.BFloat16,
+            rnd=prims.FPRoundingMode.RZ,
+            sat=prims.SaturationMode.SATFINITE,
+            loc=loc,
+            ip=ip,
+        ).bitcast(Int32)[0]
     )
 
 
@@ -324,6 +329,7 @@ def cvt_f32x2_bf16x2_rs_sw(
     # ideal @P1 LEA.HI exists in SASS but ptxas never emits LEA.HI
     # predicated). r_lo has no such trap: LOP3 has no and+add fusion, so its
     # predicated add is always a single IADD3.
+    # PTX: prmt.b32 r_hi, rand_bits, 0, 0x4432
     r_hi = Uint32(prims.prmt(rand_bits, 0x4432, prims.PermuteMode.DEFAULT, hi=0, loc=loc, ip=ip))
     ua = add_u32_if(_f32_bits(a), r_lo, a_in_range, loc=loc, ip=ip)
     ub = add_u32_if(_f32_bits(b), r_hi, b_in_range, loc=loc, ip=ip)
@@ -336,8 +342,9 @@ def cvt_f32x2_bf16x2_rs_sw(
 #
 # PTX .rs semantics: add the K random bits to the mantissa bits discarded by
 # the truncation, as integers; the CARRY OUT of that add rounds the kept
-# value away from zero (P(round away) = discarded/2^K — unbiased, magnitude
-# proportional to how far x sits past the grid point). bf16 shares f32's
+# value away from zero (P(round away) = D_top/2^K, D_top the top K discarded
+# bits — unbiased when nothing sits below those K bits; any lower bits are
+# truncated, a bias toward zero of under 2^-K ulp). bf16 shares f32's
 # exponent width, so for it this is a plain integer add on the f32 bit
 # pattern at a FIXED position (bits + r16, truncate). f16/f8 have narrower
 # exponents, and that breaks in exactly one place: subnormal results, where
@@ -355,11 +362,11 @@ def cvt_f32x2_bf16x2_rs_sw(
 # discarded bits, where the hw aligns its rand too (B200-probed). x's bits
 # BELOW those K (the sub-r residue) cannot change the outcome: D_top + r is
 # an integer and the residue < 1 in its units, so it never bridges
-# D_top + r = 2^K - 1 to a carry.
+# D_top + r = 2^K - 1 to a carry — which is the toward-zero bias above.
 #
-# So we compute  y = fma.rz(rf, sc, x)  with rf = (float)r (exact, K <= 13
+# So we compute  y = fma.rz(rf, sc, x)  with rf = (float)r (exact, K <= 16
 # bits) and sc = +-2^(max(e_x, emin) - S) built integer-side (K = 13 for
-# f16, 8 for f8). fma.rz is a single-rounding magnitude-floor of the exact
+# f16, 16 for f8/e2m1). fma.rz is a single-rounding magnitude-floor of the exact
 # sum onto the f32 grid; the closer then floors onto the f16/f8 grid.
 # Composing floors onto NESTED grids is exact (every f16/f8 point is an f32
 # point), and a floor preserves the carry decision: if the exact sum reached
@@ -397,6 +404,22 @@ def fma_rz_f32(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Floa
             [Float32(v).ir_value(loc=loc, ip=ip) for v in (a, b, c)],
         )
     )
+
+
+@dsl_user_op
+def u16_prmt_to_f32(x: Uint32, sel: int, *, loc=None, ip=None) -> Float32:
+    """Exact (float)u16 for two bytes selected from x via PRMT + FADD (zero XU ops).
+
+    Builds 0x4B000000 | u16 (= 2^23 + u16, exact in f32) with one ALU PRMT and
+    subtracts 2^23 on the FMA pipe. Used alongside u16x2_to_f32 (I2F.U16, XU)
+    and cute.arch.brev (XU) so a 16-rbit quad uses 3 XU ops (vs 5 with all-I2F
+    or 4 in the retired 8-rbit path) and avoids saturating the 1/8-rate XU pipe.
+    """
+    # PTX: prmt.b32 f_bits, x, 0x4B000000, sel
+    f_bits = Uint32(
+        prims.prmt(Uint32(x), sel, prims.PermuteMode.DEFAULT, hi=Uint32(0x4B000000), loc=loc, ip=ip)
+    )
+    return _bits_f32(f_bits) - Float32(8388608.0)
 
 
 @dsl_user_op
@@ -466,13 +489,17 @@ def cvt_f32x2_f16x2_rz_satfinite(a: Float32, b: Float32, *, loc=None, ip=None) -
 
     Single F2FP; NaN -> 0x7FFF, |x| > 65504 (incl Inf) -> sign|0x7BFF.
     """
+    # PTX: cvt.rz.satfinite.f16x2.f32 d, b, a
+    v = Vector.from_elements([Float32(b), Float32(a)], Float32, loc=loc, ip=ip)
     return cutlass.Int32(
-        _asm(
-            T.i32(),
-            "cvt.rz.satfinite.f16x2.f32 $0, $2, $1;",
-            "=r,f,f",
-            [Float32(v).ir_value(loc=loc, ip=ip) for v in (a, b)],
-        )
+        prims.convert(
+            v,
+            cutlass.Float16,
+            rnd=prims.FPRoundingMode.RZ,
+            sat=prims.SaturationMode.SATFINITE,
+            loc=loc,
+            ip=ip,
+        ).bitcast(Int32)[0]
     )
 
 
@@ -496,17 +523,18 @@ def cvt_f32x2_f16x2_rs(
     emulation masks off explicitly, and hw/sw parity holds. Re-probe if a
     new .rs-capable architecture appears.
     """
+    # PTX: cvt.rs.satfinite.f16x2.f32 d, b, a, rand_bits
+    v = Vector.from_elements([Float32(b), Float32(a)], Float32, loc=loc, ip=ip)
     return cutlass.Int32(
-        _asm(
-            T.i32(),
-            "cvt.rs.satfinite.f16x2.f32 $0, $2, $1, $3;",
-            "=r,f,f,r",
-            [
-                Float32(a).ir_value(loc=loc, ip=ip),
-                Float32(b).ir_value(loc=loc, ip=ip),
-                Uint32(rand_bits).ir_value(loc=loc, ip=ip),
-            ],
-        )
+        prims.convert(
+            v,
+            cutlass.Float16,
+            rnd=prims.FPRoundingMode.RS,
+            sat=prims.SaturationMode.SATFINITE,
+            random_bits=Uint32(rand_bits),
+            loc=loc,
+            ip=ip,
+        ).bitcast(Int32)[0]
     )
 
 
@@ -551,10 +579,10 @@ def cvt_f32x2_f16x2_rs_sw(
 # 2^-8 aligns the knees, making the e4m3*2^-8 grid exactly "f16 keep-3-
 # mantissa-bits" (mask 0xFF80FF80; f16-subnormal masking = fixed-point 2^-17 =
 # the scaled 2^-9 grid). The scale is exact in f32 (only |x| < 2^-118 rounds,
-# far below the 2^-17 always-to-zero threshold, and the fma's clamped
-# delta < 2^-17 - 2^-25 cannot bridge the gap), and one packed HMUL2 by 2^8
-# unscales exactly (on-grid values x 2^8 are e4m3 values, all exact in f16;
-# the 0x7B80 clamp remnant overflows to Inf which the closer maps to
+# far below the 2^-25 unscaled / 2^-33 scaled always-to-zero threshold, and
+# the fma's max clamped scaled delta 65535 * 2^-33 = 2^-17 - 2^-33 cannot
+# bridge the gap), and one packed HMUL2 by 2^8 unscales exactly (on-grid
+# values x 2^8 are e4m3 values, all exact in f16; the 0x7B80 clamp remnant
 # sign|0x7E, same as hw). The f16x2 -> f8x2 cvt.rn.satfinite closer converts
 # exactly-representable values exactly and supplies the NaN/clamp rules.
 #
@@ -574,13 +602,9 @@ def cvt_f32x2_f16x2_rs_sw(
 # ---------------------------------------------------------------------------
 
 
-def _cvt_f32x2_f8x2_rs_sw(a, b, rand_bits, f8_kind, loc, ip):
+def _cvt_f32x2_f8x2_rs_sw_rfs(a, b, rf_a, rf_b, f8_kind, loc, ip):
     kind = _F8_KINDS[f8_kind]
-    a, b, rand_bits = Float32(a), Float32(b), Uint32(rand_bits)
-    # place rand bytes 0/1 into u16 halves: {0, r.b1, 0, r.b0}, then I2F.U16
-    p01 = Uint32(prims.prmt(rand_bits, 0x4140, prims.PermuteMode.DEFAULT, hi=0, loc=loc, ip=ip))
-    rf_a = u16x2_to_f32(p01, 0, loc=loc, ip=ip)
-    rf_b = u16x2_to_f32(p01, 1, loc=loc, ip=ip)
+    a, b = Float32(a), Float32(b)
     if kind["prescale"] is not None:
         a, b = a * kind["prescale"], b * kind["prescale"]  # FMUL x2, exact
     ya = _sr_scale_fma(a, rf_a, kind["min_scale"], kind["exp_shift"])
@@ -592,13 +616,25 @@ def _cvt_f32x2_f8x2_rs_sw(a, b, rand_bits, f8_kind, loc, ip):
     )
 
 
+def _cvt_f32x2_f8x2_rs_sw(a, b, rand_bits, f8_kind, loc, ip):
+    rand_bits = Uint32(rand_bits)
+    # Match hw f8x4 pair semantics: a <- rand_bits[15:0], b <- bitrev16(rand_bits[15:0])
+    # = cute.arch.brev(rand_bits)[31:16]. Offload a to PRMT+FADD so the pair uses 2 XU ops
+    # (1 BREV + 1 I2F.U16).
+    rev = cute.arch.brev(rand_bits, loc=loc, ip=ip)  # PTX: brev.b32
+    rf_a = u16_prmt_to_f32(rand_bits, 0x7610, loc=loc, ip=ip)
+    rf_b = u16x2_to_f32(rev, 1, loc=loc, ip=ip)
+    return _cvt_f32x2_f8x2_rs_sw_rfs(a, b, rf_a, rf_b, f8_kind, loc, ip)
+
+
 # Both kinds run in a domain whose subnormal knee is f16's 2^-14, so they
-# share min_scale = sign|2^-14. e4m3 (scaled by 2^-8): grid ulp' = 2^(e'-3),
-# 8 rbits -> S = 11, delta' = r * 2^(max(e',-14) - 11), clamped floor 2^-25.
-# e5m2 (natural domain, ulp 2^(e-2)) -> S = 10, clamped floor 2^-24.
+# share min_scale = sign|2^-14. 16 rbits per value (matching sm_100a/sm_103a
+# hw cvt.rs.f8x4): e4m3 (scaled by 2^-8, ulp' = 2^(e'-3)) -> S = 3 + 16 = 19,
+# delta' = r * 2^(max(e',-14) - 19), clamped floor 2^-33; e5m2 (natural domain,
+# ulp 2^(e-2)) -> S = 2 + 16 = 18, clamped floor 2^-32.
 _F8_KINDS = {
-    "e4m3": dict(min_scale=0x38800000, exp_shift=11, mask=0xFF80FF80, prescale=2.0**-8),
-    "e5m2": dict(min_scale=0x38800000, exp_shift=10, mask=0xFF00FF00, prescale=None),
+    "e4m3": dict(min_scale=0x38800000, exp_shift=19, mask=0xFF80FF80, prescale=2.0**-8),
+    "e5m2": dict(min_scale=0x38800000, exp_shift=18, mask=0xFF00FF00, prescale=None),
 }
 
 
@@ -615,15 +651,24 @@ def cvt_f16x2_f8x2_rn_satfinite(
     ptxas folds the constant into an immediate-form HFMA2/HMUL2).
     """
     assert f8_kind in ("e4m3", "e5m2")
-    body = (
-        "{\n\t.reg .b32 c, u;\n\t"
-        "mov.b32 c, 0x5C005C00;\n\t"  # 2^8 in both f16 halves
-        "mul.rn.f16x2 u, $1, c;\n\t"
-        f"cvt.rn.satfinite.{f8_kind}x2.f16x2 $0, u;\n\t}}"
-        if unscale
-        else f"cvt.rn.satfinite.{f8_kind}x2.f16x2 $0, $1;"
+    dst_ty = cutlass.Float8E4M3FN if f8_kind == "e4m3" else cutlass.Float8E5M2
+    h_vec = Vector.from_elements([Uint32(h)], Uint32, loc=loc, ip=ip).bitcast(cutlass.Float16)
+    if unscale:
+        scale = Vector.from_elements(
+            [cutlass.Float16(256.0), cutlass.Float16(256.0)], cutlass.Float16, loc=loc, ip=ip
+        )
+        h_vec = h_vec * scale  # PTX: mul.f16x2
+    # PTX: cvt.rn.satfinite.{e4m3,e5m2}x2.f16x2 d, h_vec
+    return cutlass.Uint16(
+        prims.convert(
+            h_vec,
+            dst_ty,
+            rnd=prims.FPRoundingMode.RN,
+            sat=prims.SaturationMode.SATFINITE,
+            loc=loc,
+            ip=ip,
+        )
     )
-    return cutlass.Uint16(_asm(T.i16(), body, "=h,r", [Uint32(h).ir_value(loc=loc, ip=ip)]))
 
 
 @dsl_user_op
@@ -632,14 +677,10 @@ def cvt_f32x2_e4m3x2_rs_sw(
 ) -> cutlass.Uint16:
     """Software f32x2 -> e4m3x2 stochastic rounding (any sm_89+ target).
 
-    a -> d[7:0] using rand_bits[7:0], b -> d[15:8] using rand_bits[15:8]
-    (8 rbits per value, matching the SM100 cvt.rs.satfinite.e4m3x4.f32).
-    22 SASS per pair (~20 in unrolled loops where the two-immediate LOP3
-    constants hoist to UR): PRMT + 2 I2F.U16 + per element [FMUL prescale,
-    LOP3 x2, IMNMX, IADD, FFMA.RZ] + F2FP f16x2 pack + packed-mask LOP3 +
-    HMUL2 unscale + F2FP e4m3x2.f16x2 closer. Bit-exact vs the reference
-    model on 4M vectors, and bitwise against the hw cvt.rs on B200 (which
-    also confirmed the rand byte mapping and subnormal alignment).
+    a -> d[7:0] using rand_bits[15:0], b -> d[15:8] using
+    bitrev16(rand_bits[15:0]) (16 rbits per value, matching the low pair of
+    sm_100a/sm_103a cvt.rs.satfinite.e4m3x4.f32 bitwise). For quads prefer
+    cvt_f32x4_f8x4_rs_sw, which shares one BREV across all four lanes.
     """
     return _cvt_f32x2_f8x2_rs_sw(a, b, rand_bits, "e4m3", loc, ip)
 
@@ -650,11 +691,54 @@ def cvt_f32x2_e5m2x2_rs_sw(
 ) -> cutlass.Uint16:
     """Software f32x2 -> e5m2x2 stochastic rounding (any sm_89+ target; see e4m3).
 
-    19 SASS per pair (~17 in unrolled loops): as e4m3 but no prescale FMULs
-    and no HMUL2 unscale (e5m2 = f16 truncated to 2 mantissa bits, so the
-    packed mask floors directly in the natural domain).
+    Bitwise identical to the low pair of sm_100a/sm_103a
+    cvt.rs.satfinite.e5m2x4.f32 (16 rbits per value, no prescale/unscale).
     """
     return _cvt_f32x2_f8x2_rs_sw(a, b, rand_bits, "e5m2", loc, ip)
+
+
+@dsl_user_op
+def cvt_f32x4_f8x4_rs_sw(
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    rand_bits: Uint32,
+    f8_kind: str,
+    *,
+    loc=None,
+    ip=None,
+) -> cutlass.Int32:
+    """Software f32x4 -> f8x4 stochastic rounding (any sm_89+ target).
+
+    Bitwise identical to sm_100a/sm_103a cvt_f32x4_f8x4_rs (probed on B200 and
+    GB300 across 4M random f32s + exhaustive specials): one brev.b32 serves
+    both odd lanes (v1 <- rev[31:16], v3 <- rev[15:0]), while even lanes use
+    PRMT+FADD magic float conversion directly from rand_bits so the quad uses
+    only 3 XU ops (1 BREV + 2 I2F.U16, vs 4 in the retired 8-rbit path).
+    """
+    assert f8_kind in ("e4m3", "e5m2")
+    rand_bits = Uint32(rand_bits)
+    rev = cute.arch.brev(rand_bits, loc=loc, ip=ip)  # PTX: brev.b32
+    lo = _cvt_f32x2_f8x2_rs_sw_rfs(
+        v0,
+        v1,
+        u16_prmt_to_f32(rand_bits, 0x7610, loc=loc, ip=ip),
+        u16x2_to_f32(rev, 1, loc=loc, ip=ip),
+        f8_kind,
+        loc,
+        ip,
+    )
+    hi = _cvt_f32x2_f8x2_rs_sw_rfs(
+        v2,
+        v3,
+        u16_prmt_to_f32(rand_bits, 0x7632, loc=loc, ip=ip),
+        u16x2_to_f32(rev, 0, loc=loc, ip=ip),
+        f8_kind,
+        loc,
+        ip,
+    )
+    return cutlass.Int32(Uint32(lo) | (Uint32(hi) << 16))
 
 
 @dsl_user_op
@@ -671,24 +755,23 @@ def cvt_f32x4_f8x4_rs(
 ) -> cutlass.Int32:
     """Hardware f32x4 -> f8x4 stochastic rounding (sm_100a/sm_103a only).
 
-    Packing on both arches: v0 -> d[7:0], ..., v3 -> d[31:24]. The rand
-    mapping is arch-specific: on sm_100a (B200-probed) value i consumes
-    rand byte i straight, bitwise identical to the sw pair emulation; on
-    sm_103a (B300-probed) v0 <- byte1, v1 <- byte0, v2 <- byte3, v3 <- byte2
-    with the odd values' bytes consumed BIT-REVERSED (same quirk as
-    cvt_f32x4_e2m1x4_rs — exhaustive per-byte sweeps still show round-up
-    count == D_top on every slot, so uniform rbits stay unbiased; only
-    bitwise seed portability is lost).
+    Packing and rand mapping are identical on both sm_100a (B200) and sm_103a
+    (GB300) — both lower to the same two F2FP.PACK_AB_MERGE_C.RS instructions:
+    v0 -> d[7:0], ..., v3 -> d[31:24]. Each value reads 16 random bits:
+    v0 <- rand[15:0], v1 <- bitrev16(rand[15:0]), v2 <- rand[31:16],
+    v3 <- bitrev16(rand[31:16]). Over all 65536 values of a shared 16-bit half
+    each lane rounds up floor(65536 * frac) times (unbiased to 2^-16 ulp, with
+    paired lanes' decisions correlated). Bitwise identical to
+    cvt_f32x4_f8x4_rs_sw.
     """
     assert f8_kind in ("e4m3", "e5m2")
+    dst_ty = cutlass.Float8E4M3FN if f8_kind == "e4m3" else cutlass.Float8E5M2
+    # PTX: cvt.rs.satfinite.{e4m3,e5m2}x4.f32 d, {v3, v2, v1, v0}, rand_bits
+    v = Vector.from_elements(
+        [Float32(v3), Float32(v2), Float32(v1), Float32(v0)], Float32, loc=loc, ip=ip
+    )
     return cutlass.Int32(
-        _asm(
-            T.i32(),
-            f"cvt.rs.satfinite.{f8_kind}x4.f32 $0, {{$4, $3, $2, $1}}, $5;",
-            "=r,f,f,f,f,r",
-            [Float32(v).ir_value(loc=loc, ip=ip) for v in (v0, v1, v2, v3)]
-            + [Uint32(rand_bits).ir_value(loc=loc, ip=ip)],
-        )
+        prims.convert(v, dst_ty, random_bits=Uint32(rand_bits), loc=loc, ip=ip).bitcast(Int32)[0]
     )
 
 
@@ -705,25 +788,22 @@ def cvt_f32x4_e2m1x4_rs(
 ) -> cutlass.Uint16:
     """Hardware f32x4 -> e2m1x4 stochastic rounding (sm_100a/sm_103a only).
 
-    Packing: v0 -> d[3:0], v1 -> d[7:4], v2 -> d[11:8], v3 -> d[15:12] (same
-    brace-operand convention as the f8x4 wrapper). The rand mapping is NOT the
-    f8x4 byte order (probed exhaustively on B300 sm_103a): v0 <- rand[23:16],
-    v1 <- rand[7:0], v2 <- rand[31:24], v3 <- rand[15:8], and the odd values
-    consume their byte BIT-REVERSED (carry iff bitrev(r8) + D_top >= 256,
-    where D_top is the top 8 discarded mantissa bits). Full 256-value sweeps
-    show round-up count == D_top on every slot, so uniform rbits give
-    unbiased 8-rbit SR on all four values; the permutation/bit-reversal only
-    matters if a sw emulation ever needs bitwise parity. Specials follow
-    satfinite (NaN -> 0x7 = +6.0, |x| > 6 incl Inf -> sign|0x7).
+    Packing and rand mapping are identical on both sm_100a (B200) and sm_103a
+    (GB300) — both lower to the same two F2FP.PACK_AB_MERGE_C.RS instructions:
+    v0 -> d[3:0], v1 -> d[7:4], v2 -> d[11:8], v3 -> d[15:12]. Each value reads
+    16 random bits: v0 <- {b2, b0}, v1 <- bitrev16({b2, b0}), v2 <- {b3, b1},
+    v3 <- bitrev16({b3, b1}) where b_k = rand[8k+7 : 8k]. Over all 65536 values
+    of the shared byte pair each lane rounds up floor(65536 * frac) times
+    (unbiased to 2^-16 ulp, with paired lanes' decisions correlated). Bitwise
+    identical to cvt_f32x4_e2m1x4_rs_sw and cvt_f32x4_e2m1x4_rs_direct.
+    Specials follow satfinite (NaN -> 0x7 = +6.0, |x| > 6 incl Inf -> sign|0x7).
     """
+    # PTX: cvt.rs.satfinite.e2m1x4.f32 d, {v3, v2, v1, v0}, rand_bits
+    v = Vector.from_elements(
+        [Float32(v3), Float32(v2), Float32(v1), Float32(v0)], Float32, loc=loc, ip=ip
+    )
     return cutlass.Uint16(
-        _asm(
-            T.i16(),
-            "cvt.rs.satfinite.e2m1x4.f32 $0, {$4, $3, $2, $1}, $5;",
-            "=h,f,f,f,f,r",
-            [Float32(v).ir_value(loc=loc, ip=ip) for v in (v0, v1, v2, v3)]
-            + [Uint32(rand_bits).ir_value(loc=loc, ip=ip)],
-        )
+        prims.convert(v, cutlass.Float4E2M1FN, random_bits=Uint32(rand_bits), loc=loc, ip=ip)
     )
 
 
@@ -747,11 +827,11 @@ def cvt_f32x4_e2m1x4_rs(
 # The prescale FMUL is exact for |x| >= 2^-112 (the scaled value stays f32-
 # normal); below that it may round (or flush under ftz), harmlessly: every
 # such x sits at D_top = 0 on the scaled 2^-15 subnormal grid (D_top =
-# floor(|x| * 2^9) = 0 already for |x| < 2^-9), so the round-up probability
-# is 0 at 8-rbit granularity with or without the rounding, and the max
-# delta 255 * 2^-23 keeps y below the first grid point. The fma stage is
-# _sr_scale_fma with S = m + K = 1 + 8 = 9 and min_scale = sign|2^-14 (the
-# scaled knee) — literally the f16 machinery with fp4's K = 8.
+# floor(|x| * 2^17) = 0 already for |x| < 2^-17), so the round-up probability
+# is 0 at 16-rbit granularity with or without the rounding, and the max
+# delta 65535 * 2^-31 keeps y below the first grid point. The fma stage is
+# _sr_scale_fma with S = m + K = 1 + 16 = 17 and min_scale = sign|2^-14 (the
+# scaled knee) — literally the f16 machinery with fp4's K = 16.
 # ---------------------------------------------------------------------------
 
 E2M1_PRESCALE = 2.0**-14  # aligns the e2m1 subnormal knee (1.0) with f16's (2^-14)
@@ -760,13 +840,13 @@ E2M1_PRESCALE = 2.0**-14  # aligns the e2m1 subnormal knee (1.0) with f16's (2^-
 def _has_e2m1_cvt() -> bool:
     """True iff the compile target has cvt.rn.satfinite.e2m1x2.f32.
 
-    Every sm_100-or-newer target at PTX ISA >= 9.0 (probed with ptxas 13.3:
-    sm_100a/f, sm_103a, sm_110a, sm_120a/f, sm_121a all assemble it; at ISA
-    8.7 only sm_100a/sm_120a did — a PTX version gate, not hardware). The
+    Every arch/family-specific sm_100+ target at PTX ISA >= 9.0 (probed with
+    ptxas 13.3/13.5: sm_100a/f, sm_103a, sm_110a, sm_120a/f, sm_121a assemble
+    it, while generic sm_100/sm_120 without an a/f suffix are rejected). The
     pre-100 targets (sm_80..sm_90a) have no f32 -> e2m1 cvt at all.
     """
     arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
-    return int(arch.name.split("_")[1].rstrip("af")) >= 100
+    return arch.name[-1] in ("a", "f") and int(arch.name.split("_")[1][:-1]) >= 100
 
 
 @dsl_user_op
@@ -793,33 +873,37 @@ def cvt_scaled_f16x2x2_e2m1x4(h01: Uint32, h23: Uint32, *, loc=None, ip=None) ->
     dead-code them — probed). Returns quad nibbles packed as
     v0 -> [3:0] .. v3 -> [15:12] in the low 16 bits (high 16 undefined).
     """
-    return Uint32(
-        _asm(
-            T.i32(),
-            "{\n\t.reg .b32 u0, u1, c, r0, r1;\n\t"
-            ".reg .b16 l0, h0, l1, h1;\n\t"
-            ".reg .f32 f0, f1, f2, f3;\n\t"
-            ".reg .b8 b0, b1;\n\t"
-            "and.b32 u0, $1, 0xFE00FE00;\n\t"
-            "and.b32 u1, $2, 0xFE00FE00;\n\t"
-            "mov.b32 c, 0x74007400;\n\t"  # 2^14 in both f16 halves
-            "mul.rn.f16x2 u0, u0, c;\n\t"
-            "mul.rn.f16x2 u1, u1, c;\n\t"
-            "mov.b32 {l0, h0}, u0;\n\t"
-            "mov.b32 {l1, h1}, u1;\n\t"
-            "cvt.f32.f16 f0, l0;\n\t"
-            "cvt.f32.f16 f1, h0;\n\t"
-            "cvt.f32.f16 f2, l1;\n\t"
-            "cvt.f32.f16 f3, h1;\n\t"
-            "cvt.rn.satfinite.e2m1x2.f32 b0, f1, f0;\n\t"
-            "cvt.rn.satfinite.e2m1x2.f32 b1, f3, f2;\n\t"
-            "cvt.u32.u8 r0, b0;\n\t"  # virtual: MERGE_C already wrote a b32
-            "cvt.u32.u8 r1, b1;\n\t"
-            "prmt.b32 $0, r0, r1, 0x0040;\n\t}",
-            "=r,r,r",
-            [Uint32(h01).ir_value(loc=loc, ip=ip), Uint32(h23).ir_value(loc=loc, ip=ip)],
-        )
+    m01 = Vector.from_elements([Uint32(h01) & Uint32(0xFE00FE00)], Uint32, loc=loc, ip=ip).bitcast(
+        cutlass.Float16
     )
+    m23 = Vector.from_elements([Uint32(h23) & Uint32(0xFE00FE00)], Uint32, loc=loc, ip=ip).bitcast(
+        cutlass.Float16
+    )
+    scale = Vector.from_elements(
+        [cutlass.Float16(16384.0), cutlass.Float16(16384.0)], cutlass.Float16, loc=loc, ip=ip
+    )
+    u01 = m01 * scale  # PTX: mul.f16x2
+    u23 = m23 * scale  # PTX: mul.f16x2
+    # PTX: cvt.rn.satfinite.e2m1x2.f32 b0, f1, f0 (after cvt.f32.f16 widening)
+    b0 = prims.convert(
+        Vector.from_elements([Float32(u01[1]), Float32(u01[0])], Float32, loc=loc, ip=ip),
+        cutlass.Float4E2M1FN,
+        rnd=prims.FPRoundingMode.RN,
+        loc=loc,
+        ip=ip,
+    )
+    # PTX: cvt.rn.satfinite.e2m1x2.f32 b1, f3, f2
+    b1 = prims.convert(
+        Vector.from_elements([Float32(u23[1]), Float32(u23[0])], Float32, loc=loc, ip=ip),
+        cutlass.Float4E2M1FN,
+        rnd=prims.FPRoundingMode.RN,
+        loc=loc,
+        ip=ip,
+    )
+    r0 = Uint32(cutlass.Uint8(b0))
+    r1 = Uint32(cutlass.Uint8(b1))
+    # PTX: prmt.b32 d, r0, r1, 0x0040
+    return Uint32(prims.prmt(r0, 0x0040, prims.PermuteMode.DEFAULT, hi=r1, loc=loc, ip=ip))
 
 
 @dsl_user_op
@@ -836,27 +920,29 @@ def cvt_f32x4_e2m1x4_rs_direct(
     """Software f32x4 -> e2m1x4 stochastic rounding using the direct e2m1 cvt
     closer (any sm_100+ target without the hw cvt.rs, i.e. sm_100f/110/120/121).
 
-    BIT-IDENTICAL to :func:`cvt_f32x4_e2m1x4_rs_sw` — same prescale, same
-    _sr_scale_fma, same f16-grid floor, same straight rand byte order — only
-    the nibble extraction differs (see cvt_scaled_f16x2x2_e2m1x4). Pipe
-    accounting on sm_120a (see skills/sass-micro-opt): with the _sr_scale_fma
-    restructure the int-pipe load is 20 ops/quad (vs 22 int-side for the
-    HMNMX2-extraction sw path, 43 for the retired original) — measured in a
-    compute-bound feedback-chain harness on RTX 5090 (interleaved medians,
-    bitwise-verified chain): 1.53x the original emulation and 1.043x the
-    current sw path, so this stays the sm_100+ selection.
+    BIT-IDENTICAL to both :func:`cvt_f32x4_e2m1x4_rs` (sm_100a/sm_103a hw) and
+    :func:`cvt_f32x4_e2m1x4_rs_sw`: 16 rbits per value with the exact hw
+    {b2,b0}/{b3,b1} byte pairing and bit-reversed odd lanes. Uses PRMT+FADD
+    magic float conversion on the two even lanes directly from rand_bits and
+    BREV + PRMT + 2x I2F.U16 on the two odd lanes so XU load stays at 3 ops
+    per quad (avoiding the 5-op XU wall that all-I2F hits on this lower-ALU
+    path).
     """
     vals = [Float32(v) for v in (v0, v1, v2, v3)]
     rand_bits = Uint32(rand_bits)
-    p01 = Uint32(prims.prmt(rand_bits, 0x4140, prims.PermuteMode.DEFAULT, hi=0, loc=loc, ip=ip))
-    p23 = Uint32(prims.prmt(rand_bits, 0x4342, prims.PermuteMode.DEFAULT, hi=0, loc=loc, ip=ip))
+    # rev_raw = [rev(b0), rev(b1), rev(b2), rev(b3)]; permute to
+    # H0 = {rev(b0), rev(b2)} = bitrev16({b2, b0}) (v1) and
+    # H1 = {rev(b1), rev(b3)} = bitrev16({b3, b1}) (v3).
+    rev_raw = cute.arch.brev(rand_bits, loc=loc, ip=ip)  # PTX: brev.b32
+    # PTX: prmt.b32 rev, rev_raw, 0, 0x2031
+    rev = Uint32(prims.prmt(rev_raw, 0x2031, prims.PermuteMode.DEFAULT, hi=0, loc=loc, ip=ip))
     rfs = [
-        u16x2_to_f32(p01, 0, loc=loc, ip=ip),
-        u16x2_to_f32(p01, 1, loc=loc, ip=ip),
-        u16x2_to_f32(p23, 0, loc=loc, ip=ip),
-        u16x2_to_f32(p23, 1, loc=loc, ip=ip),
+        u16_prmt_to_f32(rand_bits, 0x7620, loc=loc, ip=ip),
+        u16x2_to_f32(rev, 0, loc=loc, ip=ip),
+        u16_prmt_to_f32(rand_bits, 0x7631, loc=loc, ip=ip),
+        u16x2_to_f32(rev, 1, loc=loc, ip=ip),
     ]
-    ys = [_sr_scale_fma(x * E2M1_PRESCALE, rf, 0x38800000, 9) for x, rf in zip(vals, rfs)]
+    ys = [_sr_scale_fma(x * E2M1_PRESCALE, rf, 0x38800000, 17) for x, rf in zip(vals, rfs)]
     h01 = cvt_f32x2_f16x2_rz_satfinite(ys[0], ys[1], loc=loc, ip=ip)
     h23 = cvt_f32x2_f16x2_rz_satfinite(ys[2], ys[3], loc=loc, ip=ip)
     return cutlass.Uint16(cvt_scaled_f16x2x2_e2m1x4(h01, h23, loc=loc, ip=ip))
@@ -904,23 +990,16 @@ def cvt_f32x4_e2m1x4_rs_sw(
 ) -> cutlass.Uint16:
     """Software f32x4 -> e2m1x4 stochastic rounding (any sm_80+ target).
 
-    Packing matches the hw wrapper (v0 -> d[3:0], ..., v3 -> d[15:12]). The
-    rand mapping is the STRAIGHT byte order v_i <- rand_bits[8i+7 : 8i] — the
-    sm_100a f8x4 convention, NOT sm_103a's permuted/bit-reversed e2m1 order
-    (see cvt_f32x4_e2m1x4_rs): vs sm_103a the streams differ by construction;
-    sm_100a's e2m1 rand order is unprobed, so bit parity there is plausible
-    but unverified. Either way the output is unbiased 8-rbit SR and the sw
-    stream is identical on every non-.rs target.
+    Packing and 16-rbit rand mapping match sm_100a/sm_103a cvt_f32x4_e2m1x4_rs
+    BITWISE (v0 <- {b2, b0}, v1 <- bitrev16({b2, b0}), v2 <- {b3, b1},
+    v3 <- bitrev16({b3, b1}), unbiased to 2^-16 ulp): one PRMT packs {b2, b0}
+    and {b3, b1} into the two u16 halves of p, and one BREV reverses both
+    halves into rev (v1 <- rev.H1, v3 <- rev.H0). Unlike the lower-ALU direct
+    variant, this generic sm_80/sm_90 path is ALU-bound (~26 ALU ops/quad), so
+    keeping 1 PRMT + 1 BREV + 4 I2F.U16 (same total SASS count as the retired
+    8-rbit path, 1 fewer ALU PRMT) beats offloading to PRMT+FADD.
 
-    43 SASS per quad on sm_90a (~10.75/value, vs the f8 pairs' 19-22/pair;
-    was 62 with the retired per-pair shift/mask/clamp extraction — measured
-    1.26x in a compute-bound feedback-chain harness, bitwise identical): 2
-    PRMT + 4 I2F.U16 rand extraction, per value FMUL prescale + 5-op
-    _sr_scale_fma (2 LOP3, VIADD, FMNMX, FFMA.RZ — restructured for
-    sm_120a's 2-input second ALU; on sm_90a the IADD rides ptxas's VIADD
-    substitution onto the fma pipe, so it costs one fewer ALU op here too),
-    2 F2FP closers, and an
-    11-op quad-wide nibble extract/pack. The extraction leans on two facts:
+    The nibble extraction leans on two facts:
     (1) a two-sided packed-f16 clamp (2x HMNMX2 per pair) bounds every half
     to sign|mag<=0x0FFF while preserving in-range bits exactly — NaN loses
     the min against 0x0FFF (number-favoring), landing on +0x0FFF = code 7
@@ -930,27 +1009,23 @@ def cvt_f32x4_e2m1x4_rs_sw(
     two shift+LOP3 pairs build all four nibbles at once
     (((r>>1) & 0x07070707) | ((r>>4) & 0x08080808), the second AND+OR fusing
     into a 3-input LOP3), and nib | nib>>4 (a single LEA.HI) + a
-    byte-picking PRMT pack the u16. Pipe walls per quad: alu 27 ops -> 54
-    clk (was 43 -> 86 originally, 31 -> 62 pre-restructure), fma 12, xu 4 —
-    still alu-bound, so every op removed was an alu op; do not "save" ops by
-    moving work to IMAD forms that add instructions. Bit-exact vs the
-    reference model (tests/test_rounding.py:
-    12M random vectors incl. pure-bit-random NaN/Inf/denormal patterns,
-    specials in every slot, exhaustive 256-rand per-cell sweeps showing
-    round-up count == D_top on every slot, and the Philox frag wiring).
+    byte-picking PRMT pack the u16. Bit-exact vs sm_100a/sm_103a hw and the
+    reference model (tests/test_rounding.py).
     """
     vals = [Float32(v) for v in (v0, v1, v2, v3)]
     rand_bits = Uint32(rand_bits)
-    # place rand bytes into u16 halves for I2F.U16: {0, b1, 0, b0} / {0, b3, 0, b2}
-    p01 = Uint32(prims.prmt(rand_bits, 0x4140, prims.PermuteMode.DEFAULT, hi=0, loc=loc, ip=ip))
-    p23 = Uint32(prims.prmt(rand_bits, 0x4342, prims.PermuteMode.DEFAULT, hi=0, loc=loc, ip=ip))
+    # p = {b3, b1, b2, b0}: H0 = {b2, b0} (v0), H1 = {b3, b1} (v2);
+    # rev = brev(p): H1 = bitrev16({b2, b0}) (v1), H0 = bitrev16({b3, b1}) (v3).
+    # PTX: prmt.b32 p, rand_bits, 0, 0x3120; brev.b32 rev, p
+    p = Uint32(prims.prmt(rand_bits, 0x3120, prims.PermuteMode.DEFAULT, hi=0, loc=loc, ip=ip))
+    rev = cute.arch.brev(p, loc=loc, ip=ip)
     rfs = [
-        u16x2_to_f32(p01, 0, loc=loc, ip=ip),
-        u16x2_to_f32(p01, 1, loc=loc, ip=ip),
-        u16x2_to_f32(p23, 0, loc=loc, ip=ip),
-        u16x2_to_f32(p23, 1, loc=loc, ip=ip),
+        u16x2_to_f32(p, 0, loc=loc, ip=ip),
+        u16x2_to_f32(rev, 1, loc=loc, ip=ip),
+        u16x2_to_f32(p, 1, loc=loc, ip=ip),
+        u16x2_to_f32(rev, 0, loc=loc, ip=ip),
     ]
-    ys = [_sr_scale_fma(x * E2M1_PRESCALE, rf, 0x38800000, 9) for x, rf in zip(vals, rfs)]
+    ys = [_sr_scale_fma(x * E2M1_PRESCALE, rf, 0x38800000, 17) for x, rf in zip(vals, rfs)]
     h01 = Uint32(cvt_f32x2_f16x2_rz_satfinite(ys[0], ys[1], loc=loc, ip=ip))
     h23 = Uint32(cvt_f32x2_f16x2_rz_satfinite(ys[2], ys[3], loc=loc, ip=ip))
     # Two-sided f16 clamp into [-val(0x0FFF), val(0x0FFF)]: every half becomes
@@ -958,10 +1033,11 @@ def cvt_f32x4_e2m1x4_rs_sw(
     hi_bound, lo_bound = Uint32(0x0FFF0FFF), Uint32(0x8FFF8FFF)
     hs01 = max_f16x2(min_f16x2(h01, hi_bound, loc=loc, ip=ip), lo_bound, loc=loc, ip=ip)
     hs23 = max_f16x2(min_f16x2(h23, hi_bound, loc=loc, ip=ip), lo_bound, loc=loc, ip=ip)
-    # byte 1 of each half = sign<<7 | code<<1 | junk; gather all four values
+    # byte 1 of each half = sign<<7 | code<<1 | junk; gather all four values (PTX: prmt.b32)
     r = Uint32(prims.prmt(hs01, 0x7531, prims.PermuteMode.DEFAULT, hi=hs23, loc=loc, ip=ip))
     nib = ((r >> 1) & Uint32(0x07070707)) | ((r >> 4) & Uint32(0x08080808))
     t = nib | (nib >> 4)  # byte0 = nib1<<4|nib0, byte2 = nib3<<4|nib2
+    # PTX: prmt.b32 d, t, 0, 0x4420
     return cutlass.Uint16(
         Uint32(prims.prmt(t, 0x4420, prims.PermuteMode.DEFAULT, hi=0, loc=loc, ip=ip))
     )
@@ -1051,30 +1127,18 @@ def convert_f32_to_f8_sr(
 ):
     """Convert an MLIR FP32 vector to e4m3/e5m2 with stochastic rounding.
 
-    Quad-based: 8 rbits per value, one Philox word per 4 values. Uses the
-    hardware cvt.rs.satfinite.f8x4.f32 on sm_100a/sm_103a, or the pair-wise
-    software emulation (sm_89+) elsewhere. The sw pair consumes
-    rand[7:0]/rand[15:8], so splitting the quad's word as (r, r >> 16)
-    matches sm_100a's straight byte order bitwise; sm_103a's hw permutes and
-    bit-reverses its rand consumption (see cvt_f32x4_f8x4_rs), so there the
-    output is statistically identical but not bit-identical to sw.
+    Quad-based: one Philox word per 4 values, 16 shared/bit-reversed rbits per
+    value. Uses hardware cvt.rs.satfinite.f8x4.f32 on sm_100a/sm_103a or the
+    bit-exact software emulation cvt_f32x4_f8x4_rs_sw (sm_89+) elsewhere.
     """
     assert f8_kind in ("e4m3", "e5m2")
     dst_numeric = cutlass.Float8E4M3FN if f8_kind == "e4m3" else cutlass.Float8E5M2
-    if _use_hw_cvt():
+    cvt_fn = cvt_f32x4_f8x4_rs if _use_hw_cvt() else cvt_f32x4_f8x4_rs_sw
 
-        def cvt_quad(v0, v1, v2, v3, rand, *, loc=None, ip=None):
-            return cvt_f32x4_f8x4_rs(v0, v1, v2, v3, rand, f8_kind, loc=loc, ip=ip)
+    def cvt_quad(v0, v1, v2, v3, rand, *, loc=None, ip=None):
+        return cvt_fn(v0, v1, v2, v3, rand, f8_kind, loc=loc, ip=ip)
 
-    else:
-        pair_fn = cvt_f32x2_e4m3x2_rs_sw if f8_kind == "e4m3" else cvt_f32x2_e5m2x2_rs_sw
-
-        def cvt_quad(v0, v1, v2, v3, rand, *, loc=None, ip=None):
-            lo = pair_fn(v0, v1, rand, loc=loc, ip=ip)
-            hi = pair_fn(v2, v3, Uint32(rand) >> 16, loc=loc, ip=ip)
-            return cutlass.Int32(Uint32(lo).to(Uint32) | (Uint32(hi).to(Uint32) << 16))
-
-    return _convert_f32_sr_quad_impl(src_vec, seed, tid, cvt_quad, dst_numeric, loc, ip)
+    return _convert_f32_sr_impl(src_vec, seed, tid, cvt_quad, dst_numeric, 4, loc, ip)
 
 
 @dsl_user_op
@@ -1090,12 +1154,10 @@ def convert_f32_to_e2m1_sr(
 
     Hardware cvt.rs.satfinite.e2m1x4.f32 on sm_100a/sm_103a; on other
     sm_100+ targets (sm_100f/110/120/121) the software emulation with the
-    direct e2m1-cvt closer (cvt_f32x4_e2m1x4_rs_direct, bit-identical to the
-    generic emulation, ~25% fewer SASS); the generic f16-grid emulation
-    (cvt_f32x4_e2m1x4_rs_sw) on any other sm_80+ target. All consume one
-    Philox word per 4 values, but the hw rand byte mappings differ (sw is
-    straight bytes, sm_103a permutes + bit-reverses), so 4-bit seeds are not
-    bit-portable hw<->sw — see the module docstring.
+    direct e2m1-cvt closer (cvt_f32x4_e2m1x4_rs_direct); the generic f16-grid
+    emulation (cvt_f32x4_e2m1x4_rs_sw) on any other sm_80+ target. All three
+    paths consume one Philox word per 4 values and produce bitwise-identical
+    results across all architectures.
     """
     if _use_hw_cvt():
         cvt_fn = cvt_f32x4_e2m1x4_rs
@@ -1103,57 +1165,7 @@ def convert_f32_to_e2m1_sr(
         cvt_fn = cvt_f32x4_e2m1x4_rs_direct
     else:
         cvt_fn = cvt_f32x4_e2m1x4_rs_sw
-    return _convert_f32_sr_quad_impl(src_vec, seed, tid, cvt_fn, cutlass.Float4E2M1FN, loc, ip)
-
-
-def _convert_f32_sr_quad_impl(src_vec, seed, tid, cvt_quad_fn, dst_numeric, loc, ip):
-    """Quad-based sibling of _convert_f32_sr_impl for 8/4-bit outputs: the
-    converters are x4-only (hw f8x4/e2m1x4 instructions), each value consumes
-    8 rbits, so one Philox word covers a quad and one batch covers 4 quads
-    (16 values). Packs each quad's result word (i32 for f8, i16 for e2m1)
-    into a vector and bitcasts to the destination element type."""
-    src_vec_type = ir.VectorType(src_vec.type)
-    num_elems = src_vec_type.shape[0]
-    assert num_elems % 4 == 0, (
-        f"8/4-bit stochastic rounding requires num_elems % 4 == 0, got {num_elems}"
-    )
-    num_quads = num_elems // 4
-
-    dst_vec_type = ir.VectorType.get([num_elems], dst_numeric.mlir_type, loc=loc)
-    word_numeric = Int32 if dst_numeric.width == 8 else cutlass.Uint16
-    word_vec_type = ir.VectorType.get([num_quads], word_numeric.mlir_type, loc=loc)
-    word_vec = llvm.mlir_undef(word_vec_type, loc=loc, ip=ip)
-
-    for quad_idx in range(num_quads):
-        vals = [
-            Float32(
-                vector.extract(
-                    src_vec,
-                    dynamic_position=[],
-                    static_position=[quad_idx * 4 + j],
-                    loc=loc,
-                    ip=ip,
-                )
-            )
-            for j in range(4)
-        ]
-        group_idx = quad_idx // 4
-        intra_idx = quad_idx % 4
-        if intra_idx == 0:
-            counter = cutlass.Uint32(group_idx << 16) | cutlass.Uint32(tid)
-            rand_batch = philox(counter, cutlass.Uint32(seed))
-        entropy = rand_batch[intra_idx]
-        packed = cvt_quad_fn(*vals, entropy, loc=loc, ip=ip)
-        word_vec = vector.insert(
-            word_numeric(packed).ir_value(loc=loc, ip=ip),
-            word_vec,
-            dynamic_position=[],
-            static_position=[quad_idx],
-            loc=loc,
-            ip=ip,
-        )
-
-    return llvm.bitcast(dst_vec_type, word_vec, loc=loc, ip=ip)
+    return _convert_f32_sr_impl(src_vec, seed, tid, cvt_fn, cutlass.Float4E2M1FN, 4, loc, ip)
 
 
 @dsl_user_op
@@ -1172,7 +1184,7 @@ def convert_f32_to_bf16_sr(
     or a bit-exact software emulation on any other sm_80+ target.
     """
     cvt_fn = cvt_f32x2_bf16x2_rs if _use_hw_cvt() else cvt_f32x2_bf16x2_rs_sw
-    return _convert_f32_sr_impl(src_vec, seed, tid, cvt_fn, cutlass.BFloat16, loc, ip)
+    return _convert_f32_sr_impl(src_vec, seed, tid, cvt_fn, cutlass.BFloat16, 2, loc, ip)
 
 
 @dsl_user_op
@@ -1191,7 +1203,7 @@ def convert_f32_to_f16_sr(
     the same Philox words.
     """
     cvt_fn = cvt_f32x2_f16x2_rs if _use_hw_cvt() else cvt_f32x2_f16x2_rs_sw
-    return _convert_f32_sr_impl(src_vec, seed, tid, cvt_fn, cutlass.Float16, loc, ip)
+    return _convert_f32_sr_impl(src_vec, seed, tid, cvt_fn, cutlass.Float16, 2, loc, ip)
 
 
 # Storage dtypes the epilogue SR convert supports. bf16/f16/e2m1 run
@@ -1233,62 +1245,53 @@ def convert_f32_frag_sr(frag: cute.Tensor, dtype, seed: Int32, tid: Int32) -> cu
     return out
 
 
-def _convert_f32_sr_impl(src_vec, seed, tid, cvt_fn, dst_numeric, loc, ip):
+def _convert_f32_sr_impl(src_vec, seed, tid, cvt_fn, dst_numeric, group_size, loc, ip):
+    """Shared Philox + grouped-convert loop for pair (16-bit) and quad (8/4-bit) SR.
+
+    Each group consumes one 32-bit Philox word (so one 4-word Philox batch
+    covers 4 groups = 8 16-bit values or 16 8/4-bit values). Packs each
+    group's result word (i32 for 16/8-bit, u16 for 4-bit) and bitcasts to the
+    destination vector type.
+    """
     src_vec_type = ir.VectorType(src_vec.type)
     num_elems = src_vec_type.shape[0]
-    assert num_elems % 2 == 0, f"requires even number of elements, got {num_elems}"
-    num_pairs = num_elems // 2
-    # No num_pairs % 4 requirement for 16-bit outputs.
-    # For 8-bit outputs the QUAD is a hard requirement (the hw
-    # instruction is f8x4-only)
-    if dst_numeric.width == 8:
-        assert num_elems % 4 == 0, (
-            f"8-bit stochastic rounding requires num_elems % 4 == 0, got {num_elems}"
-        )
+    assert num_elems % group_size == 0, (
+        f"stochastic rounding to {dst_numeric} requires num_elems % {group_size} == 0, "
+        f"got {num_elems}"
+    )
+    num_groups = num_elems // group_size
 
-    dst_mlir_type = dst_numeric.mlir_type
-    dst_vec_type = ir.VectorType.get([num_elems], dst_mlir_type, loc=loc)
+    dst_vec_type = ir.VectorType.get([num_elems], dst_numeric.mlir_type, loc=loc)
+    word_numeric = Int32 if dst_numeric.width * group_size == 32 else cutlass.Uint16
+    word_vec_type = ir.VectorType.get([num_groups], word_numeric.mlir_type, loc=loc)
+    word_vec = llvm.mlir_undef(word_vec_type, loc=loc, ip=ip)
 
-    i32_vec_type = ir.VectorType.get([num_pairs], Int32.mlir_type, loc=loc)
-    i32_vec = llvm.mlir_undef(i32_vec_type, loc=loc, ip=ip)
-
-    for pair_idx in range(num_pairs):
-        lo_idx = pair_idx * 2
-        hi_idx = pair_idx * 2 + 1
-
-        src_lo = vector.extract(
-            src_vec,
-            dynamic_position=[],
-            static_position=[lo_idx],
-            loc=loc,
-            ip=ip,
-        )
-        src_hi = vector.extract(
-            src_vec,
-            dynamic_position=[],
-            static_position=[hi_idx],
-            loc=loc,
-            ip=ip,
-        )
-
-        group_idx = pair_idx // 4
-        intra_idx = pair_idx % 4
+    for grp_idx in range(num_groups):
+        vals = [
+            Float32(
+                vector.extract(
+                    src_vec,
+                    dynamic_position=[],
+                    static_position=[grp_idx * group_size + j],
+                    loc=loc,
+                    ip=ip,
+                )
+            )
+            for j in range(group_size)
+        ]
+        batch_idx = grp_idx // 4
+        intra_idx = grp_idx % 4
         if intra_idx == 0:
-            counter = cutlass.Uint32(group_idx << 16) | cutlass.Uint32(tid)
+            counter = cutlass.Uint32(batch_idx << 16) | cutlass.Uint32(tid)
             rand_batch = philox(counter, cutlass.Uint32(seed))
-
-        entropy = rand_batch[intra_idx]
-        packed_i32 = cvt_fn(Float32(src_lo), Float32(src_hi), entropy, loc=loc, ip=ip)
-
-        packed_i32_val = cutlass.Int32(packed_i32).ir_value(loc=loc, ip=ip)
-        i32_vec = vector.insert(
-            packed_i32_val,
-            i32_vec,
+        packed = cvt_fn(*vals, rand_batch[intra_idx], loc=loc, ip=ip)
+        word_vec = vector.insert(
+            word_numeric(packed).ir_value(loc=loc, ip=ip),
+            word_vec,
             dynamic_position=[],
-            static_position=[pair_idx],
+            static_position=[grp_idx],
             loc=loc,
             ip=ip,
         )
 
-    dst_vec = llvm.bitcast(dst_vec_type, i32_vec, loc=loc, ip=ip)
-    return dst_vec
+    return llvm.bitcast(dst_vec_type, word_vec, loc=loc, ip=ip)
