@@ -408,45 +408,71 @@ def predicate_k(tAcA: cute.Tensor, limit: Int32) -> cute.Tensor:
 #     return cute.make_tiled_copy_tv(copy_atom, thr_layout, val_layout)
 
 
-# Ragged tensor trick for TMA: encodes variable-length sequences into a higher-rank
-# tensor so that TMA's out-of-bounds checking handles sequence boundaries.
+# Ragged tensor trick for TMA (adapted from Triton's python/triton/tools/ragged_tma.py).
 #
-# Given a tensor T with a ragged dimension (variable-length across batches), we create
-# a higher-rank tensor where the ragged dim is replaced with a fixed size `big_int`, and
-# extra dim(s) are appended. When indexing into a specific sequence at (offset, length),
-# `offset_ragged_tensor` computes coordinates such that:
-#   ragged_coord = big_int - length   (OOB check clamps reads past the sequence end)
-#   extra_coord(s) = f(offset, length) (selects the correct memory region)
+# Why:
+#   Packed variable-length tensors concatenate sequences back-to-back along `ragged_dim`
+#   (delimited by `cu_seqlens`), whereas a static TMA descriptor has only one fixed upper bound
+#   `R = globalDim[ragged_dim]`. A plain `domain_offset` lets sequence `b`'s last tile overhang
+#   into sequence `b + 1` instead of zero-filling (loads) or masking (stores). Mutating TMA
+#   descriptors per batch in-kernel (`tensormap.replace` + proxy fences) adds scratch and overhead.
 #
-# ptr_shift=True: 1-extra-dim approach (adds 1 dim, supports up to 4D input):
-#   Shape:  (*before, big_int, *after, max_int)
-#   Stride: (*original_strides, stride_r)     where stride_r = T.stride[ragged_dim]
-#   Pointer shifted backward by big_int * stride_r elements.
-#   Address for coords (big_int - length) in ragged dim, (offset + length) in extra dim:
-#     addr = (base - big_int * s_r) + (big_int - length) * s_r + (offset + length) * s_r
-#          = base + offset * s_r                                                      [correct]
-#   Works for epilogue TMA store. Does NOT work for TMA load with large big_int
-#   — the shifted pointer must land in physically mapped GPU memory.
+# Core idea:
+#   Replace `ragged_dim`'s extent with a single fixed cliff `R` and slide every sequence
+#   `(offset, length)` flush against that cliff:
+#     - Valid rows `r in [0, length)` get ragged coord `R - length + r < R` (in-bounds).
+#     - Past-end rows `r >= length` hit `>= R` (hardware OOB: zero-filled on load, dropped on store).
+#   Because starting at `R - length` shifts the address by `+(R - length) * s_r`, we cancel `+R * s_r`
+#   and add `+(offset + length) * s_r` so row `r` resolves to `base + (offset + r) * s_r`.
+#   Requires `ragged_dim` not to be the contiguous dim (`s_r * elem_bytes` must be 16B-aligned).
 #
-# ptr_shift=False: 2-extra-dim approach (adds 2 dims, supports up to 3D input):
-#   Shape:  (*before, big_int, *after, big_int + 1, T.shape[ragged_dim] + 1)
-#   Stride: (*before_strides, stride_r, *after_strides, 2^34 - stride_r, stride_r)
-#   No pointer shift. Uses 64-bit address wraparound to cancel the ragged offset.
-#   Let W = 2^34 - stride_r. Address for coords (big_int - length) in ragged dim,
-#   big_int in extra dim 0, (offset + length) in extra dim 1:
-#     addr = base + (big_int - length) * s_r + big_int * W + (offset + length) * s_r
-#          = base + big_int * (s_r + W) - length * s_r + (offset + length) * s_r
-#          = base + big_int * 2^34 + offset * s_r
-#   Since big_int = 2^30: big_int * 2^34 = 2^64 ≡ 0 (mod 2^64), so:
-#     addr = base + offset * s_r                                                      [correct]
-#   Works for all TMA paths since the base pointer is never shifted.
+# Two ways to cancel `+R * s_r`:
 #
-# Ragged tensor was adapted from the implementation from Triton, but here we have an option that
-# only needs 1 extra dimension instead of 2.
-# https://github.com/triton-lang/triton/blob/main/python/triton/tools/ragged_tma.py
-BIG_INT = 2**30
-MAX_INT = 2**31 - 1
-BIG_INT_INV = 2**64 // BIG_INT
+# 1. ptr_shift=True (1 extra dim, supports up to 4D input, TMA store / reduce-add ONLY):
+#    Let R = max(total, 1), where total = T.shape[ragged_dim].
+#      Shape:  (*before, R, *after, total + 1)
+#      Stride: (*original_strides, s_r)
+#      Base:   base - R * s_r
+#      Coords: ragged = R - length, extra = offset + length
+#      Addr:   (base - R * s_r) + (R - length + r) * s_r + (offset + length) * s_r
+#            = base + (offset + r) * s_r
+#    Store-only: TMA loads touch `globalAddress` on fully-OOB boxes (Hopper & Blackwell) and on
+#    partially-OOB boxes in Blackwell LARGE mode (bit 85 = 1), faulting if `base - R * s_r` is
+#    unmapped. TMA stores mask OOB elements without probing `globalAddress`.
+#
+# 2. ptr_shift=False (2 extra dims, supports up to 3D input, safe for all TMA loads & stores):
+#    Keep `globalAddress = base` unshifted and cancel `+R * s_r` via 64-bit address wraparound
+#    using two extra dims with strides `(W, s_r)`, where `W = BIG_INT_INV - s_r`:
+#      Shape:  (*before, BIG_INT, *after, BIG_INT + 1, total + 1)
+#      Stride: (*before_s, s_r, *after_s, BIG_INT_INV - s_r, s_r)
+#      Coords: ragged = BIG_INT - length, extra0 = BIG_INT, extra1 = offset + length
+#      Addr:   base + (BIG_INT - length + r) * s_r + BIG_INT * (BIG_INT_INV - s_r)
+#                   + (offset + length) * s_r
+#            = base + BIG_INT * BIG_INT_INV + (offset + r) * s_r
+#            ≡ base + (offset + r) * s_r  (mod 2^64)
+#
+#    Why BIG_INT = 15 * 2^27 and BIG_INT_INV = 2^37:
+#      - Wraparound requires `BIG_INT * BIG_INT_INV ≡ 0 (mod 2^64)`.
+#      - TMA byte strides must be `< 2^40`, so `BIG_INT_INV * elem_bytes <= 2^40`. For CUDA's
+#        widest 8B TMA types (fp64/int64/uint64), the max power-of-2 is `BIG_INT_INV = 2^37`,
+#        forcing `2^27 | BIG_INT`.
+#      - TMA coordinates/extents are signed 32-bit (`BIG_INT + 1 <= 2^31 - 1`). The largest
+#        multiple of `2^27` below `2^31 - 1` is `15 * 2^27 = 0x78000000` (~2.01B rows), giving
+#        `BIG_INT * BIG_INT_INV = 15 * 2^64 ≡ 0 (mod 2^64)`.
+#
+#    Why extra-dim extents must be tight `(BIG_INT + 1, total + 1)` on Blackwell (#243):
+#      Descriptor bit 85 (`q1` bit 21) selects Blackwell's LARGE (>= 128 KiB) vs SMALL (< 128 KiB)
+#      TMA allocation class. In LARGE mode, partially-OOB loads may speculatively read inside
+#      `[base, base + 128 KiB)`, faulting (Xid 31) if `< 128 KiB` is mapped from `base`. Both
+#      `cuTensorMapEncodeTiled` and CuTe-DSL set bit 85 from the tensor's byte span computed in
+#      wrapping 64-bit arithmetic. With tight extents `(BIG_INT + 1, total + 1)`, the extra dims
+#      cancel mod 2^64 inside that span sum too:
+#        (BIG_INT - 1) * s_r + BIG_INT * (BIG_INT_INV - s_r) + total * s_r ≡ (total - 1) * s_r
+#      so the span collapses to the real tensor size and `< 128 KiB` tensors get bit 85 = 0.
+#      (Note: relies on wrapping 64-bit span math in the descriptor encoder; an overflow-checked
+#      future encoder would require explicit SMALL allocation class / clearing bit 85.)
+BIG_INT = 15 * 2**27  # 2^31 - 2^27 = 0x78000000 (~2.01B rows; max multiple of 2^27 < INT32_MAX)
+BIG_INT_INV = 2**37  # BIG_INT * BIG_INT_INV = 15 * 2^64 ≡ 0 (mod 2^64); 2^37 * 8B = 2^40 (TMA max)
 
 
 @dsl_user_op
@@ -463,31 +489,39 @@ def create_ragged_tensor_for_tma(
         ragged_dim += rank
     if ptr_shift:
         assert rank <= 4, "ptr_shift ragged tensor only supports up to 4 dimensions"
-        new_shape = T.shape[:ragged_dim] + (BIG_INT,) + T.shape[ragged_dim + 1 :] + (MAX_INT,)
+        # TMA descriptors encode each globalDim as (dim - 1) in uint32, so dim == 0
+        # underflows to 0xFFFFFFFF (illegal descriptor). Clamp empty tensors to 1.
+        ragged_size = cutlass.max(T.shape[ragged_dim], 1)
+        new_shape = (
+            T.shape[:ragged_dim]
+            + (ragged_size,)
+            + T.shape[ragged_dim + 1 :]
+            + (T.shape[ragged_dim] + 1,)
+        )
         new_stride = T.stride + (T.stride[ragged_dim],)
-        ptr_offset = (None,) * ragged_dim + (-BIG_INT,) + (None,) * (rank - ragged_dim - 1)
+        ptr_offset = (None,) * ragged_dim + (-ragged_size,) + (None,) * (rank - ragged_dim - 1)
         new_ptr = cute.domain_offset(ptr_offset, T).iterator
         return cute.make_tensor(new_ptr, cute.make_layout(new_shape, stride=new_stride))
     else:
         assert rank <= 3, "non-ptr_shift ragged tensor only supports up to 3 dimensions"
         stride_r = T.stride[ragged_dim]
-        # Keep the extra-dim extents tight: extra dim 0 is only ever indexed at big_int and
-        # extra dim 1 at offset + length <= T.shape[ragged_dim]. With MAX_INT extents, a TMA
-        # load whose box is partially OOB in the ragged dim also touches ~128 KiB starting at
-        # the base address (measured on B200 and B300), faulting when T sits near the end of a
-        # mapping (issue #243). The tight extents still cover every extra-dim coordinate we
-        # issue; the address math (64-bit wraparound) is unchanged.
+        # Tight extents (BIG_INT + 1, total + 1) keep the 64-bit-wrapped span equal to T's real
+        # size so Blackwell clears descriptor bit 85 (SMALL mode) for < 128 KiB tensors (#243).
+        # Keep extra dim 1 dynamic (Int32) so static-shape inputs don't overflow MemRefType's
+        # static element-count product (BIG_INT * (BIG_INT + 1) > 2^62).
         new_shape = (
             T.shape[:ragged_dim]
             + (BIG_INT,)
             + T.shape[ragged_dim + 1 :]
-            + (BIG_INT + 1, T.shape[ragged_dim] + 1)
+            + (BIG_INT + 1, Int32(T.shape[ragged_dim] + 1))
         )
         new_stride = (
             T.stride[:ragged_dim]
             + (stride_r,)
             + T.stride[ragged_dim + 1 :]
-            + (BIG_INT_INV - stride_r, stride_r)
+            # Cast to Int64: BIG_INT_INV exceeds MLIR's static 32-bit stride range when
+            # T has a static layout, so the wrap stride must be a 64-bit dynamic value.
+            + (cutlass.Int64(BIG_INT_INV) - stride_r, stride_r)
         )
         return cute.make_tensor(T.iterator, cute.make_layout(new_shape, stride=new_stride))
 
@@ -504,19 +538,37 @@ def offset_ragged_tensor(
     ip=None,
 ) -> cute.Tensor:
     rank = cute.rank(T)
+    extra_dims = 1 if ptr_shift else 2
+    orig_rank = rank - extra_dims
+    assert orig_rank >= 1, (
+        f"ragged TMA tensor rank {rank} too small for ptr_shift={ptr_shift} "
+        f"(needs at least {extra_dims + 1} dims)"
+    )
     if ragged_dim < 0:
-        ragged_dim += rank
+        ragged_dim += orig_rank
+    assert 0 <= ragged_dim < orig_rank, (
+        f"ragged_dim={ragged_dim} out of range for logical rank {orig_rank} "
+        f"(TMA rank={rank}, ptr_shift={ptr_shift})"
+    )
     big_int = cute.size(T, mode=[ragged_dim])
+    if const_expr(not ptr_shift):
+        # Catch host/device mode drift (e.g. a ptr_shift tensor passed with ptr_shift=False):
+        # when static extents survive TMA construction, wrap mode must match BIG_INT / BIG_INT + 1.
+        if const_expr(isinstance(big_int, int)):
+            assert big_int == BIG_INT, (
+                f"expected static ragged extent BIG_INT={BIG_INT} for ptr_shift=False, got {big_int}"
+            )
+        extra0 = cute.size(T, mode=[rank - 2])
+        if const_expr(isinstance(extra0, int)):
+            assert extra0 == BIG_INT + 1, (
+                f"expected static extra0 extent BIG_INT+1={BIG_INT + 1} for ptr_shift=False, "
+                f"got {extra0}"
+            )
     offset_val = big_int - length
+    offset_tuple = (None,) * ragged_dim + (offset_val,) + (None,) * (orig_rank - ragged_dim - 1)
     if ptr_shift:
-        # 1-extra-dim: rank = original_rank + 1
-        assert rank >= ragged_dim + 2
-        offset_tuple = (None,) * ragged_dim + (offset_val,) + (None,) * (rank - ragged_dim - 2)
         index_tuple = (None,) * (rank - 1) + (offset + length,)
     else:
-        # 2-extra-dim: rank = original_rank + 2, last 2 modes are the wraparound dims
-        assert rank >= ragged_dim + 3
-        offset_tuple = (None,) * ragged_dim + (offset_val,) + (None,) * (rank - ragged_dim - 3)
         index_tuple = (None,) * (rank - 2) + (big_int, offset + length)
     return cute.domain_offset(offset_tuple, T[index_tuple])
 

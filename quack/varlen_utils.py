@@ -117,44 +117,45 @@ class VarlenManager:
         """Number of M tiles this sequence owns (from the cu_tiles_m prefix)."""
         return self.params.cu_tiles_m[batch_idx + 1] - self.params.cu_tiles_m[batch_idx]
 
+    def _offset_varlen_2d(
+        self,
+        mT: cute.Tensor,
+        cu_seqlens: cute.Tensor,
+        batch_idx: Int32,
+        ragged_dim: int,
+        allow_ptr_shift: bool,
+    ) -> cute.Tensor:
+        """Slice a 2D-logical varlen operand (plain rank 2, ptr_shift rank 3, or wrap rank 4)."""
+        offset = cu_seqlens[batch_idx]
+        extra_dims = const_expr(cute.rank(mT) - 2)
+        if const_expr(extra_dims == 0):
+            # Plain 2D tensor (e.g. gather_A or non-ragged load): avoid loading cu_seqlens[b + 1].
+            offset_tuple = (offset, None) if const_expr(ragged_dim == 0) else (None, offset)
+            return cute.domain_offset(offset_tuple, mT)
+        assert const_expr(extra_dims in (1, 2)), (
+            f"varlen GEMM operands have logical rank 2; expected TMA rank 2/3/4, got {cute.rank(mT)}"
+        )
+        ptr_shift = const_expr(extra_dims == 1)
+        assert const_expr(allow_ptr_shift or not ptr_shift), (
+            "ptr_shift=True (rank 3) ragged TMA is store-only and must not be used for loads"
+        )
+        length = cu_seqlens[batch_idx + 1] - offset
+        return copy_utils.offset_ragged_tensor(
+            mT, offset, length, ragged_dim=ragged_dim, ptr_shift=ptr_shift
+        )
+
     def offset_batch_A(self, mA_mkl: cute.Tensor, batch_idx: Int32) -> cute.Tensor:
         params = self.params
         if const_expr(self.varlen_m):
-            offset = params.cu_seqlens_m[batch_idx]
-            ragged_rank = const_expr(cute.rank(mA_mkl))
-            if const_expr(ragged_rank == 2):  # Didn't create ragged tensor (gather_A)
-                mA_mk = cute.domain_offset((offset, None), mA_mkl)
-            else:
-                # Ragged-for-TMA (zero-fill rows past the sequence end): loads
-                # must use the 2-extra-dim wraparound form (ptr_shift lands the
-                # descriptor base outside mapped memory, store-only).
-                length = params.cu_seqlens_m[batch_idx + 1] - offset
-                mA_mk = copy_utils.offset_ragged_tensor(
-                    mA_mkl,
-                    offset,
-                    length,
-                    ragged_dim=0,
-                    ptr_shift=False,
-                )
+            return self._offset_varlen_2d(
+                mA_mkl, params.cu_seqlens_m, batch_idx, ragged_dim=0, allow_ptr_shift=False
+            )
         elif const_expr(self.varlen_k):
-            offset = params.cu_seqlens_k[batch_idx]
-            ragged_rank = const_expr(cute.rank(mA_mkl))
-            if const_expr(ragged_rank == 2):  # Didn't create ragged tensor
-                mA_mk = cute.domain_offset((None, offset), mA_mkl)
-            else:
-                length = params.cu_seqlens_k[batch_idx + 1] - offset
-                # rank 3 = 1-extra-dim (ptr_shift), rank 4 = 2-extra-dim
-                ptr_shift = const_expr(ragged_rank == 3)
-                mA_mk = copy_utils.offset_ragged_tensor(
-                    mA_mkl,
-                    offset,
-                    length,
-                    ragged_dim=1,
-                    ptr_shift=ptr_shift,
-                )
+            return self._offset_varlen_2d(
+                mA_mkl, params.cu_seqlens_k, batch_idx, ragged_dim=1, allow_ptr_shift=False
+            )
         else:
-            mA_mk = mA_mkl[None, None, batch_idx]
-        return mA_mk
+            return mA_mkl[None, None, batch_idx]
 
     def offset_batch_AIdx(self, batch_idx: Int32) -> cute.Tensor:
         params = self.params
@@ -200,44 +201,20 @@ class VarlenManager:
     def offset_batch_B(self, mB_nkl: cute.Tensor, batch_idx: Int32) -> cute.Tensor:
         params = self.params
         if const_expr(self.varlen_k):
-            offset = params.cu_seqlens_k[batch_idx]
-            ragged_rank = const_expr(cute.rank(mB_nkl))
-            if const_expr(ragged_rank == 2):  # Didn't create ragged tensor
-                mB_nk = cute.domain_offset((None, offset), mB_nkl)
-            else:
-                length = params.cu_seqlens_k[batch_idx + 1] - offset
-                ptr_shift = const_expr(ragged_rank == 3)
-                mB_nk = copy_utils.offset_ragged_tensor(
-                    mB_nkl,
-                    offset,
-                    length,
-                    ragged_dim=1,
-                    ptr_shift=ptr_shift,
-                )
+            return self._offset_varlen_2d(
+                mB_nkl, params.cu_seqlens_k, batch_idx, ragged_dim=1, allow_ptr_shift=False
+            )
         else:
-            mB_nk = mB_nkl[None, None, batch_idx]
-        return mB_nk
+            return mB_nkl[None, None, batch_idx]
 
     def offset_batch_epi(self, mD_mnl: cute.Tensor, batch_idx: Int32) -> cute.Tensor:
         params = self.params
         if const_expr(self.varlen_m):
-            offset = params.cu_seqlens_m[batch_idx]
-            ragged_rank = const_expr(cute.rank(mD_mnl))
-            if const_expr(ragged_rank == 2):  # Didn't create ragged tensor
-                mD_mn = cute.domain_offset((offset, None), mD_mnl)
-            else:
-                length = params.cu_seqlens_m[batch_idx + 1] - offset
-                ptr_shift = const_expr(ragged_rank == 3)
-                mD_mn = copy_utils.offset_ragged_tensor(
-                    mD_mnl,
-                    offset,
-                    length,
-                    ragged_dim=0,
-                    ptr_shift=ptr_shift,
-                )
+            return self._offset_varlen_2d(
+                mD_mnl, params.cu_seqlens_m, batch_idx, ragged_dim=0, allow_ptr_shift=True
+            )
         else:
-            mD_mn = mD_mnl[None, None, batch_idx]
-        return mD_mn
+            return mD_mnl[None, None, batch_idx]
 
     def __extract_mlir_values__(self):
         values, self._values_pos = [], []

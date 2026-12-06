@@ -89,11 +89,13 @@ def setup_epi_tensor(gemm, tensor, epi_tile=None, op_type="store", stage=None):
     # Ragging-for-TMA is for varlen_m stores that need a per-batch row offset baked
     # into the TMA descriptor. Loads don't currently support varlen_m, so skip the
     # ragging conversion.
-    tma_input = (
-        copy_utils.create_ragged_tensor_for_tma(tensor, ragged_dim=0, ptr_shift=True)
-        if op_type != "load" and cute.rank(tensor) == 2
-        else tensor
-    )
+    if getattr(gemm, "varlen_m", False) and op_type != "load":
+        assert cute.rank(tensor) == 2, (
+            f"varlen_m epilogue store expects rank-2 packed tensor, got rank {cute.rank(tensor)}"
+        )
+        tma_input = copy_utils.create_ragged_tensor_for_tma(tensor, ragged_dim=0, ptr_shift=True)
+    else:
+        tma_input = tensor
     tma_atom, tma_tensor = gemm._make_tma_epi_atoms_and_tensors(
         tma_input,
         smem_layout_staged,
