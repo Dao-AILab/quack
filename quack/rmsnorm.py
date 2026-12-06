@@ -1,5 +1,6 @@
 # Copyright (c) 2025, Wentao Guo, Ted Zadouri, Tri Dao.
 
+import dataclasses
 import math
 from typing import Optional, Tuple, Type
 from functools import lru_cache, partial
@@ -31,7 +32,11 @@ from quack.pipeline import PipelineStasAsync
 from quack.reduce import row_reduce
 from quack.reduction_base import ReductionBase
 from quack.cache import jit_cache
-from quack.cute_dsl_utils import max_cluster_size, torch2cute_dtype_map
+from quack.cute_dsl_utils import (
+    get_compile_target_capacity,
+    max_cluster_size,
+    torch2cute_dtype_map,
+)
 from quack.autotuner import autotune, AutotuneConfig
 from quack.rmsnorm_config import (
     RmsNormBwdConfig,
@@ -83,21 +88,28 @@ class RMSNorm(ReductionBase):
         config: Optional["RmsNormFwdConfig"] = None,
         res_dtype: Optional[Type[cutlass.Numeric]] = None,
         vecsize: Optional[int] = None,
+        limit_lower_bound: Optional[int] = None,
+        validate_config: bool = True,
     ):
         super().__init__(dtype, N, stage=2 if is_layernorm else 1)
         self.is_layernorm = is_layernorm
+        # When N is the tile width and the row width is dynamic, limit_lower_bound is a
+        # compile-time lower bound on every row width sharing this kernel so predicate_k can
+        # fold bounds checks on fully in-bounds column blocks.
+        self.limit_lower_bound = limit_lower_bound
         # Constant added to the weight in fp32 before scaling (Gemma-style
         # "out = x_hat * (1 + w)" uses weight_offset=1.0). Baked in at compile time.
         self.weight_offset = weight_offset
-        res_width = res_dtype.width if res_dtype is not None else 0
-        config = resolve_rmsnorm_fwd_config(
-            N,
-            dtype.width,
-            res_width=res_width,
-            vecsize=vecsize,
-            is_layernorm=is_layernorm,
-            config=config,
-        )
+        if config is None or validate_config:
+            res_width = res_dtype.width if res_dtype is not None else 0
+            config = resolve_rmsnorm_fwd_config(
+                N,
+                dtype.width,
+                res_width=res_width,
+                vecsize=vecsize,
+                is_layernorm=is_layernorm,
+                config=config,
+            )
         self._expected_vecsize = vecsize
         self.config = config
         self.reload_from = config.reload_from
@@ -151,6 +163,8 @@ class RMSNorm(ReductionBase):
             layout_utils.expand(mT, dim=0, size=tiler_mn[0]) if const_expr(mT is not None) else None
             for mT in (mW, mB)
         ]
+        # Broadcast rstd/mean over the row with stride 0; only column 0 writes them, so the
+        # tile width (self.N) works even when the row is shorter.
         mRstd, mMean = [
             layout_utils.expand(mT, dim=cute.rank(mT), size=self.N)
             if const_expr(mT is not None)
@@ -258,9 +272,15 @@ class RMSNorm(ReductionBase):
         num_warps = cute.size(tiled_copy) // cute.arch.WARP_SIZE
         self._initialize_cluster(tidx, mbar_ptr, num_warps)
 
-        is_even_N = const_expr(shape[1] == tiler_mn[1] * self.cluster_n)
+        is_even_N = const_expr(
+            cute.is_static(shape[1]) and shape[1] == tiler_mn[1] * self.cluster_n
+        )
         tXpX = (
-            copy_utils.predicate_k(thr_copy_X.partition_S(cX), limit=shape[1])
+            copy_utils.predicate_k(
+                thr_copy_X.partition_S(cX),
+                limit=shape[1],
+                limit_lower_bound=self.limit_lower_bound,
+            )
             if not is_even_N
             else None
         )
@@ -449,7 +469,6 @@ def _launch_rmsnorm_fwd(
         weight_dtype,
         bias_dtype,
         res_out_dtype,
-        N,
         has_rstd,
         has_mean,
         is_layernorm,
@@ -457,7 +476,7 @@ def _launch_rmsnorm_fwd(
         weight_offset,
     )
     try:
-        default_vec, default_cfg = _resolve_fwd_launch(
+        tile_N, static_N, default_vec, default_cfg = _resolve_fwd_launch(
             dtype,
             out_dtype,
             res_dtype,
@@ -470,7 +489,9 @@ def _launch_rmsnorm_fwd(
             None,
         )
         if (
-            compiled := _compile_rmsnorm_fwd_kernel.cache.get((*base_key, default_vec, default_cfg))
+            compiled := _compile_rmsnorm_fwd_kernel.cache.get(
+                (*base_key, tile_N, static_N, default_vec, default_cfg)
+            )
         ) is not None:
             compiled(x, weight, bias, residual, out, residual_out, rstd, mean, eps)
             return
@@ -488,9 +509,22 @@ def _launch_rmsnorm_fwd(
     bias = ensure_last_dim_contiguous(bias)
     residual = ensure_last_dim_contiguous(residual)
     vecsize = common_vecsize(N, x, out, weight, bias, residual, residual_out)
-    _compile_rmsnorm_fwd(*base_key, config, vecsize)(
-        x, weight, bias, residual, out, residual_out, rstd, mean, eps
-    )
+    _compile_rmsnorm_fwd(
+        dtype,
+        out_dtype,
+        res_dtype,
+        weight_dtype,
+        bias_dtype,
+        res_out_dtype,
+        N,
+        has_rstd,
+        has_mean,
+        is_layernorm,
+        per_head,
+        weight_offset,
+        config,
+        vecsize,
+    )(x, weight, bias, residual, out, residual_out, rstd, mean, eps)
 
 
 @cute_op(
@@ -571,7 +605,11 @@ def _resolve_fwd_launch(
         is_layernorm=is_layernorm,
         config=config,
     )
-    return vecsize, config
+    cluster_n, tile_N = config.tile_layout(N, vecsize, get_compile_target_capacity()[0])
+    if cluster_n != config.cluster_n:
+        config = dataclasses.replace(config, cluster_n=cluster_n)
+    # Rows that fill the tile keep a static N; shorter rows share one dynamic-N kernel.
+    return tile_N, N == tile_N, vecsize, config
 
 
 def _compile_rmsnorm_fwd(
@@ -593,7 +631,7 @@ def _compile_rmsnorm_fwd(
     # Resolve and validate on the host before jit_cache submits work to the
     # compile pool. Only resolution is lru-cached; _compile_rmsnorm_fwd_kernel
     # owns the jit_cache directly so cache_clear() / through_pool work cleanly.
-    vecsize, config = _resolve_fwd_launch(
+    tile_N, static_N, vecsize, config = _resolve_fwd_launch(
         dtype,
         out_dtype,
         res_dtype,
@@ -612,12 +650,13 @@ def _compile_rmsnorm_fwd(
         weight_dtype,
         bias_dtype,
         res_out_dtype,
-        N,
         has_rstd,
         has_mean,
         is_layernorm,
         per_head,
         weight_offset,
+        tile_N,
+        static_N,
         vecsize,
         config,
     )
@@ -631,38 +670,59 @@ def _compile_rmsnorm_fwd_kernel(
     weight_dtype,
     bias_dtype,
     res_out_dtype,
-    N,
     has_rstd,
     has_mean,
     is_layernorm,
     per_head,
     weight_offset,
+    tile_N,
+    static_N,
     vecsize,
     config,
 ):
+    """Compile the forward kernel for one tile width.
+
+    Only ``_compile_rmsnorm_fwd`` / ``_resolve_fwd_launch`` should build these arguments:
+    with ``static_N=False``, the kernel assumes every row width it sees falls in
+    ``(tile_N - quantum, tile_N)`` and is a multiple of ``vecsize``.
+    """
+    vecs_per_row = config.threads_per_row * config.cluster_n
+    quantum = vecsize * vecs_per_row
+    if tile_N <= 0 or tile_N % quantum != 0:
+        raise ValueError(f"tile_N ({tile_N}) must be a positive multiple of quantum ({quantum})")
+    # Smallest row width that shares this tile (rows are multiples of vecsize).
+    min_N = tile_N if static_N else tile_N - quantum + vecsize
+    if config.cluster_n > max(1, (min_N // vecsize) // config.threads_per_row):
+        raise ValueError("cluster_n must be capped for every row width sharing the tile")
     batch_sym = cute.sym_int()
     head_sym = cute.sym_int() if per_head else None
     batch_shape = (batch_sym, head_sym) if per_head else (batch_sym,)
-    div = vecsize
+    N = tile_N if static_N else cute.sym_int(divisibility=vecsize)
     x_cute, out_cute, res_cute, res_out_cute = [
-        fake_tensor(dt, (*batch_shape, N), div)
+        fake_tensor(dt, (*batch_shape, N), vecsize)
         for dt in [dtype, out_dtype, res_dtype, res_out_dtype]
     ]
     weight_shape = (head_sym, N) if per_head else (N,)
     weight_cute, bias_cute = [
-        fake_tensor(dt, weight_shape, div) for dt in [weight_dtype, bias_dtype]
+        fake_tensor(dt, weight_shape, vecsize) for dt in [weight_dtype, bias_dtype]
     ]
     rstd_cute = fake_tensor(Float32, batch_shape) if has_rstd else None
     mean_cute = fake_tensor(Float32, batch_shape) if has_mean else None
     return cute.compile(
         RMSNorm(
             dtype,
-            N,
+            tile_N,
             is_layernorm=is_layernorm,
             weight_offset=weight_offset,
             config=config,
             res_dtype=res_dtype,
             vecsize=vecsize,
+            # Pass min_N as limit_lower_bound for dynamic-N kernels (both single-CTA and
+            # clustered) so predicate_k lets LLVM fold in-bounds column checks.
+            limit_lower_bound=None if static_N else min_N,
+            # _resolve_fwd_launch already validated config against the actual row width N;
+            # skip re-validating padded tile_N (which can diverge under discordant QUACK_ARCH).
+            validate_config=False,
         ),
         x_cute,
         weight_cute,
