@@ -981,21 +981,25 @@ def test_rmsnorm_bwd_tuned_dispatch():
 
 
 def test_rmsnorm_fwd_config_narrow_rows_tpr():
-    """1024 < N <= 2048: on SM10x, 16-bit LayerNorm keeps 1 warp/row; RMSNorm, fp32 and
-    other archs keep tpr=64."""
+    """LayerNorm keeps 1 warp/row up to N=1536 across architectures and dtypes; RMSNorm
+    bumps to tpr=64 above N=1024, and both use tpr=64 for 1536 < N <= 2048."""
 
     def tpr(N, width, arch_major, is_layernorm):
         return RmsNormFwdConfig.from_analytical_heuristic(
             N, width, arch_major=arch_major, arch_minor=0, is_layernorm=is_layernorm
         ).threads_per_row
 
-    for N in (1152, 1536, 2048):
-        assert tpr(N, 16, 10, True) == 32
-        assert tpr(N, 16, 10, False) == 64
-        assert tpr(N, 32, 10, True) == 64
-        assert tpr(N, 16, 9, True) == 64
-    assert tpr(1024, 16, 10, True) == 32
-    assert tpr(2304, 16, 10, True) == 128
+    for arch_major in (8, 9, 10, 12):
+        for width in (16, 32):
+            assert tpr(1024, width, arch_major, False) == 32
+            assert tpr(1024, width, arch_major, True) == 32
+            for N in (1152, 1280, 1536):
+                assert tpr(N, width, arch_major, True) == 32
+                assert tpr(N, width, arch_major, False) == 64
+            for N in (1792, 2048):
+                assert tpr(N, width, arch_major, True) == 64
+                assert tpr(N, width, arch_major, False) == 64
+            assert tpr(2304, width, arch_major, True) == 128
 
 
 def test_rmsnorm_fwd_tuned_requires_config():

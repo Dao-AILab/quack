@@ -129,12 +129,14 @@ def _select_fwd_config(
       If the chosen cluster overflows ``capacity`` (e.g. mixed-dtype fp32
       residual on SM120), ``cluster_n`` is doubled up to ``max_cluster``.
     - **CTA threads (``num_threads``, ``threads_per_row``):** Narrow rows
-      (``N <= 2048``) pack multiple rows per 128-thread CTA: ``N <= 1024`` stays
-      at ``tpr <= 32`` (1 warp/row = pure warp-shuffle reduction with no
-      cross-warp smem barrier, beating ``tpr=64`` by up to 13% at ``N=1024`` on
-      B200), while ``1024 < N <= 2048`` bumps to ``tpr=64`` (cutting elements
-      per thread from 64 to 32, +3-11% at ``N=2048``), except 16-bit LayerNorm
-      on SM10x, which stays at ``tpr=32`` (3-16% faster on B200). Wider rows use 1 row/CTA
+      (``N <= 2048``) pack multiple rows per 128-thread CTA: ``N <= 1024``
+      (and ``N <= 1536`` for LayerNorm, whose two row reductions pay the
+      cross-warp smem barrier twice) stays at ``tpr <= 32`` (1 warp/row = pure
+      warp-shuffle reduction with no cross-warp smem barrier, beating ``tpr=64``
+      by up to 13% at ``N=1024`` and up to 27% on LayerNorm ``1024 < N <= 1536``
+      on B200), while wider rows up to ``N <= 2048`` bump to ``tpr=64`` (cutting
+      elements per thread from 64 to 32 and avoiding small/medium-M regressions
+      at ``N=2048`` across SM90/SM100/SM120). Wider rows use 1 row/CTA
       (128 threads when per-CTA ``tile_n < 16K``, 256 threads at ``>= 16K`` to
       cap per-thread elements and avoid LN spills on A100/RTX 4090 where 128
       threads at 16K LN is 1.10-1.17x slower).
@@ -169,15 +171,12 @@ def _select_fwd_config(
             nt, tpr = 128, 8
         elif N <= 128:
             nt, tpr = 128, 16
-        elif N <= 1024:
+        elif N <= (1536 if is_layernorm else 1024):
             # 1 warp/row: pure warp-shuffle reduction with no cross-warp smem barrier.
+            # LayerNorm pays the barrier twice, so 1 warp/row stays faster up to N=1536.
             nt, tpr = 128, 32
         elif N <= 2048:
-            # 16-bit LayerNorm on SM10x stays at 1 warp/row: its two reductions
-            # make the cross-warp smem barrier of tpr=64 cost more than the
-            # halved elements per thread save (3-16% on B200).
-            nt = 128
-            tpr = 32 if arch_major == 10 and is_layernorm and dtype_width < 32 else 64
+            nt, tpr = 128, 64
         else:
             tile_n_est = N // cn
             nt = tpr = 256 if tile_n_est >= 16 * 1024 else 128
