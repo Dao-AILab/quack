@@ -1213,25 +1213,106 @@ def test_rmsnorm_bwd_config_wide_16bit_cp_async():
         )
 
     for arch_major in (9, 10):
-        # 256-thread 16-bit clustered tiles >= 96 B/thread use cp.async.
-        for N, num_acc in ((262144, 1), (196608, 2), (262144, 2)):
-            c = cfg(N, 16, num_acc=num_acc, arch_major=arch_major)
-            assert c.cluster_n >= 2 and c.threads_per_row == 256 and not c.use_tma, (
-                arch_major,
-                N,
-                num_acc,
-                c,
-            )
-        # 128-thread tiles and <= 64 B/thread tiles keep TMA.
-        for N in (65536, 81920, 98304, 131072, 196608):
+        # 256-thread 16-bit clustered tiles >= 96 B/thread use cp.async for both RMSNorm and LN.
+        for N in (196608, 262144):
+            for num_acc in (1, 2):
+                c = cfg(N, 16, num_acc=num_acc, arch_major=arch_major)
+                assert c.cluster_n >= 2 and c.threads_per_row == 256 and not c.use_tma, (
+                    arch_major,
+                    N,
+                    num_acc,
+                    c,
+                )
+        # 128-thread tiles and 256-thread tiles < 96 B/thread keep TMA.
+        for N in (65536, 81920, 98304, 131072, 139264, 163840):
             assert cfg(N, 16, num_acc=1, arch_major=arch_major).use_tma, (arch_major, N)
-        for N in (65536, 81920, 98304, 131072):
+        for N in (65536, 81920, 98304, 131072, 163840):
             assert cfg(N, 16, num_acc=2, arch_major=arch_major).use_tma, (arch_major, N)
         # fp32 and mixed-width tiles keep TMA.
         for N in (65536, 98304, 131072, 262144):
             assert cfg(N, 32, num_acc=1, arch_major=arch_major).use_tma
             assert cfg(N, 32, num_acc=2, arch_major=arch_major).use_tma
             assert cfg(N, 16, dout_width=32, arch_major=arch_major).use_tma
+
+
+def test_rmsnorm_bwd_config_wide_cluster_tiles():
+    """Clustered bwd tiles with > 8K elems/CTA must use 256 threads across all SM90+ archs
+    (128 threads spill fp32 dw accumulators: up to 23x on H100, 22x on B200, 10.6x on Thor,
+    8x on RTX 5090). At exactly 8K elems/CTA, 16-bit RMSNorm stays at 128 threads while
+    LayerNorm and fp32 x use 256 threads.
+    """
+    # SM90 & SM100 (cluster_n=16): 128K < N < 256K -> 256 threads for every dtype pair.
+    for arch_major in (9, 10):
+        for dw, dout_w in ((16, 16), (32, 32), (16, 32), (32, 16)):
+            for N in (131080, 139264, 163840, 196608, 229376, 245760):
+                cfg = RmsNormBwdConfig.from_analytical_heuristic(
+                    N, dw, dout_w, arch_major=arch_major
+                )
+                assert cfg.cluster_n == 16 and cfg.threads_per_row == 256, (
+                    arch_major,
+                    N,
+                    dw,
+                    dout_w,
+                    cfg,
+                )
+        # 8K elems/CTA boundary (N=131072): 16-bit RMSNorm stays 128; fp32 x and LN use 256.
+        assert (
+            RmsNormBwdConfig.from_analytical_heuristic(
+                131072, 16, 16, arch_major=arch_major
+            ).threads_per_row
+            == 128
+        )
+        assert (
+            RmsNormBwdConfig.from_analytical_heuristic(
+                131072, 32, 32, arch_major=arch_major
+            ).threads_per_row
+            == 256
+        )
+        assert (
+            RmsNormBwdConfig.from_analytical_heuristic(
+                131072, 16, 16, arch_major=arch_major, num_acc=2, is_layernorm=True
+            ).threads_per_row
+            == 256
+        )
+        assert (
+            RmsNormBwdConfig.from_analytical_heuristic(
+                262144, 16, 16, arch_major=arch_major
+            ).threads_per_row
+            == 256
+        )
+
+    # SM120 (cluster_n=8): 64K < N < 128K -> 256 threads; 64K bf16 stays 128, fp32/LN use 256.
+    for N in (65544, 69632, 81920, 98304, 114688, 122880):
+        cfg = RmsNormBwdConfig.from_analytical_heuristic(N, 16, 16, arch_major=12)
+        assert cfg.cluster_n == 8 and cfg.threads_per_row == 256, (N, cfg)
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(65536, 16, 16, arch_major=12).threads_per_row
+        == 128
+    )
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(65536, 32, 32, arch_major=12).threads_per_row
+        == 256
+    )
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(
+            65536, 16, 16, arch_major=12, num_acc=2, is_layernorm=True
+        ).threads_per_row
+        == 256
+    )
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(131072, 16, 16, arch_major=12).threads_per_row
+        == 256
+    )
+
+    # SM110 (spread_cluster=4): 32K < N < 64K -> 256 threads; 32K bf16 stays 128.
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(32768, 16, 16, arch_major=11).threads_per_row
+        == 128
+    )
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(49152, 16, 16, arch_major=11).threads_per_row
+        == 256
+    )
 
 
 @pytest.mark.parametrize(
@@ -1418,8 +1499,10 @@ def test_rmsnorm_smem_bytes_matches_compiled_kernel(kind, N, dtype, res_dtype, i
         (199, 12304, torch.bfloat16),  # ragged tile_n rounding over 99 KB at cn=1
         (199, 16384, torch.bfloat16),  # row_bytes=32 KB
         (1024, 65536, torch.float32),  # SM120 single-stage fallback, multi-iter persistent loop
+        (199, 98304, torch.bfloat16),  # SM120 c8 12K elems/CTA: 256 threads
         (1024, 131072, torch.bfloat16),  # SM120 single-stage fallback, multi-iter persistent loop
-        (199, 196608, torch.bfloat16),  # SM90/SM100: LayerNorm cp.async (256 thr, 96 B/thr)
+        (199, 180224, torch.float32),  # SM90/SM100 c16 11K elems/CTA fp32: 256 threads
+        (199, 196608, torch.bfloat16),  # SM90/SM100 c16 12K elems/CTA: 256 threads, cp.async
     ],
 )
 def test_rmsnorm_layernorm_bwd_smem_boundary_shapes(M, N, dtype):

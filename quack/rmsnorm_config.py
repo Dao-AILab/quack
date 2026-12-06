@@ -604,9 +604,14 @@ def _select_sm90_plus_bwd_config(
       occupancy; bump to 256 whenever per-CTA elements would spill fp32
       ``dw``/``db`` accumulators:
       - single/2-CTA wide rows (``row_bytes > 16 KB``);
-      - clustered tiles with ``>= 16K`` elems/CTA (e.g. bf16 128K on SM120 cn=8),
-        or ``>= 8K`` elems/CTA with ``num_acc >= 2`` (fixes bf16 64K LN on SM120
-        and bf16 128K LN on SM90/SM100);
+      - clustered tiles with ``> 8K`` elems/CTA (past 64 elems/thread at 128
+        threads, fp32 ``dw`` accumulators spill across all 255-reg SM90+ GPUs:
+        up to 23x on H100 SM90 and 22x on B200 SM100 at 128K < N < 256K c16,
+        up to 10.6x on Thor SM110 at 32K < N < 64K c4, and up to 8x on RTX 5090
+        SM120 at 64K < N < 128K c8), or ``== 8K`` elems/CTA with
+        ``num_acc >= 2`` (LayerNorm: fixes bf16 64K on SM120 and 128K on
+        SM90/SM100) or fp32 ``x`` (``dtype_width >= 32``: +15% on H100, +30% on
+        B200 at fp32 128K, tie on Thor 32K and RTX 5090 64K);
       - single-CTA ``row_bytes >= 16 KB`` (e.g. bf16 8K) with ``num_acc >= 2``
         on SM90/SM120 (on SM100, ``128/c1/T/sm/sm`` beats ``256/c1/T/sm/-`` by
         ~1.3x at bf16 8K LN).
@@ -617,7 +622,7 @@ def _select_sm90_plus_bwd_config(
       there ``cp.async`` was 1.06x faster on average on the RTX 5090 (up to
       1.24x at bf16 64K-128K) and 1.03x on Thor (up to 1.44x, but 5-15% slower
       at bf16 32K LayerNorm), and for wide 256-thread 16-bit clustered tiles
-      (``>= 96 B``/thread, e.g. bf16 256K RMSNorm and 192K-256K LayerNorm), where
+      (``>= 96 B``/thread, e.g. bf16 192K-256K RMSNorm and LayerNorm), where
       TMA address math triggers register spills on both SM90 (1.4-1.6x RMSNorm
       256K, 7.3-7.6x LayerNorm 256K, 1.16-1.25x LayerNorm 192K on H100) and
       SM100 (1.26-1.76x RMSNorm 256K, 1.05-1.18x LayerNorm 192K-256K on B200).
@@ -660,10 +665,25 @@ def _select_sm90_plus_bwd_config(
     else:
         cluster_n = 1
 
-    tile_n_est = N // min(cluster_n, max_cluster)
+    # Ceiling elems/CTA (matches kernel vector rounding so ragged N > 8192*cn doesn't
+    # undercount into 128 threads). All SM90+ GPUs share a 255-reg/thread SM file:
+    # at 128 threads, each thread holds tile_n_est/128 fp32 dw (and db if LN) regs
+    # plus in-register x (reload_x=None on clustered tiles):
+    # - tile_n_est == 8192 (64 elems/thread): 16-bit RMSNorm (~64 dw + 32 x regs) fits
+    #   at 128 threads for higher occupancy; LayerNorm (num_acc >= 2, +64 db regs) and
+    #   fp32 x (dtype_width >= 32, +32 x regs) cross into register pressure -> 256.
+    # - tile_n_est > 8192 (> 64 elems/thread): spills at 128 threads on every SM90+ arch
+    #   (c16: 128K-256K on SM90/SM100, c8: 64K-128K on SM120, c4: 32K-64K on SM110) -> 256.
+    tile_n_est = -(-N // min(cluster_n, max_cluster))
     if (
+        # Single/2-CTA wide rows (bf16 >8K / fp32 >4K): >64 elems/thread at 128 threads.
         (row_bytes > 16 * 1024 and cluster_n <= 2)
-        or (cluster_n >= 2 and tile_n_est >= 8192 and (tile_n_est >= 16384 or num_acc >= 2))
+        or (
+            cluster_n >= 2
+            and (tile_n_est > 8192 or (tile_n_est == 8192 and (num_acc >= 2 or dtype_width >= 32)))
+        )
+        # Single-CTA 16 KB LayerNorm (bf16 8K): 256 threads avoids spills on SM90/SM120;
+        # SM100 prefers 128 threads with reload_x="smem".
         or (cluster_n == 1 and row_bytes >= 16 * 1024 and num_acc >= 2 and arch_major != 10)
     ):
         num_threads, threads_per_row = 256, 256
@@ -683,9 +703,9 @@ def _select_sm90_plus_bwd_config(
         # The x reload for huge clustered tiles was measured only on SM110.
         huge_cluster_tile = arch_major == 11 and cn >= 2 and alloc_elems_per_thread >= 128
         if cn >= 2:
-            # Wide 256-thread 16-bit clustered tiles (>= 96 B/thread, e.g. bf16 256K RMSNorm
-            # and 192K-256K LayerNorm) spill under TMA on both SM90 (up to 1.6x RMSNorm, 7.6x
-            # LayerNorm 256K) and SM100 (up to 1.76x RMSNorm, 1.18x LayerNorm); cp.async avoids
+            # Wide 256-thread 16-bit clustered tiles (>= 96 B/thread, e.g. bf16 192K-256K
+            # RMSNorm/LayerNorm) spill under TMA on both SM90 (up to 1.6x RMSNorm, 7.6x
+            # LayerNorm 256K) and SM100 (up to 2.0x RMSNorm, 1.18x LayerNorm); cp.async avoids
             # the spill. 128-thread tiles, narrower tiles, and fp32 tiles keep TMA.
             wide_16bit_tile = (
                 max_bytes == 2 and threads_per_row >= 256 and bytes_per_thread_frag >= 96
