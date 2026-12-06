@@ -431,48 +431,18 @@ def _launch_rmsnorm_fwd(
         if x.size(-1) == 0:
             raise ValueError("RMSNorm/LayerNorm requires N > 0 for non-empty batches")
     N = x.size(-1)
-    if (
-        x.is_contiguous()
-        and out.is_contiguous()
-        and (weight is None or weight.is_contiguous())
-        and (bias is None or bias.is_contiguous())
-        and (residual is None or residual.is_contiguous())
-        and (residual_out is None or residual_out.is_contiguous())
-        and not (
-            (
-                x.data_ptr()
-                | out.data_ptr()
-                | (0 if weight is None else weight.data_ptr())
-                | (0 if bias is None else bias.data_ptr())
-                | (0 if residual is None else residual.data_ptr())
-                | (0 if residual_out is None else residual_out.data_ptr())
-            )
-            & 15
-        )
-    ):
-        # Common case (see fast_path_note in compile_utils): the checks below are no-ops
-        # and the vector width is gcd(N, 128 // widest dtype), resolved in _resolve_fwd_launch.
-        # rstd / mean are outputs only: TVM-FFI rejects a non-unit stride, as
-        # validate_writable_output does below.
-        vecsize = None
-    else:
-        validate_writable_output(out, "out")
-        if residual_out is not None:
-            validate_writable_output(residual_out, "residual_out")
-        if rstd is not None:
-            validate_writable_output(rstd, "rstd")
-        if mean is not None:
-            validate_writable_output(mean, "mean")
-        x = ensure_last_dim_contiguous(x)
-        weight = ensure_last_dim_contiguous(weight)
-        bias = ensure_last_dim_contiguous(bias)
-        residual = ensure_last_dim_contiguous(residual)
-        vecsize = common_vecsize(N, x, out, weight, bias, residual, residual_out)
-    dtype, out_dtype, weight_dtype, bias_dtype, res_dtype, res_out_dtype = [
-        torch2cute_dtype_map[t.dtype] if t is not None else None
-        for t in [x, out, weight, bias, residual, residual_out]
-    ]
-    _compile_rmsnorm_fwd(
+    dtype = torch2cute_dtype_map[x.dtype]
+    out_dtype = torch2cute_dtype_map[out.dtype]
+    weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
+    bias_dtype = torch2cute_dtype_map[bias.dtype] if bias is not None else None
+    res_dtype = torch2cute_dtype_map[residual.dtype] if residual is not None else None
+    res_out_dtype = torch2cute_dtype_map[residual_out.dtype] if residual_out is not None else None
+    has_rstd, has_mean = rstd is not None, mean is not None
+    # Fast path: let TVM-FFI validate strides and pointer alignment in C++ on cache hit.
+    # Speculative resolution with the default vecsize may raise a smem ValueError on an
+    # explicit/tight config that still fits under the actual tensor's smaller vecsize, so
+    # keep it inside the try block and let the general path below be authoritative.
+    base_key = (
         dtype,
         out_dtype,
         res_dtype,
@@ -480,14 +450,47 @@ def _launch_rmsnorm_fwd(
         bias_dtype,
         res_out_dtype,
         N,
-        rstd is not None,
-        mean is not None,
+        has_rstd,
+        has_mean,
         is_layernorm,
         per_head,
         weight_offset,
-        config,
-        vecsize,
-    )(x, weight, bias, residual, out, residual_out, rstd, mean, eps)
+    )
+    try:
+        default_vec, default_cfg = _resolve_fwd_launch(
+            dtype,
+            out_dtype,
+            res_dtype,
+            weight_dtype,
+            bias_dtype,
+            res_out_dtype,
+            N,
+            is_layernorm,
+            config,
+            None,
+        )
+        if (
+            compiled := _compile_rmsnorm_fwd_kernel.cache.get((*base_key, default_vec, default_cfg))
+        ) is not None:
+            compiled(x, weight, bias, residual, out, residual_out, rstd, mean, eps)
+            return
+    except ValueError:
+        pass
+    validate_writable_output(out, "out")
+    if residual_out is not None:
+        validate_writable_output(residual_out, "residual_out")
+    if rstd is not None:
+        validate_writable_output(rstd, "rstd")
+    if mean is not None:
+        validate_writable_output(mean, "mean")
+    x = ensure_last_dim_contiguous(x)
+    weight = ensure_last_dim_contiguous(weight)
+    bias = ensure_last_dim_contiguous(bias)
+    residual = ensure_last_dim_contiguous(residual)
+    vecsize = common_vecsize(N, x, out, weight, bias, residual, residual_out)
+    _compile_rmsnorm_fwd(*base_key, config, vecsize)(
+        x, weight, bias, residual, out, residual_out, rstd, mean, eps
+    )
 
 
 @cute_op(
@@ -1488,79 +1491,19 @@ def _launch_rmsnorm_bwd(
     else:
         sm_count = dw_partial.shape[0] if dw_partial is not None else db_partial.shape[0]
     N = x.size(-1)
-    if (
-        x.is_contiguous()
-        and dout.is_contiguous()
-        and dx.is_contiguous()
-        and (weight is None or weight.is_contiguous())
-        and (dresidual is None or dresidual.is_contiguous())
-        and (dresidual_out is None or dresidual_out.is_contiguous())
-        and (rstd is None or rstd.is_contiguous())
-        and (mean is None or mean.is_contiguous())
-        and not (
-            (
-                x.data_ptr()
-                | dout.data_ptr()
-                | dx.data_ptr()
-                | (0 if weight is None else weight.data_ptr())
-                | (0 if dresidual is None else dresidual.data_ptr())
-                | (0 if dresidual_out is None else dresidual_out.data_ptr())
-            )
-            & 15
-        )
-    ):
-        # Common case (see fast_path_note in compile_utils); vecsize is set below.
-        # dw_partial / db_partial are outputs only: TVM-FFI rejects a non-unit stride, as
-        # validate_writable_output does below.
-        vecsize = None
-        # A contiguous x / dout with more than one row has row stride N. A single row's
-        # stride is not constrained by is_contiguous(), and TMA needs it aligned too.
-        tma_aligned = not per_head and (
-            (N * x.element_size()) % 16 == 0 and (N * dout.element_size()) % 16 == 0
-            if x.size(0) > 1 and dout.size(0) > 1
-            else tensor_align_elems(x) * x.element_size() == 16
-            and tensor_align_elems(dout) * dout.element_size() == 16
-        )
-    else:
-        validate_writable_output(dx, "dx")
-        if dresidual is not None:
-            validate_writable_output(dresidual, "dresidual")
-        if dw_partial is not None:
-            validate_writable_output(dw_partial, "dw_partial")
-        if db_partial is not None:
-            validate_writable_output(db_partial, "db_partial")
-        x = ensure_last_dim_contiguous(x)
-        dout = ensure_last_dim_contiguous(dout)
-        weight = ensure_last_dim_contiguous(weight)
-        dresidual_out = ensure_last_dim_contiguous(dresidual_out)
-        rstd = ensure_last_dim_contiguous(rstd)
-        mean = ensure_last_dim_contiguous(mean)
-        vecsize = common_vecsize(N, x, dout, dx, weight, dresidual, dresidual_out)
-        tma_aligned = (
-            not per_head
-            and tensor_align_elems(x) * x.element_size() == 16
-            and tensor_align_elems(dout) * dout.element_size() == 16
-        )
-    dtype, dout_dtype, dx_dtype, weight_dtype, dres_dtype, dres_out_dtype = [
-        torch2cute_dtype_map[t.dtype] if t is not None else None
-        for t in [x, dout, dx, weight, dresidual, dresidual_out]
-    ]
-    if vecsize is None:
-        vecsize = math.gcd(
-            N,
-            128
-            // max(
-                dt.width
-                for dt in (dtype, dout_dtype, dx_dtype, weight_dtype, dres_dtype, dres_out_dtype)
-                if dt is not None
-            ),
-        )
-    for t in (dw_partial, db_partial):
-        if t is not None:
-            t_align = tensor_align_elems(t)
-            if t_align < 4:
-                vecsize = math.gcd(vecsize, t_align)
-    _compile_rmsnorm_bwd(
+    dtype = torch2cute_dtype_map[x.dtype]
+    dout_dtype = torch2cute_dtype_map[dout.dtype]
+    dx_dtype = torch2cute_dtype_map[dx.dtype]
+    weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
+    dres_dtype = torch2cute_dtype_map[dresidual.dtype] if dresidual is not None else None
+    dres_out_dtype = (
+        torch2cute_dtype_map[dresidual_out.dtype] if dresidual_out is not None else None
+    )
+    # Fast path: let TVM-FFI validate strides and pointer alignment (including 16B TMA alignment)
+    # in C++ on cache hit. Speculative resolution stays inside the try block because a larger
+    # default vecsize can round tile_n over smem capacity even when the real tensor's smaller
+    # vecsize fits. TVM-FFI skips stride checks for extent-1 axes, so guard M == 1 for TMA.
+    base_key = (
         N,
         dtype,
         dout_dtype,
@@ -1571,6 +1514,65 @@ def _launch_rmsnorm_bwd(
         dres_out_dtype,
         has_dw_partial,
         per_head,
+    )
+    row_tma_aligned = (
+        not per_head and (N * dtype.width) % 128 == 0 and (N * dout_dtype.width) % 128 == 0
+    )
+    default_tma = row_tma_aligned and (
+        x.size(0) > 1
+        or ((x.stride(0) * x.element_size()) | (dout.stride(0) * dout.element_size())) & 15 == 0
+    )
+    try:
+        default_vec, default_cfg = _resolve_bwd_launch(
+            *base_key, T_hint, is_layernorm, config, None, default_tma
+        )
+        if (
+            compiled := _compile_rmsnorm_bwd_kernel.cache.get(
+                (*base_key, is_layernorm, weight_offset, default_vec, default_cfg, default_tma)
+            )
+        ) is not None:
+            compiled(
+                x,
+                weight,
+                dout,
+                dresidual_out,
+                rstd,
+                mean,
+                dx,
+                dw_partial,
+                dresidual,
+                db_partial,
+                sm_count,
+            )
+            return
+    except ValueError:
+        pass
+    validate_writable_output(dx, "dx")
+    if dresidual is not None:
+        validate_writable_output(dresidual, "dresidual")
+    if dw_partial is not None:
+        validate_writable_output(dw_partial, "dw_partial")
+    if db_partial is not None:
+        validate_writable_output(db_partial, "db_partial")
+    x = ensure_last_dim_contiguous(x)
+    dout = ensure_last_dim_contiguous(dout)
+    weight = ensure_last_dim_contiguous(weight)
+    dresidual_out = ensure_last_dim_contiguous(dresidual_out)
+    rstd = ensure_last_dim_contiguous(rstd)
+    mean = ensure_last_dim_contiguous(mean)
+    vecsize = common_vecsize(N, x, dout, dx, weight, dresidual, dresidual_out)
+    for t in (dw_partial, db_partial):
+        if t is not None:
+            t_align = tensor_align_elems(t)
+            if t_align < 4:
+                vecsize = math.gcd(vecsize, t_align)
+    tma_aligned = (
+        row_tma_aligned
+        and tensor_align_elems(x) * x.element_size() == 16
+        and tensor_align_elems(dout) * dout.element_size() == 16
+    )
+    _compile_rmsnorm_bwd(
+        *base_key,
         T_hint=T_hint,
         is_layernorm=is_layernorm,
         weight_offset=weight_offset,
@@ -1768,9 +1770,15 @@ def _compile_rmsnorm_bwd_kernel(
     head_sym = cute.sym_int() if per_head else None
     batch_shape = (batch_sym, head_sym) if per_head else (batch_sym,)
     div = vecsize
-    x_cute, dout_cute, dx_cute, dres_out_cute, dres_cute = [
-        fake_tensor(dt, (*batch_shape, N), div)
-        for dt in [dtype, dout_dtype, dx_dtype, dres_out_dtype, dres_dtype]
+    use_tma = config.uses_tma(N, dtype.width, dout_dtype.width, per_head, tma_aligned=tma_aligned)
+    # TMA requires 16-byte pointer and row-stride alignment on x and dout even when
+    # a wider operand (e.g. fp32 weight) caps vecsize below 128 // dtype.width.
+    div_x = max(div, 128 // dtype.width) if use_tma else div
+    div_dout = max(div, 128 // dout_dtype.width) if use_tma else div
+    x_cute = fake_tensor(dtype, (*batch_shape, N), div_x)
+    dout_cute = fake_tensor(dout_dtype, (*batch_shape, N), div_dout)
+    dx_cute, dres_out_cute, dres_cute = [
+        fake_tensor(dt, (*batch_shape, N), div) for dt in [dx_dtype, dres_out_dtype, dres_dtype]
     ]
     weight_shape = (head_sym, N) if per_head else (N,)
     weight_cute = fake_tensor(weight_dtype, weight_shape, div)
@@ -1842,7 +1850,7 @@ def rmsnorm_bwd(
         if has_residual and dresidual is None:
             dresidual = dx
         return dx, dw, None, dresidual
-    dx = torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
+    dx = torch.empty_like(x, memory_format=torch.contiguous_format)
     if dresidual_out is not None and dresidual_out.dtype != dx.dtype:
         dresidual = torch.empty_like(
             x, dtype=dresidual_out.dtype, memory_format=torch.contiguous_format
@@ -1905,7 +1913,7 @@ def _rmsnorm_bwd_f(
     real fake. Returns (dx, dw_partial); when dresidual_out (same dtype as x)
     is given, the kernel folds the grad-accumulate add into dx (the
     has_residual path). Compiler-facing; eager code uses rmsnorm_bwd()."""
-    dx = torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
+    dx = torch.empty_like(x, memory_format=torch.contiguous_format)
     dw_partial = torch.empty((sm_count, x.size(-1)), device=x.device, dtype=torch.float32)
     _rmsnorm_bwd(
         x,
@@ -1927,7 +1935,7 @@ def _rmsnorm_bwd_f(
 @_rmsnorm_bwd_f.register_fake
 def _(x, weight, dout, rstd, dresidual_out=None, sm_count=0, is_layernorm=False, weight_offset=0.0):
     return (
-        torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format),
+        torch.empty_like(x, memory_format=torch.contiguous_format),
         torch.empty((sm_count, x.size(-1)), device=x.device, dtype=torch.float32),
     )
 
@@ -2246,7 +2254,7 @@ def layernorm_fwd(
 
     M, N = x.shape
     device = x.device
-    out = torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
     rstd = torch.empty(M, device=device, dtype=torch.float32) if return_rstd else None
     mean = torch.empty(M, device=device, dtype=torch.float32) if return_mean else None
 
@@ -2288,7 +2296,7 @@ def layernorm_bwd(
     assert weight.dim() == 1, "Weight must be 1D"
     device = x.device
     N = x.size(-1)
-    dx = torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
+    dx = torch.empty_like(x, memory_format=torch.contiguous_format)
     sm_count = get_sm_count(N, device)
     dw_partial = torch.empty(sm_count, N, device=device, dtype=torch.float32)
     db_partial = torch.empty(sm_count, N, device=device, dtype=torch.float32) if has_bias else None

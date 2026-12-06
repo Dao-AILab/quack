@@ -221,26 +221,28 @@ def _softmax_fwd(x: torch.Tensor, out: torch.Tensor) -> None:
     """
     assert x.dim() == 2, "Input must be 2D"
     assert x.dtype in [torch.float16, torch.bfloat16, torch.float32], "Unsupported dtype"
+    if x.numel() == 0:
+        assert out.dim() == 2 and out.shape == x.shape, "out must match x shape"
+        return
     N = x.size(1)
     dtype, out_dtype = torch2cute_dtype_map[x.dtype], torch2cute_dtype_map[out.dtype]
-    if x.is_contiguous() and out.is_contiguous() and not (x.data_ptr() | out.data_ptr()) & 15:
-        # Common case (see fast_path_note in compile_utils). TVM-FFI checks out's shape,
-        # dtype and device against the compiled signature.
-        if x.numel() == 0:
+    key = (dtype, out_dtype, N)
+    if (compiled := Softmax.compile.cache.get(key)) is not None:
+        try:
+            compiled(x, out)
             return
-        vecsize = math.gcd(N, 128 // max(dtype.width, out_dtype.width))
-    else:
-        assert out.dim() == 2 and out.shape == x.shape, "out must match x shape"
-        if x.numel() == 0:
-            return
-        validate_writable_output(out, "out")
-        x = ensure_last_dim_contiguous(x)
-        vecsize = common_vecsize(N, x, out)
-    Softmax.compile(dtype, out_dtype, N, vecsize)(x, out)
+        except ValueError:
+            pass
+    assert out.dim() == 2 and out.shape == x.shape, "out must match x shape"
+    validate_writable_output(out, "out")
+    x = ensure_last_dim_contiguous(x)
+    vecsize = common_vecsize(N, x, out)
+    max_vec = math.gcd(128 // max(dtype.width, out_dtype.width), N)
+    (Softmax.compile(*key) if vecsize == max_vec else Softmax.compile(*key, vecsize))(x, out)
 
 
 def softmax_fwd(x: torch.Tensor) -> torch.Tensor:
-    out = torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
     _softmax_fwd(x, out)
     return out
 
@@ -434,32 +436,35 @@ def _softmax_backward(dy: torch.Tensor, y: torch.Tensor, dx: torch.Tensor) -> No
     assert dy.shape == y.shape, "dy and y must have same shape"
     assert dy.dtype in [torch.float16, torch.bfloat16, torch.float32], "Unsupported dtype"
     assert y.dtype == dy.dtype, "dy and y must have same dtype"
-    N = dy.size(1)
-    dtype, y_dtype, dx_dtype = [torch2cute_dtype_map[t.dtype] for t in [dy, y, dx]]
-    if (
-        dy.is_contiguous()
-        and y.is_contiguous()
-        and dx.is_contiguous()
-        and not (dy.data_ptr() | y.data_ptr() | dx.data_ptr()) & 15
-    ):
-        # Common case (see fast_path_note in compile_utils). TVM-FFI checks dx's shape,
-        # dtype and device against the compiled signature.
-        if dy.numel() == 0:
-            return
-        vecsize = math.gcd(N, 128 // max(dtype.width, y_dtype.width, dx_dtype.width))
-    else:
+    if dy.numel() == 0:
         assert dx.dim() == 2 and dx.shape == dy.shape, "dx must match dy shape"
-        if dy.numel() == 0:
+        return
+    N = dy.size(1)
+    dtype = torch2cute_dtype_map[dy.dtype]
+    y_dtype = torch2cute_dtype_map[y.dtype]
+    dx_dtype = torch2cute_dtype_map[dx.dtype]
+    key = (dtype, y_dtype, dx_dtype, N)
+    if (compiled := SoftmaxBackward.compile.cache.get(key)) is not None:
+        try:
+            compiled(dy, y, dx)
             return
-        validate_writable_output(dx, "dx")
-        dy = ensure_last_dim_contiguous(dy)
-        y = ensure_last_dim_contiguous(y)
-        vecsize = common_vecsize(N, dy, y, dx)
-    SoftmaxBackward.compile(dtype, y_dtype, dx_dtype, N, vecsize)(dy, y, dx)
+        except ValueError:
+            pass
+    assert dx.dim() == 2 and dx.shape == dy.shape, "dx must match dy shape"
+    validate_writable_output(dx, "dx")
+    dy = ensure_last_dim_contiguous(dy)
+    y = ensure_last_dim_contiguous(y)
+    vecsize = common_vecsize(N, dy, y, dx)
+    max_vec = math.gcd(128 // max(dtype.width, y_dtype.width, dx_dtype.width), N)
+    (
+        SoftmaxBackward.compile(*key)
+        if vecsize == max_vec
+        else SoftmaxBackward.compile(*key, vecsize)
+    )(dy, y, dx)
 
 
 def softmax_bwd(dy: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    dx = torch.empty_like(dy, dtype=dy.dtype, memory_format=torch.contiguous_format)
+    dx = torch.empty_like(dy, memory_format=torch.contiguous_format)
     _softmax_backward(dy, y, dx)
     return dx
 

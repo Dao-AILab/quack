@@ -389,28 +389,6 @@ def cross_entropy_fwd_out(
                 f"weight length {weight.size(0)} must match "
                 f"target_logit.size(1)={target_logit.size(1)}"
             )
-    if (
-        x.is_contiguous()
-        and target.is_contiguous()
-        and (dx is None or dx.is_contiguous())
-        and (weight is None or weight.is_contiguous())
-        and not (x.data_ptr() | (0 if dx is None else dx.data_ptr())) & 15
-    ):
-        # Common case (see fast_path_note in compile_utils). loss / lse are outputs only:
-        # TVM-FFI rejects a non-unit stride, as validate_writable_output does below.
-        vecsize = math.gcd(
-            N, 16 // (x.element_size() if dx is None else max(x.element_size(), dx.element_size()))
-        )
-    else:
-        validate_writable_output(loss, "loss")
-        if lse is not None:
-            validate_writable_output(lse, "lse")
-        if dx is not None:
-            validate_writable_output(dx, "dx")
-        x = ensure_last_dim_contiguous(x)
-        target = ensure_last_dim_contiguous(target)
-        weight = ensure_last_dim_contiguous(weight)
-        vecsize = common_vecsize(N, x, dx)
     dtype = torch2cute_dtype_map[x.dtype]
     target_dtype = torch2cute_dtype_map[target.dtype]
     target_logit_dtype = (
@@ -418,7 +396,7 @@ def cross_entropy_fwd_out(
     )
     target_logit_ndim = target_logit.ndim if target_logit is not None else None
     weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
-    CrossEntropy.compile(
+    key = (
         dtype,
         target_dtype,
         target_logit_dtype,
@@ -427,8 +405,28 @@ def cross_entropy_fwd_out(
         dx is not None,
         weight_dtype,
         target_logit_ndim,
-        vecsize,
-    )(x, target, target_logit, loss, lse, dx, weight, Int32(ignore_index))
+    )
+    if (compiled := CrossEntropy.compile.cache.get(key)) is not None:
+        try:
+            compiled(x, target, target_logit, loss, lse, dx, weight, Int32(ignore_index))
+            return
+        except ValueError:
+            pass
+    validate_writable_output(loss, "loss")
+    if lse is not None:
+        validate_writable_output(lse, "lse")
+    if dx is not None:
+        validate_writable_output(dx, "dx")
+    x = ensure_last_dim_contiguous(x)
+    target = ensure_last_dim_contiguous(target)
+    weight = ensure_last_dim_contiguous(weight)
+    vecsize = common_vecsize(N, x, dx)
+    compiled = (
+        CrossEntropy.compile(*key)
+        if vecsize == math.gcd(128 // dtype.width, N)
+        else CrossEntropy.compile(*key, vecsize)
+    )
+    compiled(x, target, target_logit, loss, lse, dx, weight, Int32(ignore_index))
 
 
 def cross_entropy_fwd(
@@ -446,11 +444,7 @@ def cross_entropy_fwd(
     loss = torch.empty(M, device=device, dtype=torch.float32)
     lse = torch.empty(M, device=device, dtype=torch.float32) if return_lse else None
     dx = (
-        (
-            torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
-            if not inplace_backward
-            else x
-        )
+        (torch.empty_like(x, memory_format=torch.contiguous_format) if not inplace_backward else x)
         if return_dx
         else None
     )
@@ -697,29 +691,28 @@ def _cross_entropy_backward(
     if weight is not None:
         assert weight.dim() == 1, "weight must be 1D"
         assert weight.size(0) == N, f"weight length {weight.size(0)} must match N={N}"
-    if (
-        x.is_contiguous()
-        and dx.is_contiguous()
-        and target.is_contiguous()
-        and lse.is_contiguous()
-        and (weight is None or weight.is_contiguous())
-        and not (x.data_ptr() | dx.data_ptr()) & 15
-    ):
-        # Common case (see fast_path_note in compile_utils).
-        vecsize = math.gcd(N, 16 // max(x.element_size(), dx.element_size()))
-    else:
-        validate_writable_output(dx, "dx")
-        x = ensure_last_dim_contiguous(x)
-        target = ensure_last_dim_contiguous(target)
-        lse = ensure_last_dim_contiguous(lse)
-        weight = ensure_last_dim_contiguous(weight)
-        vecsize = common_vecsize(N, x, dx)
     dtype = torch2cute_dtype_map[x.dtype]
     target_dtype = torch2cute_dtype_map[target.dtype]
     weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
-    CrossEntropyBackward.compile(dtype, target_dtype, N, weight_dtype, vecsize)(
-        x, target, dloss, dx, lse, weight, Int32(ignore_index)
+    key = (dtype, target_dtype, N, weight_dtype)
+    if (compiled := CrossEntropyBackward.compile.cache.get(key)) is not None:
+        try:
+            compiled(x, target, dloss, dx, lse, weight, Int32(ignore_index))
+            return
+        except ValueError:
+            pass
+    validate_writable_output(dx, "dx")
+    x = ensure_last_dim_contiguous(x)
+    target = ensure_last_dim_contiguous(target)
+    lse = ensure_last_dim_contiguous(lse)
+    weight = ensure_last_dim_contiguous(weight)
+    vecsize = common_vecsize(N, x, dx)
+    compiled = (
+        CrossEntropyBackward.compile(*key)
+        if vecsize == math.gcd(128 // dtype.width, N)
+        else CrossEntropyBackward.compile(*key, vecsize)
     )
+    compiled(x, target, dloss, dx, lse, weight, Int32(ignore_index))
 
 
 @cute_op("quack::cross_entropy_bwd_out", mutates_args={"dx"})
@@ -756,7 +749,7 @@ def cross_entropy_bwd(
             ignore_index=ignore_index,
         )
     else:
-        dx = torch.empty_like(x, dtype=x.dtype, memory_format=torch.contiguous_format)
+        dx = torch.empty_like(x, memory_format=torch.contiguous_format)
         cross_entropy_bwd_out(
             x=x,
             target=target,

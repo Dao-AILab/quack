@@ -31,7 +31,6 @@ def tensor_align_elems(t, leading_dim: int = -1, max_bytes: int = 16) -> int:
 def validate_writable_output(t, name: str, leading_dim: int = -1) -> None:
     """Validate that a writable output tensor has stride 1 on its non-singleton
     ``leading_dim`` (the static stride-1 contract enforced by TVM-FFI)."""
-    # Checked in order of cost on the hot path: a stride-1 output returns after one call.
     if t.stride(leading_dim) == 1 or t.numel() == 0:
         return
     if t.shape[leading_dim] > 1:
@@ -60,38 +59,9 @@ def common_vecsize(
     """
     g = N if max_vec is None else math.gcd(N, max_vec)
     for t in tensors:
-        if t is None:
-            continue
-        if leading_dim != -1:
-            g = math.gcd(g, tensor_align_elems(t, leading_dim, max_bytes))
-            continue
-        # tensor_align_elems(t) inlined for the common leading_dim=-1 case: this runs on
-        # every eager call of the reduction kernels, and the call overhead dominates.
-        elem_bytes = t.element_size()
-        if elem_bytes < 1 or elem_bytes > max_bytes:
-            return 1
-        ptr = t.data_ptr()
-        if ptr % elem_bytes != 0:
-            return 1
-        g = math.gcd(g, max_bytes // elem_bytes, ptr // elem_bytes, *t.stride()[:-1])
+        if t is not None:
+            g = math.gcd(g, tensor_align_elems(t, leading_dim=leading_dim, max_bytes=max_bytes))
     return g
-
-
-# fast_path_note: the eager entry points of rmsnorm / layernorm, softmax, cross_entropy and
-# rms_final_reduce skip validate_writable_output, ensure_last_dim_contiguous and
-# common_vecsize when every input and every vectorized output is contiguous and every
-# vectorized operand has a 16-byte aligned data_ptr. Then the first two are no-ops, and
-# common_vecsize is gcd(N, 16 // widest element size), because the non-leading strides of a
-# contiguous tensor are multiples of N.
-# - Size-1 dims: is_contiguous() ignores their stride and common_vecsize does not. The kernels
-#   never step along a size-1 dim and TVM-FFI does not check its stride, so the wider vector
-#   is safe there (it is what these ops used before 6503f0b).
-# - Non-vectorized outputs (rstd, mean, loss, lse, dw / db partials) are not checked: TVM-FFI
-#   rejects a non-unit stride on them, as validate_writable_output does on the general path.
-# - TVM-FFI still checks every operand's shape, dtype, device, alignment and strides against
-#   the compiled signature.
-# The check is written out per op: a helper call costs about as much as the check itself, and
-# it runs on every eager call.
 
 
 def make_fake_tensor(dtype, shape, divisibility=1, leading_dim=-1) -> Optional[cute.Tensor]:
