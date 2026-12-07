@@ -44,6 +44,7 @@ from quack.epilogue.rotary import (
     rope_posfreq_scaled_epi,
     rope_table_epi,
     rope_table_ldg_epi,
+    rotary_cos_sin_load,
     xpos_posfreq_epi,
 )
 from quack.activation import dswiglu_oai_tanh
@@ -2963,6 +2964,42 @@ def test_epi_mod_varlen_rope(use_tma):
     ref[..., 0] = xp[..., 0] * c - xp[..., 1] * s
     ref[..., 1] = xp[..., 0] * s + xp[..., 1] * c
     _rel_check(D, ref.reshape(total_m, n), "D")
+
+
+def _rope_ldg_sink_fn(acc, cs):
+    # Return cs itself in the sink so any stale non-zero OOB cos/sin from an
+    # earlier epi_m subtile (buf0/buf1 reuse on SM90) immediately contaminates the sum.
+    return {"D": acc * cs, "cs_sum": cs}
+
+
+_rope_ldg_sink_mod = gemm_epilogue(
+    ops={"cs": rotary_cos_sin_load("cs", tma=False)},
+    reduces={"cs_sum": RowVecReduce("cs_sum")},
+)(_rope_ldg_sink_fn)
+
+
+def test_epi_mod_varlen_rope_ldg_rezero_oob():
+    """Ragged varlen_m tile with epi_m_cnt > 1 (SM90 tile_M=128, epi_M=64, limit_m=80):
+    reused double-buffer slot must re-zero OOB rows instead of leaking epi_m=0's cos/sin."""
+    device = "cuda"
+    seqlens, k, head_dim, heads = [80, 140], 256, 128, 2
+    n = head_dim * heads
+    total_m, cu, A, B = _varlen_setup(seqlens, k, n, device, 24)
+    # Non-zero cos/sin everywhere so any leaked OOB row changes the column sum unmistakably.
+    table = torch.full((total_m, head_dim), 1.5, device=device, dtype=torch.float32)
+    res = _rope_ldg_sink_mod(A, B.mT, cu_seqlens_m=cu, tuned=False, cs=table)
+    torch.testing.assert_close(
+        res["cs_sum"][0],
+        torch.full((n,), 80 * 1.5, device=device, dtype=torch.float32),
+        atol=1e-3,
+        rtol=1e-3,
+    )
+    torch.testing.assert_close(
+        res["cs_sum"][1],
+        torch.full((n,), 140 * 1.5, device=device, dtype=torch.float32),
+        atol=1e-3,
+        rtol=1e-3,
+    )
 
 
 # ── Fail-closed semantic keying ──────────────────────────────────────────────

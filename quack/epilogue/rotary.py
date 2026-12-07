@@ -100,12 +100,9 @@ class RotaryCosSinLoad(EpiOp):
         # tiles), skip the second buffer — it would only add register pressure.
         # Layout-matched to the gmem partition; integer indexing is
         # coordinate-order, so they still line up elementwise with tRS_rD.
-        # Rows beyond limit_m keep the initial 0.
         buf0 = cute.make_rmem_tensor_like(tDgCS[None, None, None, 0])
-        buf0.fill(0.0)
         if const_expr(num_subtiles_static > 1):
             buf1 = cute.make_rmem_tensor_like(tDgCS[None, None, None, 0])
-            buf1.fill(0.0)
         else:
             buf1 = buf0
         bufs = [buf0, buf1]
@@ -148,8 +145,10 @@ class RotaryCosSinLoad(EpiOp):
                 cute.zipped_divide(cute.coalesce(cute.filter_zeros(buf)), tiler),
             )
         else:
-            # Ragged last M tile: per-element row-predicated loads. Slow but
-            # only ever runs on the boundary tile.
+            # Ragged last M tile: re-zero the reused double-buffer slot so OOB
+            # rows don't retain stale values from earlier epi_m subtiles, then
+            # run per-element row-predicated loads.
+            buf.fill(0.0)
             tDcCS_cur = tDcCS[None, None, None, epi_coord]
             for i in cutlass.range(cute.size(buf), unroll_full=True):
                 if tDcCS_cur[i][0] < limit_m:
@@ -188,6 +187,10 @@ class RotaryCosSinLoadHost(RotaryCosSinLoad):
             dtype, (cute.sym_int(), head_dim), leading_dim=1, divisibility=128 // dtype.width
         )
 
+    def tile_n_valid(self, tile_n: int, value) -> bool:
+        head_dim = value.shape[-1]
+        return tile_n % head_dim == 0 or head_dim % tile_n == 0
+
 
 class RotaryCosSinTMALoad(TileLoad):
     """The (seqlen_ro, head_dim) interleaved cos/sin table staged through the
@@ -218,6 +221,10 @@ class RotaryCosSinTMALoad(TileLoad):
         return make_fake_tensor(
             dtype, (cute.sym_int(), head_dim), leading_dim=1, divisibility=128 // dtype.width
         )
+
+    def tile_n_valid(self, tile_n: int, value) -> bool:
+        head_dim = value.shape[-1]
+        return tile_n % head_dim == 0 or head_dim % tile_n == 0
 
     def load_g2s_copy_fn(
         self,
@@ -288,9 +295,9 @@ class RotaryCosSinTMALoad(TileLoad):
 
 def rotary_cos_sin_load(name, tma=True):
     """Rotary cos/sin table op. ``tma=True`` (default) stages the table via
-    the TMA epilogue load pipeline; ``tma=False`` is the per-tile gmem->rmem
-    op — required for varlen_m and pre-TMA archs (SM80), and 1-3% faster at
-    large non-pingpong tiles.
+    the TMA epilogue load pipeline (including varlen_m); ``tma=False`` is the
+    per-tile gmem->rmem op — required for pre-TMA archs (SM80), and 1-3% faster
+    at large non-pingpong tiles.
 
     Why TMA is the default — H100, m=16384 k=4096 head_dim=128, rope overhead
     vs an identity epilogue at the same config (interleaved-median bench):
@@ -326,9 +333,8 @@ def rope_table_epi(acc, cs, bias):
 
 @gemm_epilogue(ops={"cs": rotary_cos_sin_load("cs", tma=False)}, mode="acc_pair")
 def rope_table_ldg_epi(acc, cs, bias):
-    """rope_table_epi on the gmem->rmem table op: required for varlen_m
-    (table indexed by global flattened row), pre-TMA archs, and marginally
-    faster at large non-pingpong tiles (see rotary_cos_sin_load)."""
+    """rope_table_epi on the gmem->rmem table op: required for pre-TMA archs
+    and marginally faster at large non-pingpong tiles (see rotary_cos_sin_load)."""
     x1, x2 = unpack(acc + bias)
     c, s = unpack(cs)
     return {"D": pack(x1 * c - x2 * s, x1 * s + x2 * c)}
