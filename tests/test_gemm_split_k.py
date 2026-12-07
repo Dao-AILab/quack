@@ -698,3 +698,62 @@ def test_split_k_reduce_singleton_and_noncontiguous_outputs():
             bad_out,
             split_k,
         )
+
+
+def _dirty_caching_allocator():
+    # Fill freed blocks of both allocator pools with garbage so that the next per-call
+    # split-K scratch really starts out dirty (torch.empty returns cached memory as is).
+    junk = [torch.full((n,), -1, dtype=torch.int32, device="cuda") for n in [64, 4096, 1 << 17] * 8]
+    junk += [torch.full((1 << 20,), -1, dtype=torch.int32, device="cuda") for _ in range(4)]
+    del junk
+
+
+@pytest.mark.parametrize("has_ws", [False, True])
+def test_zero_split_k_scratch(has_ws):
+    from quack.split_k_scratch import zero_split_k_scratch
+
+    sem = torch.full((3, 37, 2), -1, dtype=torch.int32, device="cuda")
+    ws = torch.full((4 * 1001, 3), -1.0, dtype=torch.float32, device="cuda") if has_ws else None
+    zero_split_k_scratch(sem, ws)
+    torch.cuda.synchronize()
+    assert not sem.any()
+    if has_ws:
+        assert not ws.any()
+
+
+@pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
+@pytest.mark.parametrize(
+    "split_k_mode", [SplitKMode.SERIAL, SplitKMode.PARALLEL], ids=lambda m: m.name.lower()
+)
+def test_gemm_split_k_back_to_back_chain(split_k_mode, graph):
+    """Each split-K GEMM consumes the previous one's output, with the PDL-chained scratch
+    zeroing between consecutive GEMMs (and its programmatic edges when graph-captured):
+    the chain must match the same chain run without split-K."""
+    m, k, steps, split_k = 64, 2048, 8, 4
+    torch.manual_seed(0)
+    x0 = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    Bs = [torch.randn(k, k, dtype=torch.bfloat16, device="cuda") / k**0.5 for _ in range(steps)]
+
+    def chain(sk):
+        x = x0
+        for B in Bs:
+            x = gemm(
+                x, B, out_dtype=torch.bfloat16, tuned=False, split_k=sk, split_k_mode=split_k_mode
+            )
+        return x
+
+    ref = chain(1)
+    _dirty_caching_allocator()
+    if graph:
+        chain(split_k)  # compile outside the capture
+        g = torch.cuda.CUDAGraph()
+        _dirty_caching_allocator()
+        with torch.cuda.graph(g):
+            out = chain(split_k)
+        g.replay()
+        g.replay()
+    else:
+        out = chain(split_k)
+    torch.cuda.synchronize()
+    err = (out.float() - ref.float()).abs().max().item()
+    assert err < 5e-2 * ref.float().abs().max().item(), err

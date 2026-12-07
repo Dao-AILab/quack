@@ -34,6 +34,7 @@ from quack.cute_dsl_utils import get_max_active_clusters, torch2cute_dtype_map
 from quack.gemm_config import SplitKMode, cta_tile_shape_m
 from quack.epilogue.ops import EpiOp
 from quack.split_k_reduce import split_k_reduce
+from quack.split_k_scratch import zero_split_k_scratch
 from quack.gemm_tvm_ffi_utils import (
     compile_gemm_kernel,
     compute_cu_tiles_m,
@@ -135,17 +136,17 @@ def alloc_split_k_kernel_buffers(
         dtype=torch.int32,
         device=D.device,
     )
-    sem.zero_()
     ws = torch.empty_strided(
         (tile_elems, ntile_m, ntile_n, num_l),
         (1, tile_elems * ntile_n, tile_elems, tile_elems * ntile_m * ntile_n),
         dtype=torch.float32,
         device=D.device,
     )
-    if split_k_mode != SplitKMode.SERIAL:
-        # SERIAL: Split 0's in-order plain store initializes each region.
-        # PARALLEL: every split red.adds in arrival order; no initializing store.
-        ws.zero_()
+    # One PDL-chained launch instead of torch zero_() fills, which would break the programmatic
+    # overlap between consecutive GEMMs (see split_k_scratch.py).
+    # SERIAL: Split 0's in-order plain store initializes each region.
+    # PARALLEL: every split red.adds in arrival order; no initializing store.
+    zero_split_k_scratch(sem, ws if split_k_mode != SplitKMode.SERIAL else None)
     return sem, ws
 
 
