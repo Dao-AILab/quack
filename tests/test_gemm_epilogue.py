@@ -3627,7 +3627,7 @@ def test_epi_mod_ln_bwd_apply(sinks):
 
 def test_epi_mod_varlen_rowvec_sink():
     """varlen_m + M-fold (rowvec) sink: per-sequence tile-prefix partials via
-    the cu_tiles_m protocol, zero-filled ragged A/C loads (rows past a
+    closed-form per-sequence row offsets, zero-filled ragged A/C loads (rows past a
     sequence end must not leak into the fold), per-sequence host finalize.
     Regression: this combination used to be silently accepted with
     sequence-local tile indices colliding in a global partial buffer."""
@@ -3681,12 +3681,13 @@ def test_epi_mod_varlen_rowvec_sink():
     _rel_check(dwb_seq[0], dz[:200].sum(0), "dwb seq0", tol=1e-3)
     _rel_check(dwb_seq[1], dz[200:].sum(0), "dwb seq1", tol=1e-3)
 
-    # Non-add M-fold combines are rejected under varlen (zero-filled OOB rows
-    # are only an identity for add).
+    # Signed max M-fold reduces are rejected under varlen (zero-filled OOB rows
+    # are not an identity for signed max); add and transform="abs" are allowed.
     from quack.epilogue.library import identity_epi  # noqa: F401  (import check)
     from quack.epilogue.ops import RowVecReduce
 
-    assert RowVecReduce("x", combine="max_abs").combine != "add"
+    assert not RowVecReduce("x", combine="max").zero_is_identity()
+    assert RowVecReduce("x", combine="max", transform="abs").zero_is_identity()
 
 
 def _colsum_epi_fn(acc):

@@ -215,9 +215,31 @@ class _EpiModMixinBase(ComposableEpiMixin):
                 cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype)
                 for _ in self._epi_mod_outputs
             )
-            sink_tmps = self._make_sink_tmps(ops_by_name, tRS_rD.layout.shape)
-            val_names = self._epi_mod_outputs + self._epi_mod_sinks
-            val_frags = outs + sink_tmps
+            sink_is_packed = tuple(
+                getattr(ops_by_name[s], "packed", False) for s in self._epi_mod_sinks
+            )
+            sink_tmps = tuple(
+                cute.make_rmem_tensor(xy16.layout, self.acc_dtype)
+                if is_p
+                else (
+                    (
+                        cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype),
+                        cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype),
+                    )
+                    if getattr(ops_by_name[s], "scaled", False)
+                    else cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype)
+                )
+                for s, is_p in zip(self._epi_mod_sinks, sink_is_packed)
+            )
+            sink_views = tuple(
+                (
+                    cute.flat_divide(stmp, cute.make_layout(2))[0, ...],
+                    cute.flat_divide(stmp, cute.make_layout(2))[1, ...],
+                )
+                if is_p
+                else stmp
+                for stmp, is_p in zip(sink_tmps, sink_is_packed)
+            )
             vectorize = const_expr(self.arch == 100 and self._epi_mod_vectorize is not False)
             for i in cutlass.range(n_el, vectorize=vectorize):
                 kw = {
@@ -233,13 +255,15 @@ class _EpiModMixinBase(ComposableEpiMixin):
                 res = fn(tRS_rD[i], **base_kw, **kw)
                 d = res["D"]  # required: it carries the (dx, dy) pair to pack
                 dxv[i], dyv[i] = d[0], d[1]
-                for vname, vfrag in zip(val_names, val_frags):
-                    if const_expr(isinstance(vfrag, tuple)):
-                        # Scaled sink: the fn returns the (val, scale) factors.
-                        v, s = res[vname]
-                        vfrag[0][i], vfrag[1][i] = v, s
+                for oname, ofrag in zip(self._epi_mod_outputs, outs):
+                    ofrag[i] = res[oname]
+                for sname, sview in zip(self._epi_mod_sinks, sink_views):
+                    if const_expr(isinstance(sview, tuple)):
+                        # Scaled sink (val, scale) OR packed 2-lane Pair(dx, dy)
+                        v0, v1 = res[sname]
+                        sview[0][i], sview[1][i] = v0, v1
                     else:
-                        vfrag[i] = res[vname]
+                        sview[i] = res[sname]
             dxy16 = dxy.to(implicit)
             tRS_rD.store(cute.recast_tensor(dxy16, Float32).load())
             self._flush_sinks(ops_by_name, epi_loop_tensors, sink_tmps)
@@ -255,16 +279,33 @@ class _EpiModMixinBase(ComposableEpiMixin):
             outs = tuple(
                 cute.make_rmem_tensor(aux_shape, self.acc_dtype) for _ in self._epi_mod_outputs
             )
-            # Sink values span both lanes (full N): collect through pair views.
-            # (Scaled sinks are rejected in acc_pair mode at EpiMod init: a
-            # tuple return already means the two lanes here.)
+            # Sink values in acc_pair mode: gated sinks collect half-width
+            # post-gate scalars (supporting scaled (val, scale) pairs);
+            # non-gated sinks span both lanes (full N) through pair views.
+            sink_is_gated = tuple(
+                getattr(ops_by_name[s], "gated", False) for s in self._epi_mod_sinks
+            )
             sink_tmps = tuple(
-                cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype)
-                for _ in self._epi_mod_sinks
+                (
+                    (
+                        cute.make_rmem_tensor(aux_shape, self.acc_dtype),
+                        cute.make_rmem_tensor(aux_shape, self.acc_dtype),
+                    )
+                    if getattr(ops_by_name[s], "scaled", False)
+                    else cute.make_rmem_tensor(aux_shape, self.acc_dtype)
+                )
+                if is_g
+                else cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype)
+                for s, is_g in zip(self._epi_mod_sinks, sink_is_gated)
             )
             sink_views = tuple(
-                (p[0, ...], p[1, ...])
-                for p in (cute.flat_divide(t, cute.make_layout(2)) for t in sink_tmps)
+                stmp
+                if is_g
+                else (
+                    cute.flat_divide(stmp, cute.make_layout(2))[0, ...],
+                    cute.flat_divide(stmp, cute.make_layout(2))[1, ...],
+                )
+                for stmp, is_g in zip(sink_tmps, sink_is_gated)
             )
             acc_pair = cute.flat_divide(tRS_rD, cute.make_layout(2))
             acc0, acc1 = acc_pair[0, ...], acc_pair[1, ...]
@@ -311,14 +352,19 @@ class _EpiModMixinBase(ComposableEpiMixin):
                 res = fn(Pair(acc0[i], acc1[i]), **base_kw, **kw)
                 for oname, ofrag in zip(self._epi_mod_outputs, outs):
                     ofrag[i] = res[oname]
-                for (s0, s1), sname in zip(sink_views, self._epi_mod_sinks):
+                for sview, sname, is_g in zip(sink_views, self._epi_mod_sinks, sink_is_gated):
                     v = res[sname]
-                    s0[i], s1[i] = v[0], v[1]
+                    if const_expr(is_g):
+                        if const_expr(isinstance(sview, tuple)):
+                            sview[0][i], sview[1][i] = v[0], v[1]
+                        else:
+                            sview[i] = v
+                    else:
+                        sview[0][i], sview[1][i] = v[0], v[1]
                 if const_expr("D" in res):
                     d = res["D"]
                     acc0[i], acc1[i] = d[0], d[1]
-            for sname, stmp in zip(self._epi_mod_sinks, sink_tmps):
-                ops_by_name[sname].fn_sink_flush(self, epi_loop_tensors[sname], stmp)
+            self._flush_sinks(ops_by_name, epi_loop_tensors, sink_tmps)
             return outs
 
         outs = tuple(

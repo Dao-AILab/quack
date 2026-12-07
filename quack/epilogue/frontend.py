@@ -52,12 +52,11 @@ guesses about vectorization.
   full-width D, no aux).
 * SINKS: ``outputs=(names,)`` declares aux tile stores (each TileStore owns
   its own dtype/rounding, so multiple mixed-dtype outputs compose); ``reduces={name:
-  ColVecReduce/RowVecReduce(name, combine="add"|"max"|"max_abs")}`` declares reduce
+  ColVecReduce/RowVecReduce/ScalarReduce(name, combine="add"|"max"|"min", transform=None|"sq"|"abs")}`` declares reduce
   outputs (fn returns the per-element value; buffers are per-CTA-tile
-  partials). A reduce of a PRODUCT should use ``scaled=True`` and return the
-  two factors — ``{"sqsum": (x, x)}`` — so the fold is one fused
-  ``fma(val, scale, acc)``: the product is never rounded on its own (bitwise
-  parity with folding the product directly, one FFMA instead of FMUL+FADD).
+  partials). Use ``transform="sq"`` for sum-of-squares (one fused FMA from a
+  single fragment) or ``scaled=True`` for a binary product ``(val, scale)``
+  so the fold is one fused ``fma(val, scale, acc)`` (never rounded on its own).
   ``outs={name: sink_op}`` is the general form for any sink op
   (e.g. OnlineLSEReduce's coupled (max, sum) accumulator).
 * PREPASS: ``prepass=fn2, prepass_outs=(names,)`` runs fn2 over the RAW
@@ -97,10 +96,11 @@ Speed-of-light rules (bugs otherwise; all were hit once)
 * Sinks fold at fragment level: per-element accumulation into the zero-stride
   aliased accumulator slice double-counts on the SM100 packed path.
 * Ragged last tile along the reduce dim: OOB accumulator lanes are ZERO —
-  the identity for add and max_abs, but not for max or LSE, so max/LSE mask
-  OOB lanes to -inf per element by default; check_oob=False compiles the
-  predicate out and the host then requires the reduce dim tile-divisible
-  (N for colvec/LSE, M for rowvec — varlen_m rejected).
+  the identity for add and transform="abs", but not for signed max or LSE, so
+  signed max/LSE mask OOB lanes to -inf per element by default; check_oob=False
+  compiles the predicate out and the host then requires the reduce dim(s)
+  tile-divisible (N for colvec/LSE, M for rowvec, both for scalar — varlen_m
+  rejected for M-fold).
 
 Caching and identity
 --------------------
@@ -475,11 +475,19 @@ class EpiMod(GemmMod):
                 raise ValueError(
                     f"sink op for {name!r} must have fn_port == 'sink' and be named {name!r}"
                 )
-            if getattr(op, "scaled", False) and self.mode == "acc_pair":
+            if (
+                getattr(op, "scaled", False)
+                and self.mode == "acc_pair"
+                and not getattr(op, "gated", False)
+            ):
                 raise ValueError(
                     f"sink {name!r}: scaled reduces are not supported in acc_pair mode yet "
-                    "(a tuple return already carries the two lanes there)"
+                    "unless gated=True (a tuple return already carries the two lanes otherwise)"
                 )
+            if getattr(op, "gated", False) and self.mode != "acc_pair":
+                raise ValueError(f"sink {name!r}: gated=True requires mode='acc_pair'")
+            if getattr(op, "packed", False) and self.mode != "packed_cd_b16x2":
+                raise ValueError(f"sink {name!r}: packed=True requires mode='packed_cd_b16x2'")
         reserved = {"acc", "D"}
         all_names = set(self.operand_names) | set(self.outputs) | set(self.sinks)
         if all_names & reserved - {"D"}:
@@ -1130,19 +1138,25 @@ class EpiMod(GemmMod):
                     varlen_m=varlen_m,
                     epi_args=epi_args,
                 )
-            if varlen_m and getattr(op, "dim", 0) == 1 and getattr(op, "combine", "add") != "add":
-                # Zero-filled OOB rows (the varlen ragged-load contract) are
-                # the identity for add only; a segment-max finalize would also
-                # break graph-safety.
+            if (
+                varlen_m
+                and getattr(op, "folds_m", False)
+                and not getattr(op, "zero_is_identity", lambda: True)()
+            ):
+                # Zero-filled OOB rows (the varlen ragged-load contract) are an
+                # identity for add and transform="abs", but NOT for signed max.
                 raise ValueError(
-                    f"sink '{sink_name}': combine={op.combine!r} M-fold reduces are not "
+                    f"sink '{sink_name}': combine={op.combine!r}, "
+                    f"transform={getattr(op, 'transform', None)!r} M-fold reduces are not "
                     "supported under varlen_m"
                 )
             alloc = getattr(op, "sink_alloc_shape", None)
             if alloc is not None:
                 lead_k = (m,) if varlen_m or batch is None else (batch, m)
                 num_seqs_k = (
-                    cu_seqlens_m.shape[0] - 1 if varlen_m and getattr(op, "dim", 0) == 1 else None
+                    cu_seqlens_m.shape[0] - 1
+                    if varlen_m and getattr(op, "folds_m", False)
+                    else None
                 )
                 _require_shape(
                     sink_name,
@@ -1150,16 +1164,14 @@ class EpiMod(GemmMod):
                     alloc(lead_k, n_gemm, cta_tile_M, tile_N, num_seqs=num_seqs_k),
                 )
             if getattr(op, "check_oob", True) is False:
-                # The reduce dim must be tile-divisible: dim 0 (colvec) reduces
-                # along N, dim 1 (rowvec) along M (varlen_m boundaries are
-                # always potentially ragged).
-                if getattr(op, "dim", 0) == 0:
-                    if n_gemm % tile_N:
-                        raise ValueError(
-                            f"sink '{sink_name}': check_oob=False requires N divisible by "
-                            f"tile_N (N={n_gemm}, tile_N={tile_N})"
-                        )
-                elif varlen_m or m % cta_tile_M:
+                # Every folded dim must be tile-divisible (varlen_m boundaries
+                # are always potentially ragged).
+                if getattr(op, "folds_n", False) and n_gemm % tile_N:
+                    raise ValueError(
+                        f"sink '{sink_name}': check_oob=False requires N divisible by "
+                        f"tile_N (N={n_gemm}, tile_N={tile_N})"
+                    )
+                if getattr(op, "folds_m", False) and (varlen_m or m % cta_tile_M):
                     raise ValueError(
                         f"sink '{sink_name}': check_oob=False requires M divisible by the "
                         f"per-CTA tile and no varlen_m (M={m}, cta_tile_M={cta_tile_M})"
@@ -1441,24 +1453,25 @@ class EpiMod(GemmMod):
                 n,
                 cta_tile_m,
                 config.tile_n,
-                num_seqs=num_seqs if getattr(op, "dim", 0) == 1 else None,
+                num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
             )
             # NOTE: for full-vector sinks (ColVecSelect), rows the kernel never
             # writes (out-of-range select indices) stay uninitialized — callers
             # who care pass the buffer.
-            bufs[name] = epi_args[name] = torch.empty(shape, dtype=torch.float32, device=device)
+            bufs[name] = epi_args[name] = op.sink_alloc_buffer(shape, device)
         return bufs
 
     def _finalize_sink(self, name, buf, cu_seqlens_m, plan):
         """Fold a sink's partial buffer to the user-visible value. Under
-        varlen_m, M-fold (dim==1) sinks use per-sequence segment finalization
-        (rows grouped by the cu_tiles_m prefix, -> (num_seqs, n)); everything
-        else keeps the op's plain host_finalize."""
+        varlen_m, M-fold sinks use per-sequence segmented finalization
+        (-> (num_seqs, ...)); everything else keeps the op's plain host_finalize."""
         op = self.sinks[name]
-        tile_m = getattr(plan, "cu_tiles_tile_m", None)
-        if cu_seqlens_m is not None and tile_m is not None:
+        if cu_seqlens_m is not None:
             finalize_varlen = getattr(op, "host_finalize_varlen", None)
             if finalize_varlen is not None:
+                tile_m = cta_tile_shape_m(
+                    plan.tile_M, plan.cluster_M, plan.device_capacity_major, plan.blockscaled
+                )
                 return finalize_varlen(buf, cu_seqlens_m, tile_m)
         finalize = getattr(op, "host_finalize", None)
         return finalize(buf) if finalize is not None else buf
@@ -1854,7 +1867,7 @@ class EpiMod(GemmMod):
                 sink_bufs = {}
                 for name, shape in sink_shapes:
                     if epi_values.get(name) is None:
-                        buf = torch.empty(shape, dtype=torch.float32, device=A.device)
+                        buf = self.sinks[name].sink_alloc_buffer(shape, A.device)
                         sink_bufs[name] = epi_values[name] = buf
                 if owned_fmt is not None:
                     if B.data_ptr() % 16 != 0 or (
@@ -1952,7 +1965,7 @@ class EpiMod(GemmMod):
                     cache[shape_key] = shapes
                 for name, shape in shapes.items():
                     if epi_args.get(name) is None:
-                        epi_args[name] = torch.empty(shape, dtype=torch.float32, device=A.device)
+                        epi_args[name] = self.sinks[name].sink_alloc_buffer(shape, A.device)
                         owned_sinks[name] = True
             res = tuned_mod_gemm(
                 self,

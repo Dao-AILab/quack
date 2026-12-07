@@ -17,7 +17,7 @@ import quack.layout_utils as layout_utils
 import quack.utils as utils
 from quack import pipeline_checks
 from quack.cute_dsl_utils import ParamsBase
-from quack.epilogue.ops import DStore, EpiSmemBytes, TileLoad, TileStore, VecReduce
+from quack.epilogue.ops import DStore, EpiSmemBytes, ScalarReduce, TileLoad, TileStore, VecReduce
 from quack.gemm_config import SplitKMode
 from quack.pipeline import PipelineTmaAsync, PipelineTmaCpAsync
 from quack.rounding import RoundingMode
@@ -218,14 +218,16 @@ class GemmBase:
         mColVecReduce) are batch-first natively. Rank-2 tile fields pass
         through like the main operands (varlen-flattened), or — for dense
         ``append_batch_if_2d`` calls — get the trivial batch mode appended.
-        Unbatched rank-2 VecReduce outputs get it PREPENDED (they are
-        batch-first, and their rank-2 form otherwise means varlen).
+        Unbatched rank-2 VecReduce/ScalarReduce outputs get it PREPENDED (they
+        are batch-first, and their rank-2 form otherwise means varlen).
         """
         if const_expr(epilogue_args is None):
             return epilogue_args
         epi_ops = getattr(self, "_epi_ops", ())
         tile_fields = {op.name for op in epi_ops if isinstance(op, (TileLoad, TileStore))}
-        reduce_fields = {op.name for op in epi_ops if isinstance(op, VecReduce)}
+        # Dense 2D VecReduce/ScalarReduce partials arrive rank-2 (e.g. (m_tiles, n_tiles)),
+        # while non-varlen kernel code indexes batch-first (l, ...), so prepend batch=1 below.
+        reduce_fields = {op.name for op in epi_ops if isinstance(op, (VecReduce, ScalarReduce))}
         concat_map = dict(self.concat_layout) if const_expr(self.concat_layout) else {}
         rotated = {}
         for name, v in zip(epilogue_args._fields, epilogue_args):
@@ -1123,15 +1125,15 @@ class GemmTmaBase(GemmBase):
         return cute.make_tiled_copy_tv(atom_async_copy, thread_layout, value_layout)
 
     def epilogue_zero_fill_varlen_m(self, epilogue_args):
-        """True when an active M-fold (dim==1) reduce sink demands zero-filled
-        OOB rows from every varlen_m TMA load (A, C): the fold across a tile's
-        M rows is unpredicated, so rows past a sequence end must read as zero
-        (identity for add), not as the next sequence's data. Without such a
-        sink, garbage rows die at the (predicated) stores and the loads keep
-        their plain 2-D descriptors."""
+        """True when an active M-fold reduce sink (RowVecReduce / ScalarReduce)
+        demands zero-filled OOB rows from every varlen_m TMA load (A, C): the
+        fold across a tile's M rows is unpredicated, so rows past a sequence
+        end must read as zero (identity for add), not as the next sequence's
+        data. Without such a sink, garbage rows die at the (predicated) stores
+        and the loads keep their plain 2-D descriptors."""
         return any(
             getattr(op, "fn_port", None) == "sink"
-            and getattr(op, "dim", None) == 1
+            and getattr(op, "folds_m", False)
             and getattr(epilogue_args, op.name, None) is not None
             for op in getattr(self, "_epi_ops", ())
         )

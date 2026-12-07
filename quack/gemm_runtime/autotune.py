@@ -311,10 +311,10 @@ def config_valid(
             for sname in active_sinks:
                 op = mod.sinks[sname]
                 if not getattr(op, "check_oob", True):
-                    if getattr(op, "dim", 0) == 0:
+                    if getattr(op, "folds_n", False):
                         if n is not None and not isinstance(n, torch.SymInt) and n % c.tile_n != 0:
                             return False
-                    else:
+                    if getattr(op, "folds_m", False):
                         if num_seqs is not None or (
                             m is not None
                             and not isinstance(m, torch.SymInt)
@@ -329,7 +329,7 @@ def config_valid(
                             n,
                             cta_tile_m,
                             c.tile_n,
-                            num_seqs=num_seqs if getattr(op, "dim", 0) == 1 else None,
+                            num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
                         )
                         buf = caller_sinks[sname]
                         if buf.ndim != len(need):
@@ -410,7 +410,7 @@ def _config_space(mod, device, transform_a=None):
         cap == 9
         and mod is not None
         and any(
-            not getattr(op, "check_oob", True) and getattr(op, "dim", 0) == 0
+            not getattr(op, "check_oob", True) and getattr(op, "folds_n", False)
             for op in mod.sinks.values()
         )
     ):
@@ -590,7 +590,7 @@ def sink_arg_shapes(mod, m, n_gemm, l=None, device="cuda", num_seqs=None, transf
             n_gemm,
             min_tile_m,
             min_tile_n,
-            num_seqs=num_seqs if getattr(op, "dim", 0) == 1 else None,
+            num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
         )
     return shapes
 
@@ -611,7 +611,7 @@ def _slice_sinks(mod, epi_args, config, lead, n_gemm, blockscaled=False, num_seq
                 n_gemm,
                 cta_tile_m,
                 config.tile_n,
-                num_seqs=num_seqs if getattr(op, "dim", 0) == 1 else None,
+                num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
             ),
         )
     return views
@@ -708,7 +708,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
             v = epi_flat[name]
             alloc = sink_allocs.get(name)
             if alloc is not None and isinstance(v, torch.Tensor):
-                op_dim = getattr(mod.sinks.get(name), "dim", 0)
+                folds_m = getattr(mod.sinks.get(name), "folds_m", False)
                 cta_tile_m = cta_tile_shape_m(
                     c.tile_m, c.cluster_m, c.device_capacity, SFA is not None
                 )
@@ -719,7 +719,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
                         n_gemm,
                         cta_tile_m,
                         c.tile_n,
-                        num_seqs=num_seqs if op_dim == 1 else None,
+                        num_seqs=num_seqs if folds_m else None,
                     ),
                 )
             epi_args[name] = v

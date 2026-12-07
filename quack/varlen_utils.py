@@ -17,12 +17,6 @@ class VarlenArguments(NamedTuple):
     mCuSeqlensM: Optional[cute.Tensor] = None
     mCuSeqlensK: Optional[cute.Tensor] = None
     mAIdx: Optional[cute.Tensor] = None
-    # Per-sequence M-tile prefix (num_seqs + 1,): cumsum of
-    # ceil(seqlen / cta_tile_M). Host-computed (device tensor) and only passed
-    # when an epilogue op needs per-sequence tile indexing (M-fold reduce
-    # sinks); the tile scheduler's m index is sequence-local, so a batchless
-    # per-M-tile buffer needs this offset to keep sequences' rows disjoint.
-    mCuTilesM: Optional[cute.Tensor] = None
 
 
 class VarlenManager:
@@ -31,7 +25,6 @@ class VarlenManager:
         cu_seqlens_m: Optional[cute.Tensor] = None
         cu_seqlens_k: Optional[cute.Tensor] = None
         mAIdx: Optional[cute.Tensor] = None
-        cu_tiles_m: Optional[cute.Tensor] = None
 
         @staticmethod
         @cute.jit
@@ -40,7 +33,6 @@ class VarlenManager:
                 cu_seqlens_m=args.mCuSeqlensM,
                 cu_seqlens_k=args.mCuSeqlensK,
                 mAIdx=args.mAIdx,
-                cu_tiles_m=args.mCuTilesM,
             )
 
     def __init__(
@@ -109,13 +101,19 @@ class VarlenManager:
         # static problem N (from mB) the kernel passed at construction.
         return self._len_n_static
 
-    def tile_m_offset(self, batch_idx: Int32) -> Int32:
-        """This sequence's first row in a per-M-tile buffer (cu_tiles_m prefix)."""
-        return self.params.cu_tiles_m[batch_idx]
+    def tile_m_offset(self, batch_idx: Int32, tile_m: cutlass.Constexpr[int]) -> Int32:
+        """This sequence's first row in a per-M-tile buffer:
+        ``floor(cu_seqlens_m[b] / tile_m) + b``.
 
-    def len_m_tiles(self, batch_idx: Int32) -> Int32:
-        """Number of M tiles this sequence owns (from the cu_tiles_m prefix)."""
-        return self.params.cu_tiles_m[batch_idx + 1] - self.params.cu_tiles_m[batch_idx]
+        Strictly disjoint across sequences (``start[b] + ceil(len_b / tile_m) <=
+        start[b + 1]``) and bounded by ``total_m // tile_m + num_seqs``, without
+        a host-computed prefix tensor.
+        """
+        return self.params.cu_seqlens_m[batch_idx] // tile_m + batch_idx
+
+    def len_m_tiles(self, batch_idx: Int32, tile_m: cutlass.Constexpr[int]) -> Int32:
+        """Number of M tiles this sequence owns: ``ceil(len_m(b) / tile_m)``."""
+        return (self.len_m(batch_idx) + tile_m - 1) // tile_m
 
     def _offset_varlen_2d(
         self,

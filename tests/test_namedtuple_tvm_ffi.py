@@ -101,9 +101,8 @@ def test_varlen_construction():
     assert args.mCuSeqlensM is None
     assert args.mCuSeqlensK is None
     assert args.mAIdx is None
-    assert args.mCuTilesM is None
     assert hasattr(args, "_fields")
-    assert args._fields == ("mCuSeqlensM", "mCuSeqlensK", "mAIdx", "mCuTilesM")
+    assert args._fields == ("mCuSeqlensM", "mCuSeqlensK", "mAIdx")
 
     # Keyword construction
     t = torch.zeros(4, dtype=torch.int32, device="cuda")

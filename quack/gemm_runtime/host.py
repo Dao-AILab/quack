@@ -36,7 +36,6 @@ from quack.epilogue.ops import EpiOp, TileLoad, TileStore, VecLoad
 from quack.split_k_reduce import split_k_reduce
 from quack.gemm_tvm_ffi_utils import (
     compile_gemm_kernel,
-    compute_cu_tiles_m,
     fake_batched,
     launch_gemm,
     make_fake_gemm_tensors,
@@ -89,17 +88,6 @@ class FakeArgCtx(NamedTuple):
 
 def _ops_by_name(GemmCls):
     return {op.name: op for op in GemmCls._epi_ops}
-
-
-def _has_m_fold_sink(ops, epi_keys):
-    """True when an ACTIVE (present in epi_keys) op is an M-fold (dim==1)
-    reduce sink — the trigger for varlen zero-fill ragging and the cu_tiles_m
-    per-sequence tile prefix."""
-    return any(
-        getattr(ops[name], "fn_port", None) == "sink" and getattr(ops[name], "dim", None) == 1
-        for name, _ in epi_keys
-        if name in ops
-    )
 
 
 def alloc_split_k_kernel_buffers(
@@ -398,13 +386,7 @@ def _compile_gemm_epi(
         has_ag=has_ag,
     )
     aidx_len = m if varlen_m else (k if varlen_k else None)
-    varlen_args = make_fake_varlen_args(
-        varlen_m,
-        varlen_k,
-        gather_A,
-        aidx_len,
-        has_cu_tiles_m=varlen_m and _has_m_fold_sink(ops, epi_keys),
-    )
+    varlen_args = make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len)
     if sf_dtype is not None:
         sfa_b = sf_batched if sfa_batched is None else sfa_batched
         sfb_b = sf_batched if sfb_batched is None else sfb_batched
@@ -494,10 +476,6 @@ class GemmEpiPlan(NamedTuple):
     # D crosses caller-oriented and is transposed at trace (layout-owning
     # transforms): split-K buffer sizing must use kernel orientation (D.mT).
     d_transposed: bool = False
-    # varlen_m + active M-fold sink: per-CTA M-tile extent used to compute the
-    # cu_tiles_m prefix at launch (None = no prefix needed). Also consumed by
-    # the interface layer's per-sequence finalize.
-    cu_tiles_tile_m: Optional[int] = None
     device_capacity_major: int = 9
     blockscaled: bool = False
     staged_split_k: bool = False
@@ -943,11 +921,6 @@ def build_gemm_epi_plan(
         tile_N=tile_N,
         cluster_N=cluster_N,
         d_transposed=swap_ab or owned_fmt is not None,
-        cu_tiles_tile_m=(
-            cta_tile_shape_m(tile_M, cluster_M, device_capacity[0], sf_dtype is not None)
-            if varlen_m and _has_m_fold_sink(plan_ops, epi_keys)
-            else None
-        ),
         device_capacity_major=device_capacity[0],
         blockscaled=sf_dtype is not None,
         staged_split_k=staged_split_k,
@@ -1051,15 +1024,7 @@ def run_gemm_epi_plan(
             plan, tile_count_semaphore, batch_idx_permute=batch_idx_permute, ag_args=ag_args, A=A
         )
     )
-    if cu_seqlens_m is None and cu_seqlens_k is None:
-        varlen_args = None
-    else:
-        cu_tiles_m = (
-            compute_cu_tiles_m(cu_seqlens_m, plan.cu_tiles_tile_m)
-            if cu_seqlens_m is not None and plan.cu_tiles_tile_m is not None
-            else None
-        )
-        varlen_args = make_varlen_args(cu_seqlens_m, cu_seqlens_k, A_idx, cu_tiles_m=cu_tiles_m)
+    varlen_args = make_varlen_args(cu_seqlens_m, cu_seqlens_k, A_idx)
     launch_gemm(plan, A, B, D_gemm, C_gemm, epi_args, scheduler_args, varlen_args, SFA, SFB)
 
     if staged_ws is not None:

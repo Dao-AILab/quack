@@ -499,9 +499,9 @@ def _alloc_outs_from_meta(digest: str, ins: list[torch.Tensor], meta: str) -> li
                 n,
                 cta_tile_m,
                 cfg.tile_n,
-                num_seqs=num_seqs if getattr(op, "dim", 0) == 1 else None,
+                num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
             )
-            outs.append(torch.empty(shape, dtype=torch.float32, device=A.device))
+            outs.append(op.sink_alloc_buffer(shape, A.device))
     return outs
 
 
@@ -879,9 +879,9 @@ def compile_call(
         for sname in all_active_sinks:
             sop = mod.sinks[sname]
             if getattr(sop, "check_oob", True) is False:
-                if getattr(sop, "dim", 0) == 0:
+                if getattr(sop, "folds_n", False):
                     torch._check(n_gemm % cfg.tile_n == 0)
-                else:
+                if getattr(sop, "folds_m", False):
                     torch._check(lead[-1] % cta_tm_chk == 0)
 
     caller_owned = bool(out) or bool(caller_sink_names) or bool(mut_op_names)
@@ -1022,9 +1022,9 @@ def compile_call(
                 n_gemm,
                 cta_tile_m,
                 cfg.tile_n,
-                num_seqs=num_seqs if getattr(op, "dim", 0) == 1 else None,
+                num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
             )
-            partials[name] = torch.empty(shape, dtype=torch.float32, device=A.device)
+            partials[name] = op.sink_alloc_buffer(shape, A.device)
         caller_sink_outs = {}
         for name in caller_sink_names:
             buf = operands[name]
@@ -1036,7 +1036,7 @@ def compile_call(
                     n_gemm,
                     cta_tile_m,
                     cfg.tile_n,
-                    num_seqs=num_seqs if getattr(op, "dim", 0) == 1 else None,
+                    num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
                 )
                 buf = _sink_slice(buf, need)
             caller_sink_outs[name] = buf
