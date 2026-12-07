@@ -440,21 +440,33 @@ def _build_gemm_plan(
         assert device_capacity[0] in [10, 11, 12], (
             "Column-direction quantized output (SFDCol) requires SM100/SM110/SM120"
         )
-        assert not varlen_m, "Column-direction SFD does not support varlen_m yet"
         vec_col = 32 if SFDCol.dtype == torch.float8_e8m0fnu else 16
+        stripe = 128 // (4 * vec_col)
         assert SFDCol.dim() == 6 and SFDCol.shape[-3:] == (32, 4, 4), (
             f"SFDCol must be (l, rn, rm_k, 32, 4, 4), got {tuple(SFDCol.shape)}"
         )
         assert SFDCol.stride()[-3:] == (16, 4, 1), (
             f"SFDCol inner (32, 4, 4) atom must be contiguous, got {SFDCol.stride()[-3:]}"
         )
-        assert SFDCol.shape[2] % (128 // (4 * vec_col)) == 0, (
+        assert SFDCol.shape[2] % stripe == 0, (
             "SFDCol rm_k must pad the M extent to whole 128-row stripes"
         )
-        assert SFDCol.shape[1] >= -(-d_n // 128) and SFDCol.shape[2] >= -(-d_m // (4 * vec_col)), (
-            f"SFDCol (rn={SFDCol.shape[1]}, rm_k={SFDCol.shape[2]}) does not cover the "
-            f"({d_m}, {d_n}) output"
+        assert SFDCol.shape[1] >= -(-d_n // 128), (
+            f"SFDCol rn={SFDCol.shape[1]} does not cover N={d_n}"
         )
+        if not varlen_m:
+            assert SFDCol.shape[2] >= -(-d_m // (4 * vec_col)), (
+                f"SFDCol (rn={SFDCol.shape[1]}, rm_k={SFDCol.shape[2]}) does not cover the "
+                f"({d_m}, {d_n}) output"
+            )
+        else:
+            num_batches = cu_seqlens_m.shape[0] - 1
+            total_m = A_idx.shape[0] if A_idx is not None else A.shape[0]
+            min_rm_k = (-(-total_m // 128) + (num_batches - 1)) * stripe
+            assert SFDCol.shape[0] == 1 and SFDCol.shape[2] >= min_rm_k, (
+                f"varlen_m SFDCol must be (1, rn, total_padded_rm_k >= {min_rm_k}, 32, 4, 4), "
+                f"got {tuple(SFDCol.shape)}"
+            )
     if SFD is not None:
         assert device_capacity[0] in [10, 11, 12], (
             "Quantized output (SFD) requires SM100/SM110/SM120"

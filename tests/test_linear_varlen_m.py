@@ -1263,3 +1263,51 @@ def test_gemm_varlen_m_split_k_blockscaled(mode_name):
         [a_ref_dq[cu_list[i] : cu_list[i + 1]] @ b_ref_dq[i].T for i in range(len(seqlens))]
     )
     assert (out.float() - ref).abs().max().item() < 1e-2
+
+
+def test_gemm_varlen_m_sfd_col():
+    """Column-direction quantized output (out_quant_dim=-2) under varlen_m with ragged + empty seqs.
+
+    Scales sequence 2 by 100x and adds a large bias to verify OOB rows past a sequence end are
+    zero-masked before the vertical amax reduction (no cross-sequence or bias contamination).
+    """
+    device = "cuda"
+    cap = get_device_capacity(torch.device(device))[0]
+    if cap not in (10, 11, 12):
+        pytest.skip("SFDCol requires SM100/SM110/SM120")
+    from quack.blockscaled.utils import dequant_operand, unpack_scale_blocked_to_2d
+
+    torch.random.manual_seed(108)
+    seqlens = [100, 0, 195, 50]
+    total_m, n, k = sum(seqlens), 256, 256
+    L = len(seqlens)
+    cu = torch.tensor([0, 100, 100, 295, 345], dtype=torch.int32, device=device)
+    A = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    A[100:295] *= (
+        50.0  # huge seq 2 right after ragged seq 0 (rows 96..99 share a 32-row block with OOB)
+    )
+    B = torch.randn((L, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    bias = torch.full((L, n), 10.0, device=device, dtype=torch.float32)
+    bias[0] = 0.0  # small output on seq 0; non-zero bias on seq 2/3
+    out_op = gemm(
+        A, B, bias=bias, out_dtype="mxfp8_e4m3", out_quant_dim=-2, cu_seqlens_m=cu, tuned=False
+    )
+    assert out_op.qdata.shape == (total_m, n)
+    assert out_op.quant_dim == -2
+    q_f32 = dequant_operand(out_op.qdata, out_op.format)
+    ref = gemm_ref(A.float(), B.float(), bias=bias, cu_seqlens_m=cu)
+    # Verify every sequence independently using its tile-aligned padded rm_k region
+    cu_list = cu.tolist()
+    for b in range(L):
+        s, e = cu_list[b], cu_list[b + 1]
+        if s == e:
+            continue
+        m_b = e - s
+        rm_k_off = s // 128 + b
+        rm_k_cnt = (m_b + 127) // 128
+        sf_b = out_op.scale[:, :, rm_k_off : rm_k_off + rm_k_cnt]  # (1, rn, rm_k_b, 32, 4, 4)
+        sf_2d = unpack_scale_blocked_to_2d(sf_b, n, rm_k_cnt * 4)[0].float()  # (N, rm_k_b * 4)
+        sf_rows = sf_2d.T.repeat_interleave(32, dim=0)[:m_b]  # (m_b, N)
+        dq_b = q_f32[s:e] * sf_rows
+        ref_b = ref[s:e]
+        assert (dq_b - ref_b).abs().max() < 0.1 * ref_b.abs().max() + 1e-2

@@ -352,10 +352,14 @@ def _alloc_blockscaled_out(out_shape, fmt: BlockScaledFormat, device, num_varlen
     return out, out_sf
 
 
-def _alloc_blockscaled_out_col(out_shape, fmt: BlockScaledFormat, device):
+def _alloc_blockscaled_out_col(out_shape, fmt: BlockScaledFormat, device, num_varlen_batches=None):
     """Column-direction variant of :func:`_alloc_blockscaled_out`: SF vectors
     along M, out_sf blocked over (N, M) as (..., rn, rm_k, 32, 4, 4) with rm_k
-    padded to whole 128-row stripes (128 // (4 * vec) atom groups)."""
+    padded to whole 128-row stripes (128 // (4 * vec) atom groups).
+
+    For ``varlen_m`` pass ``num_varlen_batches``: ``M`` is ``total_m`` and
+    ``out_sf`` becomes one M-padded ``(1, rn, (ceil(total_m/128) + L - 1) * stripe,
+    32, 4, 4)`` buffer with tile-aligned per-batch padding."""
     vec = fmt.sf_vec_size
     *batch, m, n = out_shape
     assert fmt.qdata_dtype != torch.float4_e2m1fn_x2, (
@@ -366,8 +370,13 @@ def _alloc_blockscaled_out_col(out_shape, fmt: BlockScaledFormat, device):
     out = torch.empty(*batch, m, n, dtype=fmt.qdata_dtype, device=device)
     stripe = 128 // (4 * vec)
     rn = -(-n // 128)
-    rm_k = -(-(-(-m // (4 * vec))) // stripe) * stripe
-    out_sf = torch.empty(*batch, rn, rm_k, 32, 4, 4, dtype=fmt.scale_dtype, device=device)
+    if num_varlen_batches is not None:
+        assert not batch
+        rm_k = (-(-m // 128) + num_varlen_batches - 1) * stripe
+        out_sf = torch.empty(1, rn, rm_k, 32, 4, 4, dtype=fmt.scale_dtype, device=device)
+    else:
+        rm_k = -(-(-(-m // (4 * vec))) // stripe) * stripe
+        out_sf = torch.empty(*batch, rn, rm_k, 32, 4, 4, dtype=fmt.scale_dtype, device=device)
     return out, out_sf
 
 
@@ -1494,10 +1503,6 @@ def gemm(
         assert out_quant_dim in (-1, -2), f"out_quant_dim must be -1 or -2, got {out_quant_dim}"
         assert split_k in (1, None), "quantized output does not support split_k yet"
         split_k = 1
-        if out_quant_dim == -2:
-            assert cu_seqlens_m is None, (
-                "column-direction quantized output does not support varlen_m yet"
-            )
         out_sf = None
         if isinstance(out, BlockScaledOperand):
             assert out.format == fmt_d, (
@@ -1511,13 +1516,15 @@ def gemm(
             )
             out_sf, out = out.scale, out.qdata
         elif out is None:
+            num_varlen_batches = cu_seqlens_m.shape[0] - 1 if cu_seqlens_m is not None else None
             if out_quant_dim == -1:
-                num_varlen_batches = cu_seqlens_m.shape[0] - 1 if cu_seqlens_m is not None else None
                 out, out_sf = _alloc_blockscaled_out(
                     out_shape, fmt_d, A.device, num_varlen_batches=num_varlen_batches
                 )
             else:
-                out, out_sf = _alloc_blockscaled_out_col(out_shape, fmt_d, A.device)
+                out, out_sf = _alloc_blockscaled_out_col(
+                    out_shape, fmt_d, A.device, num_varlen_batches=num_varlen_batches
+                )
         assert out_sf is not None, (
             "quantized output requires out as a BlockScaledOperand (or out=None to allocate)"
         )
