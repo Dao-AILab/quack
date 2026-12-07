@@ -561,6 +561,7 @@ class TileScheduler:
         rem_mn: Optional[Tuple[Int32, Int32]] = None,
         *,
         block_zero_only: bool = False,
+        is_dynamic_fetch: cutlass.Constexpr[bool] = False,
         loc=None,
         ip=None,
     ) -> WorkTileInfo:
@@ -945,22 +946,31 @@ class TileScheduler:
         elif const_expr(params.persistence_mode == PersistenceMode.DYNAMIC):
             next_work_linear_idx = Int32(0)
             if cute.arch.lane_idx() == 0:
-                # If varlen_m, problem_shape_ncluster_mnl[0] is None (exact tile count is
-                # unknown on host), so use atomic_add instead of wrapping atomic_inc; the
-                # host allocates a fresh zero-initialized semaphore per launch.
+                # If varlen_m, problem_shape_ncluster_mnl[0] is None (exact tile count W is
+                # unknown on host), so use atomic_add(1) here; the unique W-th (final)
+                # fetcher resets tile_count_semaphore back to 0 in
+                # VarlenMTileScheduler._delinearize_work_idx once it learns W.
                 if const_expr(params.problem_shape_ncluster_mnl[0] is not None):
                     next_work_linear_idx = num_persistent_clusters + prims.atomicrmw(
                         prims.AtomicOp.INC,
                         params.tile_count_semaphore.llvm_ptr,
                         Int32(
-                            cute.size(params.problem_shape_ncluster_mnl) * params.num_split_k - 1
+                            params.num_clusters_per_problem_fdd.divisor
+                            * params.problem_shape_ncluster_mnl[2]
+                            * params.num_split_k
+                            - 1
                         ),
                         loc=loc,
                         ip=ip,
                     )
                 else:  # varlen_m
                     next_work_linear_idx = num_persistent_clusters + cute.arch.atomic_add(
-                        params.tile_count_semaphore, Int32(1), loc=loc, ip=ip
+                        params.tile_count_semaphore,
+                        Int32(1),
+                        sem="relaxed",
+                        scope="gpu",
+                        loc=loc,
+                        ip=ip,
                     )
             return cute.arch.shuffle_sync(next_work_linear_idx, 0)
 
@@ -1034,7 +1044,11 @@ class TileScheduler:
             if is_scheduler_warp:
                 self._current_work_idx = self._fetch_next_work_idx(loc=loc, ip=ip)
                 work_tile_info = self._delinearize_work_idx(
-                    self._current_work_idx, block_zero_only=True, loc=loc, ip=ip
+                    self._current_work_idx,
+                    block_zero_only=True,
+                    is_dynamic_fetch=const_expr(params.persistence_mode == PersistenceMode.DYNAMIC),
+                    loc=loc,
+                    ip=ip,
                 )
                 self.write_work_tile_to_smem(work_tile_info, loc=loc, ip=ip)
         elif const_expr(params.persistence_mode == PersistenceMode.CLC):
@@ -1258,6 +1272,7 @@ class TriangularTileScheduler(TileScheduler):
         rem_mn: Optional[Tuple[Int32, Int32]] = None,
         *,
         block_zero_only: bool = False,
+        is_dynamic_fetch: cutlass.Constexpr[bool] = False,
         loc=None,
         ip=None,
     ) -> WorkTileInfo:
@@ -1517,6 +1532,7 @@ class VarlenMTileScheduler(TileScheduler):
         rem_mn: Optional[Tuple[Int32, Int32]] = None,
         *,
         block_zero_only: bool = False,
+        is_dynamic_fetch: cutlass.Constexpr[bool] = False,
         loc=None,
         ip=None,
     ) -> WorkTileInfo:
@@ -1586,6 +1602,28 @@ class VarlenMTileScheduler(TileScheduler):
                     if problems_end_tile <= next_tile_idx:
                         batch_idx += step_stride
                     if batch_idx >= num_batch:
+                        if const_expr(is_dynamic_fetch):
+                            # problems_end_tile is the exact total cluster count T across all
+                            # num_batch groups, so total_work == W. Across the whole grid,
+                            # exactly W dynamic fetches happen (max(W - P, 0) valid +
+                            # min(W, P) terminating), so the unique cluster receiving
+                            # work_idx == W + P - 1 is strictly the final atomic_add(sem, 1).
+                            total_work = problems_end_tile * params.num_split_k
+                            num_persistent_clusters = Int32(
+                                Uint32(cute.arch.grid_dim()[2]) // params.cluster_shape_mnk[2]
+                            )
+                            if (
+                                work_idx == total_work + num_persistent_clusters - 1
+                                and lane_idx == 0
+                            ):
+                                cute.arch.atomic_exch(
+                                    params.tile_count_semaphore,
+                                    Int32(0),
+                                    sem="relaxed",
+                                    scope="gpu",
+                                    loc=loc,
+                                    ip=ip,
+                                )
                         batch_idx = Int32(num_batch)
                         problems_end_tile = next_tile_idx + 1
                 if batch_idx < num_batch:

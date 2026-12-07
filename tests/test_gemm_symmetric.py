@@ -96,3 +96,48 @@ def test_gemm_symmetric_tensor_scalar_k0(scalar_kind):
     out_tensor = gemm_symmetric(A, A.transpose(-2, -1), C=C.clone(), **{scalar_kind: val_t})
     out_float = gemm_symmetric(A, A.transpose(-2, -1), C=C.clone(), **{scalar_kind: val})
     assert torch.equal(out_tensor, out_float)
+
+
+def test_gemm_symmetric_dynamic_semaphore_reuse():
+    """TriangularTileScheduler DYNAMIC atomic_inc wraps on triangular tile count M*(M+1)/2 * L."""
+    from quack.cute_dsl_utils import get_device_capacity
+    import quack.gemm_symmetric as sym_mod
+
+    device = "cuda"
+    if get_device_capacity(torch.device(device))[0] != 9:
+        pytest.skip("SM90 dynamic-persistent semaphore path only")
+
+    sem = torch.zeros(1, dtype=torch.int32, device=device)
+    cases = [
+        # (L, M, K, tile_M, tile_N, cluster_M, cluster_N)
+        (1, 256, 256, 128, 128, 1, 1),  # 2x2 clusters, W=3 < P
+        (2, 2048, 256, 128, 128, 1, 1),  # 16x16 clusters x 2, W=272 > P
+        (1, 512, 256, 128, 256, 2, 1),  # clustered 2x2 (256x256 footprint), W=3 < P
+        (4, 2048, 256, 128, 256, 2, 1),  # clustered 8x8 x 4, W=144 > P
+    ]
+    for L, M, K, tile_m, tile_n, cluster_m, cluster_n in cases:
+        torch.manual_seed(L * 100 + M + cluster_m)
+        for r in range(3):
+            A = torch.randn((L, M, K), device=device, dtype=torch.bfloat16) / (K**0.5)
+            D = torch.full((L, M, M), float("nan"), device=device, dtype=torch.bfloat16)
+            sym_mod.gemm_symmetric(
+                A,
+                A,
+                D,
+                C=None,
+                tile_count_semaphore=sem,
+                tile_M=tile_m,
+                tile_N=tile_n,
+                cluster_M=cluster_m,
+                cluster_N=cluster_n,
+                pingpong=False,
+                persistent=True,
+                is_dynamic_persistent=True,
+            )
+            assert sem.item() == 0, (
+                f"sem not wrapped to 0 for {(L, M, cluster_m)} repeat {r}: {sem.item()}"
+            )
+            ref = torch.bmm(A.float(), A.float().transpose(-2, -1))
+            pt = torch.bmm(A, A.transpose(-2, -1))
+            assert torch.isfinite(D).all()
+            assert (D - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4

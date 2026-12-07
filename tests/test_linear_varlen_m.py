@@ -1328,3 +1328,161 @@ def test_gemm_varlen_m_sfd_col():
         dq_b = q_f32[s:e] * sf_rows
         ref_b = ref[s:e]
         assert (dq_b - ref_b).abs().max() < 0.1 * ref_b.abs().max() + 1e-2
+
+
+def test_gemm_varlen_m_dynamic_semaphore_reuse():
+    """VarlenMTileScheduler DYNAMIC auto-resets tile_count_semaphore back to 0 without host memset.
+
+    Reuses one pre-zeroed 1-element semaphore across W==0, 0<W<P, W>P (crossing 31/32 batch
+    window + trailing empties + batch_idx_permute), split_k>1 + cluster_M=2, and CUDA graph
+    replays, checking both numerical correctness on NaN-prefilled outputs and sem == 0.
+    """
+    device = "cuda"
+    if get_device_capacity(torch.device(device))[0] != 9:
+        pytest.skip("SM90 dynamic-persistent semaphore path only")
+
+    sem = torch.zeros(1, dtype=torch.int32, device=device)
+
+    def _run_and_check(
+        seqlens,
+        n,
+        k,
+        *,
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        pingpong=False,
+        split_k=1,
+        permute=False,
+        repeats=2,
+        seed=300,
+    ):
+        torch.manual_seed(seed)
+        L = len(seqlens)
+        cu = torch.tensor(
+            [0] + list(torch.tensor(seqlens).cumsum(0).tolist()),
+            dtype=torch.int32,
+            device=device,
+        )
+        total_m = sum(seqlens)
+        perm = torch.randperm(L, dtype=torch.int32, device=device) if permute else None
+        for r in range(repeats):
+            A = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+            B = torch.randn((L, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+            D = torch.full((total_m, n), float("nan"), device=device, dtype=torch.bfloat16)
+            quack_gemm(
+                A,
+                B,
+                D,
+                C=None,
+                tile_count_semaphore=sem,
+                tile_M=tile_m,
+                tile_N=tile_n,
+                cluster_M=cluster_m,
+                cluster_N=1,
+                pingpong=pingpong,
+                persistent=True,
+                is_dynamic_persistent=True,
+                cu_seqlens_m=cu,
+                batch_idx_permute=perm,
+                split_k=split_k,
+            )
+            assert sem.item() == 0, f"sem not reset to 0 after repeat {r}: got {sem.item()}"
+            if total_m > 0:
+                ref = gemm_ref(A.float(), B.float().mT, cu_seqlens_m=cu)
+                pt = gemm_ref(A, B.mT, cu_seqlens_m=cu)
+                assert torch.isfinite(D).all()
+                assert (D - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4
+
+    # 1. W == 0 (all-empty sequences, both empty storage and non-empty padded storage)
+    _run_and_check([0, 0, 0], n=128, k=128, repeats=2, seed=301)
+    cu_zero = torch.tensor([0, 0, 0, 0], dtype=torch.int32, device=device)
+    A_pad = torch.randn((128, 128), device=device, dtype=torch.bfloat16)
+    B_pad = torch.randn((3, 128, 128), device=device, dtype=torch.bfloat16)
+    D_pad = torch.full((128, 128), float("nan"), device=device, dtype=torch.bfloat16)
+    quack_gemm(
+        A_pad,
+        B_pad,
+        D_pad,
+        C=None,
+        tile_count_semaphore=sem,
+        tile_M=128,
+        tile_N=128,
+        cluster_M=1,
+        cluster_N=1,
+        pingpong=False,
+        persistent=True,
+        is_dynamic_persistent=True,
+        cu_seqlens_m=cu_zero,
+    )
+    assert sem.item() == 0
+
+    # 2. 0 < W < P (2 tiles < P persistent clusters) and exact W == P (L=1 -> total_clusters_max == W)
+    _run_and_check([64, 0, 80], n=128, k=256, repeats=3, seed=302)
+    _run_and_check([128], n=512, k=256, repeats=3, seed=308)
+
+    # 3. W > P across 31/32 batch window boundary + trailing empty groups (unpermuted & permuted)
+    seqlens_many = [130 if i % 3 != 0 else 0 for i in range(34)] + [0, 0]
+    _run_and_check(seqlens_many, n=1024, k=256, pingpong=True, repeats=2, seed=303)
+    _run_and_check(seqlens_many, n=1024, k=256, pingpong=True, permute=True, repeats=2, seed=304)
+
+    # 4. split_k > 1 + cluster_M = 2 (both W < P and W > P)
+    _run_and_check([100, 0, 140], n=128, k=512, cluster_m=2, split_k=4, repeats=2, seed=305)
+    _run_and_check(
+        [260, 0, 390, 270, 520], n=1024, k=512, cluster_m=2, split_k=4, repeats=2, seed=306
+    )
+
+    # 5. CUDA graph capture + 3 replays with W > P (256 tiles > 132 H100 SMs) so replays
+    # exercise actual dynamic work stealing on outputs with NO memset on sem inside the graph.
+    torch.manual_seed(307)
+    seqlens_g = [512, 0, 1024, 512]
+    total_m, n, k, L = sum(seqlens_g), 2048, 256, len(seqlens_g)
+    cu_g = torch.tensor([0, 512, 512, 1536, 2048], dtype=torch.int32, device=device)
+    A_g = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    B_g = torch.randn((L, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    D_g = torch.full((total_m, n), float("nan"), device=device, dtype=torch.bfloat16)
+    # Warmup compile before capture
+    quack_gemm(
+        A_g,
+        B_g,
+        D_g,
+        C=None,
+        tile_count_semaphore=sem,
+        tile_M=128,
+        tile_N=128,
+        cluster_M=1,
+        cluster_N=1,
+        pingpong=True,
+        persistent=True,
+        is_dynamic_persistent=True,
+        cu_seqlens_m=cu_g,
+    )
+    assert sem.item() == 0
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        quack_gemm(
+            A_g,
+            B_g,
+            D_g,
+            C=None,
+            tile_count_semaphore=sem,
+            tile_M=128,
+            tile_N=128,
+            cluster_M=1,
+            cluster_N=1,
+            pingpong=True,
+            persistent=True,
+            is_dynamic_persistent=True,
+            cu_seqlens_m=cu_g,
+        )
+    for r in range(3):
+        A_g.copy_(torch.randn_like(A_g) / math.sqrt(k))
+        B_g.copy_(torch.randn_like(B_g) / math.sqrt(k))
+        D_g.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+        assert sem.item() == 0, f"sem not reset after graph replay {r}: got {sem.item()}"
+        ref = gemm_ref(A_g.float(), B_g.float().mT, cu_seqlens_m=cu_g)
+        pt = gemm_ref(A_g, B_g.mT, cu_seqlens_m=cu_g)
+        assert torch.isfinite(D_g).all()
+        assert (D_g - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4
