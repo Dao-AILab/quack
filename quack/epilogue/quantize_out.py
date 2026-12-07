@@ -1052,16 +1052,18 @@ def sfd_quantize_subtile_col(
     gemm, tDgSFD_cur, tDcSFD_cur, vec, limit_m, limit_n, tRS_rD, norm_const=None, value_dtype=None
 ):
     """Column-direction variant of sfd_quantize_subtile: one SF byte per
-    (32/16-row block, column). Each column's amax is one
-    ``redux.sync.max.abs.NaN.f32`` across the `vec` lanes of the row group
-    (lane == row within the warp stripe; SM100a, same instruction the CUTLASS
-    C++ ColStore uses — a 5-round shuffle butterfly otherwise). Every lane
-    then rescales its own value and a designated lane per group stores the SF
-    byte. All per-byte stores — the transposed atom puts adjacent columns'
-    bytes 16 B apart, so there is nothing to pack.
+    (32/16-row block, column). Each column's amax reduces across the `vec`
+    lanes of the row group (lane == row within the warp stripe): one
+    ``redux.sync.max.abs.NaN.f32`` on SM100f for full-warp ``vec == 32``
+    (``absf`` + ``REDUX.MAX.S32`` on SM80/90/110/120), or a NaN-propagating
+    shuffle butterfly for sub-warp ``vec < 32``. Every lane then rescales its
+    own value and a designated lane per group stores the SF byte. All per-byte
+    stores — the transposed atom puts adjacent columns' bytes 16 B apart, so
+    there is nothing to pack.
 
-    NaN semantics: redux propagates (a NaN anywhere in the vector poisons the
-    SF byte, matching CUTLASS); the row direction's thread-local FMNMX chain
+    NaN semantics: ``warp_reduce(..., nan=True)`` propagates NaNs on both the
+    redux and butterfly paths (a NaN anywhere in the vector poisons the SF
+    byte, matching CUTLASS); the row direction's thread-local FMNMX chain
     currently drops NaNs instead.
     """
     if const_expr(value_dtype is None):
@@ -1081,9 +1083,10 @@ def sfd_quantize_subtile_col(
     lane = cute.arch.lane_idx()
     m_ok = limit_m > 0  # all-or-nothing per CTA (128-row stripes)
     for i in cutlass.range_constexpr(cute.size(tRS_rD)):
-        # Amax over the vec-lane row group; every lane gets it. One
-        # redux.sync.max.abs.NaN on the SM100 family, shuffle butterfly on
-        # arches without fp32 redux (SM120).
+        # Amax over the vec-lane row group; every lane gets it. Full-warp
+        # vec == 32 lowers to redux.sync (fp32 CREDUX on SM100f, absf +
+        # REDUX.MAX.S32 otherwise); sub-warp vec < 32 uses a NaN-propagating
+        # shuffle butterfly (see warp_reduce).
         amax = warp_reduce(tRS_rD[i], cute.arch.fmax, threads_in_group=vec, abs=True, nan=True)
         tScratch_sf[0] = sf_dtype(amax * norm_scaled)
         # One lane per group stores this column's byte; distribute columns
