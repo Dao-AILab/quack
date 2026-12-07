@@ -3164,12 +3164,29 @@ class GemmSm100(GemmTmaBase):
         if const_expr(has_tile_load):
             epi_bytes += epi_smem_bytes.c_stage * epi_c_stage
 
+        # SharedStorage aligns sD/sC/epi/sA/sB to 1024 B. Two 16B-aligned members can
+        # introduce up to 1024 B of alignment padding each: sAIdx (for gather_A) before
+        # sD, and unstaged epi op smem (e.g. RowVecLoad) inside epi before TileStore/sA.
+        # Reserve one quantum for each when it can be non-1024-aligned (matching
+        # GemmSm90._compute_stages; zero for plain kernels so their stage picks stay identical).
+        align_pad_bytes = (1024 if epi_smem_bytes.unstaged % 1024 else 0) + (
+            1024
+            if (
+                (prefetch_A_idx == "varlen_k" and (Int32.width // 8 * cta_tile_shape_mnk[2]) % 1024)
+                or (
+                    prefetch_A_idx == "varlen_m"
+                    and (Int32.width // 8 * cta_tile_shape_mnk[0] * 2) % 1024
+                )
+            )
+            else 0
+        )
+
         # Calculate A/B/SFA/SFB stages:
         # Start with usable per-CTA smem ((physical // occupancy) - 1 KB)
-        # Subtract reserved bytes and initial C stages bytes
+        # Subtract reserved bytes, alignment pads, and initial C stages bytes
         # Divide remaining by bytes needed per A/B/SFA/SFB stage
         per_cta_smem = per_cta_smem_capacity(smem_capacity, occupancy)
-        remaining_bytes = per_cta_smem - mbar_helpers_bytes - epi_bytes
+        remaining_bytes = per_cta_smem - mbar_helpers_bytes - align_pad_bytes - epi_bytes
         ab_stage = remaining_bytes // ab_bytes_per_stage
         while ab_stage < 1 and epi_stage > 1 and epi_bytes_per_stage > 0:
             epi_stage -= 1
