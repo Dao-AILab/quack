@@ -129,3 +129,12 @@ def test_ragged_tma_ptr_shift_dynamic_extents(shape, ragged_dim):
         assert extra0 == total + 1
         assert offset + length < extra0
         assert delta % (1 << 64) == offset * row_bytes, (offset, length)
+
+
+def test_ragged_tma_big_int_subbyte_wraparound():
+    """BIG_INT * BIG_INT_INV must wrap to 0 mod 2^64 in bytes for sub-byte (fp4/fp6) TMA too."""
+    assert copy_utils.BIG_INT + 1 <= (1 << 31) - 1
+    for elem_bits in (4, 6, 8, 16, 32, 64):
+        assert (copy_utils.BIG_INT * copy_utils.BIG_INT_INV * elem_bits) % (8 * (1 << 64)) == 0, (
+            f"BIG_INT wraparound broken for {elem_bits}-bit TMA dtype"
+        )
