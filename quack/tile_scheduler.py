@@ -1333,6 +1333,9 @@ class VarlenMTileScheduler(TileScheduler):
             args: TileSchedulerArguments, *, loc=None, ip=None
         ) -> "VarlenMTileScheduler.Params":
             assert args.num_split_k == 1, "split_k is not supported by VarlenMTileScheduler"
+            assert args.persistence_mode != PersistenceMode.NONE, (
+                "VarlenMTileScheduler requires persistent=True"
+            )
             # problem_shape_ntile_mnl[0] will be None for VarlenM
             problem_shape_ntile_mn = cute.select(args.problem_shape_ntile_mnl, mode=[0, 1])
             problem_shape_ncluster_mn = (
@@ -1342,10 +1345,12 @@ class VarlenMTileScheduler(TileScheduler):
             problem_shape_ncluster_mnl = problem_shape_ncluster_mn + (
                 args.problem_shape_ntile_mnl[2],
             )
+            # Keep raster_order compile-time Constexpr so FastDivmod fields specialize cleanly:
+            # Heuristic picks AlongN because ncluster_n is statically host-known.
             raster_order = const_expr(
                 RasterOrder.AlongM
                 if args.raster_order == RasterOrderOption.AlongM
-                else RasterOrder.AlongN  # For Heuristic we also use AlongN
+                else RasterOrder.AlongN
             )
             ncluster_fast = problem_shape_ncluster_mn[
                 0 if raster_order == RasterOrder.AlongM else 1
@@ -1393,7 +1398,7 @@ class VarlenMTileScheduler(TileScheduler):
     def _cluster_idx_to_work_idx_batch(
         params: Params, cluster_idx: Tuple[Int32, Int32, Int32], *, loc=None, ip=None
     ) -> Tuple[Int32, Optional[Int32]]:
-        if const_expr(params.persistence_mode in [PersistenceMode.NONE, PersistenceMode.CLC]):
+        if const_expr(params.persistence_mode == PersistenceMode.CLC):
             current_work_idx = Int32(cluster_idx[0])
         else:
             current_work_idx = Int32(cluster_idx[2])
@@ -1424,7 +1429,7 @@ class VarlenMTileScheduler(TileScheduler):
         total_clusters_max = Int32(
             total_clusters_m_max * Int64(params.problem_shape_ncluster_mnl[1])
         )
-        if const_expr(params.persistence_mode in [PersistenceMode.NONE, PersistenceMode.CLC]):
+        if const_expr(params.persistence_mode == PersistenceMode.CLC):
             return (
                 params.cluster_shape_mnk[0] * total_clusters_max,
                 params.cluster_shape_mnk[1],
@@ -1605,8 +1610,6 @@ class VarlenMTileScheduler(TileScheduler):
             batch_idx = Int32(num_batch)
 
         is_valid = batch_idx < num_batch
-        if const_expr(params.persistence_mode == PersistenceMode.NONE):
-            is_valid &= self.num_tiles_executed == 0
         cid_m, cid_n = Int32(0), Int32(0)
         if is_valid:
             cluster_id_in_problem = next_tile_idx - num_work_idx_before_cur_batch

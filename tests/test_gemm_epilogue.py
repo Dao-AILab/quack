@@ -3688,8 +3688,7 @@ def test_epi_mod_varlen_rowvec_sink():
     _rel_check(dwb_seq[0], dz[:200].sum(0), "dwb seq0", tol=1e-3)
     _rel_check(dwb_seq[1], dz[200:].sum(0), "dwb seq1", tol=1e-3)
 
-    # Signed max M-fold reduces are rejected under varlen (zero-filled OOB rows
-    # are not an identity for signed max); add and transform="abs" are allowed.
+    # Verify zero_is_identity classification (signed max masks OOB explicitly; add/abs use 0).
     from quack.epilogue.library import identity_epi  # noqa: F401  (import check)
     from quack.epilogue.ops import RowVecReduce
 
