@@ -940,8 +940,6 @@ class GemmBase:
         # accumulator has nothing to release, so re-reads are always safe here.
         cute.autovec_copy(tRS_rAcc[None, None, None, epi_coord], tRS_rD)
 
-    epi_has_scalar_ptr = False
-
     def epi_resolve_params(self, params: EpilogueParams):
         return params
 
