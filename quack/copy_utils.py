@@ -1659,6 +1659,7 @@ def gather_k_get_tma_copy_fn(
     sAIdx: cute.Tensor,  # (tile_K, a_prefetch_stage) — K indices in smem
     warp_idx: Int32,
     num_warps: int,
+    limit_k: Int32,
 ) -> Tuple[Callable, Callable]:
     """Build a copy function for TMA gather4 in K dimension (M-major A).
 
@@ -1684,6 +1685,7 @@ def gather_k_get_tma_copy_fn(
     warp_idx = cute.arch.make_warp_uniform(warp_idx)
     warp_copy_AIdx_s2r = copy_AIdx_s2r.get_slice(warp_idx)
     tSR_sAIdx = warp_copy_AIdx_s2r.partition_S(sAIdx)
+    tSR_cAIdx = warp_copy_AIdx_s2r.partition_S(cute.make_identity_tensor(tile_K))
     sA_4 = cute.group_modes(cute.zipped_divide(sA, (atom_M, 4, 1))[(None, None, 0), None], 0, 2)
     gA_4 = cute.zipped_divide(mA, (atom_M, 4))
 
@@ -1696,6 +1698,17 @@ def gather_k_get_tma_copy_fn(
         a_prefetch_pipeline.consumer_wait(a_prefetch_consumer_state)
         tSR_rAIdx = load_s2r(tSR_sAIdx[None, None, dst_idx])
         a_prefetch_pipeline.consumer_release(a_prefetch_consumer_state)
+        # OOB K columns (past limit_k on the ragged last k-tile) must read as zero,
+        # not col 0 of A (the prefetched index there is zero-filled by cp.async, so
+        # NaN/Inf in A[:, 0] would poison 0 * Inf); clamp to -1 (hardware zero-fill).
+        k_limit_cur = limit_k - src_idx * tile_K
+        if k_limit_cur < tile_K:
+            k_per_warp = cute.size(tSR_rAIdx, mode=[1])
+            for k in cutlass.range(k_per_warp, unroll_full=True):
+                for v in range(4):
+                    tSR_rAIdx[v, k] = Int32(
+                        cutlass.select_(tSR_cAIdx[v, k] < k_limit_cur, tSR_rAIdx[v, k], Int32(-1))
+                    )
         return tSR_rAIdx
 
     def copy_fn(src_idx, dst_idx, tSR_rAIdx, tma_bar_ptr: cute.Pointer):

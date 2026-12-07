@@ -578,3 +578,73 @@ def test_gemm_add_varlen_k_empty(zero_dim):
     assert out.shape == (L, M, N)
     if total_k == 0:
         assert torch.equal(out, C)
+
+
+@pytest.mark.parametrize("use_tma_gather", [False, True])
+def test_gemm_varlen_k_gather_poisoned_col0(use_tma_gather):
+    """Ragged varlen_k + gather_A must not read unreferenced A[:, 0] on the last k-tile.
+
+    Poisoning A[:, 0] with inf catches missing -1 OOB index clamping (inf * 0 -> NaN).
+    """
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if use_tma_gather and cap not in (10, 11):
+        pytest.skip("TMA gather requires SM100/SM110")
+    device = "cuda"
+    torch.random.manual_seed(201)
+    seqlens = [100, 33, 195]
+    total_k, m, n = sum(seqlens), 256, 256
+    cu = torch.tensor([0, 100, 133, 328], dtype=torch.int32, device=device)
+    A_src = torch.randn((m, total_k + 8), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
+    A_src = A_src.T.contiguous().T  # m-major
+    A_src[:, 0] = float("inf")  # never gathered; OOB index 0 would produce NaN
+    A_idx = torch.arange(1, total_k + 1, device=device, dtype=torch.int32)
+    B = torch.randn((n, total_k), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
+    B = B.T.contiguous().T  # n-major
+    out = torch.empty((len(seqlens), m, n), device=device, dtype=torch.bfloat16)
+    run_lowlevel_varlen_k_gemm(
+        A_src,
+        B,
+        out,
+        cu,
+        A_idx,
+        tile_M=128,
+        tile_N=128,
+        cluster_M=1,
+        use_tma_gather=use_tma_gather,
+    )
+    assert torch.isfinite(out).all(), "Poisoned A[:, 0] leaked into ragged varlen_k gather output"
+    ref = gemm_ref(A_src.float(), B.mT.float(), cu_seqlens_k=cu, A_idx=A_idx)
+    pt = gemm_ref(A_src, B.mT, cu_seqlens_k=cu, A_idx=A_idx)
+    assert (out - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-5
+
+
+def test_gemm_varlen_k_pingpong_small_grid():
+    """SM90/SM120 pingpong + varlen_k with fewer tiles than active clusters (invalid init tiles)."""
+    from quack.gemm_config import GemmConfig
+
+    device = "cuda"
+    cap = get_device_capacity(torch.device(device))[0]
+    if cap not in (9, 12):
+        pytest.skip("pingpong schedule is SM90/SM120 only")
+    torch.random.manual_seed(202)
+    cu = torch.tensor([0, 96], dtype=torch.int32, device=device)
+    m, n, total_k = 128, 128, 96
+    A = (
+        (torch.randn((m, total_k), device=device, dtype=torch.bfloat16) / math.sqrt(total_k))
+        .T.contiguous()
+        .T
+    )
+    B = torch.randn((total_k, n), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=True,
+        is_dynamic_persistent=False,
+        device_capacity=cap,
+    )
+    out = gemm(A, B, cu_seqlens_k=cu, config=cfg, tuned=False)
+    ref = gemm_ref(A.float(), B.float(), cu_seqlens_k=cu)
+    pt = gemm_ref(A, B, cu_seqlens_k=cu)
+    assert (out - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-5

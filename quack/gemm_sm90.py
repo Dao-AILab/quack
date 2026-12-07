@@ -1284,18 +1284,22 @@ class GemmSm90(GemmTmaBase):
                         epi_read_state.advance(c_tile_cnt)
                         epi_producer_state.advance(c_tile_cnt)
                         ab_read_state.advance(k_tile_cnt_static)
+                        tile_scheduler.advance_to_next_work()
+                        work_tile = tile_scheduler.get_current_work()
                     else:
                         # varlen_k and split_k > 1 both make the per-tile k-tile count dynamic
                         batch_idx_pp, split_idx_pp = (
                             work_tile.tile_idx[3],
                             work_tile.tile_idx[2],
                         )
+                        if not work_tile.is_valid_tile:
+                            # Padding cluster: cu_seqlens read must stay in bounds
+                            batch_idx_pp = Int32(0)
                         len_k = varlen_manager.len_k(batch_idx=batch_idx_pp)
                         k_tile_total = cute.ceil_div(len_k, self.cta_tile_shape_mnk[2])
                         _, k_tile_cnt = tile_scheduler.get_split_k_tile_range(
                             k_tile_total, split_idx_pp
                         )
-                        ab_read_state.advance(k_tile_cnt)
                         # Under split-K, only finalizer tiles run the epilogue (and thus
                         # produce/consume C stages); the peer advance must match.
                         c_cnt = Int32(c_tile_cnt)
@@ -1304,11 +1308,12 @@ class GemmSm90(GemmTmaBase):
                         ):
                             if split_idx_pp != self.split_k - 1:
                                 c_cnt = Int32(0)
-                        epi_read_state.advance(c_cnt)
-                        epi_producer_state.advance(c_cnt)
-                    # TODO: do we need to check if work_tile is valid?
-                    tile_scheduler.advance_to_next_work()
-                    work_tile = tile_scheduler.get_current_work()
+                        if work_tile.is_valid_tile:
+                            ab_read_state.advance(k_tile_cnt)
+                            epi_read_state.advance(c_cnt)
+                            epi_producer_state.advance(c_cnt)
+                            tile_scheduler.advance_to_next_work()
+                            work_tile = tile_scheduler.get_current_work()
             while work_tile.is_valid_tile:
                 # (pid_m, pid_n, split_idx | None, batch_idx), decoded by the scheduler
                 tile_coord_mnkl = work_tile.tile_idx

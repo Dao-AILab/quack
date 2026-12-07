@@ -1779,7 +1779,7 @@ class GemmSm100(GemmTmaBase):
                                 tApAIdx_k[0, m] = tAcAIdx[0, m] < k_limit
                             a_prefetch_pipeline.producer_acquire(a_prefetch_producer_state)
                             cute.copy(
-                                tiled_copy_AIdx,
+                                thr_copy_AIdx,
                                 tAgAIdx[None, None, k_tile],
                                 tAsAIdx[None, None, a_prefetch_producer_state.index],
                                 pred=tApAIdx_k,
@@ -2386,6 +2386,7 @@ class GemmSm100(GemmTmaBase):
                     sAIdx,
                     dma_warp_idx,
                     num_warps=self.num_ab_load_warps,
+                    limit_k=len_k,
                 )
         else:
             # cp.async path
