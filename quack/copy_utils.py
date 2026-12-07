@@ -451,17 +451,18 @@ def predicate_k(tAcA: cute.Tensor, limit: Int32) -> cute.Tensor:
 #            = base + BIG_INT * BIG_INT_INV + (offset + r) * s_r
 #            ≡ base + (offset + r) * s_r  (mod 2^64)
 #
-#    Why BIG_INT = 12 * 2^27 and BIG_INT_INV = 2^37:
-#      - Wraparound requires `BIG_INT * BIG_INT_INV * (elem_bits / 8) ≡ 0 (mod 2^64)` in BYTES.
-#      - TMA byte strides must be `< 2^40`, so `BIG_INT_INV * elem_bytes <= 2^40`. For CUDA's
-#        widest 8B TMA types (fp64/int64/uint64), the max power-of-2 is `BIG_INT_INV = 2^37`.
-#      - Sub-byte TMA types (4-bit fp4 = 1/2 B, 6-bit fp6 = 3/4 B) divide the byte product by
-#        up to 4, so `2^29 | BIG_INT` is required for `BIG_INT * 2^37 * (elem_bits / 8)` to be a
-#        multiple of `2^64` for EVERY width in {4, 6, 8, 16, 32, 64} bits.
+#    Why BIG_INT = 15 * 2^27 and BIG_INT_INV = 2^37 (2^39 for sub-byte TMA):
+#      - Wraparound requires `BIG_INT * inv * (elem_bits / 8) ≡ 0 (mod 2^64)` in BYTES.
+#      - TMA byte strides must be `< 2^40`, so `inv * elem_bytes <= 2^40`. For CUDA's
+#        widest 8B TMA types (fp64/int64/uint64), the max power-of-2 is `BIG_INT_INV = 2^37`,
+#        forcing `2^27 | BIG_INT`.
 #      - TMA coordinates/extents are signed 32-bit (`BIG_INT + 1 <= 2^31 - 1`). The largest
-#        multiple of `2^29` below `2^31 - 1` is `3 * 2^29 = 12 * 2^27 = 0x60000000` (~1.61B rows),
-#        giving `BIG_INT * BIG_INT_INV * (elem_bits / 8) = 6*2^64` (fp4), `9*2^64` (fp6),
-#        `12*2^64` (fp8), etc. — all ≡ 0 (mod 2^64).
+#        multiple of `2^27` below `2^31 - 1` is `15 * 2^27 = 0x78000000` (~2.01B rows).
+#      - Sub-byte TMA types (4-bit fp4 = 1/2 B, 6-bit fp6 = 3/4 B) divide the byte product by
+#        up to 4, so `create_ragged_tensor_for_tma` scales `inv = BIG_INT_INV * 4 = 2^39` when
+#        `elem_bits < 8` (`2^39 * 0.75 B = 3*2^37 < 2^40`, and `15*2^27 * 2^39 * (bits/8)` is
+#        `30*2^64` for fp4 / `45*2^64` for fp6 — both ≡ 0 mod 2^64) while keeping the full
+#        2.01B-row cliff across all dtypes.
 #
 #    Why extra-dim extents must be tight `(BIG_INT + 1, total + 1)` on Blackwell (#243):
 #      Descriptor bit 85 (`q1` bit 21) selects Blackwell's LARGE (>= 128 KiB) vs SMALL (< 128 KiB)
@@ -470,12 +471,12 @@ def predicate_k(tAcA: cute.Tensor, limit: Int32) -> cute.Tensor:
 #      `cuTensorMapEncodeTiled` and CuTe-DSL set bit 85 from the tensor's byte span computed in
 #      wrapping 64-bit arithmetic. With tight extents `(BIG_INT + 1, total + 1)`, the extra dims
 #      cancel mod 2^64 inside that span sum too:
-#        (BIG_INT - 1) * s_r + BIG_INT * (BIG_INT_INV - s_r) + total * s_r ≡ (total - 1) * s_r
+#        (BIG_INT - 1) * s_r + BIG_INT * (inv - s_r) + total * s_r ≡ (total - 1) * s_r
 #      so the span collapses to the real tensor size and `< 128 KiB` tensors get bit 85 = 0.
 #      (Note: relies on wrapping 64-bit span math in the descriptor encoder; an overflow-checked
 #      future encoder would require explicit SMALL allocation class / clearing bit 85.)
-BIG_INT = 12 * 2**27  # 3 * 2^29 = 0x60000000 (~1.61B rows; max multiple of 2^29 < INT32_MAX)
-BIG_INT_INV = 2**37  # BIG_INT * BIG_INT_INV * (bits/8) ≡ 0 (mod 2^64) for 4/6/8/16/32/64-bit TMA
+BIG_INT = 15 * 2**27  # 2^31 - 2^27 = 0x78000000 (~2.01B rows; max multiple of 2^27 < INT32_MAX)
+BIG_INT_INV = 2**37  # BIG_INT * BIG_INT_INV = 15 * 2^64 ≡ 0 (mod 2^64); 2^37 * 8B = 2^40 (TMA max)
 
 
 @dsl_user_op
@@ -518,13 +519,14 @@ def create_ragged_tensor_for_tma(
             + T.shape[ragged_dim + 1 :]
             + (BIG_INT + 1, Int32(T.shape[ragged_dim] + 1))
         )
+        wrap_inv = BIG_INT_INV * 4 if const_expr(T.element_type.width < 8) else BIG_INT_INV
         new_stride = (
             T.stride[:ragged_dim]
             + (stride_r,)
             + T.stride[ragged_dim + 1 :]
-            # Cast to Int64: BIG_INT_INV exceeds MLIR's static 32-bit stride range when
+            # Cast to Int64: wrap_inv exceeds MLIR's static 32-bit stride range when
             # T has a static layout, so the wrap stride must be a 64-bit dynamic value.
-            + (cutlass.Int64(BIG_INT_INV) - stride_r, stride_r)
+            + (cutlass.Int64(wrap_inv) - stride_r, stride_r)
         )
         return cute.make_tensor(T.iterator, cute.make_layout(new_shape, stride=new_stride))
 

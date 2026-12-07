@@ -132,9 +132,12 @@ def test_ragged_tma_ptr_shift_dynamic_extents(shape, ragged_dim):
 
 
 def test_ragged_tma_big_int_subbyte_wraparound():
-    """BIG_INT * BIG_INT_INV must wrap to 0 mod 2^64 in bytes for sub-byte (fp4/fp6) TMA too."""
+    """BIG_INT * wrap_inv must wrap to 0 mod 2^64 in bytes and stay <= 2^40 B for all TMA widths."""
+    assert copy_utils.BIG_INT == 15 * 2**27
     assert copy_utils.BIG_INT + 1 <= (1 << 31) - 1
     for elem_bits in (4, 6, 8, 16, 32, 64):
-        assert (copy_utils.BIG_INT * copy_utils.BIG_INT_INV * elem_bits) % (8 * (1 << 64)) == 0, (
+        wrap_inv = copy_utils.BIG_INT_INV * 4 if elem_bits < 8 else copy_utils.BIG_INT_INV
+        assert wrap_inv * elem_bits <= 8 * (1 << 40), f"byte stride overflow for {elem_bits}-bit"
+        assert (copy_utils.BIG_INT * wrap_inv * elem_bits) % (8 * (1 << 64)) == 0, (
             f"BIG_INT wraparound broken for {elem_bits}-bit TMA dtype"
         )

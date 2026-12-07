@@ -1332,9 +1332,6 @@ class VarlenMTileScheduler(TileScheduler):
         def create(
             args: TileSchedulerArguments, *, loc=None, ip=None
         ) -> "VarlenMTileScheduler.Params":
-            assert args.persistence_mode != PersistenceMode.NONE, (
-                "VarlenMTileScheduler requires persistent=True"
-            )
             # problem_shape_ntile_mnl[0] will be None for VarlenM
             problem_shape_ntile_mn = cute.select(args.problem_shape_ntile_mnl, mode=[0, 1])
             problem_shape_ncluster_mn = (
@@ -1398,7 +1395,7 @@ class VarlenMTileScheduler(TileScheduler):
     def _cluster_idx_to_work_idx_batch(
         params: Params, cluster_idx: Tuple[Int32, Int32, Int32], *, loc=None, ip=None
     ) -> Tuple[Int32, Optional[Int32]]:
-        if const_expr(params.persistence_mode == PersistenceMode.CLC):
+        if const_expr(params.persistence_mode in [PersistenceMode.NONE, PersistenceMode.CLC]):
             current_work_idx = Int32(cluster_idx[0])
         else:
             current_work_idx = Int32(cluster_idx[2])
@@ -1431,7 +1428,7 @@ class VarlenMTileScheduler(TileScheduler):
             * Int64(params.problem_shape_ncluster_mnl[1])
             * Int64(params.num_split_k)
         )
-        if const_expr(params.persistence_mode == PersistenceMode.CLC):
+        if const_expr(params.persistence_mode in [PersistenceMode.NONE, PersistenceMode.CLC]):
             return (
                 params.cluster_shape_mnk[0] * total_clusters_max,
                 params.cluster_shape_mnk[1],
@@ -1618,6 +1615,8 @@ class VarlenMTileScheduler(TileScheduler):
             batch_idx = Int32(num_batch)
 
         is_valid = batch_idx < num_batch
+        if const_expr(params.persistence_mode == PersistenceMode.NONE):
+            is_valid &= self.num_tiles_executed == 0
         cid_m, cid_n = Int32(0), Int32(0)
         if is_valid:
             cluster_id_in_problem = next_tile_idx - num_work_idx_before_cur_batch

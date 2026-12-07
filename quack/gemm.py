@@ -175,7 +175,7 @@ def gemm(
         tensor_key(cu_seqlens_m),
         tensor_key(cu_seqlens_k),
         A_idx is not None,
-        batch_idx_permute is not None,
+        tensor_key(batch_idx_permute),
         tile_count_semaphore is not None,
         A.device,
         tile_M,
