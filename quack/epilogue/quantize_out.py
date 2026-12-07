@@ -622,7 +622,7 @@ class BlockScaleFactorStore(EpiOp):
         warp_member = Int32(0)
         tDcD = None
         sExch = None
-        need_row_mask = const_expr(self.direction == "col" and ctx.varlen_manager.varlen_m)
+        need_row_mask = const_expr(self.direction == "col")
         if const_expr(warp_span > 1 or need_row_mask):
             tDcD = ctx.partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, tile_N)))
         if const_expr(warp_span > 1):
@@ -684,10 +684,8 @@ class BlockScaleFactorStore(EpiOp):
             gemm, param, ctx, atom_rows=const_expr(4 * vec), atom_cols=128
         )
         tDcSFD = ctx.partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, tile_N)))
-        row_limit_m = (
-            Int32(ctx.varlen_manager.len_m(ctx.batch_idx) - ctx.tile_coord_mnkl[0] * tile_M)
-            if const_expr(ctx.varlen_manager.varlen_m)
-            else None
+        row_limit_m = Int32(
+            ctx.varlen_manager.len_m(ctx.batch_idx) - ctx.tile_coord_mnkl[0] * tile_M
         )
         return _SfdColState(tDgSFD, epi_base, tDcSFD, limit_m, limit_n, norm_const, row_limit_m)
 

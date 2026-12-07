@@ -1065,6 +1065,24 @@ def test_gemm_varlen_m_batch_idx_permute(num_groups, dynamic_scheduler):
     pt = gemm_ref(A, B, cu_seqlens_m=cu)
     assert (out - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4
 
+    # Warm plan must not skip shape validation when a shortened batch_idx_permute is passed.
+    if num_groups == 4 and not dynamic_scheduler:
+        with pytest.raises(AssertionError, match="batch_idx_permute"):
+            quack_gemm(
+                A,
+                B.mT,
+                out,
+                C=None,
+                tile_count_semaphore=None,
+                tile_M=128,
+                tile_N=128,
+                cluster_M=1,
+                cluster_N=1,
+                persistent=True,
+                cu_seqlens_m=cu,
+                batch_idx_permute=perm[:-1],
+            )
+
 
 def test_gemm_varlen_m_gather_dynamic_persistent():
     """gather_A + is_dynamic_persistent=True must be valid and accurate on both SM90 and SM100."""
@@ -1109,12 +1127,11 @@ def test_gemm_varlen_m_call_cache_warm_replay():
     A2 = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
     B2 = torch.randn((2, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
 
-    size_before = len(_DEFAULT_GEMM_MOD._call_cache)
+    _DEFAULT_GEMM_MOD._call_cache.clear()
     out1 = gemm(A1, B1, cu_seqlens_m=cu1, tuned=False)
-    size_after_1 = len(_DEFAULT_GEMM_MOD._call_cache)
+    assert len(_DEFAULT_GEMM_MOD._call_cache) == 1
     out2 = gemm(A2, B2, cu_seqlens_m=cu2, tuned=False)
-    size_after_2 = len(_DEFAULT_GEMM_MOD._call_cache)
-    assert size_after_1 >= size_before and size_after_2 == size_after_1
+    assert len(_DEFAULT_GEMM_MOD._call_cache) == 1
 
     ref1 = gemm_ref(A1.float(), B1.float(), cu_seqlens_m=cu1)
     pt1 = gemm_ref(A1, B1, cu_seqlens_m=cu1)

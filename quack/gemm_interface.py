@@ -345,7 +345,7 @@ def _alloc_blockscaled_out(out_shape, fmt: BlockScaledFormat, device, num_varlen
     rm, rk = -(-m // 128), -(-n // (4 * vec))
     if num_varlen_batches is not None:
         assert not batch
-        rm += num_varlen_batches - 1
+        rm = max(rm + num_varlen_batches - 1, 0)
         out_sf = torch.empty(1, rm, rk, 32, 4, 4, dtype=fmt.scale_dtype, device=device)
     else:
         out_sf = torch.empty(*batch, rm, rk, 32, 4, 4, dtype=fmt.scale_dtype, device=device)
@@ -372,7 +372,7 @@ def _alloc_blockscaled_out_col(out_shape, fmt: BlockScaledFormat, device, num_va
     rn = -(-n // 128)
     if num_varlen_batches is not None:
         assert not batch
-        rm_k = (-(-m // 128) + num_varlen_batches - 1) * stripe
+        rm_k = max(-(-m // 128) + num_varlen_batches - 1, 0) * stripe
         out_sf = torch.empty(1, rn, rm_k, 32, 4, 4, dtype=fmt.scale_dtype, device=device)
     else:
         rm_k = -(-(-(-m // (4 * vec))) // stripe) * stripe
@@ -1801,6 +1801,7 @@ def gemm_add(
         and C is out
         and isinstance(beta, float)
         and beta == 1.0
+        and eff_out_dtype in (torch.float32, torch.bfloat16, torch.float16)
         and _same_c_out_concat(concat_layout)
     )
     alloc_shape = _fp4_storage_shape(out_shape, eff_out_dtype)
@@ -2110,7 +2111,6 @@ def gemm_act(
     out_dtype: Optional[torch.dtype] = None,
     postact_dtype: Optional[torch.dtype] = None,
     cu_seqlens_m: Optional[Tensor] = None,
-    cu_seqlens_k: Optional[Tensor] = None,
     A_idx: Optional[Tensor] = None,  # (total_M,) or (total_K,) if gather_A with varlen
     store_preact: bool = True,
     dynamic_scheduler: bool = False,
@@ -2120,6 +2120,8 @@ def gemm_act(
     split_k: Optional[int] = 1,
     split_k_mode: int = SplitKMode.SERIAL,
     m_bins: Optional[tuple[int, ...]] = None,
+    *,
+    cu_seqlens_k: Optional[Tensor] = None,
 ) -> Tuple[Optional[Tensor], Tensor]:
     """GEMM with activation (or gated activation) and optional output tensors.
 
@@ -2219,12 +2221,13 @@ def gemm_act_ref(
     activation: Activation = None,
     alpha: float | Tensor = 1.0,  # pre-activation accumulator scale
     cu_seqlens_m: Optional[Tensor] = None,
-    cu_seqlens_k: Optional[Tensor] = None,
     A_idx: Optional[Tensor] = None,  # (total_M,) or (total_K,) if gather_A with varlen
     out_dtype: Optional[torch.dtype] = None,
     postact_dtype: Optional[torch.dtype] = None,
     store_preact: bool = True,
     concat_layout: tuple | None = None,  # tensors whose non-contiguous dim is concat [gate; up]
+    *,
+    cu_seqlens_k: Optional[Tensor] = None,
 ) -> Tuple[Optional[Tensor], Tensor]:
     is_gated = activation in gated_to_pytorch_fn_map
     out_dtype = A.dtype if out_dtype is None else out_dtype
@@ -2289,7 +2292,6 @@ def gemm_dact(
     colvec_scale: Optional[Tensor] = None,  # (M,) or (L, M) or (total_M,) if varlen_m
     colvec_reduce: bool = False,
     cu_seqlens_m: Optional[Tensor] = None,
-    cu_seqlens_k: Optional[Tensor] = None,
     A_idx: Optional[Tensor] = None,  # (total_M,) or (total_K,) if gather_A with varlen
     dynamic_scheduler: bool = True,
     tuned: bool = True,
@@ -2297,6 +2299,8 @@ def gemm_dact(
     split_k: Optional[int] = 1,
     split_k_mode: int = SplitKMode.SERIAL,
     m_bins: Optional[tuple[int, ...]] = None,
+    *,
+    cu_seqlens_k: Optional[Tensor] = None,
 ):
     """GEMM with activation (or gated activation) gradient and optional output tensors."""
     _reserve_blockscaled_out(out_dtype)
@@ -2399,10 +2403,11 @@ def gemm_dact_ref(
     PreAct: Tensor,  # (M, N) or (L, M, N) or (total_M, N); or (M, 2*N) for dgated
     activation: Activation = None,
     cu_seqlens_m: Optional[Tensor] = None,
-    cu_seqlens_k: Optional[Tensor] = None,
     A_idx: Optional[Tensor] = None,  # (total_M,) or (total_K,) if gather_A with varlen
     out_dtype: Optional[torch.dtype] = None,
     postact_dtype: Optional[torch.dtype] = None,
+    *,
+    cu_seqlens_k: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor]:
     """Reference implementation for GEMM with activation (or gated activation) gradient."""
     is_dgated = activation in gated_to_pytorch_fn_map
@@ -2412,8 +2417,13 @@ def gemm_dact_ref(
         out_dtype
     )
     if is_dgated:
-        gate = PreAct[..., ::2]
-        up = PreAct[..., 1::2]
+        m_packed = cu_seqlens_m is None and PreAct.stride(-1) != 1 and PreAct.stride(-2) == 1
+        if m_packed:
+            gate = PreAct[..., ::2, :]
+            up = PreAct[..., 1::2, :]
+        else:
+            gate = PreAct[..., ::2]
+            up = PreAct[..., 1::2]
         gate_requires_grad, up_requires_grad = gate.requires_grad, up.requires_grad
         gate.requires_grad_(True)
         up.requires_grad_(True)
@@ -2421,7 +2431,10 @@ def gemm_dact_ref(
         dgate, dup = torch.autograd.grad(postact, [gate, up], dout, create_graph=False)
         gate.requires_grad_(gate_requires_grad)
         up.requires_grad_(up_requires_grad)
-        dx = torch.stack([dgate, dup], dim=-1).reshape(PreAct.shape)
+        if m_packed:
+            dx = torch.stack([dgate, dup], dim=-2).reshape(PreAct.shape)
+        else:
+            dx = torch.stack([dgate, dup], dim=-1).reshape(PreAct.shape)
         return dx.to(out_dtype), postact.to(postact_dtype)
     else:
         postact = act_to_pytorch_fn_map[activation](PreAct)
@@ -2791,13 +2804,14 @@ def gemm_symmetric(
     C: Optional[Tensor] = None,  # (M, M) or (L, M, M)
     out: Optional[Tensor] = None,  # (M, M) or (L, M, M)
     out_dtype: Optional[torch.dtype] = None,
-    cu_seqlens_k: Optional[Tensor] = None,
     dynamic_scheduler: bool = False,
     alpha: float | Tensor = 1.0,
     beta: float | Tensor = 1.0,
     split_k: Optional[int] = 1,
     split_k_mode: int = SplitKMode.SERIAL,
     config: Optional[GemmConfig] = None,
+    *,
+    cu_seqlens_k: Optional[Tensor] = None,
 ) -> Tensor:
     """GEMM with symmetric output."""
     _reserve_blockscaled_out(out_dtype)
@@ -2951,15 +2965,16 @@ def gemm_rms(
     out_dtype: Optional[torch.dtype] = None,
     premult_out: Optional[Tensor] = None,  # (M, N) or (L, M, N) — pre-norm_weight snapshot
     eps: float = 1e-6,
-    cu_seqlens_m: Optional[Tensor] = None,
-    cu_seqlens_k: Optional[Tensor] = None,
-    A_idx: Optional[Tensor] = None,
     dynamic_scheduler: bool = False,
     tuned: bool = True,
     config: Optional[GemmConfig] = None,
     split_k: Optional[int] = 1,
     split_k_mode: int = SplitKMode.SERIAL,
     m_bins: Optional[tuple[int, ...]] = None,
+    *,
+    cu_seqlens_m: Optional[Tensor] = None,
+    cu_seqlens_k: Optional[Tensor] = None,
+    A_idx: Optional[Tensor] = None,
 ) -> Tuple[Tensor, Tensor]:
     """GEMM + RMS statistics + optional rowvec scaling.
 
@@ -3110,15 +3125,16 @@ def gemm_norm_act(
     out_dtype: Optional[torch.dtype] = None,
     postact_dtype: Optional[torch.dtype] = None,
     store_preact: bool = False,
-    cu_seqlens_m: Optional[Tensor] = None,
-    cu_seqlens_k: Optional[Tensor] = None,
-    A_idx: Optional[Tensor] = None,
     dynamic_scheduler: bool = False,
     tuned: bool = True,
     config: Optional[GemmConfig] = None,
     split_k: Optional[int] = 1,
     split_k_mode: int = SplitKMode.SERIAL,
     m_bins: Optional[tuple[int, ...]] = None,
+    *,
+    cu_seqlens_m: Optional[Tensor] = None,
+    cu_seqlens_k: Optional[Tensor] = None,
+    A_idx: Optional[Tensor] = None,
 ) -> Tuple[Optional[Tensor], Tensor]:
     """GEMM + normalize + activation: PostAct = act((A @ B + C) * rstd).
 

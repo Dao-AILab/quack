@@ -580,20 +580,25 @@ def test_gemm_add_varlen_k_empty(zero_dim):
         assert torch.equal(out, C)
 
 
+@pytest.mark.parametrize("tile_cluster", [(128, 128, 1), (256, 256, 2)])
 @pytest.mark.parametrize("use_tma_gather", [False, True])
-def test_gemm_varlen_k_gather_poisoned_col0(use_tma_gather):
+def test_gemm_varlen_k_gather_poisoned_col0(use_tma_gather, tile_cluster):
     """Ragged varlen_k + gather_A must not read unreferenced A[:, 0] on the last k-tile.
 
-    Poisoning A[:, 0] with inf catches missing -1 OOB index clamping (inf * 0 -> NaN).
+    Poisoning A[:, 0] with inf catches missing -1 OOB index clamping (inf * 0 -> NaN),
+    across both 1-CTA and 2-CTA clusters and with an empty middle batch.
     """
     cap = get_device_capacity(torch.device("cuda"))[0]
     if use_tma_gather and cap not in (10, 11):
         pytest.skip("TMA gather requires SM100/SM110")
+    tile_M, tile_N, cluster_M = tile_cluster
+    if cap == 12 and cluster_M > 1:
+        pytest.skip("SM120 does not support cluster_M > 1")
     device = "cuda"
     torch.random.manual_seed(201)
-    seqlens = [100, 33, 195]
+    seqlens = [100, 0, 33, 195]
     total_k, m, n = sum(seqlens), 256, 256
-    cu = torch.tensor([0, 100, 133, 328], dtype=torch.int32, device=device)
+    cu = torch.tensor([0, 100, 100, 133, 328], dtype=torch.int32, device=device)
     A_src = torch.randn((m, total_k + 8), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
     A_src = A_src.T.contiguous().T  # m-major
     A_src[:, 0] = float("inf")  # never gathered; OOB index 0 would produce NaN
@@ -607,9 +612,9 @@ def test_gemm_varlen_k_gather_poisoned_col0(use_tma_gather):
         out,
         cu,
         A_idx,
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
+        tile_M=tile_M,
+        tile_N=tile_N,
+        cluster_M=cluster_M,
         use_tma_gather=use_tma_gather,
     )
     assert torch.isfinite(out).all(), "Poisoned A[:, 0] leaked into ragged varlen_k gather output"
@@ -677,6 +682,28 @@ def test_gemm_varlen_k_sfd_col():
     dq = q_f32 * sf_2d.transpose(-1, -2).repeat_interleave(32, dim=-2)
     ref = gemm_ref(A.float(), B.float(), cu_seqlens_k=cu)
     assert (dq - ref).abs().max() < 0.1 * ref.abs().max() + 1e-2
+
+    # Ragged M=8 (< 32) with large bias cancelling GEMM output: OOB rows 8..31 must be
+    # masked to 0 before the vertical amax reduction so the bias doesn't inflate the scale.
+    m_small = 8
+    A_s = torch.full((m_small, total_k), 1.0, device=device, dtype=torch.bfloat16).T.contiguous().T
+    B_s = torch.full((total_k, n), 1.0 / 96.0, device=device, dtype=torch.bfloat16)
+    bias_s = torch.full((len(seqlens), n), -1.0, device=device, dtype=torch.float32)
+    # Batch 0 has K=96 -> A@B == 1.0, + bias(-1.0) == 0.0 on rows 0..7, while OOB rows 8..31
+    # would see bias=-1.0 without OOB masking!
+    out_s = gemm(
+        A_s,
+        B_s,
+        bias=bias_s,
+        out_dtype="mxfp8_e4m3",
+        out_quant_dim=-2,
+        cu_seqlens_k=cu,
+        tuned=False,
+    )
+    sf_b0 = unpack_scale_blocked_to_2d(out_s.scale[0:1], n, 1)[0, :, 0].float()
+    assert sf_b0.abs().max().item() < 1e-3, (
+        f"OOB bias leaked into ragged M=8 SFDCol scale: max scale={sf_b0.abs().max().item()}"
+    )
 
 
 def test_gemm_varlen_k_swap_ab():
@@ -924,3 +951,18 @@ def test_gemm_act_and_dact_varlen_k(gather_A, activation):
     assert (dx - dx_ref).abs().max() < 2 * (dx_pt - dx_ref).abs().max() + 1e-3
     assert (postact_d - post_d_ref).abs().max() < 2 * (post_d_pt - post_d_ref).abs().max() + 1e-3
     assert (col_red - col_ref).abs().max() < 5e-2
+
+    if is_gated and not gather_A:
+        # Also verify M-major m_packed PreAct=(L, 2*M, N) with non-square M != N
+        PreAct_m = (
+            torch.randn((L, n, m * 2), device=device, dtype=torch.bfloat16).transpose(-1, -2) * 0.2
+        )
+        dx_m, post_m = gemm_dact(
+            A, B, PreAct_m, activation=activation, cu_seqlens_k=cu, tuned=False
+        )
+        dx_m_ref, post_m_ref = gemm_dact_ref(
+            A.float(), B.float(), PreAct_m.float(), activation=activation, cu_seqlens_k=cu
+        )
+        dx_m_pt, post_m_pt = gemm_dact_ref(A, B, PreAct_m, activation=activation, cu_seqlens_k=cu)
+        assert (dx_m - dx_m_ref).abs().max() < 2 * (dx_m_pt - dx_m_ref).abs().max() + 1e-3
+        assert (post_m - post_m_ref).abs().max() < 2 * (post_m_pt - post_m_ref).abs().max() + 1e-3

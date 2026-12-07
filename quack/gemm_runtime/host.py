@@ -1003,6 +1003,7 @@ def run_gemm_epi_plan(
             if value is not None:
                 fields[name] = value
         if plan.split_k > 1 and not plan.staged_split_k:
+            num_varlen_m_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
             if split_k_buffers is None:
                 sem, ws = alloc_split_k_kernel_buffers(
                     D,
@@ -1018,10 +1019,57 @@ def run_gemm_epi_plan(
                     max_resident_ctas=(
                         plan.max_active_clusters * plan.cluster_M * plan.cluster_N * plan.occupancy
                     ),
-                    num_varlen_m_seqs=(None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1),
+                    num_varlen_m_seqs=num_varlen_m_seqs,
                 )
             else:
                 sem, ws = split_k_buffers
+                num_l = 1 if num_varlen_m_seqs is not None else (D.shape[0] if D.ndim == 3 else 1)
+                orig_m = D.shape[-2]
+                orig_n = D.shape[-1] * (2 if D.dtype == torch.float4_e2m1fn_x2 else 1)
+                len_m, len_n = (orig_n, orig_m) if plan.d_transposed else (orig_m, orig_n)
+                cta_tile_m = cta_tile_shape_m(
+                    plan.tile_M, plan.cluster_M, plan.device_capacity_major, plan.blockscaled
+                )
+                if num_varlen_m_seqs is not None:
+                    block_m = cta_tile_m * plan.cluster_M
+                    need_m = (len_m // block_m + num_varlen_m_seqs) * plan.cluster_M
+                else:
+                    need_m = (
+                        ((len_m + cta_tile_m - 1) // cta_tile_m + plan.cluster_M - 1)
+                        // plan.cluster_M
+                        * plan.cluster_M
+                    )
+                need_n = (
+                    ((len_n + plan.tile_N - 1) // plan.tile_N + plan.cluster_N - 1)
+                    // plan.cluster_N
+                    * plan.cluster_N
+                )
+                tile_elems = cta_tile_m * plan.tile_N
+                if (
+                    sem.ndim != 3
+                    or sem.shape[0] < need_m
+                    or sem.shape[1] < need_n
+                    or sem.shape[2] < num_l
+                    or sem.stride(1) != 1
+                ):
+                    raise ValueError(
+                        f"split_k_buffers semaphore shape {tuple(sem.shape)} / stride "
+                        f"{tuple(sem.stride())} incompatible with required >= "
+                        f"({need_m}, {need_n}, {num_l}) (stride[1]==1)"
+                    )
+                if (
+                    ws.ndim != 4
+                    or ws.shape[0] < tile_elems
+                    or ws.shape[1] < need_m
+                    or ws.shape[2] < need_n
+                    or ws.shape[3] < num_l
+                    or ws.stride(0) != 1
+                ):
+                    raise ValueError(
+                        f"split_k_buffers workspace shape {tuple(ws.shape)} / stride "
+                        f"{tuple(ws.stride())} incompatible with required >= "
+                        f"({tile_elems}, {need_m}, {need_n}, {num_l}) (stride[0]==1)"
+                    )
             fields["split_k_semaphore"] = sem
             fields["split_k_workspace"] = ws
         epi_args = plan.gemm_cls.EpilogueArguments._make(fields.values())
