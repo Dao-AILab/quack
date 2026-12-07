@@ -352,8 +352,6 @@ def _build_gemm_plan(
             f"batch_idx_permute must have shape ({cu_seqlens_m.shape[0] - 1},), "
             f"got {tuple(batch_idx_permute.shape)}"
         )
-    if add_to_output:
-        assert not varlen_m, "Add to output not supported with varlen_m"
     assert split_k >= 1, "split_k must be >= 1"
     if split_k > 1:
         if split_k_mode not in tuple(SplitKMode):
@@ -436,7 +434,7 @@ def _build_gemm_plan(
         assert device_capacity[0] in [10, 11, 12], (
             "Column-direction quantized output (SFDCol) requires SM100/SM110/SM120"
         )
-        assert not varlen, "Column-direction SFD does not support varlen yet"
+        assert not varlen_m, "Column-direction SFD does not support varlen_m yet"
         vec_col = 32 if SFDCol.dtype == torch.float8_e8m0fnu else 16
         assert SFDCol.dim() == 6 and SFDCol.shape[-3:] == (32, 4, 4), (
             f"SFDCol must be (l, rn, rm_k, 32, 4, 4), got {tuple(SFDCol.shape)}"

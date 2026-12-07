@@ -1021,14 +1021,11 @@ class _DefaultGemmMod(GemmMod):
         if SFDCol is not None and SFDCol.ndim == 5:
             SFDCol = SFDCol.unsqueeze(0)
 
+        varlen_m = cu_seqlens_m is not None
+        varlen_k = cu_seqlens_k is not None
+        varlen = varlen_m or varlen_k
         ck = None
-        if (
-            cu_seqlens_m is None
-            and cu_seqlens_k is None
-            and A_idx is None
-            and batch_idx_permute is None
-            and m_bins is None
-        ):
+        if m_bins is None:
             ck = (
                 A.device,
                 tensor_key(A),
@@ -1038,6 +1035,10 @@ class _DefaultGemmMod(GemmMod):
                 bool(C is not None and D_in is not None and C is D_in),
                 add_to_output,
                 tensor_key(bias),
+                tensor_key(cu_seqlens_m),
+                tensor_key(cu_seqlens_k),
+                tensor_key(A_idx),
+                tensor_key(batch_idx_permute),
                 tensor_key(SFA),
                 tensor_key(SFB),
                 bs_format_a,
@@ -1080,17 +1081,17 @@ class _DefaultGemmMod(GemmMod):
                 C_w = C
                 SFA_w, SFB_w = SFA, SFB
                 if not dense_2d_c:
-                    if A_w.ndim == 2:
+                    if A_w.ndim == 2 and not varlen:
                         A_w = A_w.unsqueeze(0)
-                    if B_w.ndim == 2:
+                    if B_w.ndim == 2 and not varlen_k:
                         B_w = B_w.unsqueeze(0)
-                    if D_w.ndim == 2:
+                    if D_w.ndim == 2 and not varlen_m:
                         D_w = D_w.unsqueeze(0)
-                    if C_w is not None and C_w.ndim == 2:
+                    if C_w is not None and C_w.ndim == 2 and not varlen_m:
                         C_w = C_w.unsqueeze(0)
-                    if SFA_w is not None and SFA_w.ndim == 5:
+                    if SFA_w is not None and SFA_w.ndim == 5 and not varlen:
                         SFA_w = SFA_w.unsqueeze(0)
-                    if SFB_w is not None and SFB_w.ndim == 5:
+                    if SFB_w is not None and SFB_w.ndim == 5 and not varlen:
                         SFB_w = SFB_w.unsqueeze(0)
                 sem = torch.zeros(1, dtype=torch.int32, device=A.device) if sem_dyn else None
                 host_swap_c = swap_c and not swap_at_trace_c
@@ -1116,6 +1117,10 @@ class _DefaultGemmMod(GemmMod):
                     (C_w.mT if host_swap_c else C_w) if C_w is not None else None,
                     epi_values,
                     tile_count_semaphore=sem,
+                    cu_seqlens_m=cu_seqlens_m,
+                    cu_seqlens_k=cu_seqlens_k,
+                    A_idx=A_idx,
+                    batch_idx_permute=batch_idx_permute,
                     SFA=SFA_w,
                     SFB=SFB_w,
                 )
@@ -1194,6 +1199,7 @@ class _DefaultGemmMod(GemmMod):
             swap_at_trace_c = (
                 cfg_res.swap_ab
                 and sm90_plus
+                and not varlen
                 and SFA is None
                 and SFD is None
                 and SFDCol is None
@@ -1204,7 +1210,9 @@ class _DefaultGemmMod(GemmMod):
                 and B.ndim == 2
                 and D.ndim == 2
                 and (C is None or C.ndim == 2)
+                and not varlen
                 and sk_res == 1
+                and batch_idx_permute is None
                 and sm90_plus
             )
             self._call_cache[ck] = (
@@ -1484,8 +1492,8 @@ def gemm(
         assert split_k in (1, None), "quantized output does not support split_k yet"
         split_k = 1
         if out_quant_dim == -2:
-            assert cu_seqlens_m is None and cu_seqlens_k is None, (
-                "column-direction quantized output does not support varlen yet"
+            assert cu_seqlens_m is None, (
+                "column-direction quantized output does not support varlen_m yet"
             )
         out_sf = None
         if isinstance(out, BlockScaledOperand):
@@ -1779,7 +1787,6 @@ def gemm_add(
         and C is out
         and isinstance(beta, float)
         and beta == 1.0
-        and cu_seqlens_m is None
         and _same_c_out_concat(concat_layout)
     )
     alloc_shape = _fp4_storage_shape(out_shape, eff_out_dtype)

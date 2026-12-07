@@ -336,8 +336,8 @@ class BlockScaleFactorStore(EpiOp):
         tensor is (L, rn, rm_k, 32, 4, 4) — 128-column atoms with rm_k
         4-slot groups along M. Build a logical (M_pad, N_pad, L) view whose
         M mode broadcasts over the vec rows sharing one SF byte."""
-        assert not getattr(gemm, "varlen_m", False) and not getattr(gemm, "varlen_k", False), (
-            "Column-direction SFD does not support varlen yet"
+        assert not getattr(gemm, "varlen_m", False), (
+            "Column-direction SFD does not support varlen_m yet"
         )
         if gemm.arch == 120:
             # The slot machinery produces each SF vector within one epilogue

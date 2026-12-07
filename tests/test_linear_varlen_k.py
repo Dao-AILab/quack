@@ -648,3 +648,32 @@ def test_gemm_varlen_k_pingpong_small_grid():
     ref = gemm_ref(A.float(), B.float(), cu_seqlens_k=cu)
     pt = gemm_ref(A, B, cu_seqlens_k=cu)
     assert (out - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-5
+
+
+def test_gemm_varlen_k_sfd_col():
+    """Column-direction quantized output (out_quant_dim=-2) under varlen_k (dense (L, M, N) D)."""
+    device = "cuda"
+    cap = get_device_capacity(torch.device(device))[0]
+    if cap not in (10, 11, 12):
+        pytest.skip("SFDCol requires SM100/SM110/SM120")
+    from quack.blockscaled.utils import dequant_operand, unpack_scale_blocked_to_2d
+
+    torch.random.manual_seed(203)
+    seqlens = [96, 160, 64]
+    total_k, m, n = sum(seqlens), 256, 256
+    cu = torch.tensor([0, 96, 256, 320], dtype=torch.int32, device=device)
+    A = (
+        (torch.randn((m, total_k), device=device, dtype=torch.bfloat16) / math.sqrt(total_k))
+        .T.contiguous()
+        .T
+    )
+    B = torch.randn((total_k, n), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
+    out_op = gemm(A, B, out_dtype="mxfp8_e4m3", out_quant_dim=-2, cu_seqlens_k=cu, tuned=False)
+    assert out_op.qdata.shape == (len(seqlens), m, n)
+    assert out_op.quant_dim == -2
+    # Column-direction scale factors are blocked over (L, rn, rm_k, 32, 4, 4)
+    q_f32 = dequant_operand(out_op.qdata, out_op.format)
+    sf_2d = unpack_scale_blocked_to_2d(out_op.scale, n, m // 32).float()  # (L, N, M/32)
+    dq = q_f32 * sf_2d.transpose(-1, -2).repeat_interleave(32, dim=-2)
+    ref = gemm_ref(A.float(), B.float(), cu_seqlens_k=cu)
+    assert (dq - ref).abs().max() < 0.1 * ref.abs().max() + 1e-2

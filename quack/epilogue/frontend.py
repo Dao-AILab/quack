@@ -789,8 +789,6 @@ class EpiMod(GemmMod):
                 raise ValueError("add_to_output accumulates onto D (no C operand); pass C=None")
             if D is None:
                 raise ValueError("add_to_output requires the D output tensor")
-            if varlen_m:
-                raise ValueError("add_to_output under varlen_m: not supported")
             if D.dtype not in (torch.float32, torch.bfloat16, torch.float16):
                 raise ValueError(
                     "add_to_output needs an f32/f16/bf16 D (cp.reduce.async.bulk add), "

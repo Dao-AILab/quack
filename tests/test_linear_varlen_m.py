@@ -1003,6 +1003,36 @@ def test_gemm_dact_varlen_m_empty(zero_dim):
     assert postact.shape == (total_m, N)
 
 
+def test_gemm_varlen_m_add_to_output_direct():
+    """Direct quack.gemm.gemm(..., add_to_output=True) with varlen_m (TMA reduce-add + ragged D)."""
+    device = "cuda"
+    torch.random.manual_seed(101)
+    seqlens = [100, 0, 260, 150]
+    total_m, n, k = sum(seqlens), 512, 256
+    cu = torch.tensor([0, 100, 100, 360, 510], dtype=torch.int32, device=device)
+    A = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    B = torch.randn((len(seqlens), n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    D_init = torch.randn((total_m, n), device=device, dtype=torch.bfloat16) * 0.5
+    D = D_init.clone()
+    quack_gemm(
+        A,
+        B,
+        D,
+        C=None,
+        tile_count_semaphore=None,
+        tile_M=128,
+        tile_N=128,
+        cluster_M=1,
+        cluster_N=1,
+        persistent=True,
+        cu_seqlens_m=cu,
+        add_to_output=True,
+    )
+    ref = gemm_add_ref(A.float(), B.mT.float(), D_init.float(), cu_seqlens_m=cu)
+    pt = gemm_add_ref(A, B.mT, D_init, cu_seqlens_m=cu)
+    assert (D - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4
+
+
 @pytest.mark.parametrize("num_groups", [4, 40])
 @pytest.mark.parametrize("dynamic_scheduler", [False, True])
 def test_gemm_varlen_m_batch_idx_permute(num_groups, dynamic_scheduler):
@@ -1034,3 +1064,62 @@ def test_gemm_varlen_m_batch_idx_permute(num_groups, dynamic_scheduler):
     ref = gemm_ref(A.float(), B.float(), cu_seqlens_m=cu)
     pt = gemm_ref(A, B, cu_seqlens_m=cu)
     assert (out - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4
+
+
+def test_gemm_varlen_m_gather_dynamic_persistent():
+    """gather_A + is_dynamic_persistent=True must be valid and accurate on both SM90 and SM100."""
+    from quack.gemm_config import GemmConfig
+    from quack.gemm_runtime.autotune import config_valid
+
+    device = "cuda"
+    cap = get_device_capacity(torch.device(device))[0]
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=(cap == 9),
+        is_dynamic_persistent=True,
+        device_capacity=cap,
+    )
+    assert config_valid(cfg, device_capacity=cap, gather_A=True, varlen_m=True)
+    torch.random.manual_seed(102)
+    cu = torch.tensor([0, 100, 0 + 100, 310], dtype=torch.int32, device=device)
+    total_m, n, k = 310, 512, 256
+    A, A_idx = generate_A_with_gather(total_m, k, device, torch.bfloat16, gather_A=True)
+    A = A / math.sqrt(k)
+    B = torch.randn((3, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    out = gemm(A, B, cu_seqlens_m=cu, A_idx=A_idx, config=cfg, tuned=False)
+    ref = gemm_ref(A.float(), B.float(), cu_seqlens_m=cu, A_idx=A_idx)
+    pt = gemm_ref(A, B, cu_seqlens_m=cu, A_idx=A_idx)
+    assert (out - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-5
+
+
+def test_gemm_varlen_m_call_cache_warm_replay():
+    """_DefaultGemmMod._call_cache must cache varlen calls and replay with fresh pointers/seqlens."""
+    from quack.gemm_interface import _DEFAULT_GEMM_MOD
+
+    device = "cuda"
+    torch.random.manual_seed(103)
+    total_m, n, k = 300, 256, 128
+    cu1 = torch.tensor([0, 100, 300], dtype=torch.int32, device=device)
+    cu2 = torch.tensor([0, 210, 300], dtype=torch.int32, device=device)
+    A1 = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    B1 = torch.randn((2, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    A2 = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    B2 = torch.randn((2, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+
+    size_before = len(_DEFAULT_GEMM_MOD._call_cache)
+    out1 = gemm(A1, B1, cu_seqlens_m=cu1, tuned=False)
+    size_after_1 = len(_DEFAULT_GEMM_MOD._call_cache)
+    out2 = gemm(A2, B2, cu_seqlens_m=cu2, tuned=False)
+    size_after_2 = len(_DEFAULT_GEMM_MOD._call_cache)
+    assert size_after_1 >= size_before and size_after_2 == size_after_1
+
+    ref1 = gemm_ref(A1.float(), B1.float(), cu_seqlens_m=cu1)
+    pt1 = gemm_ref(A1, B1, cu_seqlens_m=cu1)
+    ref2 = gemm_ref(A2.float(), B2.float(), cu_seqlens_m=cu2)
+    pt2 = gemm_ref(A2, B2, cu_seqlens_m=cu2)
+    assert (out1 - ref1).abs().max() < 2 * (pt1 - ref1).abs().max() + 1e-5
+    assert (out2 - ref2).abs().max() < 2 * (pt2 - ref2).abs().max() + 1e-5
+

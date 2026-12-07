@@ -186,7 +186,7 @@ def config_supports(
     if gather_A:
         if cn != 1:
             return False
-        if cap == 9 and (config.tile_n == 208 or config.is_dynamic_persistent):
+        if cap == 9 and config.tile_n == 208:
             return False
     return True
 
