@@ -66,7 +66,9 @@ def assume_stride_divisibility(tensor):
     return cute.make_tensor(tensor.iterator, cute.make_layout(tensor.shape, stride=new_stride))
 
 
-def setup_epi_tensor(gemm, tensor, epi_tile=None, op_type="store", stage=None):
+def setup_epi_tensor(
+    gemm, tensor, epi_tile=None, op_type="store", stage=None, zero_fill: bool = False
+):
     """Create copy metadata + smem layout for a supplemental epilogue tensor.
 
     Args:
@@ -74,6 +76,7 @@ def setup_epi_tensor(gemm, tensor, epi_tile=None, op_type="store", stage=None):
         tensor: The global memory tensor to set up for the epilogue.
         epi_tile: Epilogue tile shape. Defaults to gemm.epi_tile.
         op_type: "store" or "load".
+        zero_fill: Under varlen_m loads, rag the TMA descriptor so OOB rows zero-fill.
 
     Returns:
         (copy_atom, tensor, smem_layout_staged, epi_tile). copy_atom is None for pre-TMA archs.
@@ -86,12 +89,11 @@ def setup_epi_tensor(gemm, tensor, epi_tile=None, op_type="store", stage=None):
     layout = LayoutEnum.from_tensor(tensor)
     utils_cls = blackwell_helpers if gemm.arch >= 100 else sm90_utils
     smem_layout_staged = utils_cls.make_smem_layout_epi(dtype, layout, epi_tile, stage)
-    # Ragging-for-TMA is for varlen_m stores that need a per-batch row offset baked
-    # into the TMA descriptor. Loads don't currently support varlen_m, so skip the
-    # ragging conversion.
-    if getattr(gemm, "varlen_m", False) and op_type != "load":
+    # Ragging-for-TMA (2-extra-dim wraparound, ptr_shift=False): always for varlen_m
+    # stores, and for varlen_m loads when an active M-fold sink needs OOB rows zero-filled.
+    if getattr(gemm, "varlen_m", False) and (op_type != "load" or zero_fill):
         assert cute.rank(tensor) == 2, (
-            f"varlen_m epilogue store expects rank-2 packed tensor, got rank {cute.rank(tensor)}"
+            f"varlen_m epilogue tensor expects rank-2 packed tensor, got rank {cute.rank(tensor)}"
         )
         tma_input = copy_utils.create_ragged_tensor_for_tma(tensor, ragged_dim=0, ptr_shift=False)
     else:
@@ -1333,7 +1335,12 @@ class TileLoad(EpiOp):
         setattr(gemm, self._dtype_gemm_attr(), tensor.element_type)
         epi_tile = self.epi_tile_fn(gemm, gemm.epi_tile) if self.epi_tile_fn else None
         tma_atom, tma_tensor, smem_layout, epi_tile_out = setup_epi_tensor(
-            gemm, tensor, epi_tile=epi_tile, op_type="load", stage=gemm.epi_c_stage
+            gemm,
+            tensor,
+            epi_tile=epi_tile,
+            op_type="load",
+            stage=gemm.epi_c_stage,
+            zero_fill=gemm.epilogue_zero_fill_varlen_m(args),
         )
         return {
             self._tma_atom_key(): tma_atom,
@@ -2191,7 +2198,7 @@ class ColVecReduce(VecReduce):
                         gColVec[row_idx] = self._finalize(tuple(v[m] for v in vals_m))
 
 
-def _varlen_segmented_reduce(row_vals, cu_seqlens_m, tile_m_cta, combine="add"):
+def _varlen_segmented_reduce(row_vals, cu_seqlens_m, tile_m_cta, combine="add", identity=0.0):
     """Graph-safe per-sequence fold of tile-row partials laid out at
     ``start[b] = cu_seqlens_m[b] // tile_m_cta + b`` (length ``tiles[b]``).
 
@@ -2203,7 +2210,7 @@ def _varlen_segmented_reduce(row_vals, cu_seqlens_m, tile_m_cta, combine="add"):
 
     num_seqs = cu_seqlens_m.shape[0] - 1
     if num_seqs == 0 or row_vals.shape[0] == 0:
-        return row_vals.new_zeros((num_seqs, *row_vals.shape[1:]))
+        return row_vals.new_full((num_seqs, *row_vals.shape[1:]), identity)
     seq_idx = torch.arange(num_seqs, device=cu_seqlens_m.device, dtype=cu_seqlens_m.dtype)
     seqlens = cu_seqlens_m[1:] - cu_seqlens_m[:-1]
     tiles = torch.div(seqlens + (tile_m_cta - 1), tile_m_cta, rounding_mode="floor")
@@ -2212,15 +2219,16 @@ def _varlen_segmented_reduce(row_vals, cu_seqlens_m, tile_m_cta, combine="add"):
     row_idx = torch.arange(row_vals.shape[0], device=row_vals.device, dtype=starts.dtype)
     seg = torch.searchsorted(starts[1:], row_idx, right=True)
     seg_ids = torch.where(row_idx < ends[seg], seg, num_seqs)
-    out = row_vals.new_zeros((num_seqs + 1, *row_vals.shape[1:]))
+    out = row_vals.new_full((num_seqs + 1, *row_vals.shape[1:]), identity)
     if combine == "add":
         out.index_add_(0, seg_ids, row_vals)
     else:
-        assert combine == "max", f"unsupported varlen segmented combine {combine!r}"
+        assert combine in ("max", "min"), f"unsupported varlen segmented combine {combine!r}"
         idx = seg_ids
         if row_vals.ndim > 1:
             idx = idx.view((-1,) + (1,) * (row_vals.ndim - 1)).expand_as(row_vals)
-        out.scatter_reduce_(0, idx, row_vals, reduce="amax", include_self=True)
+        reduce_op = "amax" if combine == "max" else "amin"
+        out.scatter_reduce_(0, idx, row_vals, reduce=reduce_op, include_self=True)
     return out[:-1]
 
 
@@ -2245,8 +2253,9 @@ class RowVecReduce(VecReduce):
         ``floor(cu_seqlens_m[b] / tile_m_cta) + b`` via segmented reduction
         (device-only, graph-safe, sequences strictly independent); gap and tail
         rows route into a discarded sentinel bucket."""
-        assert self.zero_is_identity()
-        return _varlen_segmented_reduce(partials, cu_seqlens_m, tile_m_cta, combine=self.combine)
+        return _varlen_segmented_reduce(
+            partials, cu_seqlens_m, tile_m_cta, combine=self.combine, identity=self._identity()
+        )
 
     @cute.jit
     def end_loop_stage(
@@ -2602,11 +2611,12 @@ class ScalarReduce(EpiOp):
         return partials if self.atomic else self._op.host_reduce(partials, (-2, -1))
 
     def host_finalize_varlen(self, partials, cu_seqlens_m, tile_m_cta):
-        assert self.zero_is_identity()
         if self.atomic:
             return partials
         row_vals = self._op.host_reduce(partials, -1)
-        return _varlen_segmented_reduce(row_vals, cu_seqlens_m, tile_m_cta, combine=self.combine)
+        return _varlen_segmented_reduce(
+            row_vals, cu_seqlens_m, tile_m_cta, combine=self.combine, identity=self._identity()
+        )
 
     def host_fake_arg(self, key, fctx):
         dtype, ndim = key
@@ -3234,7 +3244,7 @@ class GroupedColStatsOut(EpiOp):
         if const_expr(cute.rank(param) == 3):
             mOut = param[batch_idx, None, None]
         elif const_expr(varlen_manager.varlen_m):
-            mOut = cute.domain_offset((varlen_manager.params.cu_seqlens_m[batch_idx],), param)
+            mOut = cute.domain_offset((varlen_manager.params.cu_seqlens_m[batch_idx], None), param)
         else:
             mOut = param
         limit_g = mOut.shape[1]

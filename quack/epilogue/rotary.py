@@ -199,8 +199,7 @@ class RotaryCosSinTMALoad(TileLoad):
     at column ``output_col % head_dim`` (redundant loads across heads hit L2).
     The smem stage then holds exactly the subtile-aligned cos/sin slice, so
     the whole TileLoad consumer path (S2R, staging, pipeline tx accounting)
-    is inherited unchanged. Dense-only for now (TMA loads have no varlen_m
-    ragged-descriptor path; use the LDG op under varlen).
+    is inherited unchanged (including varlen_m via offset_batch_epi).
     """
 
     def __init__(self, name):
@@ -229,12 +228,8 @@ class RotaryCosSinTMALoad(TileLoad):
         varlen_manager,
         epi_pipeline,
     ):
-        assert not varlen_manager.varlen_m, (
-            "RotaryCosSinTMALoad does not support varlen_m; use "
-            "rotary_cos_sin_load(name, tma=False) (rope_table_ldg_epi / qk_rope_ldg_epi)"
-        )
-        # The TMA prep appends a stride-0 batch mode; slice it off (all
-        # batches share the table).
+        # Dense: the TMA prep appends a stride-0 batch mode (all batches share
+        # the table). varlen_m: rank-2 (total_m, head_dim) offset by cu_seqlens_m.
         tensor = varlen_manager.offset_batch_epi(getattr(params, self.name), tile_coord_mnkl[3])
         head_dim = const_expr(tensor.shape[1])
         tile_M, tile_N = gemm.cta_tile_shape_mnk[0], gemm.cta_tile_shape_mnk[1]

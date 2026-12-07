@@ -10,7 +10,14 @@ import dataclasses
 import functools
 
 import pytest
-from quack.epilogue.ops import ColVecReduce, OnlineLSEReduce, RowVecReduce, Scalar, TileLoad
+from quack.epilogue.ops import (
+    ColVecReduce,
+    OnlineLSEReduce,
+    RowVecReduce,
+    Scalar,
+    ScalarReduce,
+    TileLoad,
+)
 from quack.epilogue.frontend import gemm_epilogue, pack, unpack
 from quack.gemm_config import cta_tile_shape_m
 import math
@@ -2917,10 +2924,9 @@ def test_epi_mod_varlen_rms_partial():
     _rel_check(sqsum, (y * y).unflatten(-1, (n_tiles, tile_N)).sum(-1), "sqsum", tol=1e-3)
 
 
-def test_epi_mod_varlen_rope():
-    """Varlen RoPE — the epirope capability: table indexed by global flattened
-    row (per the op's contract), pre-gathered here to per-segment positions.
-    Uses the LDG table op (rope_table_ldg_epi): TMA loads have no varlen path."""
+@pytest.mark.parametrize("use_tma", [False, True])
+def test_epi_mod_varlen_rope(use_tma):
+    """Varlen RoPE — both LDG (rope_table_ldg_epi) and TMA (rope_table_epi) ops."""
     device = "cuda"
     seqlens, k, head_dim, heads = [200, 184], 736, 128, 4
     n = head_dim * heads
@@ -2934,7 +2940,8 @@ def test_epi_mod_varlen_rope():
     ang = pos[:, None] * inv_freq[None, :]  # (total_m, head_dim/2)
     table = torch.stack([ang.cos(), ang.sin()], dim=-1).reshape(total_m, head_dim).contiguous()
 
-    rope_table_ldg_epi.gemm(
+    mod = rope_table_epi if use_tma else rope_table_ldg_epi
+    mod.gemm(
         A,
         B,
         D,
@@ -3742,3 +3749,194 @@ def test_epi_mod_varlen_gather_rowvec_sink(use_tma_gather):
     _rel_check(D, refD, "D")
     _rel_check(seq[0], refD[:200].sum(0), "colsum seq0", tol=1e-3)
     _rel_check(seq[1], refD[200:].sum(0), "colsum seq1", tol=1e-3)
+
+
+def _varlen_tile_load_fn(acc, extra):
+    y = acc + extra
+    return {"D": y, "colsum": y}
+
+
+_varlen_tile_load_mod = gemm_epilogue(
+    ops={"extra": TileLoad("extra")},
+    reduces={"colsum": RowVecReduce("colsum", optional=True)},
+)(_varlen_tile_load_fn)
+
+
+@pytest.mark.parametrize("with_sink", [False, True])
+def test_epi_mod_varlen_m_tile_load(with_sink):
+    """TileLoad under varlen_m: plain (offset_batch_epi) and ragged zero_fill (with M-fold sink)."""
+    device = "cuda"
+    seqlens, k, n = [200, 0, 184], 256, 512
+    total_m, cu, A, B = _varlen_setup(seqlens, k, n, device, 35)
+    extra = torch.randn((total_m, n), device=device, dtype=torch.bfloat16) * 0.5
+    want_sinks = ("colsum",) if with_sink else ()
+    res = _varlen_tile_load_mod(
+        A, B.mT, cu_seqlens_m=cu, tuned=False, want_sinks=want_sinks, extra=extra
+    )
+    ref = _varlen_ref_x(A, B, cu) + extra.float()
+    _rel_check(res["D"], ref, "D")
+    if with_sink:
+        _rel_check(res["colsum"][0], ref[:200].sum(0), "colsum seq0", tol=1e-3)
+        assert torch.all(res["colsum"][1] == 0)
+        _rel_check(res["colsum"][2], ref[200:].sum(0), "colsum seq2", tol=1e-3)
+
+
+def test_epi_mod_varlen_m_acc_prepass():
+    """acc_prepass (GroupedColStatsBase + GroupedColStatsOut) under varlen_m."""
+    _skip_unless_acc_prepass()
+    device = "cuda"
+    seqlens, k, head_dim, heads = [200, 0, 184], 256, 128, 4
+    n = head_dim * heads
+    total_m, cu, A, B = _varlen_setup(seqlens, k, n, device, 36)
+    w = torch.randn(head_dim, device=device, dtype=torch.float32).abs() + 0.5
+    D = torch.empty((total_m, n), device=device, dtype=torch.bfloat16)
+    rstd_out = torch.empty((total_m, heads), device=device, dtype=torch.float32)
+    qknorm_epi.gemm(
+        A,
+        B,
+        D,
+        epi_args=dict(qk=w, w=w.repeat(heads), rstd_out=rstd_out),
+        tile_M=128,
+        tile_N=128,
+        cluster_M=1,
+        cluster_N=1,
+        cu_seqlens_m=cu,
+    )
+    x = _varlen_ref_x(A, B, cu)
+    _rel_check(D, _qknorm_ref(x, w, 1e-6), "D")
+    rstd_ref = torch.rsqrt(x.unflatten(-1, (heads, head_dim)).pow(2).mean(-1) + 1e-6)
+    _rel_check(rstd_out, rstd_ref, "rstd_out", tol=1e-3)
+
+
+def _signed_max_min_varlen_fn(acc):
+    return {
+        "D": acc,
+        "rmax": acc,
+        "rmin": acc,
+        "smax": acc,
+        "smin": acc,
+        "smax_at": acc,
+    }
+
+
+_signed_max_min_varlen_mod = gemm_epilogue(
+    reduces={
+        "rmax": RowVecReduce("rmax", combine="max"),
+        "rmin": RowVecReduce("rmin", combine="min"),
+        "smax": ScalarReduce("smax", combine="max"),
+        "smin": ScalarReduce("smin", combine="min"),
+        "smax_at": ScalarReduce("smax_at", combine="max", atomic=True),
+    }
+)(_signed_max_min_varlen_fn)
+
+
+def test_epi_mod_varlen_m_signed_max_min_sinks():
+    """Signed max/min RowVecReduce & ScalarReduce under varlen_m with ragged + empty sequences."""
+    device = "cuda"
+    torch.random.manual_seed(37)
+    seqlens = [150, 0, 140]
+    total_m, k, n = sum(seqlens), 128, 312
+    cu = torch.tensor([0, 150, 150, 290], dtype=torch.int32, device=device)
+    # seq 0: strictly negative outputs (catches 0-clamping on signed max)
+    # seq 2: strictly positive outputs (catches 0-clamping on signed min)
+    A = torch.empty((total_m, k), device=device, dtype=torch.bfloat16)
+    A[:150] = -(torch.rand((150, k), device=device, dtype=torch.bfloat16) + 0.5) / math.sqrt(k)
+    A[150:] = (torch.rand((140, k), device=device, dtype=torch.bfloat16) + 0.5) / math.sqrt(k)
+    B = (torch.rand((3, n, k), device=device, dtype=torch.bfloat16) + 0.5) / math.sqrt(k)
+
+    res = _signed_max_min_varlen_mod(A, B.mT, cu_seqlens_m=cu, tuned=False)
+    ref = _varlen_ref_x(A, B, cu)
+    _rel_check(res["D"], ref, "D")
+    # seq 0 (negative)
+    assert res["smax"][0].item() < 0 and res["smax_at"][0].item() < 0
+    torch.testing.assert_close(res["rmax"][0], ref[:150].amax(0), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["rmin"][0], ref[:150].amin(0), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["smax"][0], ref[:150].amax(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["smax_at"][0], ref[:150].amax(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["smin"][0], ref[:150].amin(), atol=2e-2, rtol=2e-2)
+    # seq 1 (empty)
+    assert torch.all(res["rmax"][1] == float("-inf"))
+    assert torch.all(res["rmin"][1] == float("inf"))
+    assert res["smax"][1].item() == float("-inf")
+    assert res["smax_at"][1].item() == float("-inf")
+    assert res["smin"][1].item() == float("inf")
+    # seq 2 (positive)
+    assert res["smin"][2].item() > 0
+    torch.testing.assert_close(res["rmax"][2], ref[150:].amax(0), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["rmin"][2], ref[150:].amin(0), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["smax"][2], ref[150:].amax(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["smax_at"][2], ref[150:].amax(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["smin"][2], ref[150:].amin(), atol=2e-2, rtol=2e-2)
+
+
+def _stats_only_varlen_fn(acc):
+    return {"sqsum": acc}
+
+
+_stats_only_varlen_mod = gemm_epilogue(reduces={"sqsum": ScalarReduce("sqsum", transform="sq")})(
+    _stats_only_varlen_fn
+)
+
+
+@pytest.mark.parametrize("gather_A", [False, True])
+def test_epi_mod_varlen_m_stats_only_no_d(gather_A):
+    """varlen_m with store_d=False and no aux tile outputs (stats-only GEMM)."""
+    device = "cuda"
+    torch.random.manual_seed(38)
+    seqlens = [150, 0, 140]
+    total_m, k, n = sum(seqlens), 128, 256
+    cu = torch.tensor([0, 150, 150, 290], dtype=torch.int32, device=device)
+    if gather_A:
+        A_src = torch.randn((total_m * 2, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+        A_idx = torch.randperm(total_m * 2, device=device, dtype=torch.int32)[:total_m]
+        A_eff = A_src[A_idx]
+    else:
+        A_src, A_idx = (
+            torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k),
+            None,
+        )
+        A_eff = A_src
+    B = torch.randn((3, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    res = _stats_only_varlen_mod(
+        A_src, B.mT, store_d=False, cu_seqlens_m=cu, A_idx=A_idx, tuned=False
+    )
+    assert "D" not in res
+    ref = _varlen_ref_x(A_eff, B, cu)
+    torch.testing.assert_close(res["sqsum"][0], ref[:150].pow(2).sum(), atol=2e-2, rtol=1e-2)
+    assert res["sqsum"][1].item() == 0.0
+    torch.testing.assert_close(res["sqsum"][2], ref[150:].pow(2).sum(), atol=2e-2, rtol=1e-2)
+
+
+def test_epi_mod_varlen_m_blockscaled():
+    """EpiMod with BlockScaledOperand (MXFP8) + varlen_m on SM100/SM120."""
+    if _quack_capability() not in (10, 11, 12):
+        pytest.skip("Blockscaled GEMM requires SM100/SM110/SM120")
+    from quack.blockscaled.operand import BlockScaledOperand
+    from quack.blockscaled.utils import create_blockscaled_varlen_m_operands
+
+    seqlens = [100, 200, 150]
+    n, k = 512, 256
+    torch.manual_seed(39)
+    a_ref_dq, b_ref_dq, qa, qb, sfa, sfb, cu = create_blockscaled_varlen_m_operands(
+        len(seqlens),
+        0,
+        n,
+        k,
+        32,
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E8M0FNU,
+        seqlens_m=seqlens,
+        b_major="k",
+    )
+    B = qb.permute(2, 1, 0)  # (n, k, L) -> (L, k, n)
+    A_op = BlockScaledOperand.from_parts(qa, sfa, "mxfp8_e4m3")
+    B_op = BlockScaledOperand.from_parts(B, sfb, "mxfp8_e4m3", quant_dim=-2)
+    mod = linear_act_mod("silu")
+    res = mod(A_op, B_op, cu_seqlens_m=cu, store_d=False, tuned=False)
+    ref = torch.cat(
+        [
+            torch.nn.functional.silu(a_ref_dq[s:e] @ b_ref_dq[i].mT)
+            for i, (s, e) in enumerate(zip(cu[:-1].tolist(), cu[1:].tolist()))
+        ]
+    )
+    _rel_check(res["mAuxOut"], ref, "postact", tol=2e-2)

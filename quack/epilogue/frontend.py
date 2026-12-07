@@ -899,8 +899,8 @@ class EpiMod(GemmMod):
                 )
             return plan
         if blockscaled:
-            if varlen_m or gather_A:
-                raise ValueError("blockscaled GEMM does not support varlen/gather yet")
+            if gather_A:
+                raise ValueError("blockscaled GEMM does not support gather_A yet")
             if tile_K is not None:
                 raise ValueError("blockscaled GEMM derives tile_K from the MMA instruction")
         if varlen_m:
@@ -917,8 +917,6 @@ class EpiMod(GemmMod):
                 raise ValueError("varlen_m: A is (total_m, k), k-major")
             if D is not None and (D.ndim != 2 or D.stride(-1) != 1):
                 raise ValueError("varlen_m: D is (total_m, n), n-major")
-            if self.prepass is not None:
-                raise ValueError("acc prepass + varlen: not supported yet")
         if gather_A:
             if not varlen_m:
                 raise ValueError("gather_A requires varlen")
@@ -955,17 +953,16 @@ class EpiMod(GemmMod):
         n = n_gemm
         if varlen_m:
             # total_m for operand inference (colvec length); A rows differ
-            # under gather_A, so prefer an output's leading extent.
+            # under gather_A, so prefer an output's leading extent, falling back
+            # to A_idx / A when store_d=False with no aux tile outputs (e.g. stats-only).
             ref_t = (
                 D
                 if D is not None
                 else next(
                     (epi_args.get(o) for o in self.outputs if epi_args.get(o) is not None),
-                    None,
+                    A_idx if gather_A else A,
                 )
             )
-            if ref_t is None:
-                raise ValueError("varlen_m needs D or an aux output")
             m = ref_t.shape[0]
         else:
             m = A.shape[-2]
@@ -1082,7 +1079,11 @@ class EpiMod(GemmMod):
                     kind = "col" if kind == "row" else "row"
             visit_kind = _pinned_visit_kind(pins[name]) if kind == "pinned" else kind
             if varlen_m and (visit_kind == "tile" or isinstance(pins.get(name), TileLoad)):
-                raise ValueError(f"operand '{name}': TileLoad does not support varlen_m yet")
+                if val.ndim != 2 or val.stride(-1) != 1:
+                    raise ValueError(
+                        f"operand '{name}': varlen_m TileLoad expects rank-2 N-major tensor, "
+                        f"got shape {tuple(val.shape)} stride {tuple(val.stride())}"
+                    )
             batch_l = B.shape[0] if B.ndim == 3 else 1
             if kind == "pinned":
                 validate = getattr(pins[name], "host_validate", None)
@@ -1135,18 +1136,6 @@ class EpiMod(GemmMod):
                     batch=batch,
                     varlen_m=varlen_m,
                     epi_args=epi_args,
-                )
-            if (
-                varlen_m
-                and getattr(op, "folds_m", False)
-                and not getattr(op, "zero_is_identity", lambda: True)()
-            ):
-                # Zero-filled OOB rows (the varlen ragged-load contract) are an
-                # identity for add and transform="abs", but NOT for signed max.
-                raise ValueError(
-                    f"sink '{sink_name}': combine={op.combine!r}, "
-                    f"transform={getattr(op, 'transform', None)!r} M-fold reduces are not "
-                    "supported under varlen_m"
                 )
             alloc = getattr(op, "sink_alloc_shape", None)
             if alloc is not None:
@@ -1212,8 +1201,17 @@ class EpiMod(GemmMod):
             fmt_a, fmt_b = resolve_blockscaled_formats(bs_format_a, bs_format_b)
             a_mma_dtype = fmt_a.to_cutlass_dtype()
             b_mma_dtype = fmt_b.to_cutlass_dtype()
+            num_batches = cu_seqlens_m.shape[0] - 1 if varlen_m else None
             sf_dtype, sf_vec_size = validate_blockscaled_sf(
-                A, B, SFA, SFB, device_capacity, b_kn=b_kn, fmt_a=fmt_a, fmt_b=fmt_b
+                A,
+                B,
+                SFA,
+                SFB,
+                device_capacity,
+                num_batches=num_batches,
+                b_kn=b_kn,
+                fmt_a=fmt_a,
+                fmt_b=fmt_b,
             )
         visit_sig = tuple(
             (name, _pinned_visit_kind(pins[name]) if name in pins else kind)
