@@ -98,6 +98,11 @@ class VarlenManager:
         else:
             return self._len_m_static
 
+    @property
+    def len_k_reads_gmem(self) -> bool:
+        """Constexpr: whether len_k(batch_idx) reads cu_seqlens_k from global memory."""
+        return const_expr(self.varlen_k)
+
     def len_k(self, batch_idx: Int32) -> Int32:
         if const_expr(self.varlen_k):
             return self.params.cu_seqlens_k[batch_idx + 1] - self.params.cu_seqlens_k[batch_idx]

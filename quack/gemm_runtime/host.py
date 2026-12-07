@@ -757,13 +757,17 @@ def build_gemm_epi_plan(
     c_dtype = torch2cute_dtype_map[C.dtype] if C is not None else None
 
     split_k_mode = SplitKMode.SERIAL if split_k == 1 else SplitKMode(split_k_mode)
-    if device_capacity[0] in (10, 11) and not varlen_k and owned_fmt is None:
-        # Dense K=0 specialization for SM100: TMEM is never written, so the
-        # epilogue must zero the accumulator (see GemmSm100._k_zero). Keyed
-        # through post_init_attrs so K>0 cubins carry no runtime branch.
-        # A-slot contraction dim: last, or second-last under swap_ab (the
-        # A slot then holds caller B (k, n)).
-        if A.shape[-2 if swap_ab else -1] == 0:
+    if device_capacity[0] in (9, 10, 11) and not varlen_k:
+        # Dense K=0 accumulator-zeroing specialization (SM90/SM100/SM110): a
+        # 0-iteration MMA loop never runs the first zero-init MMA, leaving SM90
+        # acc regs / SM100 TMEM stale. Keyed through post_init_attrs so K>0
+        # cubins carry no runtime zero-fill branch. (SM120 always zeroes acc;
+        # PDL ordering for K=0 is handled directly in-kernel via len_k == 0.)
+        # Logical contraction dim: transform_dims[1] for layout-owning A
+        # transforms, otherwise the A-slot contraction axis (last, or
+        # second-last under swap_ab where the A slot holds caller B (k, n)).
+        k_dim = transform_dims[1] if owned_fmt is not None else A.shape[-2 if swap_ab else -1]
+        if k_dim == 0:
             post_init_attrs = (*post_init_attrs, ("_k_zero", True))
     ops = _ops_by_name(GemmCls)
     resolved_concat = _resolve_concat_layout(

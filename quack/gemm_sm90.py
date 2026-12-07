@@ -17,7 +17,6 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.cute.nvgpu import cpasync, warp, warpgroup
 import cutlass.utils.hopper_helpers as sm90_utils
 from cutlass import Int32, Float32, Float16, Boolean, const_expr
-from cutlass.experimental import primitives as prims
 from cutlass.memory import SmemPartition
 from cutlass.tensor_utils import LayoutEnum
 
@@ -194,6 +193,7 @@ class GemmSm90(GemmTmaBase):
         if self.use_clc_persistence:
             assert self.arch == 100
         self.use_pdl = use_pdl
+        self._k_zero = False
         if self.pingpong:
             assert self.is_persistent, "Pingpong gemm requires persistent scheduler"
         # A-operand transform (quack/operand_transform/): a factory gemm ->
@@ -940,6 +940,7 @@ class GemmSm90(GemmTmaBase):
 
         varlen_m = const_expr(varlen_params.cu_seqlens_m is not None)
         varlen_k = const_expr(varlen_params.cu_seqlens_k is not None)
+        sched_reads_gmem = const_expr(TileSchedulerCls.work_decode_reads_gmem(tile_sched_params))
         assert not (varlen_m and varlen_k)
         if const_expr(self.gather_A):
             assert varlen_m or varlen_k
@@ -1042,7 +1043,7 @@ class GemmSm90(GemmTmaBase):
             ):
                 # PDL: wait for prior kernel before any TMA loads (matches cutlass C++ sm90 mainloop producer)
                 if const_expr(self.use_pdl):
-                    prims.griddepcontrol(prims.GridDepAction.WAIT)
+                    cute.arch.griddepcontrol_wait()
                 # Multicast geometry for the load TMA copies: the atoms carry
                 # the multicast op + box split, and each copy site partitions
                 # over its operand's CTA layout with the matching mask. A-side
@@ -1269,12 +1270,19 @@ class GemmSm90(GemmTmaBase):
             epi_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.epi_c_stage
             )
-            # PDL: the varlen initial-work scan reads cu_seqlens from gmem
-            # the predecessor may still be writing; decoding (and caching) a
-            # stale partition desyncs the math warps from the load warp.
-            # Varlen only: dense decode reads no gmem.
-            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
-                prims.griddepcontrol(prims.GridDepAction.WAIT)
+            # PDL: math warpgroups rely on transitive ordering from AB-load via
+            # ab_pipeline.consumer_wait() inside self.mma(). Wait directly when
+            # gmem is read before that barrier (scheduler work decode or varlen
+            # len_k); for dense split_k==1, guard K=0 once per CTA using the
+            # kernel-arg len_k (no gmem read, no stall on K>0).
+            math_needs_pdl_wait = const_expr(
+                self.use_pdl and (sched_reads_gmem or varlen_manager.len_k_reads_gmem)
+            )
+            if const_expr(math_needs_pdl_wait):
+                cute.arch.griddepcontrol_wait()
+            elif const_expr(self.use_pdl and self.split_k == 1):
+                if varlen_manager.len_k(Int32(0)) == 0:
+                    cute.arch.griddepcontrol_wait()
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
             if const_expr(self.pingpong):
@@ -1355,8 +1363,14 @@ class GemmSm90(GemmTmaBase):
                         # the epilogue reads acc (mirrors fp8_slow_accum)
                         if k_tile_cnt > 0:
                             acc.store(acc_slow.load())
-                if const_expr(varlen_k or self.split_k > 1):
+                if const_expr(varlen_k or self.split_k > 1 or self._k_zero):
                     if k_tile_cnt == 0:
+                        if const_expr(
+                            self.use_pdl and self.split_k > 1 and not math_needs_pdl_wait
+                        ):
+                            # Empty split-K tile skips ab_pipeline.consumer_wait;
+                            # wait on PDL before the epilogue touches gmem.
+                            cute.arch.griddepcontrol_wait()
                         acc.fill(0.0)
                 iket.range_pop()
 
@@ -1514,7 +1528,7 @@ class GemmSm90(GemmTmaBase):
 
             # PDL: hint next kernel to launch (matches cutlass C++ sm90 consumer)
             if const_expr(self.use_pdl):
-                prims.griddepcontrol(prims.GridDepAction.LAUNCH_DEPENDENTS)
+                cute.arch.griddepcontrol_launch_dependents()
 
             # Wait for D store complete
             if const_expr(not self.pingpong):
