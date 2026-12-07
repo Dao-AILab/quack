@@ -881,12 +881,6 @@ class GemmBase:
                 "AllGather+GEMM does not support varlen_m"
             )
             assert self.split_k == 1, "split_k does not support varlen_m"
-            has_epi_tile_store = any(
-                getattr(epilogue_args, op.name, None) is not None
-                for op in getattr(type(self), "_epi_ops", ())
-                if op.is_tile_store()
-            )
-            assert (mD is not None) or has_epi_tile_store or (not self.gather_A)
             problem_shape_ntile_mnl = (
                 None,
                 cute.ceil_div(cute.size(mB, mode=[0]), self.cta_tile_shape_mnk[1]),
@@ -909,6 +903,7 @@ class GemmBase:
                 tile_shape_mn=self.cta_tile_shape_mnk[:2],
                 cluster_shape_mnk=self.cluster_shape_mnk,
                 tile_count_semaphore=scheduler_args.tile_count_semaphore,
+                batch_idx_permute=scheduler_args.batch_idx_permute,
                 persistence_mode=persistence_mode,
             )
         return tile_sched_args
@@ -1193,7 +1188,7 @@ class GemmTmaBase(GemmBase):
         tma_atom_d, tma_tensor_d = None, None
         if const_expr(mD is not None):
             tma_atom_d, tma_tensor_d = self._make_tma_epi_atoms_and_tensors(
-                copy_utils.create_ragged_tensor_for_tma(mD, ragged_dim=0, ptr_shift=True)
+                copy_utils.create_ragged_tensor_for_tma(mD, ragged_dim=0, ptr_shift=False)
                 if varlen_m
                 else mD,
                 self.epi_smem_layout_staged,

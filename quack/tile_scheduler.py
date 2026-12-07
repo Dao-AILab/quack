@@ -945,8 +945,9 @@ class TileScheduler:
         elif const_expr(params.persistence_mode == PersistenceMode.DYNAMIC):
             next_work_linear_idx = Int32(0)
             if cute.arch.lane_idx() == 0:
-                # If varlen_m, problem_shape_ncluster_mnl[0] is None, so we use atomic_add
-                # instead of atomic_inc, and at the end of the kernel must reset the semaphore to 0.
+                # If varlen_m, problem_shape_ncluster_mnl[0] is None (exact tile count is
+                # unknown on host), so use atomic_add instead of wrapping atomic_inc; the
+                # host allocates a fresh zero-initialized semaphore per launch.
                 if const_expr(params.problem_shape_ncluster_mnl[0] is not None):
                     next_work_linear_idx = num_persistent_clusters + prims.atomicrmw(
                         prims.AtomicOp.INC,
@@ -1301,6 +1302,7 @@ class VarlenMTileSchedulerArguments:
     tile_shape_mn: cutlass.Constexpr[cute.Shape]
     cluster_shape_mnk: cutlass.Constexpr[cute.Shape]
     tile_count_semaphore: Optional[cute.Pointer] = None
+    batch_idx_permute: Optional[cute.Tensor] = None
     persistence_mode: cutlass.Constexpr[PersistenceMode] = PersistenceMode.NONE
     num_split_k: cutlass.Constexpr[int] = 1
 
@@ -1320,6 +1322,7 @@ class VarlenMTileScheduler(TileScheduler):
         num_clusters_in_group_fdd: FastDivmod
         tile_shape_mn: cutlass.Constexpr[cute.Shape]
         tile_count_semaphore: Optional[cute.Pointer]
+        batch_idx_permute: Optional[cute.Tensor]
         cluster_shape_mnk: cutlass.Constexpr[cute.Shape]
         persistence_mode: cutlass.Constexpr[PersistenceMode]
         num_split_k: cutlass.Constexpr[int] = 1
@@ -1376,6 +1379,7 @@ class VarlenMTileScheduler(TileScheduler):
                 args.tile_count_semaphore
                 if const_expr(args.persistence_mode == PersistenceMode.DYNAMIC)
                 else None,
+                args.batch_idx_permute,
                 args.cluster_shape_mnk,
                 args.persistence_mode,
             )
@@ -1480,17 +1484,25 @@ class VarlenMTileScheduler(TileScheduler):
         self, lane: Int32, bidb_start: Int32, block_size: cutlass.Constexpr[int]
     ) -> Int32:
         num_batch = self.params.problem_shape_ncluster_mnl[2]
-        batch_idx = lane + bidb_start
-        cur_cu_seqlen = Int32(0)
-        if batch_idx <= num_batch:
-            cur_cu_seqlen = self.params.cu_seqlens_m[batch_idx]
-        next_cu_seqlen = cute.arch.shuffle_sync_down(cur_cu_seqlen, offset=1)
-        seqlen = next_cu_seqlen - cur_cu_seqlen
-        return (
-            cute.ceil_div(seqlen, block_size)
-            if batch_idx < num_batch and lane < cute.arch.WARP_SIZE - 1
-            else Int32(0)
-        )
+        if const_expr(self.params.batch_idx_permute is None):
+            batch_idx = lane + bidb_start
+            cur_cu_seqlen = Int32(0)
+            if batch_idx <= num_batch:
+                cur_cu_seqlen = self.params.cu_seqlens_m[batch_idx]
+            next_cu_seqlen = cute.arch.shuffle_sync_down(cur_cu_seqlen, offset=1)
+            seqlen = next_cu_seqlen - cur_cu_seqlen
+            return (
+                cute.ceil_div(seqlen, block_size)
+                if batch_idx < num_batch and lane < cute.arch.WARP_SIZE - 1
+                else Int32(0)
+            )
+        else:
+            step_idx = lane + bidb_start
+            seqlen = Int32(0)
+            if step_idx < num_batch:
+                b = self.params.batch_idx_permute[step_idx]
+                seqlen = self.params.cu_seqlens_m[b + 1] - self.params.cu_seqlens_m[b]
+            return cute.ceil_div(seqlen, block_size) if step_idx < num_batch else Int32(0)
 
     @cute.jit
     def _delinearize_work_idx(
@@ -1556,8 +1568,13 @@ class VarlenMTileScheduler(TileScheduler):
                         num_clusters_cumulative, cute.arch.WARP_SIZE - 1
                     )
                     problems_end_tile += clusters_in_problems
+                    step_stride = const_expr(
+                        cute.arch.WARP_SIZE - 1
+                        if params.batch_idx_permute is None
+                        else cute.arch.WARP_SIZE
+                    )
                     if problems_end_tile <= next_tile_idx:
-                        batch_idx += cute.arch.WARP_SIZE - 1
+                        batch_idx += step_stride
                     if batch_idx >= num_batch:
                         batch_idx = Int32(num_batch)
                         problems_end_tile = next_tile_idx + 1
@@ -1597,7 +1614,10 @@ class VarlenMTileScheduler(TileScheduler):
         pid_m, pid_n = self._cluster_id_to_cta_id(
             cid_m, cid_n, rem_mn, block_zero_only=block_zero_only, loc=loc, ip=ip
         )
-        tile_coord_mnkl = (pid_m, pid_n, None, batch_idx)
+        out_batch_idx = batch_idx
+        if const_expr(params.batch_idx_permute is not None):
+            out_batch_idx = params.batch_idx_permute[batch_idx] if is_valid else Int32(num_batch)
+        tile_coord_mnkl = (pid_m, pid_n, None, out_batch_idx)
         self._current_batch_idx = batch_idx
         self._num_work_idx_before_cur_batch = num_work_idx_before_cur_batch
         self._cur_batch_end = cur_batch_end

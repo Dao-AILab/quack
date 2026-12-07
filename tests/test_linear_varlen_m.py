@@ -1001,3 +1001,36 @@ def test_gemm_dact_varlen_m_empty(zero_dim):
     dx, postact = out[0], out[1]
     assert dx.shape == (total_m, N)
     assert postact.shape == (total_m, N)
+
+
+@pytest.mark.parametrize("num_groups", [4, 40])
+@pytest.mark.parametrize("dynamic_scheduler", [False, True])
+def test_gemm_varlen_m_batch_idx_permute(num_groups, dynamic_scheduler):
+    """VarlenMTileScheduler with batch_idx_permute (small and >32-batch multi-window scans + empty)."""
+    device = "cuda"
+    torch.random.manual_seed(105 + num_groups)
+    if num_groups == 4:
+        seq_lens = torch.tensor([150, 0, 260, 100], dtype=torch.int32, device=device)
+        perm = torch.tensor([1, 3, 0, 2], dtype=torch.int32, device=device)
+    else:
+        seq_lens = torch.randint(0, 200, (num_groups,), dtype=torch.int32, device=device)
+        seq_lens[::7] = 0  # sprinkle empty sequences across multiple 32-lane scan windows
+        perm = torch.randperm(num_groups, dtype=torch.int32, device=device)
+    total_m = int(seq_lens.sum().item())
+    n, k = 384, 256
+    cu = torch.cat(
+        [torch.zeros(1, dtype=torch.int32, device=device), seq_lens.cumsum(0).to(torch.int32)]
+    )
+    A = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    B = torch.randn((num_groups, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    out = gemm(
+        A,
+        B,
+        cu_seqlens_m=cu,
+        batch_idx_permute=perm,
+        dynamic_scheduler=dynamic_scheduler,
+        tuned=False,
+    )
+    ref = gemm_ref(A.float(), B.float(), cu_seqlens_m=cu)
+    pt = gemm_ref(A, B, cu_seqlens_m=cu)
+    assert (out - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4

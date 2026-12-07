@@ -345,6 +345,13 @@ def _build_gemm_plan(
         assert not varlen and not gather_A, "AllGather+GEMM requires a dense GEMM"
         assert persistent, "AllGather+GEMM requires the persistent scheduler"
         assert split_k == 1, "AllGather+GEMM does not support split_k yet"
+    if batch_idx_permute is not None and varlen_m:
+        assert (
+            batch_idx_permute.ndim == 1 and batch_idx_permute.shape[0] == cu_seqlens_m.shape[0] - 1
+        ), (
+            f"batch_idx_permute must have shape ({cu_seqlens_m.shape[0] - 1},), "
+            f"got {tuple(batch_idx_permute.shape)}"
+        )
     if add_to_output:
         assert not varlen_m, "Add to output not supported with varlen_m"
     assert split_k >= 1, "split_k must be >= 1"

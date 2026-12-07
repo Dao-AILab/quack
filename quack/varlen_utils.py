@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Boolean, const_expr
+from cutlass import Int32, const_expr
 
 from quack import copy_utils
 from quack.cute_dsl_utils import mlir_namedtuple
@@ -41,8 +41,6 @@ class VarlenManager:
         len_m_static: Int32,
         len_k_static: Int32,
         len_n_static: Int32,
-        last_batch_idx: Int32 = Int32(-1),
-        is_group_changed: Boolean = Boolean(True),
         *,
         loc=None,
         ip=None,
@@ -51,8 +49,6 @@ class VarlenManager:
         self._len_m_static = len_m_static
         self._len_k_static = len_k_static
         self._len_n_static = len_n_static
-        self._last_batch_idx = last_batch_idx
-        self._is_group_changed = is_group_changed
         self.varlen_m = const_expr(params.cu_seqlens_m is not None)
         self.varlen_k = const_expr(params.cu_seqlens_k is not None)
         self.gather_A = const_expr(params.mAIdx is not None)
@@ -121,37 +117,29 @@ class VarlenManager:
         cu_seqlens: cute.Tensor,
         batch_idx: Int32,
         ragged_dim: int,
-        allow_ptr_shift: bool,
     ) -> cute.Tensor:
-        """Slice a 2D-logical varlen operand (plain rank 2, ptr_shift rank 3, or wrap rank 4)."""
+        """Slice a 2D-logical varlen operand (plain rank 2 or wrap-ragged rank 4)."""
         offset = cu_seqlens[batch_idx]
         extra_dims = const_expr(cute.rank(mT) - 2)
         if const_expr(extra_dims == 0):
             # Plain 2D tensor (e.g. gather_A or non-ragged load): avoid loading cu_seqlens[b + 1].
             offset_tuple = (offset, None) if const_expr(ragged_dim == 0) else (None, offset)
             return cute.domain_offset(offset_tuple, mT)
-        assert const_expr(extra_dims in (1, 2)), (
-            f"varlen GEMM operands have logical rank 2; expected TMA rank 2/3/4, got {cute.rank(mT)}"
-        )
-        ptr_shift = const_expr(extra_dims == 1)
-        assert const_expr(allow_ptr_shift or not ptr_shift), (
-            "ptr_shift=True (rank 3) ragged TMA is store-only and must not be used for loads"
+        assert const_expr(extra_dims == 2), (
+            f"varlen GEMM operands have logical rank 2; expected TMA rank 2 or 4 (ptr_shift=False), "
+            f"got {cute.rank(mT)}"
         )
         length = cu_seqlens[batch_idx + 1] - offset
         return copy_utils.offset_ragged_tensor(
-            mT, offset, length, ragged_dim=ragged_dim, ptr_shift=ptr_shift
+            mT, offset, length, ragged_dim=ragged_dim, ptr_shift=False
         )
 
     def offset_batch_A(self, mA_mkl: cute.Tensor, batch_idx: Int32) -> cute.Tensor:
         params = self.params
         if const_expr(self.varlen_m):
-            return self._offset_varlen_2d(
-                mA_mkl, params.cu_seqlens_m, batch_idx, ragged_dim=0, allow_ptr_shift=False
-            )
+            return self._offset_varlen_2d(mA_mkl, params.cu_seqlens_m, batch_idx, ragged_dim=0)
         elif const_expr(self.varlen_k):
-            return self._offset_varlen_2d(
-                mA_mkl, params.cu_seqlens_k, batch_idx, ragged_dim=1, allow_ptr_shift=False
-            )
+            return self._offset_varlen_2d(mA_mkl, params.cu_seqlens_k, batch_idx, ragged_dim=1)
         else:
             return mA_mkl[None, None, batch_idx]
 
@@ -199,18 +187,14 @@ class VarlenManager:
     def offset_batch_B(self, mB_nkl: cute.Tensor, batch_idx: Int32) -> cute.Tensor:
         params = self.params
         if const_expr(self.varlen_k):
-            return self._offset_varlen_2d(
-                mB_nkl, params.cu_seqlens_k, batch_idx, ragged_dim=1, allow_ptr_shift=False
-            )
+            return self._offset_varlen_2d(mB_nkl, params.cu_seqlens_k, batch_idx, ragged_dim=1)
         else:
             return mB_nkl[None, None, batch_idx]
 
     def offset_batch_epi(self, mD_mnl: cute.Tensor, batch_idx: Int32) -> cute.Tensor:
         params = self.params
         if const_expr(self.varlen_m):
-            return self._offset_varlen_2d(
-                mD_mnl, params.cu_seqlens_m, batch_idx, ragged_dim=0, allow_ptr_shift=True
-            )
+            return self._offset_varlen_2d(mD_mnl, params.cu_seqlens_m, batch_idx, ragged_dim=0)
         else:
             return mD_mnl[None, None, batch_idx]
 
@@ -221,8 +205,6 @@ class VarlenManager:
             self._len_m_static,
             self._len_k_static,
             self._len_n_static,
-            self._last_batch_idx,
-            self._is_group_changed,
         ]:
             obj_values = cutlass.extract_mlir_values(obj)
             values += obj_values
@@ -237,8 +219,6 @@ class VarlenManager:
                 self._len_m_static,
                 self._len_k_static,
                 self._len_n_static,
-                self._last_batch_idx,
-                self._is_group_changed,
             ],
             self._values_pos,
         ):

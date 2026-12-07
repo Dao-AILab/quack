@@ -93,7 +93,7 @@ def setup_epi_tensor(gemm, tensor, epi_tile=None, op_type="store", stage=None):
         assert cute.rank(tensor) == 2, (
             f"varlen_m epilogue store expects rank-2 packed tensor, got rank {cute.rank(tensor)}"
         )
-        tma_input = copy_utils.create_ragged_tensor_for_tma(tensor, ragged_dim=0, ptr_shift=True)
+        tma_input = copy_utils.create_ragged_tensor_for_tma(tensor, ragged_dim=0, ptr_shift=False)
     else:
         tma_input = tensor
     tma_atom, tma_tensor = gemm._make_tma_epi_atoms_and_tensors(

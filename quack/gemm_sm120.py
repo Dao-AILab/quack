@@ -852,10 +852,8 @@ class GemmSm120(GemmSm90):
         if const_expr(self.is_persistent):
             sched_pipeline = self.make_sched_pipeline(
                 cluster_layout_mnk,
-                # one-at-a-time consumption whenever pingpong is NOT in skip
-                # mode (the flag name is historical: varlen_k was the first
-                # such mode)
-                varlen_k=varlen_k
+                # one-at-a-time consumption whenever pingpong is NOT in skip mode
+                consume_every_slot=varlen_k
                 or self.split_k > 1
                 or (self.pingpong and not pingpong_sched_skip),
             )

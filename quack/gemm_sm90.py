@@ -971,9 +971,9 @@ class GemmSm90(GemmTmaBase):
         if const_expr(self.is_persistent):
             sched_pipeline = self.make_sched_pipeline(
                 cluster_layout_mnk,
-                # split_k > 1 makes per-tile k-tile counts dynamic, so pingpong consumes
-                # work tiles one at a time, exactly like varlen_k.
-                varlen_k=varlen_k or self.split_k > 1,
+                # varlen_k / split_k > 1 make per-tile k-tile counts dynamic, so pingpong
+                # consumes work tiles one at a time instead of skipping alternate slots.
+                consume_every_slot=varlen_k or self.split_k > 1,
             )
             # Keep scheduler scratch out of SharedStorage. A small buffer before
             # the 1024-byte aligned epilogue tensors can add a 1 KiB pad; CLC
@@ -1957,14 +1957,14 @@ class GemmSm90(GemmTmaBase):
             number_of_threads=2 * self.num_threads_per_warp_group,
         )
 
-    def make_sched_pipeline(self, cluster_layout_mnk: cute.Layout, varlen_k: bool):
+    def make_sched_pipeline(self, cluster_layout_mnk: cute.Layout, consume_every_slot: bool):
         sched_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
         cluster_size = cute.size(cluster_layout_mnk)
-        # Each warp will contribute 1 to the arrive count
-        # If pingpong and varlen_k, then all 8 mma warps will participate in the scheduler barrier
-        # at each round. If pingpong and not varlen_k, then only 4 mma warp will participate.
+        # Each warp will contribute 1 to the arrive count.
+        # When pingpong consumes every slot (varlen_k, split_k, CLC), all 8 mma warps
+        # participate in each scheduler round; in skip mode only 4 mma warps do.
         sched_consumer_warps_per_cta = (
-            self.mma_warp_groups if not (self.pingpong and not varlen_k) else 1
+            self.mma_warp_groups if not (self.pingpong and not consume_every_slot) else 1
         ) * 4 + self.num_ab_load_warps
         consumer_arrive_cnt = sched_consumer_warps_per_cta * cluster_size
         # One arrive per consumer warp (elected lane); consumer_mask=0 routes every CTA
