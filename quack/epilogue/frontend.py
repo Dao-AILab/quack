@@ -241,7 +241,6 @@ from quack.gemm_runtime.identity import (
 )
 from quack.gemm_config import (
     SplitKMode,
-    blockscaled_default_config,
     cta_tile_shape_m,
     default_config,
 )
@@ -1250,6 +1249,12 @@ class EpiMod(GemmMod):
                 if out_name not in {n for n, _ in visit_sig} | set(active_sinks):
                     raise ValueError(f"prepass out '{out_name}' must be a declared op")
             prepass_sig = tuple((n, k) for n, k in visit_sig if n in self.prepass_operand_names)
+            for pname, pkind in prepass_sig:
+                if pkind in ("tile", "c") or isinstance(pins.get(pname), TileLoad):
+                    raise ValueError(
+                        f"prepass operand '{pname}': TileLoad / C inputs are not staged "
+                        "during the accumulator prepass"
+                    )
         arg_forms = tuple(
             (name, pins[name].host_arg_form(epi_args[name]))
             for name, _ in kind_sig
@@ -2255,19 +2260,11 @@ class EpiMod(GemmMod):
                 operands["alpha"] = pts if existing_alpha is None else existing_alpha * pts
             A, B = A.qdata, B.qdata
         varlen_m = cu_seqlens_m is not None
+        varlen_k = cu_seqlens_k is not None
         b_kn = get_device_capacity(A.device)[0] >= 9
         B_d = B if b_kn else B.mT
         if transform_a is not None:
             transform_a = as_transform_mod(transform_a)
-        if config is not None:
-            cfg = config
-        elif SFA is not None:
-            cfg = blockscaled_default_config(
-                A.shape[-2], B.shape[-1], device_capacity=get_device_capacity(A.device)[0]
-            )
-        else:
-            cfg = self._default_config(A, B, transform_a)
-        dyn = dynamic_scheduler or cfg.is_dynamic_persistent
         out = dict(out)
         D = out.get("D")
         active_outputs = []
@@ -2288,14 +2285,12 @@ class EpiMod(GemmMod):
             if transform_a.owned_fmt is not None:
                 B_d = B  # the blob crosses kernel-native
                 n = n_full_plan = transform_a.padded_n(B)
-        if config is not None:
-            from quack.gemm_runtime.autotune import active_sfd_flags
+        from quack.gemm_runtime.autotune import active_sfd_flags, select_valid_config
 
-            lead_plan = self._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k)
-            caller_sinks_plan = {
-                k: operands[k] for k in active_sinks if operands.get(k) is not None
-            }
-            sfd_plan, sfd_col_plan, sfd_min_tile_n_plan = active_sfd_flags(self, operands)
+        lead_plan = self._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k)
+        caller_sinks_plan = {k: operands[k] for k in active_sinks if operands.get(k) is not None}
+        sfd_plan, sfd_col_plan, sfd_min_tile_n_plan = active_sfd_flags(self, operands)
+        if config is not None:
             self._validate_explicit_config(
                 config,
                 A=A,
@@ -2317,6 +2312,31 @@ class EpiMod(GemmMod):
                 operands=operands,
                 caller=f"{self.fn.__name__}.plan()",
             )
+            cfg = config
+        else:
+            cfg = select_valid_config(
+                self,
+                A.device,
+                lead_plan[-1],
+                n,
+                active_sinks,
+                A=A,
+                B=B,
+                transform_a=transform_a,
+                blockscaled=SFA is not None,
+                gather_A=A_idx is not None,
+                varlen_m=varlen_m,
+                varlen_k=varlen_k,
+                sfd=sfd_plan,
+                sfd_col=sfd_col_plan,
+                sfd_min_tile_n=sfd_min_tile_n_plan,
+                lead=lead_plan,
+                num_seqs=None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1,
+                caller_sinks=caller_sinks_plan,
+                operands=operands,
+                allow_oversized_sinks=False,
+            )
+        dyn = dynamic_scheduler or cfg.is_dynamic_persistent
         if transform_a is not None and transform_a.owned_fmt is None and transform_a.needs_operands:
             if not transform_operands:
                 raise ValueError(

@@ -224,7 +224,11 @@ class RotaryCosSinTMALoad(TileLoad):
 
     def tile_n_valid(self, tile_n: int, value) -> bool:
         head_dim = value.shape[-1]
-        return tile_n % head_dim == 0 or head_dim % tile_n == 0
+        if tile_n % head_dim == 0:
+            # TMA epi_tile N is up to 32 for 16-bit outputs; load_g2s_copy_fn asserts
+            # head_dim % epi_N == 0 when a tile covers >= 1 whole head.
+            return head_dim % 32 == 0
+        return head_dim % tile_n == 0
 
     def load_g2s_copy_fn(
         self,
@@ -236,8 +240,15 @@ class RotaryCosSinTMALoad(TileLoad):
         epi_pipeline,
     ):
         # Dense: the TMA prep appends a stride-0 batch mode (all batches share
-        # the table). varlen_m: rank-2 (total_m, head_dim) offset by cu_seqlens_m.
-        tensor = varlen_manager.offset_batch_epi(getattr(params, self.name), tile_coord_mnkl[3])
+        # the table). varlen_k: append_batch_if_2d is False, so the shared table
+        # stays rank-2; use it directly. varlen_m: rank-2 (total_m, head_dim)
+        # offset by cu_seqlens_m.
+        raw = getattr(params, self.name)
+        tensor = (
+            raw
+            if const_expr(not varlen_manager.varlen_m and cute.rank(raw) == 2)
+            else varlen_manager.offset_batch_epi(raw, tile_coord_mnkl[3])
+        )
         head_dim = const_expr(tensor.shape[1])
         tile_M, tile_N = gemm.cta_tile_shape_mnk[0], gemm.cta_tile_shape_mnk[1]
         epi_tile = getattr(params, self._epi_tile_key())

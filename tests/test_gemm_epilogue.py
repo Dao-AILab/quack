@@ -2979,27 +2979,84 @@ _rope_ldg_sink_mod = gemm_epilogue(
 
 
 def test_epi_mod_varlen_rope_ldg_rezero_oob():
-    """Ragged varlen_m tile with epi_m_cnt > 1 (SM90 tile_M=128, epi_M=64, limit_m=80):
-    reused double-buffer slot must re-zero OOB rows instead of leaking epi_m=0's cos/sin."""
+    """Ragged varlen_m tile with 3 M subtiles on SM90 (tile_M=192, epi_M=64, limit_m=140):
+    reused buf0 (epi_m=0 -> epi_m=2) must re-zero OOB rows instead of leaking epi_m=0's cos/sin."""
+    from quack.gemm_config import GemmConfig
+
     device = "cuda"
-    seqlens, k, head_dim, heads = [80, 140], 256, 128, 2
+    cap = _quack_capability()
+    seqlens, k, head_dim, heads = [140, 80], 256, 128, 2
     n = head_dim * heads
     total_m, cu, A, B = _varlen_setup(seqlens, k, n, device, 24)
     # Non-zero cos/sin everywhere so any leaked OOB row changes the column sum unmistakably.
     table = torch.full((total_m, head_dim), 1.5, device=device, dtype=torch.float32)
-    res = _rope_ldg_sink_mod(A, B.mT, cu_seqlens_m=cu, tuned=False, cs=table)
+    cfg = (
+        GemmConfig(
+            tile_m=192,
+            tile_n=128,
+            cluster_m=1,
+            cluster_n=1,
+            pingpong=True,
+            is_dynamic_persistent=False,
+            device_capacity=9,
+        )
+        if cap == 9
+        else None
+    )
+    res = _rope_ldg_sink_mod(A, B.mT, cu_seqlens_m=cu, config=cfg, tuned=False, cs=table)
     torch.testing.assert_close(
         res["cs_sum"][0],
-        torch.full((n,), 80 * 1.5, device=device, dtype=torch.float32),
+        torch.full((n,), 140 * 1.5, device=device, dtype=torch.float32),
         atol=1e-3,
         rtol=1e-3,
     )
     torch.testing.assert_close(
         res["cs_sum"][1],
-        torch.full((n,), 140 * 1.5, device=device, dtype=torch.float32),
+        torch.full((n,), 80 * 1.5, device=device, dtype=torch.float32),
         atol=1e-3,
         rtol=1e-3,
     )
+
+
+def test_epi_mod_varlen_k_rope_tma_and_plan_default():
+    """RotaryCosSinTMALoad with varlen_k (shared rank-2 table) and EpiMod.plan(config=None)."""
+    device = "cuda"
+    torch.random.manual_seed(25)
+    seqlens_k = [96, 160]
+    L, m, head_dim, heads = len(seqlens_k), 128, 128, 2
+    n = head_dim * heads
+    total_k = sum(seqlens_k)
+    cu_k = torch.tensor([0, 96, 256], dtype=torch.int32, device=device)
+    A = (
+        (torch.randn((m, total_k), device=device, dtype=torch.bfloat16) / math.sqrt(total_k))
+        .T.contiguous()
+        .T
+    )
+    B = torch.randn((total_k, n), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
+    inv_freq = 10000.0 ** (
+        -torch.arange(head_dim // 2, device=device, dtype=torch.float32) / (head_dim // 2)
+    )
+    ang = torch.arange(m, device=device, dtype=torch.float32)[:, None] * inv_freq[None, :]
+    table = torch.stack([ang.cos(), ang.sin()], dim=-1).reshape(m, head_dim).contiguous()
+    bias = torch.zeros((L, n), device=device, dtype=torch.float32)
+    out = torch.empty((L, m, n), device=device, dtype=torch.bfloat16)
+
+    # plan(config=None) must use select_valid_config (respecting tile_n_valid on SM90)
+    plan = rope_table_epi.plan(A, B, out={"D": out}, cu_seqlens_k=cu_k, cs=table, bias=bias)
+    plan.run(A, B, out={"D": out}, cu_seqlens_k=cu_k, cs=table, bias=bias)
+
+    x = torch.stack(
+        [
+            A[:, s:e].float() @ B[s:e, :].float()
+            for s, e in zip(cu_k[:-1].tolist(), cu_k[1:].tolist())
+        ]
+    )
+    xp = x.unflatten(-1, (heads, head_dim // 2, 2))
+    c, s = ang.cos()[None, :, None, :], ang.sin()[None, :, None, :]
+    ref = torch.empty_like(xp)
+    ref[..., 0] = xp[..., 0] * c - xp[..., 1] * s
+    ref[..., 1] = xp[..., 0] * s + xp[..., 1] * c
+    _rel_check(out, ref.reshape(L, m, n), "D")
 
 
 # ── Fail-closed semantic keying ──────────────────────────────────────────────
@@ -4092,3 +4149,90 @@ def test_epi_mod_varlen_k_blockscaled():
     res = mod(A_op, B_op, cu_seqlens_k=cu_k, store_d=False, tuned=False)
     ref = torch.stack([torch.nn.functional.silu(a @ b.T) for a, b in zip(a_ref_list, b_ref_list)])
     _rel_check(res["mAuxOut"], ref, "postact", tol=2e-2)
+
+
+def _bs_mfold_fn(acc):
+    return {"D": acc, "rsum": acc, "sq": acc}
+
+
+_bs_mfold_mod = gemm_epilogue(
+    reduces={
+        "rsum": RowVecReduce("rsum", combine="add"),
+        "sq": ScalarReduce("sq", transform="sq"),
+    }
+)(_bs_mfold_fn)
+
+
+def test_epi_mod_blockscaled_varlen_m_poisoned_sfa_mfold():
+    """Blockscaled varlen_m + M-fold sinks with 0xFF-poisoned SFA padding must mask OOB lanes."""
+    if _quack_capability() not in (10, 11, 12):
+        pytest.skip("Blockscaled GEMM requires SM100/SM110/SM120")
+    from quack.blockscaled.operand import BlockScaledOperand
+    from quack.blockscaled.utils import create_blockscaled_varlen_m_operands
+
+    seqlens = [100, 180]
+    n, k = 256, 256
+    torch.manual_seed(42)
+    a_ref_dq, b_ref_dq, qa, qb, sfa, sfb, cu = create_blockscaled_varlen_m_operands(
+        len(seqlens),
+        0,
+        n,
+        k,
+        32,
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E8M0FNU,
+        seqlens_m=seqlens,
+        b_major="k",
+    )
+    # Poison unused SFA rows inside each expert's last 128-row atom with 0xFF (e8m0 NaN).
+    sfa_u8 = sfa.view(torch.uint8)
+    for b, (s, e) in enumerate(zip(cu[:-1].tolist(), cu[1:].tolist())):
+        m_b = e - s
+        rem = m_b % 128
+        if rem > 0:
+            last_tile = s // 128 + b + m_b // 128
+            for r in range(rem, 128):
+                sfa_u8[0, last_tile, :, r % 32, r // 32, :] = 0xFF
+    B = qb.permute(2, 1, 0)
+    A_op = BlockScaledOperand.from_parts(qa, sfa, "mxfp8_e4m3")
+    B_op = BlockScaledOperand.from_parts(B, sfb, "mxfp8_e4m3", quant_dim=-2)
+    res = _bs_mfold_mod(A_op, B_op, cu_seqlens_m=cu, tuned=False)
+    assert torch.isfinite(res["rsum"]).all() and torch.isfinite(res["sq"]).all()
+    for b, (s, e) in enumerate(zip(cu[:-1].tolist(), cu[1:].tolist())):
+        ref_b = a_ref_dq[s:e] @ b_ref_dq[b].T
+        torch.testing.assert_close(res["rsum"][b], ref_b.sum(0), atol=5e-2, rtol=2e-2)
+        torch.testing.assert_close(res["sq"][b], ref_b.pow(2).sum(), atol=5e-2, rtol=2e-2)
+
+
+def test_epi_mod_varlen_m_signed_rowvec_nan_propagation():
+    """Valid NaN must propagate through signed RowVecReduce(max/min) under varlen_m."""
+    device = "cuda"
+    seqlens = [100, 140]
+    total_m, k, n = sum(seqlens), 128, 256
+    cu = torch.tensor([0, 100, 240], dtype=torch.int32, device=device)
+    A = torch.ones((total_m, k), device=device, dtype=torch.bfloat16) * 0.1
+    A[10, 0] = float("nan")
+    B = torch.ones((2, n, k), device=device, dtype=torch.bfloat16) * 0.1
+    res = _signed_max_min_varlen_mod(A, B.mT, cu_seqlens_m=cu, tuned=False)
+    assert torch.isnan(res["rmax"][0]).all() and torch.isnan(res["rmin"][0]).all()
+    assert torch.isfinite(res["rmax"][1]).all() and torch.isfinite(res["rmin"][1]).all()
+
+
+def test_epi_mod_prepass_rejects_tile_load():
+    """Prepass runs before epi_tile_load_s2r; TileLoad/C in prepass must fail loudly."""
+
+    def _bad_prepass(acc, extra):
+        return {"qk": (acc + extra) * (acc + extra)}
+
+    bad_mod = gemm_epilogue(
+        ops={"qk": HeadRstd("qk"), "extra": TileLoad("extra")},
+        prepass=_bad_prepass,
+        prepass_outs=("qk",),
+    )(lambda acc, qk, extra: {"D": (acc + extra) * qk})
+
+    device = "cuda"
+    A = torch.randn((128, 128), device=device, dtype=torch.bfloat16)
+    B = torch.randn((128, 128), device=device, dtype=torch.bfloat16)
+    extra = torch.randn((128, 128), device=device, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="TileLoad / C inputs are not staged"):
+        bad_mod(A, B, tuned=False, qk=128, extra=extra)

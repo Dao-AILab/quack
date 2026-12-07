@@ -1443,8 +1443,8 @@ def _vec_reduce_combine(a, b, combine, xorsign_abs=False):
     if const_expr(combine == "add"):
         return a + b
     if const_expr(combine == "min"):
-        return cute.arch.fmin(a, b)
-    return cute.arch.fmax(a, b, abs=xorsign_abs)
+        return cute.arch.fmin(a, b, nan=True)
+    return cute.arch.fmax(a, b, abs=xorsign_abs, nan=True)
 
 
 @cute.jit
@@ -1841,31 +1841,38 @@ class VecReduce(EpiOp):
         axis = -1 if self.dim == 0 else -2
         return self._op.host_reduce(partials, axis)
 
-    def _mask_oob_active(self):
-        return not self.zero_is_identity() and self.check_oob
+    def _mask_oob_active(self, gemm=None):
+        # Also mask OOB lanes on blockscaled GEMMs: padded SFA/SFB bytes (0xff e8m0
+        # NaN) pair with TMA-zero-filled values to produce 0 * NaN in OOB lanes.
+        return self.check_oob and (
+            not self.zero_is_identity()
+            or (gemm is not None and getattr(gemm, "blockscaled", False))
+        )
 
     @cute.jit
-    def _mask_oob(self, frag, coords, limit, tile_shape_mn):
+    def _mask_oob(self, frag, coords, limit, tile_shape_mn, oob_val_override=None):
         """Mask elements past the ragged reduce-dim boundary to the fold
-        identity (-inf for max, +inf for min), in place — the frag is this
-        sink's scratch (one flush per fragment). Rebased compare, same idiom as
-        OnlineLSEReduce._fold: the static per-element offset (an ISETP
+        identity (-inf for max, +inf for min, 0.0 for add), in place — the frag
+        is this sink's scratch (one flush per fragment). Rebased compare, same
+        idiom as OnlineLSEReduce._fold: the static per-element offset (an ISETP
         immediate) compares against limit - base, deleting the per-element
         coordinate materialization."""
         rd = self._reduce_dim()
         proj_stride = (1, 0) if rd == 0 else (0, 1)
         lay_r = cute.composition(cute.make_layout(tile_shape_mn, stride=proj_stride), coords.layout)
         limit_rel = limit - coords[0][rd]
-        oob_val = Float32(self._identity())
+        oob_val = Float32(self._identity() if oob_val_override is None else oob_val_override)
         for i in cutlass.range(cute.size(frag), unroll_full=True):
             off_r = cute.crd2idx(i, lay_r)
             frag[i] = frag[i] if off_r < limit_rel else oob_val
 
     @cute.jit
     def fn_sink_flush(self, gemm, state, frag, scale=None):
-        if const_expr(self._mask_oob_active()):
+        if const_expr(self._mask_oob_active(gemm)):
             acc, coords, limit = state
             self._mask_oob(frag, coords, limit, gemm.cta_tile_shape_mnk[:2])
+            if const_expr(scale is not None):
+                self._mask_oob(scale, coords, limit, gemm.cta_tile_shape_mnk[:2], 0.0)
             state = acc
         if const_expr(self.dim == 0):
             colvec_reduce_accumulate(
@@ -1945,11 +1952,10 @@ class VecReduce(EpiOp):
         ).layout
         tDrReduce = cute.make_rmem_tensor(tDrReduce_layout, Float32)
         state = (tDrReduce, smem_tensor)
-        if const_expr(self._mask_oob_active()):
-            # OOB accumulator zeros are not a max identity: the fold masks on
-            # the per-element reduce-dim coordinate against the ragged tile
-            # boundary. Same partitioning as the accumulators, so linear
-            # indices line up in fn_sink_flush.
+        if const_expr(self._mask_oob_active(gemm)):
+            # OOB accumulator zeros are not a max identity (and blockscaled OOB
+            # lanes can hold 0 * NaN from padded 0xff scales): mask on the
+            # per-element reduce-dim coordinate against the ragged boundary.
             tDcD = ctx.partition_for_epilogue_fn(
                 cute.make_identity_tensor((ctx.tile_M, ctx.tile_N))
             )
@@ -1969,7 +1975,7 @@ class VecReduce(EpiOp):
         result = tDrReduce[None, None, None, epi_coord[0], epi_coord[1]]
         if const_expr(epi_coord[self._reduce_dim()] == 0):
             cute.filter_zeros(result).fill(self._identity())
-        if const_expr(self._mask_oob_active()):
+        if const_expr(self._mask_oob_active(gemm)):
             c_cur = state[2][None, None, None, epi_coord[0], epi_coord[1]]
             return (result, c_cur, state[3])
         return result
@@ -2633,8 +2639,14 @@ class ScalarReduce(EpiOp):
     def to_params(self, gemm, args):
         return {self.name: assume_stride_divisibility(getattr(args, self.name))}
 
-    def _mask_oob_active(self):
-        return self.mask_oob or (not self.zero_is_identity() and self.check_oob)
+    def _mask_oob_active(self, gemm=None):
+        return self.mask_oob or (
+            self.check_oob
+            and (
+                not self.zero_is_identity()
+                or (gemm is not None and getattr(gemm, "blockscaled", False) and not self.packed)
+            )
+        )
 
     def _smem_warps(self, warp_shape_mnk):
         warps = warp_shape_mnk[0] * warp_shape_mnk[1] if warp_shape_mnk is not None else 1
@@ -2659,12 +2671,12 @@ class ScalarReduce(EpiOp):
         return getattr(storage_epi, f"s_{self.name}").get_tensor(cute.make_layout(smem_warps))
 
     @cute.jit
-    def _mask_oob(self, frag, coords, limit_m, limit_n, tile_shape_mn):
+    def _mask_oob(self, frag, coords, limit_m, limit_n, tile_shape_mn, oob_val_override=None):
         lay_m = cute.composition(cute.make_layout(tile_shape_mn, stride=(1, 0)), coords.layout)
         lay_n = cute.composition(cute.make_layout(tile_shape_mn, stride=(0, 1)), coords.layout)
         limit_m_rel = limit_m - coords[0][0]
         limit_n_rel = limit_n - coords[0][1]
-        oob_val = Float32(self._identity())
+        oob_val = Float32(self._identity() if oob_val_override is None else oob_val_override)
         for i in cutlass.range(cute.size(frag), unroll_full=True):
             off_m = cute.crd2idx(i, lay_m)
             off_n = cute.crd2idx(i, lay_n)
@@ -2682,7 +2694,7 @@ class ScalarReduce(EpiOp):
         rAcc[0] = init_val
         rAcc[1] = init_val
         state = (rAcc, smem_tensor)
-        if const_expr(self._mask_oob_active()):
+        if const_expr(self._mask_oob_active(gemm)):
             tDcD = ctx.partition_for_epilogue_fn(
                 cute.make_identity_tensor((ctx.tile_M, ctx.tile_N))
             )
@@ -2696,7 +2708,7 @@ class ScalarReduce(EpiOp):
 
     @cute.jit
     def begin_loop(self, gemm, state, epi_coord):
-        if const_expr(self._mask_oob_active()):
+        if const_expr(self._mask_oob_active(gemm)):
             c_cur = state[2][None, None, None, epi_coord[0], epi_coord[1]]
             if const_expr(self.gated):
                 c_cur = cute.flat_divide(c_cur, cute.make_layout(2))[0, ...]
@@ -2705,9 +2717,11 @@ class ScalarReduce(EpiOp):
 
     @cute.jit
     def fn_sink_flush(self, gemm, state, frag, scale=None):
-        if const_expr(self._mask_oob_active()):
+        if const_expr(self._mask_oob_active(gemm)):
             rAcc, coords, limit_m, limit_n = state
             self._mask_oob(frag, coords, limit_m, limit_n, gemm.cta_tile_shape_mnk[:2])
+            if const_expr(scale is not None):
+                self._mask_oob(scale, coords, limit_m, limit_n, gemm.cta_tile_shape_mnk[:2], 0.0)
         else:
             rAcc = state
         # 2-lane accumulator: packs into FFMA2/FADD2 on SM100 and gives 2-way
