@@ -102,6 +102,7 @@ def alloc_split_k_kernel_buffers(
     blockscaled: bool = False,
     d_transposed: bool = False,
     max_resident_ctas: int = 0,
+    num_varlen_m_seqs: Optional[int] = None,
 ):
     """Allocate (semaphore, workspace) directly in kernel stride order
     ((ntile_m, ntile_n, L) and (slices * tile_elems, ntile_m, ntile_n, L)) with zero
@@ -122,9 +123,16 @@ def alloc_split_k_kernel_buffers(
     orig_n = D.shape[-1] * (2 if D.dtype == torch.float4_e2m1fn_x2 else 1)
     len_m, len_n = (orig_n, orig_m) if d_transposed else (orig_m, orig_n)
     cta_tile_m = cta_tile_shape_m(tile_M, cluster_M, device_capacity_major, blockscaled)
-    ntile_m = (len_m + cta_tile_m - 1) // cta_tile_m
+    if num_varlen_m_seqs is not None:
+        # Match GemmBase.epilogue_split_k's closed-form cluster-aligned per-sequence row offset:
+        # (cu_seqlens_m[b] // (cta_tile_m * cluster_M) + b) * cluster_M + pid_m.
+        block_m = cta_tile_m * cluster_M
+        ntile_m = (len_m // block_m + num_varlen_m_seqs) * cluster_M
+        num_l = 1
+    else:
+        ntile_m = (len_m + cta_tile_m - 1) // cta_tile_m
+        ntile_m = (ntile_m + cluster_M - 1) // cluster_M * cluster_M
     ntile_n = (len_n + tile_N - 1) // tile_N
-    ntile_m = (ntile_m + cluster_M - 1) // cluster_M * cluster_M
     ntile_n = (ntile_n + cluster_N - 1) // cluster_N * cluster_N
     one_wave = ntile_m * ntile_n * num_l * split_k <= max_resident_ctas
     slices = split_k - 1 if split_k_mode == SplitKMode.SERIAL and one_wave else 1
@@ -1010,6 +1018,7 @@ def run_gemm_epi_plan(
                     max_resident_ctas=(
                         plan.max_active_clusters * plan.cluster_M * plan.cluster_N * plan.occupancy
                     ),
+                    num_varlen_m_seqs=(None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1),
                 )
             else:
                 sem, ws = split_k_buffers

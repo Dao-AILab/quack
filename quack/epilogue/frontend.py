@@ -806,8 +806,8 @@ class EpiMod(GemmMod):
                     "epilogue-mod GEMM does not support SplitKMode.SEPARATE (the separate "
                     "reduction kernel cannot run epi mods); use SERIAL or PARALLEL"
                 )
-            if varlen_m or gather_A or swap_ab or ag_args is not None:
-                raise ValueError("split_k requires a dense GEMM (no varlen/gather/swap_ab/ag)")
+            if gather_A or swap_ab or ag_args is not None:
+                raise ValueError("split_k does not support gather_A/swap_ab/ag")
             if rounding_mode != RoundingMode.RN:
                 raise ValueError("split_k does not support stochastic rounding")
             if D is None:

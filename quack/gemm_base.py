@@ -692,6 +692,7 @@ class GemmBase:
         epilogue_barrier: cutlass.pipeline.NamedBarrier,
         tidx: Int32,
         is_tma_warp: cutlass.Boolean,
+        varlen_manager: Optional[VarlenManager] = None,
     ) -> Tuple[cutlass.pipeline.PipelineState, cutlass.pipeline.PipelineState]:
         """The split-K finalization protocol around an epilogue closure.
 
@@ -722,17 +723,29 @@ class GemmBase:
             # domain — their layouts own the address computation.
             assert self.acc_dtype == cutlass.Float32, "split_k workspace is f32"
             batch_idx, split_idx = tile_coord_mnkl[3], tile_coord_mnkl[2]
+            if const_expr(varlen_manager is not None and varlen_manager.varlen_m):
+                # Closed-form cluster-aligned per-sequence CTA-M row offset so sibling
+                # CTAs of a cluster (including OOB cluster peers when cluster_M > 1)
+                # stay strictly disjoint across sequences without a host prefix tensor.
+                cluster_m = self.cluster_shape_mnk[0]
+                block_m = self.cta_tile_shape_mnk[0] * cluster_m
+                sem_m = (
+                    varlen_manager.tile_m_offset(batch_idx, block_m) * cluster_m
+                    + (tile_coord_mnkl[0])
+                )
+                sem_b = Int32(0)
+            else:
+                sem_m = tile_coord_mnkl[0]
+                sem_b = batch_idx
             # Per-tile flag; the epi-group barrier is the sem's sync policy, so all
             # epi threads make the sem calls (thread_idx is epi-group-relative).
             split_k_sem = Semaphore(
-                utils.elem_pointer(
-                    params.split_k_semaphore, (tile_coord_mnkl[0], tile_coord_mnkl[1], batch_idx)
-                ),
+                utils.elem_pointer(params.split_k_semaphore, (sem_m, tile_coord_mnkl[1], sem_b)),
                 tidx,
                 sync=epilogue_barrier,
             )
             ws_ptr = utils.elem_pointer(
-                params.split_k_workspace, (0, tile_coord_mnkl[0], tile_coord_mnkl[1], batch_idx)
+                params.split_k_workspace, (0, sem_m, tile_coord_mnkl[1], sem_b)
             )
             # The stripe must tile the host-allocated region exactly.
             epi_tile_shape = cute.zipped_divide(
@@ -884,7 +897,9 @@ class GemmBase:
             assert getattr(scheduler_args, "ag", None) is None, (
                 "AllGather+GEMM does not support varlen_m"
             )
-            assert self.split_k == 1, "split_k does not support varlen_m"
+            assert self.split_k == 1 or self.split_k_mode != SplitKMode.SEPARATE, (
+                "SplitKMode.SEPARATE does not support varlen_m; use SERIAL or PARALLEL"
+            )
             problem_shape_ntile_mnl = (
                 None,
                 cute.ceil_div(cute.size(mB, mode=[0]), self.cta_tile_shape_mnk[1]),
@@ -909,6 +924,7 @@ class GemmBase:
                 tile_count_semaphore=scheduler_args.tile_count_semaphore,
                 batch_idx_permute=scheduler_args.batch_idx_permute,
                 persistence_mode=persistence_mode,
+                num_split_k=self.split_k,
             )
         return tile_sched_args
 

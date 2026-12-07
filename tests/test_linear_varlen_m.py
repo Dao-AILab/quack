@@ -1163,3 +1163,103 @@ def test_gemm_rms_and_norm_act_varlen_m(gather_A):
     post_ref = torch.nn.functional.silu(pre_ref)
     assert (preact.float() - pre_ref).abs().max() < 5e-2
     assert (postact.float() - post_ref).abs().max() < 5e-2
+
+
+@pytest.mark.parametrize("mode_name", ["SERIAL", "PARALLEL"])
+@pytest.mark.parametrize("cluster_m", [1, 2])
+def test_gemm_varlen_m_split_k(mode_name, cluster_m):
+    """split_k > 1 under varlen_m (SERIAL/PARALLEL, 1-CTA and 2-CTA clusters, ragged + empty + perm)."""
+    from quack.gemm_config import GemmConfig, SplitKMode
+
+    device = "cuda"
+    cap = get_device_capacity(torch.device(device))[0]
+    if cap == 12 and cluster_m > 1:
+        pytest.skip("SM120 does not support cluster_m > 1")
+    mode = getattr(SplitKMode, mode_name)
+    torch.random.manual_seed(106 + cluster_m)
+    # 100 < 128 tests OOB peer CTA under cluster_m=2 (must not collide with next sequence's sem/ws)
+    seqlens = [100, 0, 260, 150]
+    total_m, n, k = sum(seqlens), 256, 1024
+    L = len(seqlens)
+    cu = torch.tensor([0, 100, 100, 360, 510], dtype=torch.int32, device=device)
+    perm = torch.tensor([2, 1, 3, 0], dtype=torch.int32, device=device)
+    A = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    B = torch.randn((L, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    C = torch.randn((total_m, n), device=device, dtype=torch.bfloat16) * 0.2
+    bias = torch.randn((L, n), device=device, dtype=torch.float32) * 0.1
+    cfg = GemmConfig(
+        tile_m=256 if (cap in (10, 11) and cluster_m == 2) else 128,
+        tile_n=128,
+        cluster_m=cluster_m,
+        cluster_n=1,
+        pingpong=(cap == 9),
+        is_dynamic_persistent=(cap >= 10),
+        device_capacity=cap,
+    )
+    out = gemm(
+        A,
+        B,
+        bias=bias,
+        cu_seqlens_m=cu,
+        batch_idx_permute=perm,
+        split_k=4,
+        split_k_mode=mode,
+        config=cfg,
+        tuned=False,
+    )
+    ref = gemm_ref(A.float(), B.float(), bias=bias, cu_seqlens_m=cu)
+    pt = gemm_ref(A, B, bias=bias, cu_seqlens_m=cu)
+    assert (out - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4
+
+    out_add = gemm_add(
+        A,
+        B,
+        C,
+        bias=bias,
+        cu_seqlens_m=cu,
+        split_k=4,
+        split_k_mode=mode,
+        config=cfg,
+        tuned=False,
+    )
+    ref_add = gemm_add_ref(A.float(), B.float(), C.float(), bias=bias, cu_seqlens_m=cu)
+    pt_add = gemm_add_ref(A, B, C, bias=bias, cu_seqlens_m=cu)
+    assert (out_add - ref_add).abs().max() < 2 * (pt_add - ref_add).abs().max() + 1e-4
+
+
+@pytest.mark.parametrize("mode_name", ["SERIAL", "PARALLEL"])
+def test_gemm_varlen_m_split_k_blockscaled(mode_name):
+    """Blockscaled MXFP8 varlen_m + split_k > 1 on SM100/SM120."""
+    device = "cuda"
+    cap = get_device_capacity(torch.device(device))[0]
+    if cap not in (10, 11, 12):
+        pytest.skip("Blockscaled GEMM requires SM100/SM110/SM120")
+    import cutlass
+    from quack.blockscaled.operand import BlockScaledOperand
+    from quack.blockscaled.utils import create_blockscaled_varlen_m_operands
+    from quack.gemm_config import SplitKMode
+
+    mode = getattr(SplitKMode, mode_name)
+    seqlens = [100, 200, 150]
+    n, k = 256, 1024
+    torch.manual_seed(107)
+    a_ref_dq, b_ref_dq, qa, qb, sfa, sfb, cu = create_blockscaled_varlen_m_operands(
+        len(seqlens),
+        0,
+        n,
+        k,
+        32,
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E8M0FNU,
+        seqlens_m=seqlens,
+        b_major="k",
+    )
+    B = qb.permute(2, 1, 0)
+    A_op = BlockScaledOperand.from_parts(qa, sfa, "mxfp8_e4m3")
+    B_op = BlockScaledOperand.from_parts(B, sfb, "mxfp8_e4m3", quant_dim=-2)
+    out = gemm(A_op, B_op, cu_seqlens_m=cu, split_k=4, split_k_mode=mode, tuned=False)
+    cu_list = cu.tolist()
+    ref = torch.cat(
+        [a_ref_dq[cu_list[i] : cu_list[i + 1]] @ b_ref_dq[i].T for i in range(len(seqlens))]
+    )
+    assert (out.float() - ref).abs().max().item() < 1e-2

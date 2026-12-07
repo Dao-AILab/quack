@@ -1332,7 +1332,6 @@ class VarlenMTileScheduler(TileScheduler):
         def create(
             args: TileSchedulerArguments, *, loc=None, ip=None
         ) -> "VarlenMTileScheduler.Params":
-            assert args.num_split_k == 1, "split_k is not supported by VarlenMTileScheduler"
             assert args.persistence_mode != PersistenceMode.NONE, (
                 "VarlenMTileScheduler requires persistent=True"
             )
@@ -1387,6 +1386,7 @@ class VarlenMTileScheduler(TileScheduler):
                 args.batch_idx_permute,
                 args.cluster_shape_mnk,
                 args.persistence_mode,
+                args.num_split_k,
             )
 
     @staticmethod
@@ -1427,7 +1427,9 @@ class VarlenMTileScheduler(TileScheduler):
             block_size
         )
         total_clusters_max = Int32(
-            total_clusters_m_max * Int64(params.problem_shape_ncluster_mnl[1])
+            total_clusters_m_max
+            * Int64(params.problem_shape_ncluster_mnl[1])
+            * Int64(params.num_split_k)
         )
         if const_expr(params.persistence_mode == PersistenceMode.CLC):
             return (
@@ -1527,7 +1529,13 @@ class VarlenMTileScheduler(TileScheduler):
         num_batch = self.params.problem_shape_ncluster_mnl[2]
         block_size = params.tile_shape_mn[0] * params.cluster_shape_mnk[0]
         batch_idx = self._current_batch_idx
-        next_tile_idx = work_idx
+        if const_expr(params.num_split_k == 1):
+            next_tile_idx = work_idx
+            split_idx = None
+        else:
+            # Split index is fastest-varying so sibling splits of an output tile are adjacent.
+            next_tile_idx = work_idx // params.num_split_k
+            split_idx = work_idx - next_tile_idx * params.num_split_k
 
         problems_end_tile = self._num_work_idx_before_cur_batch
         # Pre-init: assigned under a dynamic `if` below, but read outside it (DSL
@@ -1620,7 +1628,7 @@ class VarlenMTileScheduler(TileScheduler):
         out_batch_idx = batch_idx
         if const_expr(params.batch_idx_permute is not None):
             out_batch_idx = params.batch_idx_permute[batch_idx] if is_valid else Int32(num_batch)
-        tile_coord_mnkl = (pid_m, pid_n, None, out_batch_idx)
+        tile_coord_mnkl = (pid_m, pid_n, split_idx, out_batch_idx)
         self._current_batch_idx = batch_idx
         self._num_work_idx_before_cur_batch = num_work_idx_before_cur_batch
         self._cur_batch_end = cur_batch_end

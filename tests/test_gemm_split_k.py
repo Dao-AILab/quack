@@ -367,8 +367,18 @@ def test_gemm_split_k_rejects_unsupported():
     m, n, k = 128, 256, 1024
     A, B = _make_inputs(m, n, k, None, torch.bfloat16)
     cu_seqlens_m = torch.tensor([0, m], dtype=torch.int32, device="cuda")
+    A_idx = torch.arange(m, dtype=torch.int32, device="cuda")
     with pytest.raises(Exception, match="split_k"):
-        gemm(A, B, cu_seqlens_m=cu_seqlens_m, tuned=False, split_k=2)
+        gemm(
+            A,
+            B.unsqueeze(0),
+            cu_seqlens_m=cu_seqlens_m,
+            tuned=False,
+            split_k=2,
+            split_k_mode=SplitKMode.SEPARATE,
+        )
+    with pytest.raises(Exception, match="split_k"):
+        gemm(A, B.unsqueeze(0), cu_seqlens_m=cu_seqlens_m, A_idx=A_idx, tuned=False, split_k=2)
     with pytest.raises(Exception, match="split_k"):
         gemm(A, B, tuned=False, split_k=2, split_k_mode="bogus")
     from quack.gemm_interface import gemm_act, gemm_symmetric

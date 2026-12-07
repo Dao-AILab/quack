@@ -1467,6 +1467,7 @@ class GemmSm90(GemmTmaBase):
                     self.epilogue_barrier,
                     tidx,
                     is_tma_warp,
+                    varlen_manager=varlen_manager,
                 )
 
                 if const_expr(self.pingpong):

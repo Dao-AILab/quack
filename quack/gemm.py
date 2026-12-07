@@ -360,8 +360,12 @@ def _build_gemm_plan(
                 f"got {split_k_mode!r}"
             )
         split_k_mode = SplitKMode(split_k_mode)
-        if varlen_m or gather_A:
-            raise ValueError("split_k does not support varlen_m or gather_A")
+        if gather_A:
+            raise ValueError("split_k does not support gather_A")
+        if varlen_m and split_k_mode == SplitKMode.SEPARATE:
+            raise ValueError(
+                "varlen_m split_k does not support SplitKMode.SEPARATE; use SERIAL or PARALLEL"
+            )
         if rounding_mode != RoundingMode.RN:
             raise ValueError("split_k does not support stochastic rounding")
         if blockscaled and split_k_mode == SplitKMode.SEPARATE:
