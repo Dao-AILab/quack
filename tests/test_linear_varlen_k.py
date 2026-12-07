@@ -849,3 +849,78 @@ def test_gemm_symmetric_varlen_k():
     tol = 2 * (pt - ref).abs().max() + 1e-4
     assert (out1 - ref).abs().max() < tol
     assert torch.equal(out1, out2)
+
+
+@pytest.mark.parametrize("gather_A", [False, True])
+@pytest.mark.parametrize("activation", ["silu", "swiglu"])
+def test_gemm_act_and_dact_varlen_k(gather_A, activation):
+    """gemm_act and gemm_dact (non-gated and gated) wrappers with cu_seqlens_k (+ gather_A)."""
+    from quack.gemm_interface import gemm_act, gemm_act_ref, gemm_dact, gemm_dact_ref
+
+    device = "cuda"
+    torch.random.manual_seed(209 + int(gather_A))
+    seqlens = [100, 0, 160]
+    total_k, m, n = sum(seqlens), 256, 256
+    L = len(seqlens)
+    cu = torch.tensor([0, 100, 100, 260], dtype=torch.int32, device=device)
+    A, A_idx = generate_A_with_gather(m, total_k, device, torch.bfloat16, gather_A=gather_A)
+    A = A / math.sqrt(total_k)
+    B = torch.randn((total_k, n), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
+    C = torch.randn((L, m, n), device=device, dtype=torch.bfloat16) * 0.2
+    bias = torch.randn((L, n), device=device, dtype=torch.float32) * 0.1
+
+    preact, postact = gemm_act(
+        A,
+        B,
+        C=C,
+        bias=bias,
+        activation=activation,
+        cu_seqlens_k=cu,
+        A_idx=A_idx,
+        tuned=False,
+    )
+    pre_ref, post_ref = gemm_act_ref(
+        A.float(),
+        B.float(),
+        C.float(),
+        bias=bias,
+        activation=activation,
+        cu_seqlens_k=cu,
+        A_idx=A_idx,
+    )
+    pre_pt, post_pt = gemm_act_ref(
+        A, B, C, bias=bias, activation=activation, cu_seqlens_k=cu, A_idx=A_idx
+    )
+    assert (preact - pre_ref).abs().max() < 2 * (pre_pt - pre_ref).abs().max() + 1e-4
+    assert (postact - post_ref).abs().max() < 2 * (post_pt - post_ref).abs().max() + 1e-4
+
+    is_gated = activation == "swiglu"
+    PreAct = (
+        torch.randn((L, m, n * 2 if is_gated else n), device=device, dtype=torch.bfloat16) * 0.2
+    )
+    colvec_scale = torch.randn((L, m), device=device, dtype=torch.float32) * 0.5 + 1.0
+    dx, postact_d, col_red = gemm_dact(
+        A,
+        B,
+        PreAct,
+        activation=activation,
+        colvec_scale=colvec_scale,
+        colvec_reduce=True,
+        cu_seqlens_k=cu,
+        A_idx=A_idx,
+        tuned=False,
+    )
+    dx_ref, post_d_ref = gemm_dact_ref(
+        A.float(), B.float(), PreAct.float(), activation=activation, cu_seqlens_k=cu, A_idx=A_idx
+    )
+    dx_pt, post_d_pt = gemm_dact_ref(
+        A, B, PreAct, activation=activation, cu_seqlens_k=cu, A_idx=A_idx
+    )
+    col_ref = (post_d_ref * gemm_ref(A.float(), B.float(), cu_seqlens_k=cu, A_idx=A_idx)).sum(-1)
+    dx_ref = dx_ref * colvec_scale[..., None]
+    post_d_ref = post_d_ref * colvec_scale[..., None]
+    dx_pt = dx_pt * colvec_scale[..., None]
+    post_d_pt = post_d_pt * colvec_scale[..., None]
+    assert (dx - dx_ref).abs().max() < 2 * (dx_pt - dx_ref).abs().max() + 1e-3
+    assert (postact_d - post_d_ref).abs().max() < 2 * (post_d_pt - post_d_ref).abs().max() + 1e-3
+    assert (col_red - col_ref).abs().max() < 5e-2

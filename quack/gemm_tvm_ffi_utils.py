@@ -493,7 +493,7 @@ def make_fake_gemm_tensors(
     assert not (swap_ab and (varlen_m or gather_A or b_kn)), (
         "swap_ab: dense or non-gather varlen_k, b_kn folded in"
     )
-    assert packed_cd is None or (not swap_ab and not varlen_k), "packed_cd: dense/varlen_m only"
+    assert packed_cd is None or not swap_ab, "packed_cd: non-swapped only"
     assert packed_cd != "m" or not varlen_m, "varlen packed C/D is n-major"
     a_leading = 1 if a_major == "k" else 0
     b_leading = 1 if b_major == "k" else 0
@@ -565,8 +565,9 @@ def make_fake_gemm_tensors(
             mB = fake_batched(b_dtype, k, n, None, 1 - b_leading, div_b)
         else:
             mB = fake_batched(b_dtype, n, k, None, b_leading, div_b)
-        mD = fake_batched(d_dtype, m, n, l, d_leading, div_d)
-        mC = fake_batched(c_dtype, m, n, l, c_leading, div_c)
+        dc_x, dc_y = (m, pd) if packed_cd == "n" else (pd, n) if packed_cd == "m" else (m, n)
+        mD = fake_batched(d_dtype, dc_x, dc_y, l, d_leading, div_d)
+        mC = fake_batched(c_dtype, dc_x, dc_y, l, c_leading, div_c)
     else:
         bl = l if batched else None
         if swap_ab:

@@ -756,6 +756,7 @@ def _gemm_act_call(
     *,
     activation,
     cu_seqlens_m: Optional[Tensor] = None,
+    cu_seqlens_k: Optional[Tensor] = None,
     A_idx: Optional[Tensor] = None,
     SFA: Optional[Tensor] = None,  # decoded (real-dtype) scale factors
     SFB: Optional[Tensor] = None,
@@ -794,6 +795,7 @@ def _gemm_act_call(
         tuned=tuned,
         dynamic_scheduler=dynamic_scheduler,
         cu_seqlens_m=cu_seqlens_m,
+        cu_seqlens_k=cu_seqlens_k,
         A_idx=A_idx,
         SFA=SFA,
         SFB=SFB,
@@ -834,6 +836,7 @@ def _gemm_dact_call(
     colvec_scale: Optional[Tensor] = None,
     colvec_reduce: bool = False,
     cu_seqlens_m: Optional[Tensor] = None,
+    cu_seqlens_k: Optional[Tensor] = None,
     A_idx: Optional[Tensor] = None,
     SFA: Optional[Tensor] = None,  # decoded (real-dtype) scale factors
     SFB: Optional[Tensor] = None,
@@ -862,6 +865,7 @@ def _gemm_dact_call(
         tuned=tuned,
         dynamic_scheduler=dynamic_scheduler,
         cu_seqlens_m=cu_seqlens_m,
+        cu_seqlens_k=cu_seqlens_k,
         A_idx=A_idx,
         SFA=SFA,
         SFB=SFB,
@@ -2106,7 +2110,8 @@ def gemm_act(
     out_dtype: Optional[torch.dtype] = None,
     postact_dtype: Optional[torch.dtype] = None,
     cu_seqlens_m: Optional[Tensor] = None,
-    A_idx: Optional[Tensor] = None,  # (total_M,) if gather_A with varlen_m
+    cu_seqlens_k: Optional[Tensor] = None,
+    A_idx: Optional[Tensor] = None,  # (total_M,) or (total_K,) if gather_A with varlen
     store_preact: bool = True,
     dynamic_scheduler: bool = False,
     tuned: bool = True,
@@ -2130,19 +2135,14 @@ def gemm_act(
     SFA, SFB, bs_format_a, bs_format_b = _prep_blockscaled(opA, opB)
     alpha = _fold_per_tensor_scales(alpha, opA, opB)
     if SFA is not None:
-        SFA, SFB = _sf_batch_canonicalize(SFA, SFB, A.ndim == 3 or cu_seqlens_m is not None)
+        SFA, SFB = _sf_batch_canonicalize(
+            SFA, SFB, A.ndim == 3 or cu_seqlens_m is not None or cu_seqlens_k is not None
+        )
     is_gated = activation in gated_to_pytorch_fn_map
     default_dtype = torch.bfloat16 if SFA is not None else A.dtype
     out_dtype = default_dtype if out_dtype is None else out_dtype
     postact_dtype = default_dtype if postact_dtype is None else postact_dtype
-    varlen_m = cu_seqlens_m is not None
-    if varlen_m:
-        total_m = A_idx.shape[0] if A_idx is not None else A.shape[0]
-        out_shape = (total_m, B.shape[-1])
-    elif A.ndim == 2:
-        out_shape = (A.shape[0], B.shape[-1])
-    else:
-        out_shape = (A.shape[0], A.shape[-2], B.shape[-1])
+    out_shape = _gemm_out_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx)
     postact_shape = (*out_shape[:-1], out_shape[-1] // 2) if is_gated else out_shape
     if preact_out is None and store_preact:
         preact_out = torch.empty(
@@ -2192,6 +2192,7 @@ def gemm_act(
         bias,
         activation=activation,
         cu_seqlens_m=cu_seqlens_m,
+        cu_seqlens_k=cu_seqlens_k,
         A_idx=A_idx,
         SFA=SFA,
         SFB=SFB,
@@ -2218,7 +2219,8 @@ def gemm_act_ref(
     activation: Activation = None,
     alpha: float | Tensor = 1.0,  # pre-activation accumulator scale
     cu_seqlens_m: Optional[Tensor] = None,
-    A_idx: Optional[Tensor] = None,  # (total_M,) if gather_A with varlen_m
+    cu_seqlens_k: Optional[Tensor] = None,
+    A_idx: Optional[Tensor] = None,  # (total_M,) or (total_K,) if gather_A with varlen
     out_dtype: Optional[torch.dtype] = None,
     postact_dtype: Optional[torch.dtype] = None,
     store_preact: bool = True,
@@ -2237,6 +2239,7 @@ def gemm_act_ref(
             bias=bias,
             alpha=alpha,
             cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
             A_idx=A_idx,
             concat_layout=base_concat,
         )
@@ -2248,6 +2251,7 @@ def gemm_act_ref(
             bias=bias,
             alpha=alpha,
             cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
             A_idx=A_idx,
             concat_layout=base_concat,
         )
@@ -2271,9 +2275,9 @@ gemm_gated_ref = gemm_act_ref
 
 def gemm_dact(
     # For blockscaled: a BlockScaledOperand container - see gemm().
-    # (M, K) or (L, M, K) or (total_M, K) if varlen_m or (whatever, K) if gather_A with varlen_m
+    # (M, K) or (L, M, K) or (total_M, K) if varlen_m or (M, total_K) if varlen_k
     A: Tensor | BlockScaledOperand,
-    B: Tensor | BlockScaledOperand,  # (K, N) or (L, K, N)
+    B: Tensor | BlockScaledOperand,  # (K, N) or (L, K, N) or (total_K, N) if varlen_k
     PreAct: Tensor,  # (M, N) or (L, M, N) or (total_M, N) if varlen_m; or (M, 2*N) for dgated
     activation: Activation = None,
     dx_out: Optional[
@@ -2285,7 +2289,8 @@ def gemm_dact(
     colvec_scale: Optional[Tensor] = None,  # (M,) or (L, M) or (total_M,) if varlen_m
     colvec_reduce: bool = False,
     cu_seqlens_m: Optional[Tensor] = None,
-    A_idx: Optional[Tensor] = None,  # (total_M,) if gather_A with varlen_m
+    cu_seqlens_k: Optional[Tensor] = None,
+    A_idx: Optional[Tensor] = None,  # (total_M,) or (total_K,) if gather_A with varlen
     dynamic_scheduler: bool = True,
     tuned: bool = True,
     config: Optional[GemmConfig] = None,
@@ -2306,31 +2311,22 @@ def gemm_dact(
             "epilogues have no alpha to fold them into)"
         )
     if SFA is not None:
-        SFA, SFB = _sf_batch_canonicalize(SFA, SFB, A.ndim == 3 or cu_seqlens_m is not None)
+        SFA, SFB = _sf_batch_canonicalize(
+            SFA, SFB, A.ndim == 3 or cu_seqlens_m is not None or cu_seqlens_k is not None
+        )
     is_dgated = activation in gated_to_pytorch_fn_map
     default_dtype = torch.bfloat16 if SFA is not None else A.dtype
     out_dtype = default_dtype if out_dtype is None else out_dtype
     postact_dtype = PreAct.dtype if postact_dtype is None else postact_dtype
     varlen_m = cu_seqlens_m is not None
     m_packed = is_dgated and not varlen_m and PreAct.stride(-1) != 1 and PreAct.stride(-2) == 1
-    if varlen_m:
-        total_m = A_idx.shape[0] if A_idx is not None else A.shape[0]
-        postact_shape = (total_m, B.shape[-1])
-        out_shape = (total_m, B.shape[-1] * 2) if is_dgated else postact_shape
-    elif A.ndim == 2:
-        postact_shape = (A.shape[0], B.shape[-1])
-        out_shape = (
-            (A.shape[0] * 2, B.shape[-1])
-            if m_packed
-            else ((A.shape[0], B.shape[-1] * 2) if is_dgated else postact_shape)
-        )
+    postact_shape = _gemm_out_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx)
+    if m_packed:
+        out_shape = (*postact_shape[:-2], postact_shape[-2] * 2, postact_shape[-1])
+    elif is_dgated:
+        out_shape = (*postact_shape[:-1], postact_shape[-1] * 2)
     else:
-        postact_shape = (A.shape[0], A.shape[-2], B.shape[-1])
-        out_shape = (
-            (A.shape[0], A.shape[-2] * 2, B.shape[-1])
-            if m_packed
-            else ((A.shape[0], A.shape[-2], B.shape[-1] * 2) if is_dgated else postact_shape)
-        )
+        out_shape = postact_shape
     if dx_out is None:
         if m_packed:
             dx_out = torch.empty_like(PreAct, dtype=out_dtype)
@@ -2377,6 +2373,7 @@ def gemm_dact(
         colvec_scale=colvec_scale,
         colvec_reduce=colvec_reduce,
         cu_seqlens_m=cu_seqlens_m,
+        cu_seqlens_k=cu_seqlens_k,
         A_idx=A_idx,
         SFA=SFA,
         SFB=SFB,
@@ -2397,12 +2394,13 @@ gemm_dgated = gemm_dact
 
 
 def gemm_dact_ref(
-    A: Tensor,  # (M, K) or (L, M, K) or (total_M, K) if varlen_m or (whatever, K) if gather_A
-    B: Tensor,  # (K, N) or (L, K, N)
+    A: Tensor,  # (M, K) or (L, M, K) or (total_M, K) if varlen_m or (M, total_K) if varlen_k
+    B: Tensor,  # (K, N) or (L, K, N) or (total_K, N) if varlen_k
     PreAct: Tensor,  # (M, N) or (L, M, N) or (total_M, N); or (M, 2*N) for dgated
     activation: Activation = None,
     cu_seqlens_m: Optional[Tensor] = None,
-    A_idx: Optional[Tensor] = None,  # (total_M,) if gather_A with varlen_m
+    cu_seqlens_k: Optional[Tensor] = None,
+    A_idx: Optional[Tensor] = None,  # (total_M,) or (total_K,) if gather_A with varlen
     out_dtype: Optional[torch.dtype] = None,
     postact_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[Tensor, Tensor]:
@@ -2410,7 +2408,9 @@ def gemm_dact_ref(
     is_dgated = activation in gated_to_pytorch_fn_map
     out_dtype = A.dtype if out_dtype is None else out_dtype
     postact_dtype = PreAct.dtype if postact_dtype is None else postact_dtype
-    dout = gemm_ref(A, B, cu_seqlens_m=cu_seqlens_m, A_idx=A_idx).to(out_dtype)
+    dout = gemm_ref(A, B, cu_seqlens_m=cu_seqlens_m, cu_seqlens_k=cu_seqlens_k, A_idx=A_idx).to(
+        out_dtype
+    )
     if is_dgated:
         gate = PreAct[..., ::2]
         up = PreAct[..., 1::2]
