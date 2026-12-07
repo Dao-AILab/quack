@@ -16,7 +16,7 @@ from quack.blockscaled import nvfp4_utils as U
 from quack.operand_transform.formats import DecodeFormat, Qtip, Qtip2, W4_FORMATS
 from quack.operand_transform.formats import qtip as Q
 from quack.cute_dsl_utils import get_device_capacity
-from quack.gemm_w4 import gemm_w4a16
+from quack.gemm_w4 import gemm_w4a16, gemm_w4a16_split_k_buffers
 from quack.operand_transform import PackedInput, a_transform
 
 _ARCH = get_device_capacity(torch.device("cuda"))[0] if torch.cuda.is_available() else 0
@@ -174,6 +174,46 @@ def test_gemm_w4a16_split_k(split_k):
     # repeat on the CACHED buffers: the kernel must leave the semaphore reset
     out2 = gemm_w4a16(act, blob, wformat="qtip2s", split_k=split_k)
     assert torch.equal(out2, w_ref.t().contiguous())
+
+
+@pytest.mark.parametrize("split_k", [2, 3])
+@pytest.mark.parametrize("m", [1, 16, 100])
+def test_gemm_w4a16_split_k_buffers_reuse(m, split_k):
+    """Caller-owned split-k buffers: bit-identical to the per-call scratch, the
+    kernel leaves every turnstile at 0 (so the buffer is reusable, eagerly and
+    across CUDA-graph replays), and no zero-fill kernel is launched per call."""
+    torch.manual_seed(16)
+    n, k, tile_m, tile_n = 4096, 4096, 64, 16
+    fmt = W4_FORMATS["qtip2s"]
+    blob, _ = fmt.prepare(_random_qtip_stream(fmt, n, k), None)
+    act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    kw = dict(wformat="qtip2s", tile_m=tile_m, tile_n=tile_n, split_k=split_k)
+    ref = gemm_w4a16(act, blob, **kw)  # per-call scratch (default)
+    sem, ws = gemm_w4a16_split_k_buffers(m, n, tile_m, tile_n, split_k=split_k, wformat="qtip2s")
+    for _ in range(3):
+        out = gemm_w4a16(act, blob, split_k_buffers=(sem, ws), **kw)
+        torch.cuda.synchronize()
+        assert torch.equal(out, ref)
+        assert int(sem.abs().sum()) == 0, "turnstiles not reset by the kernel"
+    # no per-call fill kernel with caller-owned buffers
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        gemm_w4a16(act, blob, split_k_buffers=(sem, ws), **kw)
+        torch.cuda.synchronize()
+    names = [e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    assert not any("Fill" in nm for nm in names), names
+    # CUDA graph: capture once, replay with new inputs
+    out_g = torch.empty_like(ref)
+    gemm_w4a16(act, blob, out=out_g, split_k_buffers=(sem, ws), **kw)  # warm outside
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        gemm_w4a16(act, blob, out=out_g, split_k_buffers=(sem, ws), **kw)
+    for seed in (17, 18):
+        torch.manual_seed(seed)
+        act.copy_(torch.randn_like(act))
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out_g, gemm_w4a16(act, blob, **kw))
+        assert int(sem.abs().sum()) == 0
 
 
 def test_gemm_w4a16_split_k_auto():
