@@ -3,7 +3,7 @@ import math
 import pytest
 import torch
 
-from quack.cute_dsl_utils import get_device_capacity
+from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
 from quack.gemm import gemm as quack_gemm
 from quack.gemm_interface import (
     gemm,
@@ -659,8 +659,8 @@ def test_gemm_varlen_k_sfd_col():
     """Column-direction quantized output (out_quant_dim=-2) under varlen_k (dense (L, M, N) D)."""
     device = "cuda"
     cap = get_device_capacity(torch.device(device))[0]
-    if cap not in (10, 11, 12):
-        pytest.skip("SFDCol requires SM100/SM110/SM120")
+    if cap not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
+        pytest.skip("SFDCol requires an SM100/SM110/SM120 compile target")
     from quack.blockscaled.utils import dequant_operand, unpack_scale_blocked_to_2d
 
     torch.random.manual_seed(203)
@@ -750,8 +750,8 @@ def test_gemm_varlen_k_out_transposed():
     """out_transposed=True quantized output under varlen_k on SM100+."""
     device = "cuda"
     cap = get_device_capacity(torch.device(device))[0]
-    if cap not in (10, 11, 12):
-        pytest.skip("Quantized output requires SM100/SM110/SM120")
+    if cap not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
+        pytest.skip("Quantized output requires an SM100/SM110/SM120 compile target")
     from quack.blockscaled.utils import dequant_operand, unpack_scale_blocked_to_2d
 
     torch.random.manual_seed(205)
@@ -825,8 +825,8 @@ def test_gemm_varlen_k_split_k_blockscaled(mode_name):
     """Blockscaled MXFP8 varlen_k + split_k > 1 with 0xFF-poisoned SF pad on SM100/SM120."""
     device = "cuda"
     cap = get_device_capacity(torch.device(device))[0]
-    if cap not in (10, 11, 12):
-        pytest.skip("Blockscaled GEMM requires SM100/SM110/SM120")
+    if cap not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
+        pytest.skip("Blockscaled GEMM requires an SM100/SM110/SM120 compile target")
     import cutlass
     from quack.blockscaled.operand import BlockScaledOperand
     from quack.blockscaled.utils import create_blockscaled_varlen_k_operands

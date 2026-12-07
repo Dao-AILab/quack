@@ -1505,8 +1505,13 @@ def test_config_valid_and_unified_gemm_mods():
         device_capacity=9,
         gather_A=True,
     )
-    assert not config_valid(
+    assert config_valid(
         GemmConfig(tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, is_dynamic_persistent=True),
+        device_capacity=9,
+        gather_A=True,
+    )
+    assert not config_valid(
+        GemmConfig(tile_m=128, tile_n=128, cluster_m=1, cluster_n=2),
         device_capacity=9,
         gather_A=True,
     )

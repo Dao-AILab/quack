@@ -82,7 +82,7 @@ from quack.epilogue.library import (
     swiglu_mod,
 )
 
-from quack.cute_dsl_utils import get_device_capacity
+from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
 
 # SM120 has no TMA multicast, so its GEMM takes only 1x1 clusters. QUACK_ARCH-aware: the
 # H100 CI leg with QUACK_ARCH=120 builds the SM120 kernel too.
@@ -4002,8 +4002,8 @@ def test_epi_mod_varlen_m_stats_only_no_d(gather_A):
 
 def test_epi_mod_varlen_m_blockscaled():
     """EpiMod with BlockScaledOperand (MXFP8) + varlen_m on SM100/SM120."""
-    if _quack_capability() not in (10, 11, 12):
-        pytest.skip("Blockscaled GEMM requires SM100/SM110/SM120")
+    if _quack_capability() not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
+        pytest.skip("Blockscaled GEMM requires an SM100/SM110/SM120 compile target")
     from quack.blockscaled.operand import BlockScaledOperand
     from quack.blockscaled.utils import create_blockscaled_varlen_m_operands
 
@@ -4124,8 +4124,8 @@ def test_epi_mod_varlen_k_and_plan(gather_A):
 
 def test_epi_mod_varlen_k_blockscaled():
     """EpiMod with BlockScaledOperand (MXFP8) + varlen_k on SM100/SM120."""
-    if _quack_capability() not in (10, 11, 12):
-        pytest.skip("Blockscaled GEMM requires SM100/SM110/SM120")
+    if _quack_capability() not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
+        pytest.skip("Blockscaled GEMM requires an SM100/SM110/SM120 compile target")
     from quack.blockscaled.operand import BlockScaledOperand
     from quack.blockscaled.utils import create_blockscaled_varlen_k_operands
 
@@ -4165,8 +4165,8 @@ _bs_mfold_mod = gemm_epilogue(
 
 def test_epi_mod_blockscaled_varlen_m_poisoned_sfa_mfold():
     """Blockscaled varlen_m + M-fold sinks with 0xFF-poisoned SFA padding must mask OOB lanes."""
-    if _quack_capability() not in (10, 11, 12):
-        pytest.skip("Blockscaled GEMM requires SM100/SM110/SM120")
+    if _quack_capability() not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
+        pytest.skip("Blockscaled GEMM requires an SM100/SM110/SM120 compile target")
     from quack.blockscaled.operand import BlockScaledOperand
     from quack.blockscaled.utils import create_blockscaled_varlen_m_operands
 

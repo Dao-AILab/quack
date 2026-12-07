@@ -3,7 +3,7 @@ import math
 import pytest
 import torch
 
-from quack.cute_dsl_utils import get_device_capacity
+from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
 from quack.gemm import gemm as quack_gemm
 from quack.gemm_interface import (
     gemm,
@@ -1249,8 +1249,8 @@ def test_gemm_varlen_m_split_k_blockscaled(mode_name):
     """Blockscaled MXFP8 varlen_m + split_k > 1 on SM100/SM120."""
     device = "cuda"
     cap = get_device_capacity(torch.device(device))[0]
-    if cap not in (10, 11, 12):
-        pytest.skip("Blockscaled GEMM requires SM100/SM110/SM120")
+    if cap not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
+        pytest.skip("Blockscaled GEMM requires an SM100/SM110/SM120 compile target")
     import cutlass
     from quack.blockscaled.operand import BlockScaledOperand
     from quack.blockscaled.utils import create_blockscaled_varlen_m_operands
@@ -1290,8 +1290,8 @@ def test_gemm_varlen_m_sfd_col():
     """
     device = "cuda"
     cap = get_device_capacity(torch.device(device))[0]
-    if cap not in (10, 11, 12):
-        pytest.skip("SFDCol requires SM100/SM110/SM120")
+    if cap not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
+        pytest.skip("SFDCol requires an SM100/SM110/SM120 compile target")
     from quack.blockscaled.utils import dequant_operand, unpack_scale_blocked_to_2d
 
     torch.random.manual_seed(108)
