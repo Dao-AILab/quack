@@ -360,8 +360,8 @@ def _build_gemm_plan(
                 f"got {split_k_mode!r}"
             )
         split_k_mode = SplitKMode(split_k_mode)
-        if varlen or gather_A:
-            raise ValueError("split_k requires a dense GEMM (no varlen_m/varlen_k/gather_A)")
+        if varlen_m or gather_A:
+            raise ValueError("split_k does not support varlen_m or gather_A")
         if rounding_mode != RoundingMode.RN:
             raise ValueError("split_k does not support stochastic rounding")
         if blockscaled and split_k_mode == SplitKMode.SEPARATE:
@@ -372,7 +372,9 @@ def _build_gemm_plan(
         assert A.stride(-1) == 1, "varlen_m requires A to be k-major"
         assert D.stride(-1) == 1, "varlen_m requires D to be n-major"
     if varlen_k:
-        assert A.stride(-2) == 1, "varlen_k requires A to be m-major"
+        assert (A.stride(-1) == 1) if swap_ab else (A.stride(-2) == 1), (
+            "varlen_k requires A to be m-major"
+        )
         assert (B.stride(-1) == 1) if b_kn else (B.stride(-2) == 1), (
             "varlen_k requires B to be n-major"
         )
@@ -508,14 +510,14 @@ def _build_gemm_plan(
         assert device_capacity[0] in [9, 10, 11, 12], "swap_ab at trace requires SM90+"
         assert not (
             b_kn
-            or varlen
+            or varlen_m
             or gather_A
             or blockscaled
             or SFD is not None
             or SFDCol is not None
             or split_k > 1
             or has_ag
-        ), "swap_ab at trace requires dense non-blockscaled split_k=1 GEMM"
+        ), "swap_ab at trace requires dense or non-gather varlen_k non-blockscaled split_k=1 GEMM"
 
     post_init_attrs = []
     if rounding_mode != RoundingMode.RN:

@@ -286,14 +286,7 @@ def config_valid(
             return False  # blob tiles kernel-M in whole CTA tiles
     if mod is not None:
         if getattr(mod, "swap_at_trace", True) and c.swap_ab:
-            if (
-                not b_kn
-                or varlen_m
-                or varlen_k
-                or gather_A
-                or mod.mode != "element"
-                or bool(active_sinks)
-            ):
+            if not b_kn or varlen_m or gather_A or mod.mode != "element" or bool(active_sinks):
                 return False
         if mod.mode == "acc_pair":
             if c.tile_n % 2 != 0:

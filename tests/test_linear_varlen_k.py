@@ -677,3 +677,151 @@ def test_gemm_varlen_k_sfd_col():
     dq = q_f32 * sf_2d.transpose(-1, -2).repeat_interleave(32, dim=-2)
     ref = gemm_ref(A.float(), B.float(), cu_seqlens_k=cu)
     assert (dq - ref).abs().max() < 0.1 * ref.abs().max() + 1e-2
+
+
+def test_gemm_varlen_k_swap_ab():
+    """swap_ab=True (trace-time swap) under non-gather varlen_k, including empty + ragged K."""
+    from quack.gemm_config import GemmConfig
+
+    device = "cuda"
+    cap = get_device_capacity(torch.device(device))[0]
+    torch.random.manual_seed(204)
+    seqlens = [96, 0, 160, 65]
+    total_k, m, n = sum(seqlens), 256, 384
+    L = len(seqlens)
+    cu = torch.tensor([0, 96, 96, 256, 321], dtype=torch.int32, device=device)
+    A = (
+        (torch.randn((m, total_k), device=device, dtype=torch.bfloat16) / math.sqrt(total_k))
+        .T.contiguous()
+        .T
+    )
+    B = torch.randn((total_k, n), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
+    C = torch.randn((L, m, n), device=device, dtype=torch.bfloat16) * 0.2
+    bias = torch.randn((L, n), device=device, dtype=torch.float32) * 0.1
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=(cap >= 10),
+        swap_ab=True,
+        device_capacity=cap,
+    )
+    out = gemm(A, B, bias=bias, cu_seqlens_k=cu, config=cfg, tuned=False)
+    ref = gemm_ref(A.float(), B.float(), bias=bias, cu_seqlens_k=cu)
+    pt = gemm_ref(A, B, bias=bias, cu_seqlens_k=cu)
+    assert (out - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4
+
+    out_add = gemm_add(A, B, C, bias=bias, cu_seqlens_k=cu, config=cfg, tuned=False)
+    ref_add = gemm_add_ref(A.float(), B.float(), C.float(), bias=bias, cu_seqlens_k=cu)
+    pt_add = gemm_add_ref(A, B, C, bias=bias, cu_seqlens_k=cu)
+    assert (out_add - ref_add).abs().max() < 2 * (pt_add - ref_add).abs().max() + 1e-4
+
+
+def test_gemm_varlen_k_out_transposed():
+    """out_transposed=True quantized output under varlen_k on SM100+."""
+    device = "cuda"
+    cap = get_device_capacity(torch.device(device))[0]
+    if cap not in (10, 11, 12):
+        pytest.skip("Quantized output requires SM100/SM110/SM120")
+    from quack.blockscaled.utils import dequant_operand, unpack_scale_blocked_to_2d
+
+    torch.random.manual_seed(205)
+    seqlens = [96, 160, 64]
+    total_k, m, n = sum(seqlens), 256, 384
+    cu = torch.tensor([0, 96, 256, 320], dtype=torch.int32, device=device)
+    A = (
+        (torch.randn((m, total_k), device=device, dtype=torch.bfloat16) / math.sqrt(total_k))
+        .T.contiguous()
+        .T
+    )
+    B = torch.randn((total_k, n), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
+    out_op = gemm(
+        A,
+        B,
+        out_dtype="mxfp8_e4m3",
+        out_quant_dim=-2,
+        out_transposed=True,
+        cu_seqlens_k=cu,
+        tuned=False,
+    )
+    assert out_op.qdata.shape == (len(seqlens), n, m)
+    assert out_op.quant_dim == -1
+    q_f32 = dequant_operand(out_op.qdata, out_op.format)
+    sf_2d = unpack_scale_blocked_to_2d(out_op.scale, n, m // 32).float()
+    dq = q_f32 * sf_2d.repeat_interleave(32, dim=-1)
+    ref_t = gemm_ref(A.float(), B.float(), cu_seqlens_k=cu).transpose(-1, -2)
+    assert (dq - ref_t).abs().max() < 0.1 * ref_t.abs().max() + 1e-2
+
+
+@pytest.mark.parametrize(
+    "mode_name",
+    ["SERIAL", "PARALLEL", "SEPARATE"],
+)
+def test_gemm_varlen_k_split_k(mode_name):
+    """split_k > 1 under varlen_k across SERIAL/PARALLEL/SEPARATE with empty, short, and long K."""
+    from quack.gemm_config import SplitKMode
+
+    device = "cuda"
+    torch.random.manual_seed(206)
+    mode = getattr(SplitKMode, mode_name)
+    # 0 -> empty group, 32 -> 1 k-tile (< split_k=4, so 3 empty splits), 160 -> ragged, 512 -> full
+    seqlens = [0, 32, 160, 512]
+    total_k, m, n = sum(seqlens), 256, 256
+    L = len(seqlens)
+    cu = torch.tensor([0, 0, 32, 192, 704], dtype=torch.int32, device=device)
+    A = (
+        (torch.randn((m, total_k), device=device, dtype=torch.bfloat16) / math.sqrt(total_k))
+        .T.contiguous()
+        .T
+    )
+    B = torch.randn((total_k, n), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
+    C = torch.randn((L, m, n), device=device, dtype=torch.bfloat16) * 0.2
+    bias = torch.randn((L, n), device=device, dtype=torch.float32) * 0.1
+
+    out = gemm(A, B, bias=bias, cu_seqlens_k=cu, split_k=4, split_k_mode=mode, tuned=False)
+    ref = gemm_ref(A.float(), B.float(), bias=bias, cu_seqlens_k=cu)
+    pt = gemm_ref(A, B, bias=bias, cu_seqlens_k=cu)
+    assert (out - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4
+
+    out_add = gemm_add(
+        A, B, C, bias=bias, cu_seqlens_k=cu, split_k=4, split_k_mode=mode, tuned=False
+    )
+    ref_add = gemm_add_ref(A.float(), B.float(), C.float(), bias=bias, cu_seqlens_k=cu)
+    pt_add = gemm_add_ref(A, B, C, bias=bias, cu_seqlens_k=cu)
+    assert (out_add - ref_add).abs().max() < 2 * (pt_add - ref_add).abs().max() + 1e-4
+
+
+@pytest.mark.parametrize("mode_name", ["SERIAL", "PARALLEL"])
+def test_gemm_varlen_k_split_k_blockscaled(mode_name):
+    """Blockscaled MXFP8 varlen_k + split_k > 1 with 0xFF-poisoned SF pad on SM100/SM120."""
+    device = "cuda"
+    cap = get_device_capacity(torch.device(device))[0]
+    if cap not in (10, 11, 12):
+        pytest.skip("Blockscaled GEMM requires SM100/SM110/SM120")
+    import cutlass
+    from quack.blockscaled.operand import BlockScaledOperand
+    from quack.blockscaled.utils import create_blockscaled_varlen_k_operands
+    from quack.gemm_config import SplitKMode
+
+    mode = getattr(SplitKMode, mode_name)
+    seqlens_k = [65, 256, 390]
+    m, n = 256, 256
+    torch.manual_seed(207)
+    a_ref_list, b_ref_list, qa, qb, sfa, sfb, cu_k = create_blockscaled_varlen_k_operands(
+        len(seqlens_k),
+        0,
+        m,
+        n,
+        32,
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E8M0FNU,
+        seqlens_k=seqlens_k,
+        sf_pad_byte=0xFF,
+    )
+    A_op = BlockScaledOperand.from_parts(qa, sfa, "mxfp8_e4m3")
+    B_op = BlockScaledOperand.from_parts(qb.mT, sfb, "mxfp8_e4m3", quant_dim=-2)
+    out = gemm(A_op, B_op, cu_seqlens_k=cu_k, split_k=4, split_k_mode=mode, tuned=False)
+    ref = torch.stack([a @ b.T for a, b in zip(a_ref_list, b_ref_list)])
+    assert (out.float() - ref).abs().max().item() < 1e-2

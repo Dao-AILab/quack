@@ -852,8 +852,12 @@ class GemmBase:
             if const_expr(self.split_k > 1 and self.split_k_mode == SplitKMode.SEPARATE):
                 # mD is the f32 partials workspace whose batch extent is L * split_k; the
                 # scheduler needs the true L (it scales the work-id space by num_split_k
-                # itself). B always carries the true L here (varlen is rejected).
-                num_problems = mB.shape[2]
+                # itself).
+                num_problems = (
+                    varlen_args.mCuSeqlensK.shape[0] - 1
+                    if varlen_args.mCuSeqlensK is not None
+                    else mB.shape[2]
+                )
             # Layout-owning transform_a: mA is not an (M, K) operand (e.g. a
             # repacked blob), so the M extent comes from D instead.
             a_owned = (

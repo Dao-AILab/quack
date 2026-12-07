@@ -613,7 +613,8 @@ def _gemm_execute(
     swap_at_trace = (
         config.swap_ab
         and sm90_plus
-        and not varlen
+        and not varlen_m
+        and A_idx is None
         and SFA is None
         and SFD is None
         and SFDCol is None
@@ -1199,7 +1200,8 @@ class _DefaultGemmMod(GemmMod):
             swap_at_trace_c = (
                 cfg_res.swap_ab
                 and sm90_plus
-                and not varlen
+                and not varlen_m
+                and A_idx is None
                 and SFA is None
                 and SFD is None
                 and SFDCol is None
@@ -1448,8 +1450,8 @@ def gemm(
         # swap_ab" is coherent, with no kernel-side swap plumbing needed.
         assert out_quant_dim == -2, "out_transposed requires out_quant_dim=-2"
         assert bias is None, "out_transposed quantized output does not support bias yet"
-        assert cu_seqlens_m is None and cu_seqlens_k is None and A_idx is None, (
-            "out_transposed quantized output does not support varlen/gather"
+        assert cu_seqlens_m is None and A_idx is None, (
+            "out_transposed quantized output does not support varlen_m/gather"
         )
         assert batch_idx_permute is None
         swapped_concat = None
@@ -1466,6 +1468,7 @@ def gemm(
             out_dtype=out_dtype,
             out_quant_dim=-1,
             out_per_tensor_scale=out_per_tensor_scale,
+            cu_seqlens_k=cu_seqlens_k,
             dynamic_scheduler=dynamic_scheduler,
             tuned=tuned,
             config=config,

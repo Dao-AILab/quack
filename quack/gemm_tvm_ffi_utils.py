@@ -490,7 +490,9 @@ def make_fake_gemm_tensors(
     storage tensor is raw bytes.
     """
     assert batched or not (varlen_m or varlen_k), "varlen operands are 2D already"
-    assert not (swap_ab and (varlen_m or varlen_k or b_kn)), "swap_ab: dense, b_kn folded in"
+    assert not (swap_ab and (varlen_m or gather_A or b_kn)), (
+        "swap_ab: dense or non-gather varlen_k, b_kn folded in"
+    )
     assert packed_cd is None or (not swap_ab and not varlen_k), "packed_cd: dense/varlen_m only"
     assert packed_cd != "m" or not varlen_m, "varlen packed C/D is n-major"
     a_leading = 1 if a_major == "k" else 0
@@ -548,6 +550,15 @@ def make_fake_gemm_tensors(
     elif varlen_k:
         # k is total_k in this case: the flattened K dimension of A/B
         k = cute.sym_int()
+        if swap_ab:
+            # Swap-at-trace (dims are KERNEL m/n; m = caller n). Slot-A is
+            # caller's (total_k, m_k) B crossing natively -> a_transposed;
+            # slot-B is caller's (n_k, total_k) A; D/C cross (l, n_k, m_k) -> cd_transposed.
+            mA = fake_batched(a_dtype, k, m, None, 1 - a_leading, div_a)
+            mB = fake_batched(b_dtype, n, k, None, b_leading, div_b)
+            mD = fake_batched(d_dtype, n, m, l, 1 - d_leading, div_d)
+            mC = fake_batched(c_dtype, n, m, l, 1 - c_leading, div_c)
+            return mA, mB, mD, mC, m, n, k, l
         a_k = cute.sym_int() if gather_A else k
         mA = fake_batched(a_dtype, m, a_k, None, a_leading, div_a)
         if b_kn:
