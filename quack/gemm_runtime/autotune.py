@@ -547,9 +547,11 @@ def _gemm_mn(A, B, b_kn):
     return m, n
 
 
-def _lead(A, A_idx, m_gemm):
+def _lead(A, A_idx, m_gemm, cu_seqlens_k=None):
     """(batch?, m) lead shape matching EpiMod._lead_shape (m_gemm already
     accounts for gather)."""
+    if cu_seqlens_k is not None:
+        return (cu_seqlens_k.shape[0] - 1, m_gemm)
     return (A.shape[0], m_gemm) if A.ndim == 3 else (m_gemm,)
 
 
@@ -616,13 +618,15 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
     n_full = transform_a.padded_n(B) if transform_a is not None else None
     cap = get_device_capacity(A.device)[0]
     A_idx = kwargs.get("A_idx")
-    m_gemm, n_gemm = _gemm_mn(A, B, kwargs.get("b_kn", False))
-    if A_idx is not None:
-        m_gemm = A_idx.shape[0]
     cu_seqlens_m = kwargs.get("cu_seqlens_m")
+    cu_seqlens_k = kwargs.get("cu_seqlens_k")
     varlen_m = cu_seqlens_m is not None
+    varlen_k = cu_seqlens_k is not None
+    m_gemm, n_gemm = _gemm_mn(A, B, kwargs.get("b_kn", False))
+    if A_idx is not None and not varlen_k:
+        m_gemm = A_idx.shape[0]
     num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
-    lead = _lead(A, A_idx, m_gemm)
+    lead = _lead(A, A_idx, m_gemm, cu_seqlens_k=cu_seqlens_k)
     active_sinks = tuple(
         name
         for name, op in mod.sinks.items()
@@ -631,7 +635,6 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
     caller_sinks = {name: kwargs[name] for name in active_sinks if kwargs.get(name) is not None}
     b_kn_call = kwargs.get("b_kn", False)
     blockscaled = kwargs.get("SFA") is not None
-    varlen_k = kwargs.get("cu_seqlens_k") is not None
     sfd, sfd_col, sfd_min_tile_n = active_sfd_flags(mod, kwargs)
     return [
         conf
@@ -675,6 +678,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
         mod_digest=None,
         b_kn=False,
         cu_seqlens_m=None,
+        cu_seqlens_k=None,
         A_idx=None,
         dynamic_scheduler=False,
         SFA=None,
@@ -692,9 +696,9 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
         m_gemm, n_gemm = _gemm_mn(A, B, b_kn)
         if transform_a is not None and transform_a.padded_n(B) is not None:
             n_gemm = transform_a.padded_n(B)  # B is the repacked blob
-        if A_idx is not None:
+        if A_idx is not None and cu_seqlens_k is None:
             m_gemm = A_idx.shape[0]
-        lead = _lead(A, A_idx, m_gemm)
+        lead = _lead(A, A_idx, m_gemm, cu_seqlens_k=cu_seqlens_k)
         num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
         epi_args = {}
         for name in epi_names:
@@ -752,6 +756,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
                 num_warps=c.num_warps,
                 tile_count_semaphore=sem,
                 cu_seqlens_m=cu_seqlens_m,
+                cu_seqlens_k=cu_seqlens_k,
                 A_idx=A_idx,
                 SFA=SFA,
                 SFB=SFB,
@@ -780,6 +785,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
             "C",
             "mod_digest",
             "cu_seqlens_m",
+            "cu_seqlens_k",
             "A_idx",
             "SFA",
             "SFB",
@@ -845,6 +851,7 @@ def tuned_mod_gemm(
     epi_args,
     b_kn=False,
     cu_seqlens_m=None,
+    cu_seqlens_k=None,
     A_idx=None,
     dynamic_scheduler=False,
     SFA=None,
@@ -889,6 +896,7 @@ def tuned_mod_gemm(
         mod_digest=mod.semantic_digest,
         b_kn=b_kn,
         cu_seqlens_m=cu_seqlens_m,
+        cu_seqlens_k=cu_seqlens_k,
         A_idx=A_idx,
         dynamic_scheduler=dynamic_scheduler,
         SFA=SFA,
@@ -905,7 +913,7 @@ def tuned_mod_gemm(
     m_gemm, n_gemm = _gemm_mn(A, B, b_kn)
     if transform_a is not None and transform_a.padded_n(B) is not None:
         n_gemm = transform_a.padded_n(B)
-    if A_idx is not None:
+    if A_idx is not None and cu_seqlens_k is None:
         m_gemm = A_idx.shape[0]
     return TunedModGemm(
         plan,
@@ -914,7 +922,7 @@ def tuned_mod_gemm(
             mod,
             epi_args,
             best,
-            _lead(A, A_idx, m_gemm),
+            _lead(A, A_idx, m_gemm, cu_seqlens_k=cu_seqlens_k),
             n_gemm,
             SFA is not None,
             num_seqs=None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1,

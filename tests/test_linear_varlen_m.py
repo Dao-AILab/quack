@@ -1123,3 +1123,43 @@ def test_gemm_varlen_m_call_cache_warm_replay():
     assert (out1 - ref1).abs().max() < 2 * (pt1 - ref1).abs().max() + 1e-5
     assert (out2 - ref2).abs().max() < 2 * (pt2 - ref2).abs().max() + 1e-5
 
+
+@pytest.mark.parametrize("gather_A", [False, True])
+def test_gemm_rms_and_norm_act_varlen_m(gather_A):
+    """gemm_rms and gemm_norm_act wrappers with cu_seqlens_m (+ gather_A)."""
+    from quack.gemm_interface import gemm_norm_act, gemm_rms
+
+    device = "cuda"
+    torch.random.manual_seed(104)
+    seqlens = [150, 0, 210]
+    total_m, k, n = sum(seqlens), 256, 512
+    L = len(seqlens)
+    cu = torch.tensor([0, 150, 150, 360], dtype=torch.int32, device=device)
+    A, A_idx = generate_A_with_gather(total_m, k, device, torch.bfloat16, gather_A=gather_A)
+    A = A / math.sqrt(k)
+    B = torch.randn((L, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    C = torch.randn((total_m, n), device=device, dtype=torch.bfloat16) * 0.2
+    w = torch.randn((L, n), device=device, dtype=torch.float32) * 0.5 + 1.0
+
+    D_rms, rstd = gemm_rms(A, B, C=C, norm_weight=w, cu_seqlens_m=cu, A_idx=A_idx, tuned=False)
+    raw_ref = gemm_add_ref(A.float(), B.float(), C.float(), cu_seqlens_m=cu, A_idx=A_idx)
+    rstd_ref = torch.rsqrt(raw_ref.square().mean(dim=-1) + 1e-6)
+    w_exp = torch.cat([w[i].expand(s, -1) for i, s in enumerate(seqlens)])
+    assert (D_rms.float() - raw_ref * w_exp).abs().max() < 5e-2
+    torch.testing.assert_close(rstd, rstd_ref, atol=2e-2, rtol=2e-2)
+
+    preact, postact = gemm_norm_act(
+        A,
+        B,
+        rstd=rstd,
+        C=C,
+        activation="silu",
+        store_preact=True,
+        cu_seqlens_m=cu,
+        A_idx=A_idx,
+        tuned=False,
+    )
+    pre_ref = raw_ref * rstd_ref[:, None]
+    post_ref = torch.nn.functional.silu(pre_ref)
+    assert (preact.float() - pre_ref).abs().max() < 5e-2
+    assert (postact.float() - post_ref).abs().max() < 5e-2

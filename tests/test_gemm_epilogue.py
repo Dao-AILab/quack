@@ -3939,3 +3939,119 @@ def test_epi_mod_varlen_m_blockscaled():
         ]
     )
     _rel_check(res["mAuxOut"], ref, "postact", tol=2e-2)
+
+
+def _varlen_k_stats_fn(acc, bias):
+    y = acc + bias
+    return {"D": y, "sqsum": y}
+
+
+_varlen_k_stats_mod = gemm_epilogue(reduces={"sqsum": ScalarReduce("sqsum", transform="sq")})(
+    _varlen_k_stats_fn
+)
+
+
+@pytest.mark.parametrize("gather_A", [False, True])
+def test_epi_mod_varlen_k_and_plan(gather_A):
+    """EpiMod.__call__ and EpiMod.plan/EpiPlan.run with cu_seqlens_k (including empty + ragged K)."""
+    device = "cuda"
+    torch.random.manual_seed(40)
+    seqlens_k = [100, 0, 184]
+    total_k, m, n = sum(seqlens_k), 256, 384
+    L = len(seqlens_k)
+    cu_k = torch.tensor([0, 100, 100, 284], dtype=torch.int32, device=device)
+    if gather_A:
+        A_src = (
+            (
+                torch.randn((m, total_k * 2), device=device, dtype=torch.bfloat16)
+                / math.sqrt(total_k)
+            )
+            .T.contiguous()
+            .T
+        )
+        A_idx = torch.randperm(total_k * 2, device=device, dtype=torch.int32)[:total_k]
+        A_eff = A_src[:, A_idx]
+    else:
+        A_src = (
+            (torch.randn((m, total_k), device=device, dtype=torch.bfloat16) / math.sqrt(total_k))
+            .T.contiguous()
+            .T
+        )
+        A_idx = None
+        A_eff = A_src
+    B = torch.randn((total_k, n), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
+    bias = torch.randn((L, n), device=device, dtype=torch.float32) * 0.25
+
+    res = _varlen_k_stats_mod(A_src, B, cu_seqlens_k=cu_k, A_idx=A_idx, tuned=False, bias=bias)
+    ref = torch.stack(
+        [
+            A_eff[:, s:e].float() @ B[s:e, :].float() + bias[i]
+            for i, (s, e) in enumerate(zip(cu_k[:-1].tolist(), cu_k[1:].tolist()))
+        ]
+    )
+    _rel_check(res["D"], ref, "D")
+    torch.testing.assert_close(res["sqsum"], ref.pow(2).sum(dim=(-2, -1)), atol=2e-2, rtol=1e-2)
+
+    # EpiMod.plan() + EpiPlan.run() with cu_seqlens_k (and swap_ab=True when non-gather)
+    from quack.gemm_config import GemmConfig
+
+    cap = _quack_capability()
+    act_mod = linear_act_mod("silu")
+    out_buf = torch.empty((L, m, n), device=device, dtype=torch.bfloat16)
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=(cap >= 10),
+        swap_ab=(not gather_A),
+        device_capacity=cap,
+    )
+    plan = act_mod.plan(
+        A_src,
+        B,
+        out={"mAuxOut": out_buf},
+        config=cfg,
+        cu_seqlens_k=cu_k,
+        A_idx=A_idx,
+        mRowVecBroadcast=bias,
+    )
+    plan.run(
+        A_src,
+        B,
+        out={"mAuxOut": out_buf},
+        cu_seqlens_k=cu_k,
+        A_idx=A_idx,
+        mRowVecBroadcast=bias,
+    )
+    _rel_check(out_buf, torch.nn.functional.silu(ref), "plan postact")
+
+
+def test_epi_mod_varlen_k_blockscaled():
+    """EpiMod with BlockScaledOperand (MXFP8) + varlen_k on SM100/SM120."""
+    if _quack_capability() not in (10, 11, 12):
+        pytest.skip("Blockscaled GEMM requires SM100/SM110/SM120")
+    from quack.blockscaled.operand import BlockScaledOperand
+    from quack.blockscaled.utils import create_blockscaled_varlen_k_operands
+
+    seqlens_k = [96, 160, 65]
+    m, n = 256, 256
+    torch.manual_seed(41)
+    a_ref_list, b_ref_list, qa, qb, sfa, sfb, cu_k = create_blockscaled_varlen_k_operands(
+        len(seqlens_k),
+        0,
+        m,
+        n,
+        32,
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E8M0FNU,
+        seqlens_k=seqlens_k,
+        sf_pad_byte=0xFF,
+    )
+    A_op = BlockScaledOperand.from_parts(qa, sfa, "mxfp8_e4m3")
+    B_op = BlockScaledOperand.from_parts(qb.mT, sfb, "mxfp8_e4m3", quant_dim=-2)
+    mod = linear_act_mod("silu")
+    res = mod(A_op, B_op, cu_seqlens_k=cu_k, store_d=False, tuned=False)
+    ref = torch.stack([torch.nn.functional.silu(a @ b.T) for a, b in zip(a_ref_list, b_ref_list)])
+    _rel_check(res["mAuxOut"], ref, "postact", tol=2e-2)

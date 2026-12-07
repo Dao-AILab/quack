@@ -707,6 +707,7 @@ class EpiMod(GemmMod):
         max_swizzle_size: int = 8,
         tile_count_semaphore=None,
         cu_seqlens_m=None,
+        cu_seqlens_k=None,
         A_idx=None,
         rounding_mode: int = RoundingMode.RN,
         epi_key_overrides=None,  # {op_name: key} when the caller owns the key rule (scalar modes)
@@ -746,6 +747,10 @@ class EpiMod(GemmMod):
         # an int): see "Staying async-compilable" in the module docstring
         rounding_mode = RoundingMode(rounding_mode)
         varlen_m = cu_seqlens_m is not None
+        varlen_k = cu_seqlens_k is not None
+        varlen = varlen_m or varlen_k
+        if varlen_m and varlen_k:
+            raise ValueError("Only one of cu_seqlens_m and cu_seqlens_k may be specified")
         gather_A = A_idx is not None
         blockscaled = SFA is not None
         concat_key = tuple(sorted(concat_layout)) if concat_layout else ()
@@ -762,7 +767,7 @@ class EpiMod(GemmMod):
             transform_a = as_transform_mod(transform_a)
             owned_fmt = transform_a.owned_fmt
             transform_key = transform_a.plan_key()
-            if varlen_m or gather_A or blockscaled or concat_key or ag_args is not None:
+            if varlen or gather_A or blockscaled or concat_key or ag_args is not None:
                 raise ValueError("transform_a: plain dense GEMM only")
             if swap_ab:
                 raise ValueError("transform_a + swap_ab: not supported")
@@ -842,6 +847,7 @@ class EpiMod(GemmMod):
             max_swizzle_size,
             A.device,
             tensor_key(cu_seqlens_m),
+            tensor_key(cu_seqlens_k),
             gather_A,
             rounding_mode,
             b_kn,
@@ -892,6 +898,7 @@ class EpiMod(GemmMod):
                     ag_args=ag_args,
                     tile_count_semaphore=tile_count_semaphore,
                     cu_seqlens_m=cu_seqlens_m,
+                    cu_seqlens_k=cu_seqlens_k,
                     A_idx=A_idx,
                     SFA=SFA,
                     SFB=SFB,
@@ -917,8 +924,14 @@ class EpiMod(GemmMod):
                 raise ValueError("varlen_m: A is (total_m, k), k-major")
             if D is not None and (D.ndim != 2 or D.stride(-1) != 1):
                 raise ValueError("varlen_m: D is (total_m, n), n-major")
+        if varlen_k:
+            if A.ndim != 2 or A.stride(-2) != 1:
+                raise ValueError("varlen_k: A is (m, total_k), m-major")
+            b_nmajor = (B.stride(-1) == 1) if b_kn else (B.stride(-2) == 1)
+            if B.ndim != 2 or not b_nmajor:
+                raise ValueError("varlen_k: B is (total_k, n)/(n, total_k), n-major")
         if gather_A:
-            if not varlen_m:
+            if not varlen:
                 raise ValueError("gather_A requires varlen")
             if cluster_N != 1:
                 raise ValueError("gather_A requires cluster_N=1")
@@ -969,7 +982,7 @@ class EpiMod(GemmMod):
         # Inference/vec-check dims in kernel coords; base_shape (D/C/outputs)
         # stays caller-oriented (swap-at-trace transposes those at trace).
         m_i, n_i = (n_gemm, m) if (swap_ab or owned_fmt is not None) else (m, n_gemm)
-        batch = B.shape[0] if B.ndim == 3 else None
+        batch = cu_seqlens_k.shape[0] - 1 if varlen_k else (B.shape[0] if B.ndim == 3 else None)
         base_shape = _tile_shape(batch, m, n_gemm, varlen_m)
         if packed_c:
             if C.stride(-1) == 1 or varlen_m:
@@ -1084,7 +1097,7 @@ class EpiMod(GemmMod):
                         f"operand '{name}': varlen_m TileLoad expects rank-2 N-major tensor, "
                         f"got shape {tuple(val.shape)} stride {tuple(val.stride())}"
                     )
-            batch_l = B.shape[0] if B.ndim == 3 else 1
+            batch_l = batch if batch is not None else 1
             if kind == "pinned":
                 validate = getattr(pins[name], "host_validate", None)
                 if validate is not None:
@@ -1201,7 +1214,11 @@ class EpiMod(GemmMod):
             fmt_a, fmt_b = resolve_blockscaled_formats(bs_format_a, bs_format_b)
             a_mma_dtype = fmt_a.to_cutlass_dtype()
             b_mma_dtype = fmt_b.to_cutlass_dtype()
-            num_batches = cu_seqlens_m.shape[0] - 1 if varlen_m else None
+            num_batches = (
+                cu_seqlens_m.shape[0] - 1
+                if varlen_m
+                else (cu_seqlens_k.shape[0] - 1 if varlen_k else None)
+            )
             sf_dtype, sf_vec_size = validate_blockscaled_sf(
                 A,
                 B,
@@ -1209,6 +1226,7 @@ class EpiMod(GemmMod):
                 SFB,
                 device_capacity,
                 num_batches=num_batches,
+                varlen_k=varlen_k,
                 b_kn=b_kn,
                 fmt_a=fmt_a,
                 fmt_b=fmt_b,
@@ -1278,6 +1296,7 @@ class EpiMod(GemmMod):
             is_dynamic_persistent=is_dynamic_persistent,
             max_swizzle_size=max_swizzle_size,
             varlen_m=varlen_m,
+            varlen_k=varlen_k,
             gather_A=gather_A,
             # slot-A relabels via a_transposed (swap_ab); owned transforms
             # pass B (= caller A activations) natively (n, k)
@@ -1312,6 +1331,7 @@ class EpiMod(GemmMod):
                 ag_args=ag_args,
                 tile_count_semaphore=tile_count_semaphore,
                 cu_seqlens_m=cu_seqlens_m,
+                cu_seqlens_k=cu_seqlens_k,
                 A_idx=A_idx,
                 SFA=SFA,
                 SFB=SFB,
@@ -1482,6 +1502,7 @@ class EpiMod(GemmMod):
             epi_args[name] = ctx["out"][name]
         blockscaled = ctx.get("SFA") is not None
         cu_seqlens_m_ctx = ctx.get("cu_seqlens_m")
+        cu_seqlens_k_ctx = ctx.get("cu_seqlens_k")
         sink_bufs = self._alloc_sinks(
             epi_args,
             ctx["lead"],
@@ -1505,6 +1526,7 @@ class EpiMod(GemmMod):
             config,
             has_d=D is not None,
             varlen_m=cu_seqlens_m_ctx is not None,
+            varlen_k=cu_seqlens_k_ctx is not None,
             gather_A=ctx.get("A_idx") is not None,
             rounding_mode=ctx["rounding_mode"],
         )
@@ -1525,7 +1547,8 @@ class EpiMod(GemmMod):
             is_dynamic_persistent=dyn,
             max_swizzle_size=config.max_swizzle_size,
             tile_count_semaphore=semaphore,
-            cu_seqlens_m=ctx.get("cu_seqlens_m"),
+            cu_seqlens_m=cu_seqlens_m_ctx,
+            cu_seqlens_k=cu_seqlens_k_ctx,
             A_idx=ctx.get("A_idx"),
             SFA=ctx.get("SFA"),
             SFB=ctx.get("SFB"),
@@ -1559,6 +1582,7 @@ class EpiMod(GemmMod):
         tuned=True,
         dynamic_scheduler=False,
         cu_seqlens_m=None,
+        cu_seqlens_k=None,
         A_idx=None,
         SFA=None,
         SFB=None,
@@ -1766,6 +1790,7 @@ class EpiMod(GemmMod):
                 dynamic_scheduler=dynamic_scheduler,
                 concat_layout=concat_layout,
                 cu_seqlens_m=cu_seqlens_m,
+                cu_seqlens_k=cu_seqlens_k,
                 A_idx=A_idx,
                 SFA=SFA,
                 SFB=SFB,
@@ -1836,6 +1861,7 @@ class EpiMod(GemmMod):
                 tuned,
                 dynamic_scheduler,
                 tensor_key(cu_seqlens_m),
+                tensor_key(cu_seqlens_k),
                 tensor_key(A_idx),
                 tensor_key(SFA),
                 tensor_key(SFB),
@@ -1886,6 +1912,7 @@ class EpiMod(GemmMod):
                     epi_values,
                     tile_count_semaphore=sem,
                     cu_seqlens_m=cu_seqlens_m,
+                    cu_seqlens_k=cu_seqlens_k,
                     A_idx=A_idx,
                     SFA=SFA,
                     SFB=SFB,
@@ -1900,6 +1927,7 @@ class EpiMod(GemmMod):
                 return result
 
         varlen_m = cu_seqlens_m is not None
+        varlen_k = cu_seqlens_k is not None
         b_kn = get_device_capacity(A.device)[0] >= 9
         B_d = B if (b_kn or owned_fmt is not None) else B.mT
         n_override = transform_a.padded_n(B) if transform_a is not None else None
@@ -1914,9 +1942,10 @@ class EpiMod(GemmMod):
             A_idx,
             n_override=n_override,
             active_outputs=active_outputs,
+            cu_seqlens_k=cu_seqlens_k,
         )
         D = out.get("D") if store_d else None
-        lead = self._lead_shape(A, cu_seqlens_m, A_idx)
+        lead = self._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k)
         n = B.shape[-1] if n_override is None else n_override
         use_tuner = (
             tuned
@@ -1972,6 +2001,7 @@ class EpiMod(GemmMod):
                 epi_args=epi_args,
                 b_kn=b_kn,
                 cu_seqlens_m=cu_seqlens_m,
+                cu_seqlens_k=cu_seqlens_k,
                 A_idx=A_idx,
                 dynamic_scheduler=dynamic_scheduler,
                 SFA=SFA,
@@ -1999,6 +2029,7 @@ class EpiMod(GemmMod):
                 lead=lead,
                 b_kn=b_kn,
                 cu_seqlens_m=cu_seqlens_m,
+                cu_seqlens_k=cu_seqlens_k,
                 A_idx=A_idx,
                 SFA=SFA,
                 SFB=SFB,
@@ -2027,6 +2058,7 @@ class EpiMod(GemmMod):
                     n=n,
                     lead=lead,
                     cu_seqlens_m=cu_seqlens_m,
+                    cu_seqlens_k=cu_seqlens_k,
                     A_idx=A_idx,
                     SFA=SFA,
                     b_kn=b_kn,
@@ -2054,6 +2086,7 @@ class EpiMod(GemmMod):
                     blockscaled=SFA is not None,
                     gather_A=A_idx is not None,
                     varlen_m=varlen_m,
+                    varlen_k=varlen_k,
                     sfd=sfd_active,
                     sfd_col=sfd_col_active,
                     sfd_min_tile_n=sfd_min_tile_n,
@@ -2113,6 +2146,7 @@ class EpiMod(GemmMod):
         caller_sinks,
         operands,
         caller,
+        cu_seqlens_k=None,
     ):
         from quack.gemm_runtime.autotune import config_valid
 
@@ -2129,6 +2163,7 @@ class EpiMod(GemmMod):
             num_seqs=None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1,
             gather_A=A_idx is not None,
             varlen_m=cu_seqlens_m is not None,
+            varlen_k=cu_seqlens_k is not None,
             blockscaled=SFA is not None,
             b_kn=b_kn,
             sfd=sfd,
@@ -2160,6 +2195,7 @@ class EpiMod(GemmMod):
         #               the tuned config) — plan() never launches.
         dynamic_scheduler=False,
         cu_seqlens_m=None,
+        cu_seqlens_k=None,
         A_idx=None,
         SFA=None,
         SFB=None,
@@ -2255,7 +2291,7 @@ class EpiMod(GemmMod):
         if config is not None:
             from quack.gemm_runtime.autotune import active_sfd_flags
 
-            lead_plan = self._lead_shape(A, cu_seqlens_m, A_idx)
+            lead_plan = self._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k)
             caller_sinks_plan = {
                 k: operands[k] for k in active_sinks if operands.get(k) is not None
             }
@@ -2269,6 +2305,7 @@ class EpiMod(GemmMod):
                 n=n,
                 lead=lead_plan,
                 cu_seqlens_m=cu_seqlens_m,
+                cu_seqlens_k=cu_seqlens_k,
                 A_idx=A_idx,
                 SFA=SFA,
                 b_kn=b_kn,
@@ -2298,9 +2335,10 @@ class EpiMod(GemmMod):
             active_outputs=active_outputs,
             active_sinks=active_sinks,
             n=n,
-            lead=self._lead_shape(A, cu_seqlens_m, A_idx),
+            lead=self._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k),
             b_kn=b_kn,
             cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
             A_idx=A_idx,
             SFA=SFA,
             SFB=SFB,
@@ -2461,6 +2499,7 @@ class EpiPlan:
         scratch=None,
         tile_count_semaphore=None,
         cu_seqlens_m=None,
+        cu_seqlens_k=None,
         A_idx=None,
         SFA=None,
         SFB=None,
@@ -2526,6 +2565,7 @@ class EpiPlan:
             epi_values,
             tile_count_semaphore=tile_count_semaphore,
             cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
             A_idx=A_idx,
             SFA=SFA,
             SFB=SFB,
@@ -2562,6 +2602,7 @@ class StaticEpi:
         dynamic_scheduler=False,
         b_kn=False,
         varlen_m=False,
+        varlen_k=False,
         gather_A=False,
         epi_key_overrides=None,
     ):
@@ -2587,6 +2628,7 @@ class StaticEpi:
             is_dynamic_persistent=dyn,
             max_swizzle_size=cfg.max_swizzle_size,
             varlen_m=varlen_m,
+            varlen_k=varlen_k,
             gather_A=gather_A,
             b_kn=b_kn,
         )

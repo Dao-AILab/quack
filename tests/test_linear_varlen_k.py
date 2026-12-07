@@ -825,3 +825,27 @@ def test_gemm_varlen_k_split_k_blockscaled(mode_name):
     out = gemm(A_op, B_op, cu_seqlens_k=cu_k, split_k=4, split_k_mode=mode, tuned=False)
     ref = torch.stack([a @ b.T for a, b in zip(a_ref_list, b_ref_list)])
     assert (out.float() - ref).abs().max().item() < 1e-2
+
+
+def test_gemm_symmetric_varlen_k():
+    """gemm_symmetric with cu_seqlens_k (grouped Gram matrices A @ A.T), including empty + ragged K."""
+    from quack.gemm_interface import gemm_symmetric
+
+    device = "cuda"
+    torch.random.manual_seed(208)
+    seqlens = [0, 96, 195]
+    total_k, m = sum(seqlens), 512
+    cu = torch.tensor([0, 0, 96, 291], dtype=torch.int32, device=device)
+    A = (
+        (torch.randn((m, total_k), device=device, dtype=torch.bfloat16) / math.sqrt(total_k))
+        .T.contiguous()
+        .T
+    )
+    out1 = gemm_symmetric(A, A.mT, cu_seqlens_k=cu)
+    # Second call exercises _SymmetricGemmMod._call_cache warm replay
+    out2 = gemm_symmetric(A, A.mT, cu_seqlens_k=cu)
+    ref = gemm_ref(A.float(), A.mT.float(), cu_seqlens_k=cu)
+    pt = gemm_ref(A, A.mT, cu_seqlens_k=cu)
+    tol = 2 * (pt - ref).abs().max() + 1e-4
+    assert (out1 - ref).abs().max() < tol
+    assert torch.equal(out1, out2)

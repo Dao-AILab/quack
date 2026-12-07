@@ -2470,31 +2470,38 @@ def _gemm_symmetric_execute(
     config: Optional[GemmConfig] = None,
     alpha: float | Tensor,
     beta: float | Tensor,
+    cu_seqlens_k: Optional[Tensor] = None,
     SFA: Optional[Tensor] = None,
     SFB: Optional[Tensor] = None,
     bs_format_a: Optional[str] = None,
     bs_format_b: Optional[str] = None,
 ):
+    varlen_k = cu_seqlens_k is not None
     capacity = get_device_capacity(A.device)[0]
     sm90_plus = capacity >= 9
     b_kn = sm90_plus
     if not b_kn:
         B = B.mT
     dense_2d = (
-        sm90_plus and A.ndim == 2 and B.ndim == 2 and out.ndim == 2 and (C is None or C.ndim == 2)
+        sm90_plus
+        and not varlen_k
+        and A.ndim == 2
+        and B.ndim == 2
+        and out.ndim == 2
+        and (C is None or C.ndim == 2)
     )
     if not dense_2d:
-        if A.ndim == 2:
+        if A.ndim == 2 and not varlen_k:
             A = A.unsqueeze(0)
-        if B.ndim == 2:
+        if B.ndim == 2 and not varlen_k:
             B = B.unsqueeze(0)
         if out.ndim == 2:
             out = out.unsqueeze(0)
         if C is not None and C.ndim == 2:
             C = C.unsqueeze(0)
-        if SFA is not None and SFA.ndim == 5:
+        if SFA is not None and SFA.ndim == 5 and not varlen_k:
             SFA = SFA.unsqueeze(0)
-        if SFB is not None and SFB.ndim == 5:
+        if SFB is not None and SFB.ndim == 5 and not varlen_k:
             SFB = SFB.unsqueeze(0)
     if config is not None:
         _validate_symmetric_config(config, capacity, SFA is not None)
@@ -2533,6 +2540,7 @@ def _gemm_symmetric_execute(
         bs_format_a=bs_format_a,
         bs_format_b=bs_format_b,
         b_kn=b_kn,
+        cu_seqlens_k=cu_seqlens_k,
     )
     return plan, b_kn, dense_2d, dyn_p and capacity <= 9
 
@@ -2563,6 +2571,8 @@ class _SymmetricGemmMod(GemmMod):
         return ("quack.gemm_interface", "_SYMMETRIC_GEMM_MOD")
 
     def _lead_shape(self, A, cu_seqlens_m=None, A_idx=None, cu_seqlens_k=None):
+        if cu_seqlens_k is not None:
+            return (cu_seqlens_k.shape[0] - 1, A.shape[0])
         return tuple(A.shape[:-1])
 
     def _alloc_outputs(
@@ -2581,8 +2591,9 @@ class _SymmetricGemmMod(GemmMod):
     ):
         out = dict(out) if out else {}
         if store_d and out.get("D") is None:
+            lead = self._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k)
             dt = out_dtype if out_dtype is not None else A.dtype
-            out["D"] = torch.empty((*A.shape[:-1], B.shape[-1]), dtype=dt, device=A.device)
+            out["D"] = torch.empty((*lead, B.shape[-1]), dtype=dt, device=A.device)
         return out
 
     @torch.compiler.disable
@@ -2596,12 +2607,14 @@ class _SymmetricGemmMod(GemmMod):
         out_dtype,
         config,
         dynamic_scheduler,
+        cu_seqlens_k,
         SFA,
         SFB,
         bs_format_a,
         bs_format_b,
         operands,
     ):
+        varlen_k = cu_seqlens_k is not None
         D_in = out.get("D") if out else None
         alpha = operands.get("alpha", 1.0)
         beta = operands.get("beta", 1.0)
@@ -2610,6 +2623,7 @@ class _SymmetricGemmMod(GemmMod):
             tensor_key(B),
             tensor_key(C),
             tensor_key(D_in),
+            tensor_key(cu_seqlens_k),
             A.device,
             out_dtype,
             dynamic_scheduler,
@@ -2634,17 +2648,17 @@ class _SymmetricGemmMod(GemmMod):
             D_w, C_w = D, C
             SFA_w, SFB_w = SFA, SFB
             if not dense_2d_c:
-                if A_w.ndim == 2:
+                if A_w.ndim == 2 and not varlen_k:
                     A_w = A_w.unsqueeze(0)
-                if B_w.ndim == 2:
+                if B_w.ndim == 2 and not varlen_k:
                     B_w = B_w.unsqueeze(0)
                 if D_w.ndim == 2:
                     D_w = D_w.unsqueeze(0)
                 if C_w is not None and C_w.ndim == 2:
                     C_w = C_w.unsqueeze(0)
-                if SFA_w is not None and SFA_w.ndim == 5:
+                if SFA_w is not None and SFA_w.ndim == 5 and not varlen_k:
                     SFA_w = SFA_w.unsqueeze(0)
-                if SFB_w is not None and SFB_w.ndim == 5:
+                if SFB_w is not None and SFB_w.ndim == 5 and not varlen_k:
                     SFB_w = SFB_w.unsqueeze(0)
             sem = torch.zeros(1, dtype=torch.int32, device=A.device) if sem_dyn else None
             epi_values = (
@@ -2664,12 +2678,17 @@ class _SymmetricGemmMod(GemmMod):
                 C_w,
                 epi_values,
                 tile_count_semaphore=sem,
+                cu_seqlens_k=cu_seqlens_k,
                 SFA=SFA_w,
                 SFB=SFB_w,
             )
             return {"D": D}
 
-        D = D_in if D_in is not None else self._alloc_outputs(None, A, B, C, True, out_dtype)["D"]
+        D = (
+            D_in
+            if D_in is not None
+            else self._alloc_outputs(None, A, B, C, True, out_dtype, cu_seqlens_k=cu_seqlens_k)["D"]
+        )
         dplan, b_kn_c, dense_2d_c, sem_dyn = _gemm_symmetric_execute(
             A,
             B,
@@ -2679,6 +2698,7 @@ class _SymmetricGemmMod(GemmMod):
             config=config,
             alpha=alpha,
             beta=beta,
+            cu_seqlens_k=cu_seqlens_k,
             SFA=SFA,
             SFB=SFB,
             bs_format_a=bs_format_a,
@@ -2701,6 +2721,7 @@ class _SymmetricGemmMod(GemmMod):
         dynamic_scheduler=False,
         concat_layout=None,
         cu_seqlens_m=None,
+        cu_seqlens_k=None,
         A_idx=None,
         SFA=None,
         SFB=None,
@@ -2729,6 +2750,7 @@ class _SymmetricGemmMod(GemmMod):
                 config=config,
                 tuned=False,
                 dynamic_scheduler=dynamic_scheduler,
+                cu_seqlens_k=cu_seqlens_k,
                 SFA=SFA,
                 SFB=SFB,
                 bs_format_a=bs_format_a,
@@ -2744,6 +2766,7 @@ class _SymmetricGemmMod(GemmMod):
             out_dtype=out_dtype,
             config=config,
             dynamic_scheduler=dynamic_scheduler,
+            cu_seqlens_k=cu_seqlens_k,
             SFA=SFA,
             SFB=SFB,
             bs_format_a=bs_format_a,
@@ -2756,11 +2779,12 @@ _SYMMETRIC_GEMM_MOD = _SymmetricGemmMod()
 
 
 def gemm_symmetric(
-    A: Tensor | BlockScaledOperand,  # (M, K) or (L, M, K)
-    B: Tensor | BlockScaledOperand,  # (K, M) or (L, K, M)
+    A: Tensor | BlockScaledOperand,  # (M, K) or (L, M, K) or (M, total_K) if varlen_k
+    B: Tensor | BlockScaledOperand,  # (K, M) or (L, K, M) or (total_K, M) if varlen_k
     C: Optional[Tensor] = None,  # (M, M) or (L, M, M)
     out: Optional[Tensor] = None,  # (M, M) or (L, M, M)
     out_dtype: Optional[torch.dtype] = None,
+    cu_seqlens_k: Optional[Tensor] = None,
     dynamic_scheduler: bool = False,
     alpha: float | Tensor = 1.0,
     beta: float | Tensor = 1.0,
@@ -2781,7 +2805,7 @@ def gemm_symmetric(
         )
     alpha = _fold_per_tensor_scales(alpha, opA, opB)
     if SFA is not None:
-        SFA, SFB = _sf_batch_canonicalize(SFA, SFB, A.ndim == 3)
+        SFA, SFB = _sf_batch_canonicalize(SFA, SFB, A.ndim == 3 or cu_seqlens_k is not None)
     eff_out_dtype = (
         out.dtype
         if out is not None
@@ -2789,7 +2813,7 @@ def gemm_symmetric(
             out_dtype if out_dtype is not None else (torch.bfloat16 if SFA is not None else A.dtype)
         )
     )
-    out_shape = _gemm_out_shape(A, B)
+    out_shape = _gemm_out_shape(A, B, cu_seqlens_k=cu_seqlens_k)
     if (out.numel() == 0) if out is not None else any(d == 0 for d in out_shape):
         return (
             out if out is not None else torch.empty(out_shape, dtype=eff_out_dtype, device=A.device)
@@ -2813,6 +2837,7 @@ def gemm_symmetric(
         out_dtype=eff_out_dtype,
         config=config,
         dynamic_scheduler=dynamic_scheduler,
+        cu_seqlens_k=cu_seqlens_k,
         SFA=SFA,
         SFB=SFB,
         bs_format_a=bs_format_a,
@@ -2837,6 +2862,9 @@ def _gemm_rms_call(
     norm_weight: Optional[Tensor],
     premult_out: Optional[Tensor],
     *,
+    cu_seqlens_m: Optional[Tensor] = None,
+    cu_seqlens_k: Optional[Tensor] = None,
+    A_idx: Optional[Tensor] = None,
     dynamic_scheduler: bool,
     tuned: bool,
     config: Optional[GemmConfig] = None,
@@ -2869,6 +2897,9 @@ def _gemm_rms_call(
         config=config,
         tuned=tuned,
         dynamic_scheduler=dynamic_scheduler,
+        cu_seqlens_m=cu_seqlens_m,
+        cu_seqlens_k=cu_seqlens_k,
+        A_idx=A_idx,
         SFA=SFA,
         SFB=SFB,
         bs_format_a=bs_format_a,
@@ -2905,14 +2936,17 @@ def gemm_rms_ref(
 
 
 def gemm_rms(
-    A: Tensor | BlockScaledOperand,  # (M, K) or (L, M, K)
-    B: Tensor | BlockScaledOperand,  # (K, N) or (L, K, N)
-    C: Optional[Tensor] = None,  # (M, N) or (L, M, N)
+    A: Tensor | BlockScaledOperand,  # (M, K) or (L, M, K) or varlen
+    B: Tensor | BlockScaledOperand,  # (K, N) or (L, K, N) or varlen_k
+    C: Optional[Tensor] = None,  # (M, N) or (L, M, N) or (total_M, N) if varlen_m
     norm_weight: Optional[Tensor] = None,  # (N,) or (L, N)
-    out: Optional[Tensor] = None,  # (M, N) or (L, M, N)
+    out: Optional[Tensor] = None,  # (M, N) or (L, M, N) or (total_M, N) if varlen_m
     out_dtype: Optional[torch.dtype] = None,
     premult_out: Optional[Tensor] = None,  # (M, N) or (L, M, N) — pre-norm_weight snapshot
     eps: float = 1e-6,
+    cu_seqlens_m: Optional[Tensor] = None,
+    cu_seqlens_k: Optional[Tensor] = None,
+    A_idx: Optional[Tensor] = None,
     dynamic_scheduler: bool = False,
     tuned: bool = True,
     config: Optional[GemmConfig] = None,
@@ -2932,18 +2966,21 @@ def gemm_rms(
     SFA, SFB, bs_format_a, bs_format_b = _prep_blockscaled(opA, opB)
     alpha = _fold_per_tensor_scales(1.0, opA, opB)
     if SFA is not None:
-        SFA, SFB = _sf_batch_canonicalize(SFA, SFB, A.ndim == 3)
+        SFA, SFB = _sf_batch_canonicalize(
+            SFA, SFB, A.ndim == 3 or cu_seqlens_m is not None or cu_seqlens_k is not None
+        )
     default_dtype = torch.bfloat16 if SFA is not None else A.dtype
     out_dtype = default_dtype if out_dtype is None else out_dtype
-    N = B.shape[-1]
-    logical_shape = (*A.shape[:-1], N)
+    logical_shape = _gemm_out_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx)
+    rstd_shape = logical_shape[:-1]
+    N = logical_shape[-1]
     if out is None:
         out_shape = _fp4_storage_shape(logical_shape, out_dtype)
         out = torch.empty(out_shape, dtype=out_dtype, device=A.device)
     if out.numel() == 0:
         # When M > 0 and N == 0, mean over 0 features is NaN (matching gemm_rms_ref);
         # when M == 0 / L == 0, torch.full returns a 0-element tensor.
-        return out, torch.full(A.shape[:-1], float("nan"), dtype=torch.float32, device=A.device)
+        return out, torch.full(rstd_shape, float("nan"), dtype=torch.float32, device=A.device)
     if A.numel() == 0 or B.numel() == 0:
         d_raw = (
             C.float().expand(logical_shape)
@@ -2953,11 +2990,18 @@ def gemm_rms(
         rstd = torch.rsqrt(d_raw.square().mean(dim=-1) + eps)
         if premult_out is not None:
             _store_logical_into(premult_out, d_raw)
-        d_out = (
-            d_raw * _broadcast_bias(norm_weight.float(), out.ndim)
-            if norm_weight is not None
-            else d_raw
-        )
+        if norm_weight is not None:
+            if cu_seqlens_m is not None and norm_weight.ndim == 2:
+                seq_idx = torch.searchsorted(
+                    cu_seqlens_m[1:-1],
+                    torch.arange(d_raw.shape[0], device=d_raw.device, dtype=cu_seqlens_m.dtype),
+                    right=True,
+                )
+                d_out = d_raw * norm_weight[seq_idx].float()
+            else:
+                d_out = d_raw * _broadcast_bias(norm_weight.float(), out.ndim)
+        else:
+            d_out = d_raw
         _store_logical_into(out, d_out)
         return out, rstd
     partials = _gemm_rms_call(
@@ -2967,6 +3011,9 @@ def gemm_rms(
         C,
         norm_weight,
         premult_out,
+        cu_seqlens_m=cu_seqlens_m,
+        cu_seqlens_k=cu_seqlens_k,
+        A_idx=A_idx,
         dynamic_scheduler=dynamic_scheduler,
         tuned=tuned,
         config=config,
@@ -2982,7 +3029,7 @@ def gemm_rms(
         # rstd into the next kernel with zero extra kernel launch.
         rstd = torch.rsqrt(partials.sum(dim=-1) * (1.0 / N) + eps)
         return out, rstd
-    return out, _rms_finalize(partials, N, eps, A.shape[:-1])
+    return out, _rms_finalize(partials, N, eps, rstd_shape)
 
 
 ## ── gemm_norm_act ─────────────────────────────────────────────────────────────
@@ -2997,6 +3044,9 @@ def _gemm_norm_act_call(
     rstd: Optional[Tensor],
     *,
     activation,
+    cu_seqlens_m: Optional[Tensor] = None,
+    cu_seqlens_k: Optional[Tensor] = None,
+    A_idx: Optional[Tensor] = None,
     dynamic_scheduler: bool,
     tuned: bool,
     config: Optional[GemmConfig] = None,
@@ -3029,6 +3079,9 @@ def _gemm_norm_act_call(
         config=config,
         tuned=tuned,
         dynamic_scheduler=dynamic_scheduler,
+        cu_seqlens_m=cu_seqlens_m,
+        cu_seqlens_k=cu_seqlens_k,
+        A_idx=A_idx,
         SFA=SFA,
         SFB=SFB,
         bs_format_a=bs_format_a,
@@ -3040,16 +3093,19 @@ def _gemm_norm_act_call(
 
 
 def gemm_norm_act(
-    A: Tensor | BlockScaledOperand,  # (M, K) or (L, M, K)
-    B: Tensor | BlockScaledOperand,  # (K, N) or (L, K, N)
-    rstd: Optional[Tensor] = None,  # (M,) or (L, M)
-    C: Optional[Tensor] = None,  # (M, N) or (L, M, N) — residual
+    A: Tensor | BlockScaledOperand,  # (M, K) or (L, M, K) or varlen
+    B: Tensor | BlockScaledOperand,  # (K, N) or (L, K, N) or varlen_k
+    rstd: Optional[Tensor] = None,  # (M,) or (L, M) or (total_M,) if varlen_m
+    C: Optional[Tensor] = None,  # (M, N) or (L, M, N) or (total_M, N) — residual
     activation: Activation = None,
     preact_out: Optional[Tensor] = None,
     postact_out: Optional[Tensor] = None,
     out_dtype: Optional[torch.dtype] = None,
     postact_dtype: Optional[torch.dtype] = None,
     store_preact: bool = False,
+    cu_seqlens_m: Optional[Tensor] = None,
+    cu_seqlens_k: Optional[Tensor] = None,
+    A_idx: Optional[Tensor] = None,
     dynamic_scheduler: bool = False,
     tuned: bool = True,
     config: Optional[GemmConfig] = None,
@@ -3070,15 +3126,14 @@ def gemm_norm_act(
     SFA, SFB, bs_format_a, bs_format_b = _prep_blockscaled(opA, opB)
     alpha = _fold_per_tensor_scales(1.0, opA, opB)
     if SFA is not None:
-        SFA, SFB = _sf_batch_canonicalize(SFA, SFB, A.ndim == 3)
+        SFA, SFB = _sf_batch_canonicalize(
+            SFA, SFB, A.ndim == 3 or cu_seqlens_m is not None or cu_seqlens_k is not None
+        )
     is_gated = activation in gated_to_pytorch_fn_map
     default_dtype = torch.bfloat16 if SFA is not None else A.dtype
     out_dtype = default_dtype if out_dtype is None else out_dtype
     postact_dtype = default_dtype if postact_dtype is None else postact_dtype
-    if A.ndim == 2:
-        out_shape = (A.shape[0], B.shape[-1])
-    else:
-        out_shape = (A.shape[0], A.shape[-2], B.shape[-1])
+    out_shape = _gemm_out_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx)
     postact_shape = (*out_shape[:-1], out_shape[-1] // 2) if is_gated else out_shape
     if preact_out is None and store_preact:
         preact_out = torch.empty(
@@ -3114,6 +3169,9 @@ def gemm_norm_act(
         C,
         rstd,
         activation=activation,
+        cu_seqlens_m=cu_seqlens_m,
+        cu_seqlens_k=cu_seqlens_k,
+        A_idx=A_idx,
         dynamic_scheduler=dynamic_scheduler,
         tuned=tuned,
         config=config,
