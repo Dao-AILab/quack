@@ -392,6 +392,20 @@ class TileScheduler:
         self._loc = loc
         self._ip = ip
 
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if "work_decode_reads_gmem" not in cls.__dict__:
+            raise TypeError(
+                f"{cls.__name__} must explicitly define work_decode_reads_gmem(cls, params)"
+            )
+
+    @classmethod
+    def work_decode_reads_gmem(cls, params: Params) -> bool:
+        """Constexpr: whether work-tile decoding (initial_work_tile_info /
+        get_current_work) reads global memory. Downstream warps that rely on
+        transitive PDL ordering must wait directly whenever this is True."""
+        return const_expr(params.batch_idx_permute is not None)
+
     @staticmethod
     def to_underlying_arguments(args: TileSchedulerArguments, *, loc=None, ip=None) -> Params:
         return TileScheduler.Params.create(args, loc=loc, ip=ip)
@@ -1187,6 +1201,10 @@ class TriangularTileScheduler(TileScheduler):
                 args.persistence_mode,
             )
 
+    @classmethod
+    def work_decode_reads_gmem(cls, params: Params) -> bool:
+        return False
+
     @staticmethod
     def to_underlying_arguments(args: TileSchedulerArguments, *, loc=None, ip=None) -> Params:
         return TriangularTileScheduler.Params.create(args, loc=loc, ip=ip)
@@ -1400,6 +1418,11 @@ class VarlenMTileScheduler(TileScheduler):
                 args.persistence_mode,
                 args.num_split_k,
             )
+
+    @classmethod
+    def work_decode_reads_gmem(cls, params: Params) -> bool:
+        # Always scans cu_seqlens_m from global memory.
+        return True
 
     @staticmethod
     def to_underlying_arguments(args: TileSchedulerArguments, *, loc=None, ip=None) -> Params:

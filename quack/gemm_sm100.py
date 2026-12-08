@@ -1344,6 +1344,7 @@ class GemmSm100(GemmTmaBase):
 
         varlen_m = const_expr(varlen_params.cu_seqlens_m is not None)
         varlen_k = const_expr(varlen_params.cu_seqlens_k is not None)
+        sched_reads_gmem = const_expr(TileSchedulerCls.work_decode_reads_gmem(tile_sched_params))
         assert not (varlen_m and varlen_k)
         if const_expr(self.gather_A):
             assert varlen_m or varlen_k
@@ -1924,13 +1925,19 @@ class GemmSm100(GemmTmaBase):
                 copy_s2t_sfa_base = copy_utils.s2t_get_copy_fn(sSFA, tCtSFA_base, self.cta_group)
                 copy_s2t_sfb_base = copy_utils.s2t_get_copy_fn(sSFB, tCtSFB_base, self.cta_group)
 
-            # PDL: the varlen initial-work scan reads cu_seqlens from gmem
-            # the predecessor may still be writing; decoding (and caching) a
-            # stale partition desyncs this warp from the load warp's tiles.
-            # Varlen only: dense decode reads no gmem, and the extra wait
-            # costs ~1% on small dense PDL chains.
-            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
+            # PDL: the MMA warp relies on transitive ordering from AB-load via
+            # ab_pipeline.consumer_wait() inside self.mma(). Wait directly when
+            # gmem is read before that barrier (scheduler work decode or varlen
+            # len_k); for dense split_k==1, guard K=0 once per CTA using the
+            # kernel-arg len_k (no gmem read, no stall on K>0).
+            mma_needs_pdl_wait = const_expr(
+                self.use_pdl and (sched_reads_gmem or varlen_manager.len_k_reads_gmem)
+            )
+            if const_expr(mma_needs_pdl_wait):
                 cute.arch.griddepcontrol_wait()
+            elif const_expr(self.use_pdl and self.split_k == 1):
+                if varlen_manager.len_k(Int32(0)) == 0:
+                    cute.arch.griddepcontrol_wait()
             # Persistent tile scheduling loop
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
@@ -1989,6 +1996,12 @@ class GemmSm100(GemmTmaBase):
                     # Only the split holding the global last k-tile is ragged.
                     if k_tile_start + k_tile_cnt != k_tile_total:
                         sf_valid_insts = Int32(0)
+                if const_expr(self.use_pdl and self.split_k > 1 and not mma_needs_pdl_wait):
+                    if k_tile_cnt == 0:
+                        # Empty split-K tile skips ab_pipeline.consumer_wait before
+                        # committing ACC; wait on PDL so the epilogue stays ordered
+                        # even when is_persistent=False.
+                        cute.arch.griddepcontrol_wait()
                 iket.range_push("mma")
                 ab_consumer_state, acc_producer_state, tiled_mma = self.mma(
                     ab_pipeline,
@@ -2055,9 +2068,12 @@ class GemmSm100(GemmTmaBase):
                     tiled_copy_t2r, self.c_layout, self.c_dtype, sC, tRS_rD.layout, epi_tidx
                 )
 
-            # PDL: see the MMA warp — the varlen initial-work scan must not
-            # read cu_seqlens before the predecessor's writes are visible.
-            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
+            # PDL: the epilogue warps rely on transitive ordering from MMA via
+            # acc_pipeline.consumer_wait(), so wait directly only when work-tile
+            # decoding (initial_work_tile_info / next_work_tile prefetch) reads
+            # gmem before that barrier. len_k() and all epilogue gmem accesses
+            # happen after acc_pipeline.consumer_wait().
+            if const_expr(self.use_pdl and sched_reads_gmem):
                 cute.arch.griddepcontrol_wait()
             # Persistent tile scheduling loop
             tile_scheduler = TileSchedulerCls()

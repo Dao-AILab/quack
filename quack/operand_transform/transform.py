@@ -126,6 +126,9 @@ class TransformA:
       - ``aux_raw``: the bundle's ``sf`` tensor is NOT an AuxOperandA TMA
         operand but a small raw gmem tensor (e.g. a dropout seed) handed to
         ``make_copy_block`` as ``mAux`` untouched — no smem, no pipeline.
+        Because ``make_copy_block`` runs in the math/MMA warps before any
+        ``ab_pipeline`` wait, transforms that read ``mAux`` eagerly must gate
+        that read with ``cute.arch.griddepcontrol_wait()`` when ``gemm.use_pdl``.
       - ``uses_work_tile``: the mainloop calls ``on_work_tile(tile_coord_mnkl)``
         at each work-tile start (MMA warps, before the k-tile loop) so the
         transform can refresh per-tile register state (e.g. per-row RNG
@@ -651,6 +654,10 @@ class TransformADropout(TransformA):
         self._row0 = [tCcA[(0, 0, 0), ma, 0][0] for ma in range(mma_m)]
         self._q = (tCcA[(0, 0, 0), 0, 0][1] % 8) // 2
         self._gm = cute.make_rmem_tensor((mma_m,), Int32)
+        if const_expr(gemm.use_pdl):
+            # PDL: make_copy_block runs before ab_pipeline.consumer_wait; wait for
+            # any predecessor kernel updating [seed, offset] on this stream.
+            cute.arch.griddepcontrol_wait()
         seed, offset = Int64(mAux[0]), Int64(mAux[1])
         # offset stream folded into the key (counter words carry coordinates)
         self._key = (seed + offset * Int64(rng.PHILOX_OFFSET_MIX)).to(Uint64)
