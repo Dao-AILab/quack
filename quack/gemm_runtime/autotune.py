@@ -208,12 +208,21 @@ def _mixin_hook(mod, name):
     return getattr(getattr(mod, "kernel_mixin", None), name, None)
 
 
-def _mixin_config_error(mod, c, *, m, n, device_capacity, blockscaled) -> Optional[str]:
+def _mixin_config_error(
+    mod, c, *, m, n, device_capacity, blockscaled, device_minor=0
+) -> Optional[str]:
     """Why the mod's ``kernel_mixin`` can't run ``c``, or None."""
     check = _mixin_hook(mod, "config_error")
     if check is None:
         return None
-    return check(c, m=m, n=n, device_capacity=device_capacity, blockscaled=blockscaled)
+    return check(
+        c,
+        m=m,
+        n=n,
+        device_capacity=device_capacity,
+        device_minor=device_minor,
+        blockscaled=blockscaled,
+    )
 
 
 def has_packed_fp4_out(tensors) -> bool:
@@ -225,6 +234,7 @@ def config_valid(
     c: GemmConfig,
     *,
     device_capacity: int,
+    device_minor: int = 0,
     match_device_capacity: bool = False,
     mod=None,
     transform_a=None,
@@ -249,7 +259,9 @@ def config_valid(
 ) -> bool:
     """Single source of truth for ``GemmConfig`` validity across autotune
     pruning, ``EpiMod`` fallback selection, ``torch.compile`` fallback selection,
-    and explicit ``config=`` validation."""
+    and explicit ``config=`` validation. ``device_capacity`` is the major arch;
+    callers that know the device also pass ``device_minor`` (7 = Rubin), or
+    minor-only configs validate as the major's minor 0 and are rejected."""
     if match_device_capacity and config_capacity(c.device_capacity) != config_capacity(
         device_capacity
     ):
@@ -259,6 +271,7 @@ def config_valid(
         gather_A=gather_A,
         varlen_m=varlen_m,
         device_capacity=device_capacity,
+        device_minor=device_minor,
     ):
         return False
     if c.use_tma_gather and not (allow_tma_gather and gather_A and device_capacity in (10, 11)):
@@ -266,7 +279,10 @@ def config_valid(
     if packed_out and c.swap_ab:
         # Sub-byte FP4 output is packed along caller N; swap_ab flips that axis to kernel M.
         return False
-    if blockscaled and (gather_A or not blockscaled_config_ok(c, device_capacity=device_capacity)):
+    if blockscaled and (
+        gather_A
+        or not blockscaled_config_ok(c, device_capacity=device_capacity, device_minor=device_minor)
+    ):
         return False
     if (sfd or sfd_col) and not sfd_config_valid(
         c,
@@ -277,7 +293,13 @@ def config_valid(
     ):
         return False
     if _mixin_config_error(
-        mod, c, m=m, n=n, device_capacity=device_capacity, blockscaled=blockscaled
+        mod,
+        c,
+        m=m,
+        n=n,
+        device_capacity=device_capacity,
+        device_minor=device_minor,
+        blockscaled=blockscaled,
     ):
         return False
     if transform_a is not None:
@@ -550,15 +572,26 @@ def select_valid_config(
     allow_small_m_swap: bool = True,
     pure_linear: bool = False,
     device_capacity: Optional[int] = None,
+    device_minor: Optional[int] = None,
 ) -> GemmConfig:
     """Pick the default ``GemmConfig`` for ``(mod, dev, dims)``, falling back to
     the first candidate in ``_config_space`` that satisfies ``config_valid``."""
-    cap = _get_device_capacity_const(dev)[0] if device_capacity is None else device_capacity
+    # An explicit capacity never queries ``dev`` (it may be meta or fake).
+    cap, minor = (
+        _get_device_capacity_const(dev) if device_capacity is None else (device_capacity, 0)
+    )
+    minor = minor if device_minor is None else device_minor
     tuning_configs = _mixin_hook(mod, "tuning_configs")
     if tuning_configs is not None:
         cfg = tuning_configs(cap)[0]
         error = _mixin_config_error(
-            mod, cfg, m=m_chk, n=n_chk, device_capacity=cap, blockscaled=blockscaled
+            mod,
+            cfg,
+            m=m_chk,
+            n=n_chk,
+            device_capacity=cap,
+            device_minor=minor,
+            blockscaled=blockscaled,
         )
         if error:
             raise ValueError(error)
@@ -580,6 +613,7 @@ def select_valid_config(
         return config_valid(
             c,
             device_capacity=cap,
+            device_minor=minor,
             mod=mod,
             transform_a=transform_a,
             n_full=n_full,
@@ -743,7 +777,7 @@ def slice_sinks(mod, buffers, lead, n, tile_m, tile_n, num_seqs):
 def _mod_constraints(mod, transform_a, kwargs):
     """Use the same operand, sink and layout constraints for pruning and fallback."""
     A, B = kwargs["A"], kwargs["B"]
-    cap = get_device_capacity(A.device)[0]
+    cap, minor = get_device_capacity(A.device)
     A_idx = kwargs.get("A_idx")
     cu_seqlens_m = kwargs.get("cu_seqlens_m")
     cu_seqlens_k = kwargs.get("cu_seqlens_k")
@@ -763,6 +797,7 @@ def _mod_constraints(mod, transform_a, kwargs):
     sfd, sfd_col, sfd_min_tile_n = active_sfd_flags(mod, kwargs)
     constraints = dict(
         device_capacity=cap,
+        device_minor=minor,
         lead=lead,
         num_seqs=num_seqs,
         gather_A=A_idx is not None,
@@ -819,7 +854,13 @@ def resolve_mod_config(mod, config, A, B, D, epi_args, active_sinks, **kwargs):
         return config
     cap = constraints["device_capacity"]
     error = _mixin_config_error(
-        mod, config, m=m, n=n, device_capacity=cap, blockscaled=constraints["blockscaled"]
+        mod,
+        config,
+        m=m,
+        n=n,
+        device_capacity=cap,
+        device_minor=constraints["device_minor"],
+        blockscaled=constraints["blockscaled"],
     )
     if error:
         raise ValueError(error)

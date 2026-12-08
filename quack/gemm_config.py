@@ -189,15 +189,19 @@ def symmetric_footprint_ok(
 
 
 def symmetric_config_valid(
-    c: GemmConfig, *, device_capacity: Optional[int] = None, blockscaled: bool = False
+    c: GemmConfig,
+    *,
+    device_capacity: Optional[int] = None,
+    device_minor: int = 0,
+    blockscaled: bool = False,
 ) -> bool:
     """Can ``c`` run symmetric GEMM (supported cluster footprint, no swap/split-K)?"""
     if c.swap_ab or c.split_k not in (None, 1) or c.cluster_k != 1:
         return False
     cap = c.device_capacity if device_capacity is None else device_capacity
-    if not config_supports(c, device_capacity=cap):
+    if not config_supports(c, device_capacity=cap, device_minor=device_minor):
         return False
-    if blockscaled and not blockscaled_config_ok(c, device_capacity=cap):
+    if blockscaled and not blockscaled_config_ok(c, device_capacity=cap, device_minor=device_minor):
         return False
     return symmetric_footprint_ok(
         c.tile_m, c.tile_n, c.cluster_m, c.cluster_n, cap, blockscaled=blockscaled
@@ -259,10 +263,14 @@ def symmetric_configs(device_capacity: int) -> List[GemmConfig]:
     ]
 
 
-def blockscaled_config_ok(c: GemmConfig, device_capacity: Optional[int] = None) -> bool:
+def blockscaled_config_ok(
+    c: GemmConfig, device_capacity: Optional[int] = None, device_minor: int = 0
+) -> bool:
     """Can this config run a blockscaled GEMM (SM100 tcgen05 MMA, or SM120
     warp MMA)? THE single statement of the constraint set — all autotune and
-    fallback paths call this."""
+    fallback paths call this. ``device_minor`` is the device's minor arch
+    (7 = Rubin); no blockscaled legality is minor-specific yet, but callers
+    thread it so Rubin-only shapes gate here when they land."""
     cap = c.device_capacity if device_capacity is None else device_capacity
     # Require whole scale atoms; validate_blockscaled_sf checks the actual vector size.
     min_k = 128 if cap == 12 else 64
@@ -299,11 +307,14 @@ def config_supports(
     gather_A: bool = False,
     varlen_m: bool = False,
     device_capacity: Optional[int] = None,
+    device_minor: int = 0,
 ) -> bool:
     """Structural validity of a config for target SM, cluster dims, and gather_A / varlen_m.
 
     Single source of truth shared by ``config_valid`` and the analytic heuristic's
-    candidate spaces.
+    candidate spaces. ``device_capacity`` is the major arch (the config-family
+    tag: Rubin (10, 7) and Thor (11, 0) share SM100 configs); ``device_minor``
+    carries the minor arch for Rubin-only legality.
     """
     cap = config.device_capacity if device_capacity is None else device_capacity
     cm, cn, ck = config.cluster_m, config.cluster_n, config.cluster_k
