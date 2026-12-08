@@ -1484,6 +1484,72 @@ def test_gemm_interface_edge_regressions():
         assert (sf_base_c.view(torch.uint8)[2] == 0xAB).all()
 
 
+def test_config_validation_threads_device_minor(monkeypatch):
+    """Minor-arch legality reaches every ``config_valid`` caller.
+
+    No config is minor-specific yet, so the leaf predicates are stubbed to
+    accept only minor 7: a caller that drops the minor (the default 0) then
+    fails here instead of silently rejecting minor-only configs later.
+    """
+    from types import SimpleNamespace
+
+    from quack import gemm_interface
+    from quack.autotuner import AutotuneConfig
+    from quack.epilogue import frontend
+    from quack.gemm_runtime import autotune
+
+    monkeypatch.setattr(
+        autotune, "config_supports", lambda c, *, device_minor=0, **kw: device_minor == 7
+    )
+    monkeypatch.setattr(
+        autotune, "blockscaled_config_ok", lambda c, *, device_minor=0, **kw: device_minor == 7
+    )
+    cfg = GemmConfig(tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, device_capacity=10)
+    assert autotune.config_valid(cfg, device_capacity=10, device_minor=7, blockscaled=True)
+    assert autotune.config_valid(
+        cfg, device_capacity=10, device_minor=7, blockscaled=True, symmetric=True
+    )
+    assert not autotune.config_valid(cfg, device_capacity=10, blockscaled=True)
+    assert not autotune.config_valid(cfg, device_capacity=10, blockscaled=True, symmetric=True)
+    gemm_interface._validate_symmetric_config(cfg, 10, True, device_minor=7)
+    with pytest.raises(ValueError, match="gemm_symmetric"):
+        gemm_interface._validate_symmetric_config(cfg, 10, True)
+
+    for module in (autotune, frontend, gemm_interface):
+        monkeypatch.setattr(module, "get_device_capacity", lambda device: (10, 7))
+    monkeypatch.setattr(autotune, "_get_device_capacity_const", lambda device: (10, 7))
+    monkeypatch.setattr(autotune, "_default_config_const", lambda device: cfg)
+    A = B = out = torch.empty(128, 128)
+    conf = AutotuneConfig(config=cfg)
+    mod = SimpleNamespace(mode="element", sinks={}, ops={}, extra_ops=(), swap_at_trace=False)
+    assert gemm_interface.prune_invalid_gemm_configs([conf], {"A": A}) == [conf]
+    assert autotune.select_valid_config(None, torch.device("cpu"), 128, 128) is cfg
+    assert autotune._prune_for_mod(mod, None, [conf], {"A": A, "B": B}) == [conf]
+
+    monkeypatch.setattr(gemm_interface, "_gemm_execute", lambda *args, **kwargs: "plan")
+    assert gemm_interface.gemm_tuned.fn(A, B, out, config=cfg) == (cfg, 1, True, "plan")
+    frontend.EpiMod._validate_explicit_config(
+        mod,
+        cfg,
+        A=A,
+        transform_a=None,
+        n_full=None,
+        m=128,
+        n=128,
+        lead=(128,),
+        cu_seqlens_m=None,
+        A_idx=None,
+        SFA=None,
+        b_kn=True,
+        sfd=False,
+        sfd_col=False,
+        active_sinks=(),
+        caller_sinks={},
+        operands={},
+        caller="test",
+    )
+
+
 def test_config_valid_and_unified_gemm_mods():
     """Verify the single ``config_valid`` predicate and unified ``_DEFAULT_GEMM_MOD`` /
     ``_SYMMETRIC_GEMM_MOD`` ``torch.compile`` paths (functional ``out=None`` and

@@ -125,10 +125,14 @@ def cta_tile_shape_m(
     return tile_m
 
 
-def blockscaled_config_ok(c: GemmConfig, device_capacity: Optional[int] = None) -> bool:
+def blockscaled_config_ok(
+    c: GemmConfig, device_capacity: Optional[int] = None, device_minor: int = 0
+) -> bool:
     """Can this config run a blockscaled GEMM (SM100 tcgen05 MMA, or SM120
     warp MMA)? THE single statement of the constraint set — all autotune and
-    fallback paths call this."""
+    fallback paths call this. ``device_minor`` is the device's minor arch
+    (7 = Rubin); no blockscaled legality is minor-specific yet, but callers
+    thread it so Rubin-only shapes gate here when they land."""
     cap = c.device_capacity if device_capacity is None else device_capacity
     if cap == 12:
         # SM120 warp-MMA blockscaled (MXFP8): the SF smem layouts and fragment
@@ -164,11 +168,14 @@ def config_supports(
     gather_A: bool = False,
     varlen_m: bool = False,
     device_capacity: Optional[int] = None,
+    device_minor: int = 0,
 ) -> bool:
     """Structural validity of a config for target SM, cluster dims, and gather_A / varlen_m.
 
     Single source of truth shared by ``config_valid`` and the analytic heuristic's
-    candidate spaces.
+    candidate spaces. ``device_capacity`` is the major arch (the config-family
+    tag: Rubin (10, 7) and Thor (11, 0) share SM100 configs); ``device_minor``
+    carries the minor arch for Rubin-only legality.
     """
     cap = config.device_capacity if device_capacity is None else device_capacity
     cm, cn, ck = config.cluster_m, config.cluster_n, config.cluster_k

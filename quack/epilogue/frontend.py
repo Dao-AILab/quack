@@ -2155,10 +2155,11 @@ class EpiMod(GemmMod):
     ):
         from quack.gemm_runtime.autotune import config_valid
 
-        cap = get_device_capacity(A.device)[0]
+        cap, device_minor = get_device_capacity(A.device)
         if config_valid(
             config,
             device_capacity=cap,
+            device_minor=device_minor,
             mod=self,
             transform_a=transform_a,
             n_full=n_full,
