@@ -290,8 +290,29 @@ def reshape_acc_to_frgA(acc: cute.Tensor) -> cute.Tensor:
 def convert_layout_zero_stride(
     input: cute.Tensor | cute.Layout, ref_layout: cute.Layout
 ) -> cute.Tensor | cute.Layout:
-    # Group the modes with non-zero stride in ref_layout into mode 0,
-    # and the zero-stride modes into mode 1 (in flat-index space).
+    """Split ``input`` into rank-2 ``(kept, folded)`` modes using ``ref_layout``'s zero strides.
+
+    Unlike ``cute.filter_zeros(ref_layout)`` — which drops zero-stride modes from ``ref_layout``
+    itself (e.g. ``(((2,2,8),1),1,1):(((0,8,0),0),0,0)`` -> ``(((1,2,1),1),1,1):(((0,8,0),0),0,0)``
+    with only the 2 distinct kept slots) — this keeps both halves as a 2-D view over ``input``:
+    mode 0 indexes the non-zero-stride (kept) slots, and mode 1 indexes the zero-stride (folded)
+    elements belonging to each slot. Callers fold across mode 1 (``out[m, n]``) or take the
+    distinct kept slots via ``out[None, 0]``.
+
+    Example (SM100 1-CTA ``tile_m=64``, 16dp TMEM load — 2 rows x 16 cols per thread):
+      * ``ref_layout = (((2, 2, 8), 1), 1, 1) : (((0, 8, 0), 0), 0, 0)``
+        (middle ``2:8`` is the 2 rows; outer ``2:0`` and ``8:0`` are the 16 cols per row)
+      * ``id_flat    = (2, 2, 8, 1, 1, 1) : (1, 2, 4, 0, 0, 0)``  (ref's flat-index space)
+      * ``nz_idx     = (2) : (2)``  ->  ``complement(nz_idx, 32) = (2, 8) : (1, 4)``
+      * For ``tRS_rD``-shaped ``input = ((8, 4), 1, 1) : ((1, 8), 0, 0)`` (same flat order):
+        ``logical_divide(input, nz_idx)`` -> ``((2), (2, 8)) : ((2), (1, 4))``
+        (row 0 reads flat offsets ``0,1,4,5,8,9,...``; row 1 reads ``2,3,6,7,10,11,...``)
+      * For ``tDrReduce`` itself (``input = ref_layout``):
+        ``logical_divide(input, nz_idx)`` -> ``((2), (2, 8)) : ((8), (0, 0))``
+        (``out[None, 0]`` has layout ``((2)):((8))``, the 2 distinct row accumulators)
+      * For SM100 32dp all-zero ``ref_layout = ((32, 1), 1, 1) : ((0, 0), 0, 0)``:
+        ``nz_idx = 1:0``  ->  ``(1, 32) : (0, 1)`` (1 row x 32 cols).
+    """
     layout = input.layout if const_expr(isinstance(input, cute.Tensor)) else input
     ref_flat = cute.flatten(ref_layout)
     assert cute.size(layout) == cute.size(ref_layout)
