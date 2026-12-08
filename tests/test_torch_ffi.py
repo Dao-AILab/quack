@@ -1,0 +1,657 @@
+# Copyright (c) 2026, QuACK team.
+"""Tests for quack.torch_ffi (generic C++ TORCH_LIBRARY -> TVM-FFI dispatch)."""
+
+from __future__ import annotations
+
+import glob
+import os
+import tempfile
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from quack.torch_ffi import (
+    ArgSpec,
+    _typed_cache_key,
+    get_process_nonce,
+    is_available,
+    register_plan,
+    try_launch,
+)
+from quack.rmsnorm import layernorm_fwd, rmsnorm_fwd, rmsnorm_ref
+from quack.softmax import Softmax, softmax
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or not is_available(),
+    reason="Requires CUDA GPU and quack C++ TVM-FFI bridge",
+)
+
+
+def _capture_op_names(fn, *args):
+    """Trace fn with fullgraph=True and return target names in the FX graph."""
+    seen: list[str] = []
+
+    def spy_backend(gm, example_inputs):
+        for n in gm.graph.nodes:
+            if n.op == "call_function":
+                seen.append(str(n.target))
+        return gm
+
+    c = torch.compile(fn, fullgraph=True, backend=spy_backend)
+    c(*args)
+    return seen
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("N", [199, 1024, 4096])
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_rmsnorm_fwd_cpp_compile_parity(dtype, N, with_residual):
+    torch.manual_seed(0)
+    w = torch.randn(N, device="cuda", dtype=dtype)
+    bias = torch.randn(N, device="cuda", dtype=dtype) if not with_residual else None
+
+    def fn(x, w, bias, res):
+        out, res_out, rstd = rmsnorm_fwd(
+            x,
+            weight=w,
+            bias=bias,
+            residual=res,
+            eps=1e-6,
+            store_rstd=True,
+            weight_offset=0.5,
+        )
+        return out, res_out, rstd
+
+    # Patch cache_size_limit instead of calling dynamo.reset() so cross-shape/dtype
+    # cache bugs are never hidden across parametrizations.
+    with torch._dynamo.config.patch(cache_size_limit=64):
+        x0 = torch.randn(64, N, device="cuda", dtype=dtype)
+        res0 = torch.randn(64, N, device="cuda", dtype=dtype) if with_residual else None
+        torch._dynamo.mark_dynamic(x0, 0)
+        torch._dynamo.mark_static(x0, 1)
+        torch._dynamo.mark_static(w, 0)
+        if bias is not None:
+            torch._dynamo.mark_static(bias, 0)
+        if res0 is not None:
+            torch._dynamo.mark_dynamic(res0, 0)
+            torch._dynamo.mark_static(res0, 1)
+        ops_seen = _capture_op_names(fn, x0, w, bias, res0)
+        assert any("quack_c.run_tvm_ffi_flat" in s for s in ops_seen), (
+            f"Expected quack_c.run_tvm_ffi_flat op, got {ops_seen}"
+        )
+
+        c_fn = torch.compile(fn, fullgraph=True, options={"cpp_wrapper": True})
+
+        atol = 1e-1 if dtype == torch.bfloat16 else (2e-2 if dtype == torch.float16 else 1e-4)
+        rtol = 2e-2 if dtype == torch.bfloat16 else (1e-2 if dtype == torch.float16 else 1e-4)
+
+        for idx, M in enumerate((64, 128, 1024)):
+            x = torch.randn(M, N, device="cuda", dtype=dtype)
+            res = torch.randn(M, N, device="cuda", dtype=dtype) if with_residual else None
+            if idx == 0:
+                torch._dynamo.mark_dynamic(x, 0)
+                torch._dynamo.mark_static(x, 1)
+                if res is not None:
+                    torch._dynamo.mark_dynamic(res, 0)
+                    torch._dynamo.mark_static(res, 1)
+
+            out_c, res_c, rstd_c = c_fn(x, w, bias, res)
+            out_e, res_e, rstd_e = fn(x, w, bias, res)
+            torch.cuda.synchronize()
+
+            assert (out_c - out_e).abs().max().item() == 0.0
+            assert (rstd_c - rstd_e).abs().max().item() == 0.0
+            if with_residual:
+                assert (res_c - res_e).abs().max().item() == 0.0
+
+            ref = rmsnorm_ref(x, w=w, bias=bias, residual=res, eps=1e-6, weight_offset=0.5)
+            ref_out = ref[0] if with_residual else ref
+            torch.testing.assert_close(out_c, ref_out, atol=atol, rtol=rtol)
+
+        # Empty batch M=0 must be handled safely without launching a 0-grid kernel
+        x_empty = torch.empty(0, N, device="cuda", dtype=dtype)
+        res_empty = torch.empty(0, N, device="cuda", dtype=dtype) if with_residual else None
+        out_0, _, rstd_0 = c_fn(x_empty, w, bias, res_empty)
+        assert out_0.shape == (0, N) and rstd_0.shape == (0,)
+
+
+def test_no_dynamo_reset_multiple_shapes_and_dtypes():
+    """Calling one compiled rmsnorm_fwd across multiple dtypes, N values, and
+    2D -> 3D per-head shapes (incl. odd H=3) WITHOUT dynamo.reset() stays bit-exact."""
+    torch.manual_seed(12)
+    c_fn = torch.compile(
+        lambda x, w: rmsnorm_fwd(x, weight=w, store_rstd=True)[0],
+        fullgraph=True,
+        options={"cpp_wrapper": True},
+    )
+    cases = [
+        ((32, 256), (256,), torch.bfloat16),
+        ((64, 1024), (1024,), torch.bfloat16),
+        ((48, 1024), (1024,), torch.float16),
+        ((40, 199), (199,), torch.float32),
+        ((16, 3, 256), (3, 256), torch.bfloat16),  # 3D per-head with odd H=3
+    ]
+    for x_shape, w_shape, dt in cases:
+        x = torch.randn(*x_shape, device="cuda", dtype=dt)
+        w = torch.randn(*w_shape, device="cuda", dtype=dt)
+        y_c = c_fn(x, w)
+        y_e = rmsnorm_fwd(x, weight=w, store_rstd=True)[0]
+        torch.cuda.synchronize()
+        assert (y_c - y_e).abs().max().item() == 0.0
+
+    # Real nn.Module with two different static-N RMSNorms (hidden + QK-norm)
+    class DualNormMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w1 = torch.nn.Parameter(torch.randn(1024, device="cuda", dtype=torch.bfloat16))
+            self.w2 = torch.nn.Parameter(torch.randn(256, device="cuda", dtype=torch.bfloat16))
+
+        def forward(self, x):
+            y1 = rmsnorm_fwd(x, weight=self.w1)[0]
+            y2 = rmsnorm_fwd(y1.view(x.shape[0] * 4, 256), weight=self.w2)[0]
+            return y2.view_as(x)
+
+    mod = DualNormMod()
+    x_mod = torch.randn(64, 1024, device="cuda", dtype=torch.bfloat16)
+    torch._dynamo.mark_dynamic(x_mod, 0)
+    ops_dual = _capture_op_names(mod, x_mod)
+    assert sum("quack_c.run_tvm_ffi_flat" in s for s in ops_dual) == 2, f"Got {ops_dual}"
+    c_mod = torch.compile(mod, fullgraph=True, options={"cpp_wrapper": True})
+    for M in (64, 256):
+        xm = torch.randn(M, 1024, device="cuda", dtype=torch.bfloat16)
+        if M == 64:
+            torch._dynamo.mark_dynamic(xm, 0)
+        assert (c_mod(xm) - mod(xm)).abs().max().item() == 0.0
+
+
+def test_dynamic_symbolic_n_fullgraph_fallback():
+    """With dynamic=True, fullgraph=True (both M and N symbolic), must cleanly
+    fall back to opaque quack::_rmsnorm_fwd with zero graph breaks."""
+    torch.manual_seed(11)
+
+    def fn(x, w):
+        return rmsnorm_fwd(x, weight=w, store_rstd=True)[0]
+
+    c_fn = torch.compile(fn, dynamic=True, fullgraph=True, options={"cpp_wrapper": True})
+    for M, N in ((64, 512), (128, 1024)):
+        x = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(N, device="cuda", dtype=torch.bfloat16)
+        y = c_fn(x, w)
+        y_ref = fn(x, w)
+        torch.cuda.synchronize()
+        assert (y - y_ref).abs().max().item() == 0.0
+
+
+def test_rmsnorm_contiguous_misaligned_and_producer_stream_ordering():
+    torch.manual_seed(1)
+    M, N = 64, 1024
+
+    # 1. CONTIGUOUS yet 2-byte misaligned views (where tensor.contiguous() is a no-op!)
+    buf_x = torch.randn(M * N + 8, device="cuda", dtype=torch.bfloat16)
+    buf_w = torch.randn(N + 8, device="cuda", dtype=torch.bfloat16)
+    x_misaligned = buf_x[1 : M * N + 1].view(M, N)
+    w_misaligned = buf_w[1 : N + 1]
+    assert x_misaligned.is_contiguous() and (x_misaligned.data_ptr() % 16) != 0
+    assert w_misaligned.is_contiguous() and (w_misaligned.data_ptr() % 16) != 0
+
+    c_fn = torch.compile(
+        lambda x, w: rmsnorm_fwd(x, weight=w, store_rstd=True)[0],
+        fullgraph=True,
+        options={"cpp_wrapper": True},
+    )
+    out_m = c_fn(x_misaligned, w_misaligned)
+    out_m_ref = rmsnorm_fwd(x_misaligned, weight=w_misaligned, store_rstd=True)[0]
+    torch.cuda.synchronize()
+    assert (out_m - out_m_ref).abs().max().item() == 0.0
+
+    # 2. Non-default stream test WITH asynchronous producer -> consumer dependency:
+    # Fill x_prod with NaN on default stream, then burn + overwrite x_prod on s_alt
+    # followed immediately by c_fn on s_alt. Wrong stream binding would read NaNs!
+    w = torch.randn(N, device="cuda", dtype=torch.bfloat16)
+    x_src = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+    burn_a = torch.randn(2048, 2048, device="cuda", dtype=torch.bfloat16)
+    burn_b = torch.randn(2048, 2048, device="cuda", dtype=torch.bfloat16)
+    x_prod = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    torch.cuda.synchronize()
+
+    s_alt = torch.cuda.Stream()
+    with torch.cuda.stream(s_alt):
+        _ = burn_a @ burn_b
+        _ = burn_a @ burn_b
+        x_prod.copy_(x_src)
+        out_alt = c_fn(x_prod, w)
+    s_alt.synchronize()
+
+    assert not torch.isnan(out_alt).any().item(), "Stream binding broken: read stale NaN!"
+    out_ref = rmsnorm_fwd(x_src, weight=w, store_rstd=True)[0]
+    torch.cuda.synchronize()
+    assert (out_alt - out_ref).abs().max().item() == 0.0
+
+    # 3. LayerNorm forward via generic C++ bridge
+    x_ln = torch.randn(128, N, device="cuda", dtype=torch.bfloat16)
+    w_ln = torch.randn(N, device="cuda", dtype=torch.float32)
+    b_ln = torch.randn(N, device="cuda", dtype=torch.float32)
+    torch._dynamo.mark_dynamic(x_ln, 0)
+    c_ln = torch.compile(
+        lambda x, w, b: layernorm_fwd(x, w, b, eps=1e-5),
+        fullgraph=True,
+        options={"cpp_wrapper": True},
+    )
+    out_ln = c_ln(x_ln, w_ln, b_ln)
+    ref_ln = F.layer_norm(x_ln.float(), (N,), w_ln, b_ln, eps=1e-5).to(torch.bfloat16)
+    torch.testing.assert_close(out_ln, ref_ln, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_softmax_fwd_bwd_cpp_compile_parity(dtype):
+    torch.manual_seed(2)
+    N = 2048
+    c_sm = torch.compile(softmax, fullgraph=True, options={"cpp_wrapper": True})
+
+    atol = 1e-2 if dtype == torch.bfloat16 else 1e-5
+    rtol = 1e-2 if dtype == torch.bfloat16 else 1e-4
+
+    for idx, M in enumerate((64, 512)):
+        x = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
+        if idx == 0:
+            torch._dynamo.mark_dynamic(x, 0)
+            torch._dynamo.mark_static(x, 1)
+        x_ref = x.detach().float().requires_grad_(True)
+        dy = torch.randn(M, N, device="cuda", dtype=dtype)
+
+        y = c_sm(x)
+        y.backward(dy)
+
+        y_ref = F.softmax(x_ref, dim=-1)
+        y_ref.backward(dy.float())
+
+        torch.testing.assert_close(y, y_ref.to(dtype), atol=atol, rtol=rtol)
+        torch.testing.assert_close(x.grad, x_ref.grad.to(dtype), atol=atol, rtol=rtol)
+
+
+def test_gemm_static_tuple_via_generic_run_tvm_ffi():
+    """Verify CuTe-DSL GEMM (with nested static TupleParams) dispatches cleanly
+    through the single generic quack_c::run_tvm_ffi op under cpp_wrapper=True."""
+    from quack.cute_dsl_utils import get_device_capacity
+    from quack.gemm_config import default_config
+    from quack.gemm_default_epi import (
+        GemmDefaultSm80,
+        GemmDefaultSm90,
+        GemmDefaultSm100,
+        GemmDefaultSm120,
+    )
+    from quack.gemm_runtime.host import build_gemm_epi_plan, run_gemm_epi_plan
+
+    torch.manual_seed(3)
+    dev = torch.device("cuda", 0)
+    cap = get_device_capacity(dev)
+    GemmCls = {
+        8: GemmDefaultSm80,
+        9: GemmDefaultSm90,
+        10: GemmDefaultSm100,
+        11: GemmDefaultSm100,
+        12: GemmDefaultSm120,
+    }[cap[0]]
+    cfg = default_config(dev)
+
+    N, K = 1536, 2048
+    A0 = torch.randn(128, K, device=dev, dtype=torch.bfloat16) * 0.05
+    B = torch.randn(K, N, device=dev, dtype=torch.bfloat16) * 0.05
+    D0 = torch.empty(128, N, device=dev, dtype=torch.bfloat16)
+    plan = build_gemm_epi_plan(
+        GemmCls,
+        cap,
+        A0,
+        B,
+        D0,
+        None,
+        epi_values={},
+        tile_M=cfg.tile_m,
+        tile_N=cfg.tile_n,
+        cluster_M=cfg.cluster_m,
+        cluster_N=cfg.cluster_n,
+        pingpong=cfg.pingpong,
+        persistent=True,
+        b_kn=True,
+    )
+    recipe = (
+        ArgSpec.tensor_in(0, req_align=16),
+        ArgSpec.tensor_in(1, req_align=16),
+        ArgSpec.tensor_out(0),
+        ArgSpec.none(),
+        ArgSpec.tuple_const(tuple(None for _ in GemmCls.EpilogueArguments._fields)),
+        ArgSpec.tuple_const(tuple(plan.scheduler_static)),
+        ArgSpec.none(),
+        ArgSpec.none(),
+        ArgSpec.none(),
+    )
+    plan_id, nonce = register_plan(plan.compiled_fn, recipe, cache_key=("test_gemm_generic", cap))
+
+    def gemm_fn(A, B):
+        D = torch.empty(A.shape[0], B.shape[1], device=A.device, dtype=A.dtype)
+        torch.ops.quack_c.run_tvm_ffi(plan_id, nonce, [A, B], [D], [], [])
+        return D
+
+    c_gemm = torch.compile(gemm_fn, fullgraph=True, options={"cpp_wrapper": True})
+    for idx, M in enumerate((128, 256, 1024)):
+        A = torch.randn(M, K, device=dev, dtype=torch.bfloat16) * 0.05
+        if idx == 0:
+            torch._dynamo.mark_dynamic(A, 0)
+        D_c = c_gemm(A, B)
+        D_e = torch.empty_like(D_c)
+        run_gemm_epi_plan(plan, A, B, D_e, None, {})
+        D_ref = (A.float() @ B.float()).to(torch.bfloat16)
+        torch.cuda.synchronize()
+        assert (D_c - D_e).abs().max().item() == 0.0
+        torch.testing.assert_close(D_c, D_ref, atol=5e-2, rtol=2e-2)
+
+
+def test_autograd_version_bump_on_inplace_overwrite():
+    """Overwriting a tensor saved for backward via quack_c::run_tvm_ffi bumps its
+    version counter so autograd detects the mutation."""
+    from cutlass import Float32
+
+    N = 256
+    x = torch.randn(32, N, device="cuda", dtype=torch.float32, requires_grad=True)
+    y = x * x
+    z = (y * y).sum()
+    compiled = Softmax.compile(Float32, Float32, N)
+    plan_id, nonce = register_plan(
+        compiled,
+        (ArgSpec.tensor_in(0, req_align=16), ArgSpec.tensor_out(0)),
+        cache_key=("test_ver_bump", N),
+    )
+    with torch.no_grad():
+        torch.ops.quack_c.run_tvm_ffi(plan_id, nonce, [x.detach()], [y], [], [])
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        z.backward()
+
+
+def test_codegen_no_python_fallback(monkeypatch):
+    """Verify emitted cpp_wrapper .main.cpp for quack_c::run_tvm_ffi contains
+    zero PyObject_CallObject / custom_op_wrapper calls."""
+    torch.manual_seed(4)
+    N = 1024
+    x = torch.randn(128, N, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(N, device="cuda", dtype=torch.bfloat16)
+
+    def fn(x, w):
+        return rmsnorm_fwd(x, weight=w, store_rstd=True)[0]
+
+    with tempfile.TemporaryDirectory() as tmp_cache:
+        monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", tmp_cache)
+        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.mark_static(x, 1)
+        torch._dynamo.mark_static(w, 0)
+        c_fn = torch.compile(fn, fullgraph=True, options={"cpp_wrapper": True})
+        y = c_fn(x, w)
+        y_ref = fn(x, w)
+        torch.cuda.synchronize()
+        assert (y - y_ref).abs().max().item() == 0.0
+
+        cpp_files = glob.glob(os.path.join(tmp_cache, "**", "*.main.cpp"), recursive=True)
+        assert cpp_files, f"Expected emitted .main.cpp in {tmp_cache}"
+        matched = [p for p in cpp_files if "quack_c::run_tvm_ffi_flat" in open(p).read()]
+        assert matched, "Emitted .main.cpp did not contain quack_c::run_tvm_ffi_flat"
+        src = open(matched[0]).read()
+        assert "PyObject_CallObject" not in src
+        assert "custom_op_wrapper" not in src
+
+
+def test_aoti_export_rmsnorm_in_process_dynamic():
+    """In-process AOTInductor export/reload of generic quack_c::run_tvm_ffi with dynamic M."""
+    from cutlass import BFloat16
+    from quack.rmsnorm import _compile_rmsnorm_fwd
+
+    torch.manual_seed(5)
+    N = 1024
+    x = torch.randn(128, N, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(N, device="cuda", dtype=torch.bfloat16)
+    compiled = _compile_rmsnorm_fwd(
+        BFloat16, BFloat16, None, BFloat16, None, None, N, True, False, False, False
+    )
+    recipe = (
+        ArgSpec.tensor_in(0, req_align=16),
+        ArgSpec.tensor_in(1, req_align=16),
+        ArgSpec.none(),
+        ArgSpec.none(),
+        ArgSpec.tensor_out(0),
+        ArgSpec.none(),
+        ArgSpec.tensor_out(1),
+        ArgSpec.none(),
+        ArgSpec.float_scalar(0),
+    )
+    plan_id, nonce = register_plan(compiled, recipe, cache_key=("test_aoti_generic", N))
+
+    class RmsMod(torch.nn.Module):
+        def forward(self, x, w):
+            out = torch.empty_like(x)
+            rstd = torch.empty(x.shape[0], device=x.device, dtype=torch.float32)
+            torch.ops.quack_c.run_tvm_ffi(plan_id, nonce, [x, w], [out, rstd], [1e-6], [])
+            return out
+
+    m = RmsMod()
+    dim_m = torch.export.Dim("M", min=1, max=8192)
+    ep = torch.export.export(m, (x, w), dynamic_shapes=({0: dim_m}, None))
+    with tempfile.TemporaryDirectory() as tmpd:
+        pt2_path = os.path.join(tmpd, "rmsnorm.pt2")
+        pkg = torch._inductor.aoti_compile_and_package(ep, package_path=pt2_path)
+        loaded = torch._inductor.aoti_load_package(pkg)
+        for M in (64, 512, 2048):
+            xm = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+            ym = loaded(xm, w)
+            yref = rmsnorm_fwd(xm, weight=w, store_rstd=True)[0]
+            torch.cuda.synchronize()
+            assert (ym - yref).abs().max().item() == 0.0
+
+
+def test_stale_nonce_rejected():
+    from cutlass import BFloat16
+
+    N = 512
+    x = torch.randn(32, N, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty_like(x)
+    compiled = Softmax.compile(BFloat16, BFloat16, N)
+    plan_id, nonce = register_plan(
+        compiled,
+        (ArgSpec.tensor_in(0, req_align=16), ArgSpec.tensor_out(0)),
+        cache_key=("test_nonce_generic", N),
+    )
+    assert nonce == get_process_nonce()
+    with pytest.raises(RuntimeError, match="stale cross-process plan_id"):
+        torch.ops.quack_c.run_tvm_ffi(plan_id, nonce ^ 1, [x], [out], [], [])
+    # Also verify stale nonce is rejected even on empty output tensor!
+    x0 = torch.empty(0, N, device="cuda", dtype=torch.bfloat16)
+    out0 = torch.empty_like(x0)
+    with pytest.raises(RuntimeError, match="stale cross-process plan_id"):
+        torch.ops.quack_c.run_tvm_ffi(plan_id, nonce ^ 1, [x0], [out0], [], [])
+
+
+def test_input_output_alias_deduplicated_under_fullgraph():
+    """Passing the same tensor as both read input and mutated output must deduplicate
+    into ONE mutable slot so functionalization never clones only one side."""
+    from cutlass import BFloat16
+
+    torch.manual_seed(21)
+    N = 512
+
+    def inplace_softmax(x):
+        out = x.clone()
+        ok = try_launch(Softmax.compile, (BFloat16, BFloat16, N), (out, out), outs=(out,), div=8)
+        assert ok
+        return out
+
+    x = torch.randn(32, N, device="cuda", dtype=torch.bfloat16)
+    torch._dynamo.mark_dynamic(x, 0)
+    torch._dynamo.mark_static(x, 1)
+    c_fn = torch.compile(inplace_softmax, fullgraph=True, options={"cpp_wrapper": True})
+    y_c = c_fn(x)
+    y_ref = F.softmax(x.float(), dim=-1).to(torch.bfloat16)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(y_c, y_ref, atol=1e-2, rtol=1e-2)
+
+    # Also verify padded+offset row-major misaligned view works via fresh stride-preserving copy
+    full = torch.randn(64, N + 8, device="cuda", dtype=torch.bfloat16)
+    x_pad_off = full[:, 1 : N + 1]
+    assert not x_pad_off.is_contiguous() and (x_pad_off.data_ptr() % 16) != 0
+    w = torch.randn(N, device="cuda", dtype=torch.bfloat16)
+    c_rms = torch.compile(
+        lambda t, w: rmsnorm_fwd(t, weight=w)[0], fullgraph=True, options={"cpp_wrapper": True}
+    )
+    y_po = c_rms(x_pad_off, w)
+    y_po_ref = rmsnorm_fwd(x_pad_off, weight=w)[0]
+    torch.cuda.synchronize()
+    assert (y_po - y_po_ref).abs().max().item() == 0.0
+
+    # Verify @cute_op asserts matching parameter names, kinds, and defaults for cpp= plan
+    from quack.dsl import cute_op
+
+    with pytest.raises(ValueError, match="must match op signature"):
+
+        @cute_op("quack::_test_bad_sig", mutates_args=("out",), cpp=lambda a, b: None)
+        def _bad(x: torch.Tensor, out: torch.Tensor) -> None:
+            pass
+
+    with pytest.raises(ValueError, match="must match op signature"):
+
+        @cute_op(
+            "quack::_test_bad_default", mutates_args=("out",), cpp=lambda x, out, eps=2e-6: None
+        )
+        def _bad_default(x: torch.Tensor, out: torch.Tensor, eps: float = 1e-6) -> None:
+            pass
+
+    # Verify misaligned broadcast read (stride 0, ptr % 16 == 2) cleanly falls back & matches eager
+    base = torch.randn(1025, device="cuda", dtype=torch.float16)
+    x_bcast = base[1:].expand(64, 1024)
+    assert x_bcast.stride() == (0, 1) and (x_bcast.data_ptr() % 16) != 0
+    c_sm = torch.compile(softmax, fullgraph=True, options={"cpp_wrapper": True})
+    y_bcast = c_sm(x_bcast)
+    y_bcast_ref = softmax(x_bcast)
+    torch.cuda.synchronize()
+    assert (y_bcast - y_bcast_ref).abs().max().item() == 0.0
+
+    # Verify typed compile-key distinctness (bool vs int vs float, +0.0 vs -0.0)
+    assert _typed_cache_key((True,)) != _typed_cache_key((1,))
+    assert _typed_cache_key((1,)) != _typed_cache_key((1.0,))
+    assert _typed_cache_key((0.0,)) != _typed_cache_key((-0.0,))
+
+
+def test_variadic_list_codegen_and_validation_guards(monkeypatch):
+    """Verify: (1) variadic quack_c::run_tvm_ffi emits zero-Python C++ on PT 2.15,
+    (2) static tuple keys distinguish bool/int/float and +0.0/-0.0,
+    (3) req_align=256 and misaligned output tensors are rejected."""
+    from cutlass import BFloat16
+
+    # Encoded static tuple cache keys never collide across types or signed zeros
+    assert ArgSpec.tuple_const((True,)) != ArgSpec.tuple_const((1,))
+    assert ArgSpec.tuple_const((1,)) != ArgSpec.tuple_const((1.0,))
+    assert ArgSpec.tuple_const((0.0,)) != ArgSpec.tuple_const((-0.0,))
+    assert (
+        len({ArgSpec.tuple_const((True,)), ArgSpec.tuple_const((1,)), ArgSpec.tuple_const((1.0,))})
+        == 3
+    )
+
+    # Invalid req_align rejected instead of silently masked to 0
+    with pytest.raises(ValueError, match="Unsupported req_align"):
+        ArgSpec.tensor_in(0, req_align=256)
+
+    # Misaligned output tensor rejected in C++
+    N = 512
+    compiled = Softmax.compile(BFloat16, BFloat16, N)
+    plan_id, nonce = register_plan(
+        compiled,
+        (ArgSpec.tensor_in(0, req_align=16), ArgSpec.tensor_out(0, req_align=16)),
+        cache_key=("test_out_align_guard", N),
+    )
+    x = torch.randn(16, N, device="cuda", dtype=torch.bfloat16)
+    bad_buf = torch.empty(16 * N + 8, device="cuda", dtype=torch.bfloat16)
+    bad_out = bad_buf[1 : 16 * N + 1].view(16, N)
+    with pytest.raises(RuntimeError, match="misaligned output tensor"):
+        torch.ops.quack_c.run_tvm_ffi(plan_id, nonce, [x], [bad_out], [], [])
+
+    # Variadic run_tvm_ffi zero-Python codegen check in fresh cache dir
+    def fn_var(x):
+        out = torch.empty_like(x)
+        torch.ops.quack_c.run_tvm_ffi(plan_id, nonce, [x], [out], [], [])
+        return out
+
+    with tempfile.TemporaryDirectory() as tmp_cache:
+        monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", tmp_cache)
+        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.mark_static(x, 1)
+        c_var = torch.compile(fn_var, fullgraph=True, options={"cpp_wrapper": True})
+        y_var = c_var(x)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            y_var, F.softmax(x.float(), dim=-1).to(torch.bfloat16), atol=1e-2, rtol=1e-2
+        )
+        cpp_files = glob.glob(os.path.join(tmp_cache, "**", "*.main.cpp"), recursive=True)
+        matched = [p for p in cpp_files if "quack_c::run_tvm_ffi" in open(p).read()]
+        assert matched, f"Expected quack_c::run_tvm_ffi in emitted .main.cpp under {tmp_cache}"
+        src = open(matched[0]).read()
+        assert "PyObject_CallObject" not in src
+        assert "custom_op_wrapper" not in src
+
+    # Default torch.export skips process-local quack_c bridge so exported graphs stay portable
+    class NormMod(torch.nn.Module):
+        def forward(self, x, w):
+            return rmsnorm_fwd(x, weight=w)[0]
+
+    w = torch.randn(N, device="cuda", dtype=torch.bfloat16)
+    ep = torch.export.export(NormMod(), (x, w))
+    exported_ops = [str(n.target) for n in ep.graph.nodes if n.op == "call_function"]
+    assert not any("quack_c" in s for s in exported_ops), f"Export leaked quack_c: {exported_ops}"
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("use_softmax", [False, True])
+def test_topk_fwd_bwd_cpp_compile_parity(dtype, use_softmax):
+    """Verify topk_fwd & topk_bwd wired via @cute_op(..., cpp=...) emit quack_c::run_tvm_ffi_flat
+    and match PyTorch torch.topk forward & backward numerically."""
+    from quack.topk import topk, topk_fwd
+
+    torch.manual_seed(31)
+    N, k = 1024, 32
+    x0 = torch.randn(32, N, device="cuda", dtype=dtype)
+    torch._dynamo.mark_dynamic(x0, 0)
+    torch._dynamo.mark_static(x0, 1)
+    ops_seen = _capture_op_names(lambda t: topk_fwd(t, k, softmax=use_softmax)[0], x0)
+    assert any("quack_c.run_tvm_ffi_flat" in s for s in ops_seen), f"Got {ops_seen}"
+
+    c_topk = torch.compile(topk, fullgraph=True, options={"cpp_wrapper": True})
+    atol = 1e-2 if dtype == torch.bfloat16 else 1e-3
+    rtol = 1e-2 if dtype == torch.bfloat16 else 5e-4
+
+    for idx, M in enumerate((32, 199)):
+        x = torch.randn(M, N, device="cuda", dtype=dtype, requires_grad=True)
+        if idx == 0:
+            torch._dynamo.mark_dynamic(x, 0)
+            torch._dynamo.mark_static(x, 1)
+        x_eager = x.detach().clone().requires_grad_(True)
+        dv = torch.randn(M, k, device="cuda", dtype=dtype)
+
+        vals, idxs = c_topk(x, k, softmax=use_softmax)
+        vals.backward(dv)
+
+        vals_e, idxs_e = topk(x_eager, k, softmax=use_softmax)
+        vals_e.backward(dv)
+        torch.cuda.synchronize()
+
+        # Bit-exact parity with eager QuACK
+        assert (vals - vals_e).abs().max().item() == 0.0
+        assert torch.equal(idxs, idxs_e)
+        assert (x.grad - x_eager.grad).abs().max().item() == 0.0
+
+        # Numerical parity against float32 reference (using idxs for bf16 tie-breaking)
+        vals_ref, _ = torch.topk(x.detach().float(), k, dim=-1, largest=True, sorted=True)
+        if use_softmax:
+            vals_ref = torch.softmax(vals_ref, dim=-1)
+            dot = (dv.float() * vals.float()).sum(dim=1, keepdim=True)
+            grad_k = (vals.float() * (dv.float() - dot)).to(dtype)
+        else:
+            grad_k = dv
+        dx_ref = torch.zeros_like(x)
+        dx_ref.scatter_(1, idxs.long(), grad_k)
+        torch.testing.assert_close(vals, vals_ref.to(dtype), atol=atol, rtol=rtol)
+        torch.testing.assert_close(x.grad, dx_ref, atol=1e-3, rtol=1e-3)

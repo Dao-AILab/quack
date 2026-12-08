@@ -19,7 +19,7 @@ from quack.reduction_base import ReductionBase
 from quack.reduce import row_reduce
 from quack.cache import jit_cache
 from quack.cute_dsl_utils import torch2cute_dtype_map
-from quack.dsl import cute_op
+from quack.dsl import Kernel, cute_op, is_static
 from quack.sort.bitonic_sort import bitonic_topk
 
 
@@ -231,7 +231,25 @@ class TopK:
         )
 
 
-@cute_op("quack::_topk_fwd", mutates_args={"values", "indices"})
+def _topk_fwd_cpp(
+    x: torch.Tensor, k: int, softmax: bool, values: torch.Tensor, indices: torch.Tensor
+):
+    supported = (torch.float16, torch.bfloat16, torch.float32)
+    if x.dim() != 2 or x.dtype not in supported:
+        return None
+    N = x.size(1)
+    if not is_static(N, k) or not (0 < k <= N <= 4096 and k <= 128):
+        return None
+    if (N & (N - 1)) != 0 or (k & (k - 1)) != 0:
+        return None
+    dt = torch2cute_dtype_map[x.dtype]
+    div = math.gcd(128 // dt.width, N)
+    if k % div != 0:
+        return None
+    return Kernel(TopK.compile, (dt, N, k, softmax), (x, values, indices), div=div)
+
+
+@cute_op("quack::_topk_fwd", mutates_args={"values", "indices"}, cpp=_topk_fwd_cpp)
 def _topk_fwd(
     x: torch.Tensor, k: int, softmax: bool, values: torch.Tensor, indices: torch.Tensor
 ) -> None:
@@ -458,7 +476,39 @@ class TopKBackward(ReductionBase):
         )
 
 
-@cute_op("quack::_topk_bwd", mutates_args={"dx"})
+def _topk_bwd_cpp(
+    dvalues: torch.Tensor,
+    values: Optional[torch.Tensor],
+    indices: torch.Tensor,
+    k: int,
+    softmax: bool,
+    dx: torch.Tensor,
+):
+    supported = (torch.float16, torch.bfloat16, torch.float32)
+    if dvalues.dim() != 2 or indices.dim() != 2 or dx.dim() != 2:
+        return None
+    if dvalues.dtype not in supported or dx.dtype not in supported:
+        return None
+    if values is not None and (values.dim() != 2 or values.dtype not in supported):
+        return None
+    N = dx.size(1)
+    if not is_static(N, k) or N <= 0 or k <= 0:
+        return None
+    dt = torch2cute_dtype_map[dvalues.dtype]
+    vdt = torch2cute_dtype_map[values.dtype] if values is not None else None
+    dxdt = torch2cute_dtype_map[dx.dtype]
+    div = math.gcd(128 // dt.width, N)
+    if k % div != 0:
+        return None
+    return Kernel(
+        TopKBackward.compile,
+        (dt, vdt, dxdt, N, k, softmax),
+        (dvalues, values, indices, dx),
+        div=div,
+    )
+
+
+@cute_op("quack::_topk_bwd", mutates_args={"dx"}, cpp=_topk_bwd_cpp)
 def _topk_bwd(
     dvalues: torch.Tensor,
     values: Optional[torch.Tensor],
