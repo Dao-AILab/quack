@@ -1079,8 +1079,11 @@ class GemmSm100(GemmTmaBase):
         atom_thr_size = cute.size(self.tiled_mma.thr_id.shape)
 
         # Setup TMA load for A & B
-        a_smem_layout = cute.slice_(self.a_smem_layout_staged, (None, None, None, 0))
-        b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
+        # Drop the stage mode with select, not slice_: CuTeDSL's slice_ of a swizzled staged layout
+        # aborts the process for some row counts (NVIDIA/cutlass#3454, #3784), e.g. K-major bf16 B
+        # with 24 columns per CTA or tf32 with 80. Stage 0 has offset 0, so the two are equal.
+        a_smem_layout = cute.select(self.a_smem_layout_staged, mode=[0, 1, 2])
+        b_smem_layout = cute.select(self.b_smem_layout_staged, mode=[0, 1, 2])
         sfa_smem_layout, sfb_smem_layout = None, None
         if const_expr(self.blockscaled):
             sfa_smem_layout = cute.slice_(self.sfa_smem_layout_staged, (None, None, None, 0))
