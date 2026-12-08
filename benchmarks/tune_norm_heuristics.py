@@ -40,7 +40,9 @@ Retuning Guide (for future changes to ``quack/rmsnorm.py`` or new GPUs):
     ``sRes`` and adds ``dres``/``dres_out`` register pressure in BWD.
   - Shape regimes: ``--regime small-m`` (``T_hint <= 1024`` wave quantization)
     and ``--regime wide`` (ragged N like 6152 / 12304 that round ``tile_n`` over
-    99 KB smem).
+    99 KB smem, plus non-power-of-2 interior points like 1536 / 49152 / 98304 /
+    196608 between heuristic thresholds so register-spill cliffs don't hide
+    between powers of 2).
 - **SMEM model & docs:** If you change smem allocations in ``RMSNorm`` or
   ``RMSNormBackward``, update ``RmsNorm{Fwd,Bwd}Config.smem_bytes`` to match
   ``SmemAllocator`` byte-for-byte, verify ``test_rmsnorm_bwd_config_sm120_smem_budget``
@@ -123,18 +125,23 @@ SHAPE_REGIMES: Dict[str, Dict[str, List[Tuple[int, int]]]] = {
     "default": {
         "16bit": [
             (4096, 1024),
+            (4096, 1536),  # between 1-warp (1024) and 2-warp (2048) fwd boundary
             (4096, 4096),
             (4096, 8192),
             (4096, 16384),
             (2048, 32768),
             (1024, 65536),
+            (1024, 98304),  # SM120 c8 (8K, 16K) elems/CTA interior
             (1024, 131072),
+            (512, 196608),  # SM90/SM100 c16 (8K, 16K) elems/CTA & 96 B/thr cutoff
         ],
         "32bit": [
+            (4096, 1536),  # between 1-warp (1024) and 2-warp (2048) fwd boundary
             (4096, 4096),
             (4096, 8192),
             (2048, 16384),
             (2048, 32768),
+            (1024, 49152),  # SM110 c4 (8K, 16K) elems/CTA interior
             (1024, 65536),
         ],
     },
@@ -157,16 +164,21 @@ SHAPE_REGIMES: Dict[str, Dict[str, List[Tuple[int, int]]]] = {
         "16bit": [
             (4096, 12304),  # ragged tile_n rounding across 99 KB smem
             (2048, 32768),
+            (2048, 49152),  # SM110 c4 (8K, 16K) elems/CTA interior
             (1024, 65536),
+            (1024, 98304),  # SM120 c8 (8K, 16K) elems/CTA interior
             (1024, 131072),
+            (512, 196608),  # SM90/SM100 c16 (8K, 16K) elems/CTA & 96 B/thr cutoff
             (512, 262144),
         ],
         "32bit": [
             (4096, 6152),  # ragged tile_n rounding across 99 KB smem
             (2048, 16384),
             (2048, 32768),
+            (1024, 49152),  # SM110 c4 (8K, 16K) elems/CTA interior
             (1024, 65536),
             (512, 131072),
+            (512, 196608),  # SM90/SM100 c16 (8K, 16K) elems/CTA interior
         ],
     },
     # 8x8 Cartesian T x D grid matching PR #132/#138 heatmaps (64 shapes x 4 dtypes = 256).
@@ -245,6 +257,7 @@ _BWD_FOCUSED_BANDS: Tuple[
             (128, 2, True, "smem", None),
             (256, 2, False, "smem", None),
             (256, 2, True, "smem", None),
+            (128, 4, False, "smem", None),
             (128, 4, True, "smem", None),
         ),
     ),
@@ -256,24 +269,30 @@ _BWD_FOCUSED_BANDS: Tuple[
             (128, 4, True, "smem", "smem"),
             (256, 4, False, "smem", None),
             (256, 4, True, "smem", None),
+            (128, 8, False, "smem", None),
             (128, 8, False, "smem", "smem"),
             (128, 8, True, "smem", None),
             (128, 8, True, "smem", "smem"),
+            (256, 8, False, "smem", None),
             (256, 8, True, "smem", None),
         ),
     ),
     (
         1 << 60,
         (
+            (128, 8, False, "smem", None),
             (128, 8, False, "smem", "smem"),
             (128, 8, True, "smem", None),
             (128, 8, True, "smem", "smem"),
+            (256, 8, False, "smem", None),
             (256, 8, False, "smem", "smem"),
             (256, 8, True, "smem", None),
             (256, 8, True, "smem", "smem"),
+            (128, 16, False, "smem", None),
             (128, 16, False, "smem", "smem"),
             (128, 16, True, "smem", None),
             (128, 16, True, "smem", "smem"),
+            (256, 16, False, "smem", None),
             (256, 16, True, "smem", None),
         ),
     ),

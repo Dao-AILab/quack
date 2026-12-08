@@ -6,38 +6,9 @@ from typing import Type, Union
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils_og
+import cutlass.utils.rubin_helpers as rubin_helpers
 from cutlass.cutlass_dsl import Numeric, dsl_user_op
-from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
-
-
-class MmaMXF4NVF4Op(tcgen05.MmaMXF4NVF4Op):
-    """tcgen05 kind::mxf4nvf4 MMA op with the scale config as a parameter.
-
-    kind::mxf4nvf4 is ONE MMA atom covering both both-fp4 scale configs -
-    scale_vec::2X (vec 32, e8m0; the mxfp4 instantiation, which PTX also
-    spells ``kind::mxf4``) and scale_vec::4X (vec 16; nvfp4) - mirroring
-    CUTLASS C++'s ``SM100_MMA_MXF4_SS<..., VS>``. The DSL class pins
-    sf_vec_size = 16; this subclass restores the parameter. Both vec sizes
-    build the identical MLIR atom type (it has no kind attribute - the
-    backend derives the PTX spelling from the vec size), so this changes
-    which Python op models the atom, not the lowered instruction.
-    """
-
-    def __init__(self, sf_dtype, sf_vec_size, instruction_shape, cta_group, a_src):
-        tcgen05.BlockScaledMmaOp.__init__(
-            self,
-            cutlass.Float4E2M1FN,
-            cutlass.Float4E2M1FN,
-            cutlass.Float32,
-            sf_dtype,
-            sf_vec_size,
-            instruction_shape,
-            cta_group,
-            a_src,
-            OperandMajorMode.K,
-            OperandMajorMode.K,
-        )
-        self._verify()
+from cutlass.cute.nvgpu import OperandMajorMode
 
 
 class MmaKind(Enum):
@@ -89,8 +60,6 @@ def make_tiled_mma(
     the form: 256 on SM10x, 512 for sm_107's fp8/fp4 forms."""
     k_bits = inst_mnk[2] * kind.k_element_bits
     if k_bits == 512:
-        import cutlass.utils.rubin_helpers as rubin_helpers  # cutlass-dsl 4.8+
-
         if kind is MmaKind.F8F6F4:
             return rubin_helpers.make_trivial_tiled_mma(
                 a_dtype, b_dtype, a_major, b_major, acc_dtype, cta_group, inst_mnk
@@ -99,11 +68,11 @@ def make_tiled_mma(
             a_dtype, b_dtype, a_major, b_major, sf_dtype, sf_vec_size, cta_group, inst_mnk
         )
     assert k_bits == 256, f"no tcgen05 kind::{kind.value} form with {k_bits}-bit K"
-    if kind is MmaKind.MXF4NVF4:
-        # One atom for both scale configs; the DSL helper splits it by vec size.
-        op = MmaMXF4NVF4Op(sf_dtype, sf_vec_size, inst_mnk, cta_group, tcgen05.OperandSource.SMEM)
-        return cute.make_tiled_mma(cute.make_mma_atom(op))
-    if kind is MmaKind.MXF8F6F4:
+    if kind is MmaKind.MXF4NVF4 and sf_vec_size == 32 and sf_dtype is not cutlass.Float8E8M0FNU:
+        # The DSL's vec-32 op (MmaMXF4Op) hard-codes e8m0 scales and would silently use them.
+        raise ValueError(f"kind::mxf4nvf4 with sf_vec_size 32 needs e8m0 scales, got {sf_dtype}")
+    if kind in (MmaKind.MXF4NVF4, MmaKind.MXF8F6F4):
+        # Both fp4 scale configs lower to kind::mxf4nvf4; the helper picks the op by vec size.
         return sm100_utils_og.make_blockscaled_trivial_tiled_mma(
             a_dtype, b_dtype, a_major, b_major, sf_dtype, sf_vec_size, cta_group, inst_mnk[:2]
         )
@@ -171,7 +140,6 @@ def make_smem_layout_atom_tma_gather_a(
     tiled_mma: cute.TiledMma,
     mma_tiler_mnk: cute.Tile,
     a_dtype: Type[Numeric],
-    gather_size: int = 4,
     *,
     loc=None,
     ip=None,
@@ -202,9 +170,7 @@ def make_smem_layout_atom_tma_gather_a(
         a_smem_layout_atom = cute.make_composed_layout(
             swizzle,
             0,
-            cute.make_layout(
-                (gather_size, smem_layout.shape[1]), stride=smem_layout.stride, loc=loc, ip=ip
-            ),
+            cute.make_layout((4, smem_layout.shape[1]), stride=smem_layout.stride, loc=loc, ip=ip),
             loc=loc,
             ip=ip,
         )
@@ -213,9 +179,7 @@ def make_smem_layout_atom_tma_gather_a(
         a_smem_layout_atom = cute.make_composed_layout(
             swizzle,
             0,
-            cute.make_layout(
-                (smem_layout.shape[0], gather_size), stride=smem_layout.stride, loc=loc, ip=ip
-            ),
+            cute.make_layout((smem_layout.shape[0], 4), stride=smem_layout.stride, loc=loc, ip=ip),
             loc=loc,
             ip=ip,
         )

@@ -124,12 +124,13 @@ class RmsFinalReduce(ReductionBase):
 
 
 @jit_cache
-def _compile_rms_final_reduce(dtype, N, vecsize):
+def _compile_rms_final_reduce(dtype, N, vecsize=None):
     batch_sym = cute.sym_int()
-    x_cute = fake_tensor(dtype, (batch_sym, N), vecsize)
+    div = math.gcd(128 // dtype.width, N) if vecsize is None else vecsize
+    x_cute = fake_tensor(dtype, (batch_sym, N), div)
     rstd_cute = fake_tensor(Float32, (batch_sym,))
     return cute.compile(
-        RmsFinalReduce(dtype, N, vecsize=vecsize),
+        RmsFinalReduce(dtype, N, vecsize=div),
         x_cute,
         rstd_cute,
         Float32(0),  # scale
@@ -160,22 +161,35 @@ def _rms_final_reduce_out(
         raise ValueError(
             f"rstd must be a 1D tensor of length {x.shape[0]}, got shape={tuple(rstd.shape)}"
         )
-    validate_writable_output(rstd, "rstd")
     if x.shape[0] == 0:
+        validate_writable_output(rstd, "rstd")
         return
     N = x.shape[1]
     if N == 0:
+        validate_writable_output(rstd, "rstd")
         fill_val = float("inf") if eps == 0.0 else (float("nan") if eps < 0.0 else eps**-0.5)
         rstd.fill_(fill_val)
         return
-    x = ensure_last_dim_contiguous(x)
     x_dtype = torch2cute_dtype_map[x.dtype]
+    # Fast path: let TVM-FFI validate strides and pointer alignment in C++ on cache hit.
+    compiled_fn = _compile_rms_final_reduce.cache.get((x_dtype, N))
+    if compiled_fn is not None:
+        try:
+            compiled_fn(x, rstd, scale, eps)
+            return
+        except ValueError:
+            pass
+    validate_writable_output(rstd, "rstd")
+    x = ensure_last_dim_contiguous(x)
     # Vector width must divide N (predicate_k is per-vector), row stride, base
     # pointer alignment (e.g. sliced sink views from autotuned gemm_rms where
     # worst-case allocation is wider than the winning config's n_tiles), and
     # the 16-byte load width.
     vecsize = common_vecsize(N, x)
-    compiled_fn = _compile_rms_final_reduce(x_dtype, N, vecsize)
+    if vecsize == math.gcd(128 // x_dtype.width, N):
+        compiled_fn = _compile_rms_final_reduce(x_dtype, N)
+    else:
+        compiled_fn = _compile_rms_final_reduce(x_dtype, N, vecsize)
     compiled_fn(x, rstd, scale, eps)
 
 

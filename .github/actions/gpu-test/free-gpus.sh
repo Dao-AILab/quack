@@ -4,6 +4,11 @@ if ! [[ "$GPU_WAIT_SECONDS" =~ ^[0-9]+$ && "$GPU_POLL_SECONDS" =~ ^[1-9][0-9]*$ 
     echo '::error::gpu_wait_seconds must be non-negative and gpu_poll_seconds must be positive'
     exit 2
 fi
+# Two xdist workers can run the largest case concurrently on a B200.
+case ${QUACK_CI_WORKERS_PER_GPU:-1} in
+    1|2) min_free_mib=$((50000 * ${QUACK_CI_WORKERS_PER_GPU:-1})) ;;
+    *) echo '::error::Expected 1 or 2 workers per GPU'; exit 2 ;;
+esac
 deadline=$((SECONDS + 10#$GPU_WAIT_SECONDS))
 while :; do
     # Thor shares system RAM and reports [N/A] for free VRAM. Don't let awk
@@ -13,16 +18,16 @@ while :; do
         shared_mib=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
     fi
     FREE_GPUS=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits |
-        awk -F', ' -v shared="$shared_mib" '
-            ($2 ~ /^[0-9]+$/ && $2+0 >= 50000) || ($2 == "[N/A]" && shared+0 >= 50000) {print $1}
+        awk -F', ' -v shared="$shared_mib" -v min="$min_free_mib" '
+            ($2 ~ /^[0-9]+$/ && $2+0 >= min) || ($2 == "[N/A]" && shared+0 >= min) {print $1}
         ' | paste -sd,) || FREE_GPUS=''
     [[ -z "$FREE_GPUS" ]] || break
     if (( SECONDS >= deadline )); then
-        echo "::error::No GPUs with >= 50GB free after ${GPU_WAIT_SECONDS}s"
+        echo "::error::No GPUs with >= $min_free_mib MiB free after ${GPU_WAIT_SECONDS}s"
         nvidia-smi --query-gpu=index,memory.used,memory.free --format=csv,noheader,nounits || true
         exit 1
     fi
-    echo "Waiting for a GPU with >= 50GB free; retrying in ${GPU_POLL_SECONDS}s"
+    echo "Waiting for a GPU with >= $min_free_mib MiB free; retrying in ${GPU_POLL_SECONDS}s"
     sleep "$GPU_POLL_SECONDS"
 done
 NUM_GPUS=$(tr ',' '\n' <<< "$FREE_GPUS" | wc -l)

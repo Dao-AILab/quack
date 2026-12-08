@@ -42,7 +42,7 @@ from quack.rounding import (
     epilogue_aux_out_sr_seed,
     epilogue_sr_seed,
 )
-from quack.reduce import swap_shuffle_reduce
+from quack.reduce import swap_shuffle_reduce, warp_reduce
 from quack.sm90_utils import partition_for_epilogue
 import quack.utils as utils
 import quack.copy_utils as copy_utils
@@ -66,7 +66,9 @@ def assume_stride_divisibility(tensor):
     return cute.make_tensor(tensor.iterator, cute.make_layout(tensor.shape, stride=new_stride))
 
 
-def setup_epi_tensor(gemm, tensor, epi_tile=None, op_type="store", stage=None):
+def setup_epi_tensor(
+    gemm, tensor, epi_tile=None, op_type="store", stage=None, zero_fill: bool = False
+):
     """Create copy metadata + smem layout for a supplemental epilogue tensor.
 
     Args:
@@ -74,6 +76,7 @@ def setup_epi_tensor(gemm, tensor, epi_tile=None, op_type="store", stage=None):
         tensor: The global memory tensor to set up for the epilogue.
         epi_tile: Epilogue tile shape. Defaults to gemm.epi_tile.
         op_type: "store" or "load".
+        zero_fill: Under varlen_m loads, rag the TMA descriptor so OOB rows zero-fill.
 
     Returns:
         (copy_atom, tensor, smem_layout_staged, epi_tile). copy_atom is None for pre-TMA archs.
@@ -86,14 +89,15 @@ def setup_epi_tensor(gemm, tensor, epi_tile=None, op_type="store", stage=None):
     layout = LayoutEnum.from_tensor(tensor)
     utils_cls = blackwell_helpers if gemm.arch >= 100 else sm90_utils
     smem_layout_staged = utils_cls.make_smem_layout_epi(dtype, layout, epi_tile, stage)
-    # Ragging-for-TMA is for varlen_m stores that need a per-batch row offset baked
-    # into the TMA descriptor. Loads don't currently support varlen_m, so skip the
-    # ragging conversion.
-    tma_input = (
-        copy_utils.create_ragged_tensor_for_tma(tensor, ragged_dim=0, ptr_shift=True)
-        if op_type != "load" and cute.rank(tensor) == 2
-        else tensor
-    )
+    # Ragging-for-TMA (2-extra-dim wraparound, ptr_shift=False): always for varlen_m
+    # stores, and for varlen_m loads when an active M-fold sink needs OOB rows zero-filled.
+    if getattr(gemm, "varlen_m", False) and (op_type != "load" or zero_fill):
+        assert cute.rank(tensor) == 2, (
+            f"varlen_m epilogue tensor expects rank-2 packed tensor, got rank {cute.rank(tensor)}"
+        )
+        tma_input = copy_utils.create_ragged_tensor_for_tma(tensor, ragged_dim=0, ptr_shift=False)
+    else:
+        tma_input = tensor
     tma_atom, tma_tensor = gemm._make_tma_epi_atoms_and_tensors(
         tma_input,
         smem_layout_staged,
@@ -322,6 +326,12 @@ class EpiOp:
     fn_port = None
     is_mutated = False
     optional = False
+    # Which GEMM output axes a reduce sink folds across within a CTA tile:
+    # ColVecReduce folds N, RowVecReduce folds M, ScalarReduce folds both.
+    # Drives varlen_m zero-fill TMA ragging (folds_m) and check_oob=False
+    # tile-divisibility checks (folds_m / folds_n).
+    folds_m = False
+    folds_n = False
 
     def fn_prepare(self, gemm, state, paired):
         """Per-subtile port state derived from this op's begin_loop result.
@@ -405,6 +415,10 @@ class EpiOp:
     def tile_n_valid(self, tile_n: int, value) -> bool:
         """True when ``tile_n`` satisfies this op's per-argument geometry constraint."""
         return True
+
+    def sink_alloc_buffer(self, shape, device):
+        """Allocate a fresh f32 buffer for an auto-allocated sink."""
+        return torch.empty(shape, dtype=torch.float32, device=device)
 
     def host_fake_arg(self, key, fctx):
         """Fake trace-time argument reconstructed from ``host_arg_key``'s
@@ -616,7 +630,7 @@ class Scalar(EpiOp):
             return dtype(0)
         from cutlass.cute.runtime import make_ptr
 
-        return make_ptr(dtype, 0, cute.AddressSpace.gmem, assumed_align=4)
+        return make_ptr(dtype, 0, cutlass.AddressSpace.gmem, assumed_align=4)
 
     def host_call_arg(self, value, key):
         mode, dtype = self._decode_host_key(key)
@@ -730,20 +744,30 @@ class VecLoad(EpiOp):
         return param[ctx.batch_idx, None]
 
     @cute.jit
+    def _tile_limit(self, mVec, coord_idx, tile_dim, ctx):
+        return min(cute.size(mVec, mode=[0]) - coord_idx * tile_dim, tile_dim)
+
+    @cute.jit
     def begin(self, gemm, param, smem_tensor, ctx):
         dtype = param.element_type
-        num_copy_elems = const_expr(max(32, dtype.width)) // dtype.width
-        thr_copy = copy_utils.tiled_copy_1d(
-            dtype, ctx.num_epi_threads, num_copy_elems, is_async=True
-        ).get_slice(ctx.tidx)
         mVec = self._get_gmem_vec(param, ctx)
+        # Concat-interleaved vectors have hierarchical mode 0 ((2, half), (half, 1)):
+        # adjacent logical elements are `half` apart, so sub-32-bit dtypes cannot use
+        # 32-bit cp.async (num_copy_elems >= 2). Fall back to elementwise CopyUniversalOp
+        # into flat interleaved smem; the existing epilogue barrier orders the writes.
+        is_concat = const_expr(isinstance(mVec.shape[0], tuple))
+        use_async = const_expr(not (is_concat and dtype.width < 32))
+        num_copy_elems = const_expr(max(32, dtype.width) // dtype.width if use_async else 1)
+        thr_copy = copy_utils.tiled_copy_1d(
+            dtype, ctx.num_epi_threads, num_copy_elems, is_async=use_async
+        ).get_slice(ctx.tidx)
         tile_dim = self._tile_dim(ctx)
         coord_idx = ctx.tile_coord_mnkl[self._coord_idx()]
         gVec = cute.local_tile(mVec, (tile_dim,), (coord_idx,))
         tVgV = thr_copy.partition_S(gVec)
         tVsV = thr_copy.partition_D(smem_tensor)
         tVcV = thr_copy.partition_S(cute.make_identity_tensor(tile_dim))
-        limit = min(cute.size(mVec, mode=[0]) - coord_idx * tile_dim, tile_dim)
+        limit = self._tile_limit(mVec, coord_idx, tile_dim, ctx)
         for m in cutlass.range(cute.size(tVsV.shape[1]), unroll_full=True):
             if tVcV[0, m] < tile_dim:  # Guard to avoid writing beyond the smem we've allocated
                 pred = cute.make_rmem_tensor(1, Boolean)
@@ -815,41 +839,11 @@ class ColVecLoad(VecLoad):
         return mVec
 
     @cute.jit
-    def begin(self, gemm, param, smem_tensor, ctx):
-        dtype = param.element_type
-        num_copy_elems = const_expr(max(32, dtype.width)) // dtype.width
-        thr_copy = copy_utils.tiled_copy_1d(
-            dtype, ctx.num_epi_threads, num_copy_elems, is_async=True
-        ).get_slice(ctx.tidx)
-        mVec = self._get_gmem_vec(param, ctx)
-        tile_dim = self._tile_dim(ctx)
-        coord_idx = ctx.tile_coord_mnkl[self._coord_idx()]
-        gVec = cute.local_tile(mVec, (tile_dim,), (coord_idx,))
-        tVgV = thr_copy.partition_S(gVec)
-        tVsV = thr_copy.partition_D(smem_tensor)
-        tVcV = thr_copy.partition_S(cute.make_identity_tensor(tile_dim))
-        # ColVec uses varlen-aware limit
-        limit = min(
+    def _tile_limit(self, mVec, coord_idx, tile_dim, ctx):
+        return min(
             ctx.varlen_manager.len_m(ctx.batch_idx) - coord_idx * tile_dim,
             tile_dim,
         )
-        for m in cutlass.range(cute.size(tVsV.shape[1]), unroll_full=True):
-            if tVcV[0, m] < tile_dim:  # Guard to avoid writing beyond the smem we've allocated
-                pred = cute.make_rmem_tensor(1, Boolean)
-                pred[0] = tVcV[0, m] < limit
-                cute.copy(thr_copy, tVgV[None, m], tVsV[None, m], pred=pred)
-        tDsV = ctx.partition_for_epilogue_fn(
-            cute.make_tensor(
-                smem_tensor.iterator,
-                cute.make_layout((ctx.tile_M, ctx.tile_N), stride=self._broadcast_stride()),
-            )
-        )
-        if const_expr(ctx.tiled_copy_t2r is not None):
-            tDsV = ctx.tiled_copy_r2s.retile(tDsV)
-        # Pre-allocate register tensor reused across begin_loop calls
-        tDsV_sub = cute.group_modes(tDsV, 3, cute.rank(tDsV))[None, None, None, 0]
-        tDrV_cvt = cute.make_rmem_tensor(tDsV_sub.layout, gemm.acc_dtype)
-        return [tDsV, tDrV_cvt]
 
 
 ColVec = ColVecLoad
@@ -1027,8 +1021,8 @@ class TileStore(EpiOp):
     def smem_bytes(self, arg_tensor, cta_tile_shape_mnk, epi_tile, warp_shape_mnk=None):
         if self.epi_tile_fn is not None:
             epi_tile = self.epi_tile_fn(None, epi_tile)
-        # epi_tile may contain Layout entries (from SM100's compute_epilogue_tile_shape
-        # fixup path), so extract the int shape first.
+        # epi_tile may contain Layout entries (e.g. SM100 2-CTA CTA-M=64 (2,2)
+        # warp layout), so extract the int shape first.
         return EpiSmemBytes(
             # multiply before dividing: sub-byte dtypes (fp4) would floor to 0
             d_stage=cute.size(cute.shape(epi_tile)) * arg_tensor.element_type.width // 8
@@ -1341,7 +1335,12 @@ class TileLoad(EpiOp):
         setattr(gemm, self._dtype_gemm_attr(), tensor.element_type)
         epi_tile = self.epi_tile_fn(gemm, gemm.epi_tile) if self.epi_tile_fn else None
         tma_atom, tma_tensor, smem_layout, epi_tile_out = setup_epi_tensor(
-            gemm, tensor, epi_tile=epi_tile, op_type="load", stage=gemm.epi_c_stage
+            gemm,
+            tensor,
+            epi_tile=epi_tile,
+            op_type="load",
+            stage=gemm.epi_c_stage,
+            zero_fill=gemm.epilogue_zero_fill_varlen_m(args),
         )
         return {
             self._tma_atom_key(): tma_atom,
@@ -1357,8 +1356,8 @@ class TileLoad(EpiOp):
     def smem_bytes(self, arg_tensor, cta_tile_shape_mnk, epi_tile, warp_shape_mnk=None):
         if self.epi_tile_fn is not None:
             epi_tile = self.epi_tile_fn(None, epi_tile)
-        # epi_tile may contain Layout entries from SM100's compute_epilogue_tile_shape
-        # fixup; extract the int shape first.
+        # epi_tile may contain Layout entries (e.g. SM100 2-CTA CTA-M=64 (2,2)
+        # warp layout); extract the int shape first.
         return EpiSmemBytes(
             # multiply before dividing: sub-byte dtypes (fp4) would floor to 0
             c_stage=cute.size(cute.shape(epi_tile)) * arg_tensor.element_type.width // 8
@@ -1440,31 +1439,55 @@ Tile = TileLoad
 
 
 @cute.jit
-def _vec_reduce_combine(a, b, combine):
+def _vec_reduce_combine(a, b, combine, xorsign_abs=False):
     if const_expr(combine == "add"):
         return a + b
-    return cute.arch.fmax(a, b, abs=combine == "max_abs")
+    if const_expr(combine == "min"):
+        return cute.arch.fmin(a, b, nan=True)
+    return cute.arch.fmax(a, b, abs=xorsign_abs, nan=True)
+
+
+@cute.jit
+def _abs_f32_or_f32x2(x):
+    if const_expr(isinstance(x, tuple)):
+        return (cute.math.absf(x[0]), cute.math.absf(x[1]))
+    return cute.math.absf(x)
 
 
 @cute.jit
 def colvec_reduce_accumulate(
-    gemm, tDrReduce, tRS_rInput, transform_fn=None, rScale=None, combine="add"
+    gemm,
+    tDrReduce,
+    tRS_rInput,
+    transform_fn=None,
+    rScale=None,
+    combine="add",
+    transform=None,
 ):
-    """Accumulate transform_fn(input) or input * rScale into a ColVecReduce buffer.
+    """Accumulate into a ColVecReduce buffer.
 
-    If transform_fn is provided, accumulates transform_fn(input[i]).
-    If rScale is provided, accumulates input[i] * rScale[i] (uses packed mul/fma for SM100).
-    If neither, accumulates input directly (identity).
-    ``combine="max"`` folds with fmax and ``"max_abs"`` with max.abs instead
-    of add (plain input only): the aliased-lane assignment is order-free, so
-    one scalar loop serves all archs.
+    ``combine`` is the associative monoid ("add", "max", or "min"); ``transform``
+    is an optional elementwise pre-map ("sq" for x^2, "abs" for |x|).
+    If ``rScale`` is provided (combine="add", transform=None), accumulates
+    ``input * rScale`` using packed mul/fma on SM100.
     """
     if const_expr(combine != "add"):
-        assert transform_fn is None and rScale is None, "max combines take the input directly"
+        assert transform_fn is None and rScale is None, "max/min combines take the input directly"
+        xorsign_abs = const_expr(combine == "max" and transform == "abs")
+        min_abs = const_expr(combine == "min" and transform == "abs")
         if const_expr(tDrReduce is not None):
             for i in cutlass.range(cute.size(tDrReduce), unroll_full=True):
-                tDrReduce[i] = _vec_reduce_combine(tDrReduce[i], tRS_rInput[i], combine)
+                v = cute.math.absf(tRS_rInput[i]) if const_expr(min_abs) else tRS_rInput[i]
+                tDrReduce[i] = _vec_reduce_combine(
+                    tDrReduce[i], v, combine, xorsign_abs=xorsign_abs
+                )
         return
+    if const_expr(transform == "sq"):
+        assert transform_fn is None and rScale is None
+        rScale = tRS_rInput
+    elif const_expr(transform == "abs"):
+        assert transform_fn is None and rScale is None
+        transform_fn = _abs_f32_or_f32x2
     if const_expr(tDrReduce is not None):
         if const_expr(transform_fn is None):
             transform_fn = lambda x: x
@@ -1498,21 +1521,37 @@ def colvec_reduce_accumulate(
 
 @cute.jit
 def rowvec_reduce_accumulate(
-    gemm, tDrReduce, tRS_rInput, transform_fn=None, rScale=None, combine="add"
+    gemm,
+    tDrReduce,
+    tRS_rInput,
+    transform_fn=None,
+    rScale=None,
+    combine="add",
+    transform=None,
 ):
-    """Accumulate transform_fn(input) or input * rScale into a RowVecReduce buffer.
+    """Accumulate into a RowVecReduce buffer.
 
     Reduces along M dimension, keeping N. The zero-stride layout on M ensures
     elements at different M positions but same N column accumulate correctly.
-    ``combine="max"`` folds with fmax and ``"max_abs"`` with max.abs instead
-    of add (plain input only).
+    ``combine`` is "add", "max", or "min"; ``transform`` is None, "sq", or "abs".
     """
     if const_expr(combine != "add"):
-        assert transform_fn is None and rScale is None, "max combines take the input directly"
+        assert transform_fn is None and rScale is None, "max/min combines take the input directly"
+        xorsign_abs = const_expr(combine == "max" and transform == "abs")
+        min_abs = const_expr(combine == "min" and transform == "abs")
         if const_expr(tDrReduce is not None):
             for i in cutlass.range(cute.size(tDrReduce), unroll_full=True):
-                tDrReduce[i] = _vec_reduce_combine(tDrReduce[i], tRS_rInput[i], combine)
+                v = cute.math.absf(tRS_rInput[i]) if const_expr(min_abs) else tRS_rInput[i]
+                tDrReduce[i] = _vec_reduce_combine(
+                    tDrReduce[i], v, combine, xorsign_abs=xorsign_abs
+                )
         return
+    if const_expr(transform == "sq"):
+        assert transform_fn is None and rScale is None
+        rScale = tRS_rInput
+    elif const_expr(transform == "abs"):
+        assert transform_fn is None and rScale is None
+        transform_fn = _abs_f32_or_f32x2
     if const_expr(tDrReduce is not None):
         if const_expr(transform_fn is None):
             transform_fn = lambda x: x
@@ -1543,18 +1582,191 @@ def rowvec_reduce_accumulate(
                 tDrReduce[i] += val * rScale[i] if const_expr(rScale is not None) else val
 
 
+class _ReduceOp:
+    """Per-monoid reduction algebra composed into VecReduce and ScalarReduce.
+
+    Plain Python methods (no @cute.jit): dispatch on transform/arch runs at
+    trace time so only the active branch emits IR, while VecReduce/ScalarReduce
+    stay op-agnostic.
+    """
+
+    combine: str = ""
+    __slots__ = ("transform", "zero_is_identity", "identity")
+
+    def __init__(self, transform: Optional[str]):
+        self.transform = transform
+
+    def atomic_store(self, ptr, val):
+        raise NotImplementedError(f"atomic_store not implemented for combine={self.combine!r}")
+
+
+class _AddReduce(_ReduceOp):
+    combine = "add"
+
+    def __init__(self, transform: Optional[str]):
+        super().__init__(transform)
+        self.zero_is_identity = True
+        self.identity = 0.0
+
+    def host_reduce(self, partials, dim):
+        return partials.sum(dim=dim)
+
+    def fold_pair(self, acc0, acc1, v0, v1, s_pair, arch):
+        if arch == 100:
+            if self.transform == "sq":
+                return cute.arch.fma_packed_f32x2((v0, v1), (v0, v1), (acc0, acc1))
+            if self.transform == "abs":
+                return cute.arch.add_packed_f32x2(
+                    (cute.math.absf(v0), cute.math.absf(v1)), (acc0, acc1)
+                )
+            if s_pair is not None:
+                return cute.arch.fma_packed_f32x2((v0, v1), s_pair, (acc0, acc1))
+            return cute.arch.add_packed_f32x2((v0, v1), (acc0, acc1))
+        if self.transform == "sq":
+            return acc0 + v0 * v0, acc1 + v1 * v1
+        if self.transform == "abs":
+            return acc0 + cute.math.absf(v0), acc1 + cute.math.absf(v1)
+        if s_pair is not None:
+            return acc0 + v0 * s_pair[0], acc1 + v1 * s_pair[1]
+        return acc0 + v0, acc1 + v1
+
+    def fold_scalar(self, acc, v, scale, arch):
+        if self.transform == "sq":
+            return acc + v * v
+        if self.transform == "abs":
+            return acc + cute.math.absf(v)
+        return acc + (v * scale if scale is not None else v)
+
+    def merge_lanes(self, acc0, acc1, arch):
+        return acc0 + acc1
+
+    def warp_reduce(self, val):
+        return warp_reduce(val, operator.add, dtype=Float32)
+
+    def merge_warps(self, a, b):
+        return a + b
+
+
+class _MaxReduce(_ReduceOp):
+    combine = "max"
+
+    def __init__(self, transform: Optional[str]):
+        super().__init__(transform)
+        self.zero_is_identity = transform == "abs"
+        self.identity = 0.0 if self.zero_is_identity else -math.inf
+
+    def host_reduce(self, partials, dim):
+        return partials.amax(dim=dim)
+
+    def fold_pair(self, acc0, acc1, v0, v1, s_pair, arch):
+        # SM100: fmax(acc, absf(x)) fuses into 3-input FMNMX3.ABS.
+        # Off SM100: fmax(acc, x, abs=True) uses max.xorsign.abs to skip
+        # per-element absf; the XOR sign is cleared once in warp_reduce.
+        is_abs = self.transform == "abs"
+        xorsign = is_abs and arch != 100
+        if is_abs and arch == 100:
+            v0, v1 = cute.math.absf(v0), cute.math.absf(v1)
+        return (
+            cute.arch.fmax(acc0, v0, abs=xorsign, nan=True),
+            cute.arch.fmax(acc1, v1, abs=xorsign, nan=True),
+        )
+
+    def fold_scalar(self, acc, v, scale, arch):
+        is_abs = self.transform == "abs"
+        xorsign = is_abs and arch != 100
+        if is_abs and arch == 100:
+            v = cute.math.absf(v)
+        return cute.arch.fmax(acc, v, abs=xorsign, nan=True)
+
+    def merge_lanes(self, acc0, acc1, arch):
+        xorsign = self.transform == "abs" and arch != 100
+        return cute.arch.fmax(acc0, acc1, abs=xorsign, nan=True)
+
+    def warp_reduce(self, val):
+        return warp_reduce(
+            val, cute.arch.fmax, dtype=Float32, abs=self.transform == "abs", nan=True
+        )
+
+    def merge_warps(self, a, b):
+        return cute.arch.fmax(a, b, nan=True)
+
+    def atomic_store(self, ptr, val):
+        if self.transform == "abs":
+            # absf clears bit 31 (incl. -NaN -> +NaN), so sign_bit=False emits
+            # one ATOMG.MAX.S32 and propagates NaN.
+            _ = cute.arch.atomic_fmax(ptr, cute.math.absf(val), sign_bit=False)
+        else:
+            # Canonicalize any NaN to +qNaN (sign bit 0) so atomic_fmax
+            # propagates NaN across all positive/negative/inf values.
+            val_canon = cutlass.select_(val == val, val, Float32(math.nan))
+            _ = cute.arch.atomic_fmax(ptr, val_canon)
+
+
+class _MinReduce(_ReduceOp):
+    combine = "min"
+
+    def __init__(self, transform: Optional[str]):
+        super().__init__(transform)
+        self.zero_is_identity = False
+        self.identity = math.inf
+
+    def host_reduce(self, partials, dim):
+        return partials.amin(dim=dim)
+
+    def fold_pair(self, acc0, acc1, v0, v1, s_pair, arch):
+        if self.transform == "abs":
+            v0, v1 = cute.math.absf(v0), cute.math.absf(v1)
+        return cute.arch.fmin(acc0, v0, nan=True), cute.arch.fmin(acc1, v1, nan=True)
+
+    def fold_scalar(self, acc, v, scale, arch):
+        if self.transform == "abs":
+            v = cute.math.absf(v)
+        return cute.arch.fmin(acc, v, nan=True)
+
+    def merge_lanes(self, acc0, acc1, arch):
+        return cute.arch.fmin(acc0, acc1, nan=True)
+
+    def warp_reduce(self, val):
+        return warp_reduce(val, cute.arch.fmin, dtype=Float32, nan=True)
+
+    def merge_warps(self, a, b):
+        return cute.arch.fmin(a, b, nan=True)
+
+
+_REDUCE_OPS = {"add": _AddReduce, "max": _MaxReduce, "min": _MinReduce}
+
+
+def _make_reduce_op(combine: str, transform: Optional[str], scaled: bool = False) -> _ReduceOp:
+    if combine not in _REDUCE_OPS:
+        raise ValueError(f"unsupported combine {combine!r}")
+    if transform not in (None, "sq", "abs"):
+        raise ValueError(f"unsupported transform {transform!r}")
+    if combine != "add" and transform == "sq":
+        raise ValueError(
+            f"transform='sq' with combine={combine!r} is unsupported; "
+            f"use combine={combine!r}, transform='abs'"
+        )
+    if scaled and (combine != "add" or transform is not None):
+        raise ValueError("scaled reduces only support combine='add' with transform=None")
+    return _REDUCE_OPS[combine](transform)
+
+
 class VecReduce(EpiOp):
     """Base class for row/column vector reductions.
 
-    ``combine`` selects the reduction: "add" (default), "max", or "max_abs".
-    max_abs folds raw inputs with PTX max.abs and clears its XOR-derived sign
-    only at the final store. Out-of-bounds accumulator elements are zero
-    (predicated loads), the identity for add and max_abs. They are NOT the
-    identity for max, so max reduces mask OOB elements to -inf via a
-    per-element coordinate select (``check_oob``, on by default; the select
-    is an ALU op, see OnlineLSEReduce for the measured cost). Pass
-    ``check_oob=False`` to compile it out when the reduce dim is known
-    tile-divisible; the frontend host rejects ragged shapes then.
+    ``combine`` is the associative monoid: "add" (default), "max", or "min".
+    ``transform`` is an optional elementwise pre-map: None (identity), "sq"
+    (x^2, fused FMA with combine="add"), or "abs" (|x|; with combine="max",
+    folds with PTX max.xorsign.abs and clears its XOR-derived sign once at the
+    final store).
+
+    Out-of-bounds accumulator elements are zero (predicated loads), which is
+    the fold identity whenever ``zero_is_identity()`` holds (combine="add", or
+    combine="max" with transform="abs"). Otherwise (signed max, or any min)
+    OOB elements are masked to ``-inf`` / ``+inf`` via a per-element coordinate
+    select (``check_oob``, on by default). Pass ``check_oob=False`` to compile
+    it out when the reduce dim is known tile-divisible; the frontend host
+    rejects ragged shapes then.
     """
 
     dim = 0  # 0 for colvec output along M, 1 for rowvec output along N
@@ -1565,30 +1777,40 @@ class VecReduce(EpiOp):
     # merge: 1 for plain reduces, 2 for coupled accumulators (OnlineLSE).
     reduce_planes = 1
 
-    def __init__(self, name=None, combine="add", scaled=False, check_oob=None, optional=False):
+    def __init__(
+        self,
+        name=None,
+        combine="add",
+        transform=None,
+        scaled=False,
+        check_oob=None,
+        optional=False,
+    ):
         super().__init__(name)
-        if combine not in ("add", "max", "max_abs"):
-            raise ValueError(f"unsupported combine {combine!r}")
-        if scaled and combine != "add":
-            raise ValueError("scaled reduces only support combine='add'")
-        if check_oob is not None and combine != "max":
-            raise ValueError("check_oob applies only to combine='max'")
-        # add/max_abs OOB zeros ARE the fold identity: normalized to True so
-        # the frontend's ragged-shape reject never trips (no mask is emitted
-        # — codegen gates on combine == "max").
-        self.check_oob = check_oob if check_oob is not None else True
+        self._op = _make_reduce_op(combine, transform, scaled=scaled)
         self.combine = combine
+        self.transform = transform
+        if check_oob is not None and self.zero_is_identity():
+            raise ValueError(
+                "check_oob applies only when zero is not the fold identity (signed max or min)"
+            )
+        # When zero is the fold identity, normalize check_oob to True so the
+        # frontend's ragged-shape reject never trips (no mask is emitted).
+        self.check_oob = check_oob if check_oob is not None else True
         # scaled=True: the fn returns the two FACTORS ``(val, scale)`` under
         # this op's name and the fold is one fused ``fma(val, scale, acc)`` —
-        # the product is never rounded on its own. This keeps a reduce of a
-        # product (sq-sums, postact*dout dots) bitwise-equal to folding the
-        # product directly into the accumulator, and one FFMA instead of
-        # FMUL+FADD per pair.
+        # the product is never rounded on its own.
         self.scaled = scaled
         self.optional = bool(optional)
 
+    def zero_is_identity(self):
+        return self._op.zero_is_identity
+
+    def _identity(self):
+        return self._op.identity
+
     def config_key(self):
-        base = (self.combine, self.scaled, self.check_oob)
+        base = (self.combine, self.transform, self.scaled, self.check_oob)
         return (*base, True) if self.optional else base
 
     def sink_alloc_shape(self, lead, n, tile_m, tile_n, num_seqs=None):
@@ -1600,11 +1822,10 @@ class VecReduce(EpiOp):
         (``cta_tile_shape_m``: half the config tile under the SM100 2-CTA
         MMA) — the kernel indexes partial slots by the per-CTA tile coord.
 
-        ``num_seqs`` (varlen_m only, dim==1): partial rows are per-sequence
-        tile-prefix slots — sum(ceil(len_b / tile_m)) is bounded by
-        total_m // tile_m + num_seqs (the host can't see device seqlens);
-        rows past the live prefix are never read by the cu_tiles-segment
-        finalize (host_finalize_varlen)."""
+        ``num_seqs`` (varlen_m only, dim==1): partial rows use closed-form
+        per-sequence offsets ``floor(cu_seqlens_m[b] / tile_m) + b``, bounded
+        by ``total_m // tile_m + num_seqs``; gap/tail rows are skipped by
+        ``host_finalize_varlen``."""
         if self.dim == 0:
             return (*lead, -(-n // tile_n))
         if num_seqs is not None:
@@ -1618,37 +1839,49 @@ class VecReduce(EpiOp):
         non-trivial fold (coupled accumulators) set ``host_finalize = None``
         and the interface layer returns the raw buffer."""
         axis = -1 if self.dim == 0 else -2
-        return partials.sum(dim=axis) if self.combine == "add" else partials.amax(dim=axis)
+        return self._op.host_reduce(partials, axis)
 
-    def _mask_oob_active(self):
-        return self.combine == "max" and self.check_oob
+    def _mask_oob_active(self, gemm=None):
+        # Also mask OOB lanes on blockscaled GEMMs: padded SFA/SFB bytes (0xff e8m0
+        # NaN) pair with TMA-zero-filled values to produce 0 * NaN in OOB lanes.
+        return self.check_oob and (
+            not self.zero_is_identity()
+            or (gemm is not None and getattr(gemm, "blockscaled", False))
+        )
 
     @cute.jit
-    def _mask_oob(self, frag, coords, limit, tile_shape_mn):
-        """Mask elements past the ragged reduce-dim boundary to the max fold
-        identity (-inf), in place — the frag is this sink's scratch (one
-        flush per fragment). Rebased compare, same idiom as
-        OnlineLSEReduce._fold: the static per-element offset (an ISETP
+    def _mask_oob(self, frag, coords, limit, tile_shape_mn, oob_val_override=None):
+        """Mask elements past the ragged reduce-dim boundary to the fold
+        identity (-inf for max, +inf for min, 0.0 for add), in place — the frag
+        is this sink's scratch (one flush per fragment). Rebased compare, same
+        idiom as OnlineLSEReduce._fold: the static per-element offset (an ISETP
         immediate) compares against limit - base, deleting the per-element
         coordinate materialization."""
         rd = self._reduce_dim()
         proj_stride = (1, 0) if rd == 0 else (0, 1)
         lay_r = cute.composition(cute.make_layout(tile_shape_mn, stride=proj_stride), coords.layout)
         limit_rel = limit - coords[0][rd]
+        oob_val = Float32(self._identity() if oob_val_override is None else oob_val_override)
         for i in cutlass.range(cute.size(frag), unroll_full=True):
             off_r = cute.crd2idx(i, lay_r)
-            frag[i] = frag[i] if off_r < limit_rel else -math.inf
+            frag[i] = frag[i] if off_r < limit_rel else oob_val
 
     @cute.jit
     def fn_sink_flush(self, gemm, state, frag, scale=None):
-        if const_expr(self._mask_oob_active()):
+        if const_expr(self._mask_oob_active(gemm)):
             acc, coords, limit = state
             self._mask_oob(frag, coords, limit, gemm.cta_tile_shape_mnk[:2])
+            if const_expr(scale is not None):
+                self._mask_oob(scale, coords, limit, gemm.cta_tile_shape_mnk[:2], 0.0)
             state = acc
         if const_expr(self.dim == 0):
-            colvec_reduce_accumulate(gemm, state, frag, rScale=scale, combine=self.combine)
+            colvec_reduce_accumulate(
+                gemm, state, frag, rScale=scale, combine=self.combine, transform=self.transform
+            )
         else:
-            rowvec_reduce_accumulate(gemm, state, frag, rScale=scale, combine=self.combine)
+            rowvec_reduce_accumulate(
+                gemm, state, frag, rScale=scale, combine=self.combine, transform=self.transform
+            )
 
     def host_fake_arg(self, key, fctx):
         dtype, ndim = key
@@ -1719,11 +1952,10 @@ class VecReduce(EpiOp):
         ).layout
         tDrReduce = cute.make_rmem_tensor(tDrReduce_layout, Float32)
         state = (tDrReduce, smem_tensor)
-        if const_expr(self._mask_oob_active()):
-            # OOB accumulator zeros are not a max identity: the fold masks on
-            # the per-element reduce-dim coordinate against the ragged tile
-            # boundary. Same partitioning as the accumulators, so linear
-            # indices line up in fn_sink_flush.
+        if const_expr(self._mask_oob_active(gemm)):
+            # OOB accumulator zeros are not a max identity (and blockscaled OOB
+            # lanes can hold 0 * NaN from padded 0xff scales): mask on the
+            # per-element reduce-dim coordinate against the ragged boundary.
             tDcD = ctx.partition_for_epilogue_fn(
                 cute.make_identity_tensor((ctx.tile_M, ctx.tile_N))
             )
@@ -1742,8 +1974,8 @@ class VecReduce(EpiOp):
         tDrReduce = state[0]
         result = tDrReduce[None, None, None, epi_coord[0], epi_coord[1]]
         if const_expr(epi_coord[self._reduce_dim()] == 0):
-            cute.filter_zeros(result).fill(-math.inf if const_expr(self.combine == "max") else 0.0)
-        if const_expr(self._mask_oob_active()):
+            cute.filter_zeros(result).fill(self._identity())
+        if const_expr(self._mask_oob_active(gemm)):
             c_cur = state[2][None, None, None, epi_coord[0], epi_coord[1]]
             return (result, c_cur, state[3])
         return result
@@ -1765,6 +1997,7 @@ class ColVecReduce(VecReduce):
     """
 
     dim = 0
+    folds_n = True
     epi_m_major_preference = -1
 
     @cute.jit
@@ -1779,14 +2012,16 @@ class ColVecReduce(VecReduce):
     @cute.jit
     def _merge(self, vals, others):
         """Combine two value tuples (same-row partials from different lanes/warps)."""
-        return (_vec_reduce_combine(vals[0], others[0], self.combine),)
+        xorsign_abs = const_expr(self.combine == "max" and self.transform == "abs")
+        return (_vec_reduce_combine(vals[0], others[0], self.combine, xorsign_abs=xorsign_abs),)
 
     @cute.jit
     def _finalize(self, vals):
         """Value tuple -> the scalar written to gmem."""
         # Two-input max.xorsign.abs preserves the maximum magnitude but XORs
         # operand signs, so clear that arbitrary sign once after the full fold.
-        return cute.math.abs(vals[0]) if const_expr(self.combine == "max_abs") else vals[0]
+        xorsign_abs = const_expr(self.combine == "max" and self.transform == "abs")
+        return cute.math.abs(vals[0]) if const_expr(xorsign_abs) else vals[0]
 
     @cute.jit
     def end_loop_stage(
@@ -1969,6 +2204,40 @@ class ColVecReduce(VecReduce):
                         gColVec[row_idx] = self._finalize(tuple(v[m] for v in vals_m))
 
 
+def _varlen_segmented_reduce(row_vals, cu_seqlens_m, tile_m_cta, combine="add", identity=0.0):
+    """Graph-safe per-sequence fold of tile-row partials laid out at
+    ``start[b] = cu_seqlens_m[b] // tile_m_cta + b`` (length ``tiles[b]``).
+
+    Gap rows (at most 1 per sequence when a sequence crosses a tile_m_cta
+    boundary, plus empty-sequence slots and unused tail rows) are routed into a
+    trailing sentinel bucket that is sliced off — no zero-init of partials
+    needed and sequences are strictly independent."""
+    import torch
+
+    num_seqs = cu_seqlens_m.shape[0] - 1
+    if num_seqs == 0 or row_vals.shape[0] == 0:
+        return row_vals.new_full((num_seqs, *row_vals.shape[1:]), identity)
+    seq_idx = torch.arange(num_seqs, device=cu_seqlens_m.device, dtype=cu_seqlens_m.dtype)
+    seqlens = cu_seqlens_m[1:] - cu_seqlens_m[:-1]
+    tiles = torch.div(seqlens + (tile_m_cta - 1), tile_m_cta, rounding_mode="floor")
+    starts = torch.div(cu_seqlens_m[:-1], tile_m_cta, rounding_mode="floor") + seq_idx
+    ends = starts + tiles
+    row_idx = torch.arange(row_vals.shape[0], device=row_vals.device, dtype=starts.dtype)
+    seg = torch.searchsorted(starts[1:], row_idx, right=True)
+    seg_ids = torch.where(row_idx < ends[seg], seg, num_seqs)
+    out = row_vals.new_full((num_seqs + 1, *row_vals.shape[1:]), identity)
+    if combine == "add":
+        out.index_add_(0, seg_ids, row_vals)
+    else:
+        assert combine in ("max", "min"), f"unsupported varlen segmented combine {combine!r}"
+        idx = seg_ids
+        if row_vals.ndim > 1:
+            idx = idx.view((-1,) + (1,) * (row_vals.ndim - 1)).expand_as(row_vals)
+        reduce_op = "amax" if combine == "max" else "amin"
+        out.scatter_reduce_(0, idx, row_vals, reduce=reduce_op, include_self=True)
+    return out[:-1]
+
+
 class RowVecReduce(VecReduce):
     """Row vector reduction: accumulates across M subtiles in registers,
     then reduces across M lanes/warps and writes to gmem per completed N stripe.
@@ -1980,26 +2249,19 @@ class RowVecReduce(VecReduce):
     """
 
     dim = 1
+    folds_m = True
     epi_m_major_preference = 4
 
     def host_finalize_varlen(self, partials, cu_seqlens_m, tile_m_cta):
         """Per-sequence fold of a varlen partial buffer into (num_seqs, n).
 
-        Rows are grouped by the cu_tiles_m prefix (sequence b owns rows
-        [cu_tiles[b], cu_tiles[b+1])); rows past the prefix total (the buffer
-        is an upper bound) are never read. Device-only ops, graph-safe.
-        Non-add combines are rejected under varlen at plan time (zero-filled
-        OOB rows are not a max identity, and a segment-max is not graph-safe),
-        so only the add fold appears here.
-        """
-        import torch
-
-        assert self.combine == "add"
-        seqlens = cu_seqlens_m[1:] - cu_seqlens_m[:-1]
-        tiles = torch.div(seqlens + (tile_m_cta - 1), tile_m_cta, rounding_mode="floor").long()
-        cu_tiles = torch.cat([tiles.new_zeros(1), tiles.cumsum(0)])
-        csum = torch.cat([partials.new_zeros((1, partials.shape[-1])), partials.cumsum(0)])
-        return csum[cu_tiles[1:]] - csum[cu_tiles[:-1]]
+        Rows are grouped by closed-form per-sequence offsets
+        ``floor(cu_seqlens_m[b] / tile_m_cta) + b`` via segmented reduction
+        (device-only, graph-safe, sequences strictly independent); gap and tail
+        rows route into a discarded sentinel bucket."""
+        return _varlen_segmented_reduce(
+            partials, cu_seqlens_m, tile_m_cta, combine=self.combine, identity=self._identity()
+        )
 
     @cute.jit
     def end_loop_stage(
@@ -2079,10 +2341,15 @@ class RowVecReduce(VecReduce):
             )
             slice_elems = const_expr(E // num_slices if use_swap_shuffle else E)
             lane_g = (cute.arch.lane_idx() // s_m) % lanes_in_M
+            xorsign_abs = const_expr(self.combine == "max" and self.transform == "abs")
             if const_expr(use_swap_shuffle):
                 swap_shuffle_reduce(
                     (tDrReduce_n,),
-                    lambda vals, others: (_vec_reduce_combine(vals[0], others[0], self.combine),),
+                    lambda vals, others: (
+                        _vec_reduce_combine(
+                            vals[0], others[0], self.combine, xorsign_abs=xorsign_abs
+                        ),
+                    ),
                     num_lanes=lanes_in_M,
                     lane_stride=s_m,
                     slice_elems=slice_elems,
@@ -2098,6 +2365,7 @@ class RowVecReduce(VecReduce):
                                 offset=cute.crd2idx((reduction_rows, 0), lane_layout_MN),
                             ),
                             self.combine,
+                            xorsign_abs=xorsign_abs,
                         )
                         reduction_rows = reduction_rows // 2
 
@@ -2147,6 +2415,7 @@ class RowVecReduce(VecReduce):
             staged[8],
             staged[9],
         )
+        xorsign_abs = const_expr(self.combine == "max" and self.transform == "abs")
         if const_expr(warps_in_M > 1):
             if const_expr(use_swap_shuffle):
                 if warp_m_idx == 0 and lane_g < num_slices:
@@ -2157,6 +2426,7 @@ class RowVecReduce(VecReduce):
                                 tDrReduce_n[j],
                                 sDrReduce[col_idx, warp_m - 1, 0],
                                 self.combine,
+                                xorsign_abs=xorsign_abs,
                             )
             else:
                 if warp_m_idx == 0 and is_lane_m_leader:
@@ -2167,6 +2437,7 @@ class RowVecReduce(VecReduce):
                                 tDrReduce_n[n],
                                 sDrReduce[col_idx, warp_m - 1, 0],
                                 self.combine,
+                                xorsign_abs=xorsign_abs,
                             )
 
         # Write to gmem
@@ -2176,17 +2447,13 @@ class RowVecReduce(VecReduce):
             limit_m_tiles = param.shape[1]
             mRowVec = param[batch_idx, tile_coord_mnkl[0], None]
         else:
-            # The scheduler's m-tile index is sequence-local: offset by the
-            # per-sequence tile prefix (cu_tiles_m) so sequences' partial rows
-            # stay disjoint, and bound by this sequence's own tile count. The
-            # host sizes the buffer as total_m // tile_M_cta + num_seqs (upper
-            # bound on the prefix total) and finalizes per cu_tiles_m segment.
-            assert varlen_manager.params.cu_tiles_m is not None, (
-                "varlen_m RowVecReduce requires the cu_tiles_m prefix (host passes it "
-                "whenever an M-fold sink is active)"
-            )
-            limit_m_tiles = varlen_manager.len_m_tiles(batch_idx)
-            mRowVec = param[varlen_manager.tile_m_offset(batch_idx) + tile_coord_mnkl[0], None]
+            # Closed-form per-sequence row offset: floor(cu_seqlens_m[b]/tile_M) + b
+            # keeps sequences' partial rows strictly disjoint within total_m // tile_M + num_seqs.
+            tile_M = gemm.cta_tile_shape_mnk[0]
+            limit_m_tiles = varlen_manager.len_m_tiles(batch_idx, tile_M)
+            mRowVec = param[
+                varlen_manager.tile_m_offset(batch_idx, tile_M) + tile_coord_mnkl[0], None
+            ]
         gRowVec = cute.local_tile(mRowVec, (tile_N,), (tile_coord_mnkl[1],))
         limit_n = min(
             cute.size(mRowVec, mode=[0]) - tile_coord_mnkl[1] * tile_N,
@@ -2202,7 +2469,7 @@ class RowVecReduce(VecReduce):
                     if col_idx < limit_n:
                         gRowVec[col_idx] = (
                             cute.math.abs(tDrReduce_n[j])
-                            if const_expr(self.combine == "max_abs")
+                            if const_expr(xorsign_abs)
                             else tDrReduce_n[j]
                         )
         else:
@@ -2217,9 +2484,305 @@ class RowVecReduce(VecReduce):
                     if col_idx < limit_n:
                         gRowVec[col_idx] = (
                             cute.math.abs(tDrReduce_n[n])
-                            if const_expr(self.combine == "max_abs")
+                            if const_expr(xorsign_abs)
                             else tDrReduce_n[n]
                         )
+
+
+class ScalarReduce(EpiOp):
+    """Per-CTA-tile scalar reduction: accumulates across all subtiles of a CTA
+    tile in 2 fp32 registers per thread, then reduces across lanes and epilogue
+    warps once in ``epi_end``, writing one float32 per CTA tile to gmem (or
+    one global ``atomic_fmax`` per CTA when ``atomic=True``).
+
+    Output shape:
+      * non-atomic (per-tile partials, finalized to ``()`` / ``(L,)`` / ``(num_seqs,)``):
+          * dense 2D: ``(ceildiv(M, cta_tile_M), ceildiv(N, tile_N))``
+          * batched 3D: ``(L, ceildiv(M, cta_tile_M), ceildiv(N, tile_N))``
+          * varlen_m: ``(total_m // cta_tile_M + num_seqs, ceildiv(N, tile_N))``
+      * ``atomic=True`` (``combine="max"``, signed or ``transform="abs"``):
+          * rank-1 ``(1,)`` (dense 2D), ``(L,)`` (batched 3D), or ``(num_seqs,)``
+            (varlen_m); no host finalize needed. Auto-allocated buffers are
+            initialized to the fold identity (``0.0`` for ``transform="abs"``,
+            ``-inf`` for signed max); caller-provided buffers compose on top
+            of their existing contents (supporting running max across launches).
+
+    ``combine`` is the associative monoid (``"add"``, ``"max"``, or ``"min"``);
+    ``transform`` is an optional elementwise pre-map (``None``, ``"sq"`` for
+    x^2, or ``"abs"`` for |x|). Also supports ``scaled=True`` (binary
+    ``(val, scale)`` dot product with ``combine="add"``, ``transform=None``),
+    ``gated=True`` (half-width post-gate values in ``mode="acc_pair"``), and
+    ``packed=True`` (2-lane ``Pair`` values in ``mode="packed_cd_b16x2"``).
+
+    OOB policy: signed max and any min mask OOB elements to ``-inf`` / ``+inf``
+    when ``check_oob=True`` (default). Otherwise OOB zeros from TMA loads are
+    the identity for zero-preserving epilogues (no mask by default); pass
+    ``mask_oob=True`` for non-zero-preserving epilogues (e.g. ``acc + bias``)
+    on ragged shapes.
+
+    NaN policy: all combines propagate NaN (matching ``torch.amax`` / ``amin`` /
+    ``sum`` so divergent NaN tiles are never masked as ``0`` or ``±inf``).
+    Stats are computed on pre-cast fp32 values.
+    """
+
+    fn_port = "sink"
+    is_mutated = True
+    folds_m = True
+    folds_n = True
+
+    def __init__(
+        self,
+        name=None,
+        combine="add",
+        transform=None,
+        scaled=False,
+        check_oob=None,
+        optional=False,
+        gated=False,
+        packed=False,
+        mask_oob=False,
+        atomic=False,
+    ):
+        super().__init__(name)
+        self._op = _make_reduce_op(combine, transform, scaled=scaled)
+        if gated and packed:
+            raise ValueError("ScalarReduce cannot set both gated=True and packed=True")
+        if packed and scaled:
+            raise ValueError("ScalarReduce does not support scaled=True with packed=True")
+        if atomic and combine != "max":
+            raise ValueError("ScalarReduce atomic=True supports combine='max' only")
+        self.combine = combine
+        self.transform = transform
+        self.atomic = bool(atomic)
+        if check_oob is not None and self.zero_is_identity():
+            raise ValueError(
+                "check_oob applies only when zero is not the fold identity (signed max or min)"
+            )
+        self.check_oob = check_oob if check_oob is not None else True
+        self.mask_oob = bool(mask_oob)
+        if packed and self._mask_oob_active():
+            raise ValueError(
+                "ScalarReduce with packed=True does not support per-element OOB masking "
+                "(use check_oob=False for signed max/min and mask_oob=False)"
+            )
+        self.scaled = scaled
+        self.optional = bool(optional)
+        self.gated = bool(gated)
+        self.packed = bool(packed)
+
+    def zero_is_identity(self):
+        return self._op.zero_is_identity
+
+    def _identity(self):
+        return self._op.identity
+
+    def config_key(self):
+        base = (self.combine, self.transform, self.scaled, self.check_oob)
+        if self.atomic:
+            return (*base, self.optional, self.gated, self.packed, self.mask_oob, True)
+        if self.mask_oob:
+            return (*base, self.optional, self.gated, self.packed, True)
+        if self.packed:
+            return (*base, self.optional, self.gated, True)
+        if self.gated:
+            return (*base, self.optional, True)
+        return (*base, True) if self.optional else base
+
+    def sink_alloc_shape(self, lead, n, tile_m, tile_n, num_seqs=None):
+        if self.atomic:
+            if num_seqs is not None:
+                return (num_seqs,)
+            return (lead[0],) if len(lead) > 1 else (1,)
+        n_tiles = -(-n // tile_n)
+        if num_seqs is not None:
+            return (lead[-1] // tile_m + num_seqs, n_tiles)
+        return (*lead[:-1], -(-lead[-1] // tile_m), n_tiles)
+
+    def sink_alloc_buffer(self, shape, device):
+        if self.atomic:
+            return torch.full(shape, self._identity(), dtype=torch.float32, device=device)
+        return torch.empty(shape, dtype=torch.float32, device=device)
+
+    def host_validate(self, value, *, m, n, tile_M, tile_N, batch, varlen_m, epi_args):
+        if value.dtype != torch.float32:
+            raise ValueError(f"sink '{self.name}' must be float32, got {value.dtype}")
+        if not value.is_cuda:
+            raise ValueError(f"sink '{self.name}' must be on CUDA")
+        if value.ndim >= 1 and value.stride(-1) != 1:
+            raise ValueError(
+                f"sink '{self.name}' must have unit inner stride, got stride {value.stride()}"
+            )
+
+    def host_finalize(self, partials):
+        return partials if self.atomic else self._op.host_reduce(partials, (-2, -1))
+
+    def host_finalize_varlen(self, partials, cu_seqlens_m, tile_m_cta):
+        if self.atomic:
+            return partials
+        row_vals = self._op.host_reduce(partials, -1)
+        return _varlen_segmented_reduce(
+            row_vals, cu_seqlens_m, tile_m_cta, combine=self.combine, identity=self._identity()
+        )
+
+    def host_fake_arg(self, key, fctx):
+        dtype, ndim = key
+        if self.atomic:
+            return make_fake_tensor(dtype, (cute.sym_int(),), leading_dim=0, divisibility=1)
+        m_tiles = cute.sym_int()
+        n_tiles = cute.sym_int()
+        shape = (fctx.l, m_tiles, n_tiles) if ndim == 3 else (m_tiles, n_tiles)
+        return make_fake_tensor(dtype, shape, leading_dim=ndim - 1, divisibility=1)
+
+    def param_fields(self):
+        return [(self.name, object, None)]
+
+    def to_params(self, gemm, args):
+        return {self.name: assume_stride_divisibility(getattr(args, self.name))}
+
+    def _mask_oob_active(self, gemm=None):
+        return self.mask_oob or (
+            self.check_oob
+            and (
+                not self.zero_is_identity()
+                or (gemm is not None and getattr(gemm, "blockscaled", False) and not self.packed)
+            )
+        )
+
+    def _smem_warps(self, warp_shape_mnk):
+        warps = warp_shape_mnk[0] * warp_shape_mnk[1] if warp_shape_mnk is not None else 1
+        return max(warps - 1, 0)
+
+    def smem_bytes(self, arg_tensor, cta_tile_shape_mnk, epi_tile, warp_shape_mnk=None):
+        smem_warps = self._smem_warps(warp_shape_mnk)
+        if smem_warps == 0:
+            return EpiSmemBytes()
+        return EpiSmemBytes(unstaged=((smem_warps * (Float32.width // 8) + 15) // 16) * 16)
+
+    def smem_struct_field(self, gemm, params):
+        smem_warps = self._smem_warps(gemm.epi_smem_warp_shape_mnk())
+        if smem_warps == 0:
+            return None
+        return (f"s_{self.name}", cute.struct.Align[cute.struct.MemRange[Float32, smem_warps], 16])
+
+    def get_smem_tensor(self, gemm, params, storage_epi):
+        smem_warps = self._smem_warps(gemm.epi_smem_warp_shape_mnk())
+        if smem_warps == 0:
+            return None
+        return getattr(storage_epi, f"s_{self.name}").get_tensor(cute.make_layout(smem_warps))
+
+    @cute.jit
+    def _mask_oob(self, frag, coords, limit_m, limit_n, tile_shape_mn, oob_val_override=None):
+        lay_m = cute.composition(cute.make_layout(tile_shape_mn, stride=(1, 0)), coords.layout)
+        lay_n = cute.composition(cute.make_layout(tile_shape_mn, stride=(0, 1)), coords.layout)
+        limit_m_rel = limit_m - coords[0][0]
+        limit_n_rel = limit_n - coords[0][1]
+        oob_val = Float32(self._identity() if oob_val_override is None else oob_val_override)
+        for i in cutlass.range(cute.size(frag), unroll_full=True):
+            off_m = cute.crd2idx(i, lay_m)
+            off_n = cute.crd2idx(i, lay_n)
+            in_bounds = (off_m < limit_m_rel) & (off_n < limit_n_rel)
+            frag[i] = frag[i] if in_bounds else oob_val
+
+    @cute.jit
+    def begin(self, gemm, param, smem_tensor, ctx):
+        # 2-lane accumulator across all arches: maps directly to packed
+        # FFMA2/FADD2 on SM100, gives 2-way ILP on SM90/SM120 to hide 4-cycle
+        # FFMA/FMNMX latency (1 extra reg/thread), and keeps begin/flush/end
+        # shape-uniform across architectures.
+        rAcc = cute.make_rmem_tensor((2,), Float32)
+        init_val = Float32(self._identity())
+        rAcc[0] = init_val
+        rAcc[1] = init_val
+        state = (rAcc, smem_tensor)
+        if const_expr(self._mask_oob_active(gemm)):
+            tDcD = ctx.partition_for_epilogue_fn(
+                cute.make_identity_tensor((ctx.tile_M, ctx.tile_N))
+            )
+            limit_m = (
+                ctx.varlen_manager.len_m(ctx.tile_coord_mnkl[3])
+                - ctx.tile_coord_mnkl[0] * ctx.tile_M
+            )
+            limit_n = ctx.varlen_manager.len_n() - ctx.tile_coord_mnkl[1] * ctx.tile_N
+            state = (rAcc, smem_tensor, tDcD, limit_m, limit_n)
+        return state
+
+    @cute.jit
+    def begin_loop(self, gemm, state, epi_coord):
+        if const_expr(self._mask_oob_active(gemm)):
+            c_cur = state[2][None, None, None, epi_coord[0], epi_coord[1]]
+            if const_expr(self.gated):
+                c_cur = cute.flat_divide(c_cur, cute.make_layout(2))[0, ...]
+            return (state[0], c_cur, state[3], state[4])
+        return state[0]
+
+    @cute.jit
+    def fn_sink_flush(self, gemm, state, frag, scale=None):
+        if const_expr(self._mask_oob_active(gemm)):
+            rAcc, coords, limit_m, limit_n = state
+            self._mask_oob(frag, coords, limit_m, limit_n, gemm.cta_tile_shape_mnk[:2])
+            if const_expr(scale is not None):
+                self._mask_oob(scale, coords, limit_m, limit_n, gemm.cta_tile_shape_mnk[:2], 0.0)
+        else:
+            rAcc = state
+        # 2-lane accumulator: packs into FFMA2/FADD2 on SM100 and gives 2-way
+        # ILP to hide 4-cycle FFMA/FMNMX latency on SM90/SM120.
+        n_el = const_expr(cute.size(frag))
+        acc0, acc1 = rAcc[0], rAcc[1]
+        for i in cutlass.range(n_el // 2, unroll_full=True):
+            s_pair = (scale[2 * i], scale[2 * i + 1]) if const_expr(scale is not None) else None
+            acc0, acc1 = self._op.fold_pair(
+                acc0, acc1, frag[2 * i], frag[2 * i + 1], s_pair, gemm.arch
+            )
+        if const_expr(n_el % 2 != 0):
+            last = n_el - 1
+            s_last = scale[last] if const_expr(scale is not None) else None
+            acc0 = self._op.fold_scalar(acc0, frag[last], s_last, gemm.arch)
+        rAcc[0], rAcc[1] = acc0, acc1
+
+    @cute.jit
+    def end(
+        self,
+        gemm,
+        param,
+        state,
+        epi_tile,
+        tiled_copy_t2r,
+        tiled_copy_r2s,
+        tile_coord_mnkl,
+        varlen_manager,
+        tidx,
+    ):
+        rAcc, sReduce = state[0], state[1]
+        num_warps = const_expr(gemm.num_epi_warps)
+        warp_idx = cute.arch.make_warp_uniform(tidx // cute.arch.WARP_SIZE)
+        lane_idx = cute.arch.lane_idx()
+        val = self._op.warp_reduce(self._op.merge_lanes(rAcc[0], rAcc[1], gemm.arch))
+        if const_expr(num_warps > 1):
+            if warp_idx > 0 and lane_idx == 0:
+                sReduce[warp_idx - 1] = val
+            gemm.epilogue_barrier.arrive_and_wait()
+        if warp_idx == 0 and lane_idx == 0:
+            if const_expr(num_warps > 1):
+                for w in cutlass.range_constexpr(num_warps - 1):
+                    val = self._op.merge_warps(val, sReduce[w])
+            batch_idx = tile_coord_mnkl[3]
+            if const_expr(self.atomic):
+                if batch_idx < param.shape[0]:
+                    self._op.atomic_store(cute.domain_offset((batch_idx,), param).iterator, val)
+            elif const_expr(not varlen_manager.varlen_m):
+                tile_m_idx = tile_coord_mnkl[0]
+                tile_n_idx = tile_coord_mnkl[1]
+                if tile_m_idx < param.shape[1] and tile_n_idx < param.shape[2]:
+                    param[batch_idx, tile_m_idx, tile_n_idx] = val
+            else:
+                tile_M = gemm.cta_tile_shape_mnk[0]
+                limit_m_tiles = varlen_manager.len_m_tiles(batch_idx, tile_M)
+                tile_n_idx = tile_coord_mnkl[1]
+                if tile_coord_mnkl[0] < limit_m_tiles and tile_n_idx < param.shape[1]:
+                    param[
+                        varlen_manager.tile_m_offset(batch_idx, tile_M) + tile_coord_mnkl[0],
+                        tile_n_idx,
+                    ] = val
 
 
 class GroupedColStatsBase(EpiOp):
@@ -2695,7 +3258,7 @@ class GroupedColStatsOut(EpiOp):
         if const_expr(cute.rank(param) == 3):
             mOut = param[batch_idx, None, None]
         elif const_expr(varlen_manager.varlen_m):
-            mOut = cute.domain_offset((varlen_manager.params.cu_seqlens_m[batch_idx],), param)
+            mOut = cute.domain_offset((varlen_manager.params.cu_seqlens_m[batch_idx], None), param)
         else:
             mOut = param
         limit_g = mOut.shape[1]

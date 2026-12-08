@@ -1,7 +1,7 @@
 # QuACK CI
 
-CI runs on self-hosted H100s (sm90 and an sm120-override leg), Jetson Thor
-(sm110), and on Vast (B200 and RTX 5090). Thor uses a separate ARM64 image pin.
+CI runs on self-hosted H100s (sm90 and an sm120-override leg), B200s (sm100),
+Jetson Thor (sm110), and on Vast (RTX 5090). Thor uses a separate ARM64 image pin.
 Triggered on every push to `main` and on PRs.
 
 ## Files
@@ -11,7 +11,7 @@ Triggered on every push to `main` and on PRs.
 | `tools/ci/docker/Dockerfile` | image recipe (one CUDA 13 image) |
 | `tools/ci/docker/build.sh` | `--image` / `--push` / `--sif` / `--sqsh`: build and publish the Docker image, or convert it for Apptainer or Enroot |
 | `.github/workflows/ci.yml` | push and PR triggers, lint, change detection, GPU matrix, and **the pinned image tag** |
-| `.github/workflows/vast-reaper.yml` | scheduled cleanup for both Vast legs |
+| `.github/workflows/vast-reaper.yml` | scheduled cleanup for Vast rentals |
 | `.github/actions/gpu-test/action.yml` | composite action — fetches the image (Docker, sqsh, or SIF), runs single-pass pytest |
 
 ## Image
@@ -37,7 +37,7 @@ The Dockerfile no longer builds a CUDA 12 image, and `ci.yml` no longer runs
 | h100 | (none, sm90) | ✓ |
 | h100 | sm120 | ✓ |
 | Jetson Thor | (none, real sm110) | ✓ |
-| 1× B200 (2× fallback, Vast) | (none, real sm100) | ✓ |
+| B200 (up to 4, rootless Docker) | (none, real sm100) | ✓ |
 | 2× RTX 5090 (4× then 1× fallback, Vast) | (none, real sm120) | ✓ |
 
 The h100/sm120 job selects QuACK's SM120 implementations with `QUACK_ARCH=120`
@@ -47,8 +47,8 @@ but compiles and executes on H100 hardware.
 
 | PR source | `pull_request` (PR workflow) | `pull_request_target` (base workflow) |
 |-----------|------------------------------|--------------------------------------|
-| Same repo | Hosted lint and offline Vast controller tests, H100, Thor | Vast B200 and 5090 |
-| Fork | Hosted lint and offline Vast controller tests | H100, Thor, Vast B200 and 5090 |
+| Same repo | Hosted lint and offline Vast controller tests, H100, B200, Thor | Vast 5090 |
+| Fork | Hosted lint and offline Vast controller tests | H100, B200, Thor, Vast 5090 |
 
 All Vast PR jobs require `vast-pr` approval. Their controller runs `main`'s
 workflow; only the rental fetches the PR head SHA. Self-hosted fork and
@@ -69,6 +69,26 @@ reviewing diffs before approving `gpu-ci`. The two events have separate
 concurrency groups so a new revision supersedes each independently.
 
 ## Runners
+
+### B200
+
+`quack-b200` listens for `[self-hosted, b200]` jobs in a container on the
+`quack-ci` account's rootless Docker daemon. The daemon is a lingering systemd
+user service; the listener restarts with `unless-stopped`. Its workspace is
+mounted at the same path on host and listener (`/scratch/quack-ci/work`) so
+the daemon can bind the checkout into each test container. The listener sets
+`QUACK_CI_DOCKER_GPUS=0,1,2,3`. Tests see only these four devices via CDI and
+never receive the Docker socket. Each eligible B200 runs two xdist workers and
+16 async compile workers (8 and 64 total when all four GPUs are available).
+PR approval and disposable fork caches follow
+the same rules as Thor.
+
+On the host, inspect the listener without connecting to system Docker:
+
+```bash
+sudo -Hu quack-ci env DOCKER_HOST="unix:///run/user/$(id -u quack-ci)/docker.sock" \
+  docker logs --tail 20 quack-b200
+```
 
 ### Jetson Thor
 
@@ -91,12 +111,14 @@ before approving.
 
 ### B200 and RTX 5090 on Vast
 
-`test-vast` in `ci.yml` runs two independent jobs on GitHub-hosted Ubuntu;
-neither rental is a registered GitHub runner. Each size below is a single host.
+`test-vast` in `ci.yml` runs on GitHub-hosted Ubuntu; the rentals are not
+registered GitHub runners. **Only RTX 5090 is active.** To switch B200 back,
+restore its `test-vast` matrix entry and remove its self-hosted `test` entry
+in the same change (both use the same check name). The reaper stays enabled.
 
 | Leg | Sizes in preference order | Shared acquisition deadline | Price cap | Pytest workers / total compile workers (in order) |
 | --- | --- | --- | --- | --- |
-| B200 | 1× → 2× | 15 min | $12/GPU-hour | 2 / 24 → 2 / 16 |
+| B200 (paused) | 1× → 2× | 15 min | $12/GPU-hour | 2 / 24 → 2 / 16 |
 | RTX 5090 | 2× → 4× → 1× | 22½ min | $0.85/GPU-hour | 2 / 16 → 4 / 32 → 1 / 8 |
 
 If no box passes admission (including no matching offers), `rent.py` confirms
@@ -213,9 +235,10 @@ of its memory.
 
 Per `gpu-test/action.yml`: a single pass with async kernel compilation —
 
-- `CUDA_VISIBLE_DEVICES=$FREE_GPUS pytest tests/ -n $NUM_GPUS --dist worksteal --async-compile=$((8 * NUM_GPUS)) --async-compile-strict`
+- `CUDA_VISIBLE_DEVICES=$FREE_GPUS pytest tests/ -n $workers --dist worksteal --async-compile=$((8 * workers)) --async-compile-strict`.
+  There is one xdist worker per selected GPU, or two on the self-hosted B200s.
   On Slurm runners the GPUs are the ones Slurm allocates. On Docker and Apptainer
-  runners the action picks visible GPUs with at least 50 GB free, waiting up to 5 minutes and
+  runners the action picks visible GPUs with at least 50,000 MiB free per worker, waiting up to 5 minutes and
   polling every 15 seconds when runner assignment races with transient GPU
   contention. Cold kernel-compile misses are shipped to a pool of 8 CPU
   workers per xdist worker (forkserver sidecar, GPU-blind) while the affected tests defer and

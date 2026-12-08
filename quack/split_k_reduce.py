@@ -283,7 +283,7 @@ def _compile_split_k_reduce(
         elif mode == 1:
             return Float32(1.0)
         else:
-            return make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=4)
+            return make_ptr(Float32, 0, cutlass.AddressSpace.gmem, assumed_align=4)
 
     return cute.compile(
         SplitKReduce(

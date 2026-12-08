@@ -254,7 +254,7 @@ def _cold_resolve_config(
                 elif kind == "tile":
                     epi_args[name] = torch.randn(*lead, n_b, device=dev, dtype=getattr(torch, dt_s))
 
-            b_kn = sm90_plus and not concat_layout
+            b_kn = sm90_plus
             B_pass = B_syn if (b_kn or not getattr(mod, "swap_at_trace", True)) else B_syn.mT
             cfg_win, sk_win = mod._autotune_synthetic(
                 A_syn,
@@ -287,7 +287,6 @@ def _cold_resolve_config(
                 m_b,
                 n_b,
                 active_sink_list,
-                has_concat=bool(concat_repr),
             )
             return (*_cfg_to_tuple(cfg_fb), sk_default), True
 
@@ -500,9 +499,9 @@ def _alloc_outs_from_meta(digest: str, ins: list[torch.Tensor], meta: str) -> li
                 n,
                 cta_tile_m,
                 cfg.tile_n,
-                num_seqs=num_seqs if getattr(op, "dim", 0) == 1 else None,
+                num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
             )
-            outs.append(torch.empty(shape, dtype=torch.float32, device=A.device))
+            outs.append(op.sink_alloc_buffer(shape, A.device))
     return outs
 
 
@@ -639,7 +638,6 @@ def resolve_bucketed_config(
             gather_A=A_idx is not None,
             varlen_m=cu_seqlens_m is not None,
             varlen_k=cu_seqlens_k is not None,
-            has_concat=bool(concat_layout),
             sfd=sfd_fb,
             sfd_col=sfd_col_fb,
             sfd_min_tile_n=sfd_min_tile_n,
@@ -676,8 +674,7 @@ def resolve_bucketed_config(
         and (
             not is_fn_mod
             or (
-                concat_layout is None
-                and int(rounding_mode) == int(RoundingMode.RN)
+                int(rounding_mode) == int(RoundingMode.RN)
                 and not add_to_output
                 and (split_k is None or sk_resolved == 1)
             )
@@ -882,9 +879,9 @@ def compile_call(
         for sname in all_active_sinks:
             sop = mod.sinks[sname]
             if getattr(sop, "check_oob", True) is False:
-                if getattr(sop, "dim", 0) == 0:
+                if getattr(sop, "folds_n", False):
                     torch._check(n_gemm % cfg.tile_n == 0)
-                else:
+                if getattr(sop, "folds_m", False):
                     torch._check(lead[-1] % cta_tm_chk == 0)
 
     caller_owned = bool(out) or bool(caller_sink_names) or bool(mut_op_names)
@@ -1025,9 +1022,9 @@ def compile_call(
                 n_gemm,
                 cta_tile_m,
                 cfg.tile_n,
-                num_seqs=num_seqs if getattr(op, "dim", 0) == 1 else None,
+                num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
             )
-            partials[name] = torch.empty(shape, dtype=torch.float32, device=A.device)
+            partials[name] = op.sink_alloc_buffer(shape, A.device)
         caller_sink_outs = {}
         for name in caller_sink_names:
             buf = operands[name]
@@ -1039,7 +1036,7 @@ def compile_call(
                     n_gemm,
                     cta_tile_m,
                     cfg.tile_n,
-                    num_seqs=num_seqs if getattr(op, "dim", 0) == 1 else None,
+                    num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
                 )
                 buf = _sink_slice(buf, need)
             caller_sink_outs[name] = buf

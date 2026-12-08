@@ -3,7 +3,7 @@ import math
 import pytest
 import torch
 
-from quack.cute_dsl_utils import get_device_capacity
+from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
 from quack.gemm import gemm as quack_gemm
 from quack.gemm_interface import (
     gemm,
@@ -65,6 +65,10 @@ def run_lowlevel_varlen_m_gemm(
     cu_seqlens_m,
     A_idx,
     *,
+    tile_M=256,
+    tile_N=256,
+    tile_K=None,
+    cluster_M=2,
     dynamic_persistent=False,
     use_tma_gather=False,
 ):
@@ -80,9 +84,10 @@ def run_lowlevel_varlen_m_gemm(
         out,
         C=None,
         tile_count_semaphore=tile_count_semaphore,
-        tile_M=256,
-        tile_N=256,
-        cluster_M=2,
+        tile_M=tile_M,
+        tile_N=tile_N,
+        tile_K=tile_K,
+        cluster_M=cluster_M,
         cluster_N=1,
         persistent=True,
         is_dynamic_persistent=dynamic_persistent,
@@ -93,6 +98,7 @@ def run_lowlevel_varlen_m_gemm(
 
 
 @sm100_tma_gather_only
+@pytest.mark.parametrize("tile_cluster", [(128, 128, 1), (256, 256, 2)])
 @pytest.mark.parametrize("dynamic_persistent", [False, True])
 @pytest.mark.parametrize("B_major", ["k", "n"])
 @pytest.mark.parametrize("input_dtype", [torch.bfloat16])
@@ -104,7 +110,9 @@ def test_gemm_varlen_m_tma_gather_matches_cpasync(
     input_dtype,
     B_major,
     dynamic_persistent,
+    tile_cluster,
 ):
+    tile_M, tile_N, cluster_M = tile_cluster
     device = "cuda"
     torch.random.manual_seed(42)
     num_groups = 4
@@ -129,6 +137,9 @@ def test_gemm_varlen_m_tma_gather_matches_cpasync(
         out_cpasync,
         cu_seqlens_m,
         A_idx,
+        tile_M=tile_M,
+        tile_N=tile_N,
+        cluster_M=cluster_M,
         dynamic_persistent=dynamic_persistent,
         use_tma_gather=False,
     )
@@ -138,6 +149,9 @@ def test_gemm_varlen_m_tma_gather_matches_cpasync(
         out_tma,
         cu_seqlens_m,
         A_idx,
+        tile_M=tile_M,
+        tile_N=tile_N,
+        cluster_M=cluster_M,
         dynamic_persistent=dynamic_persistent,
         use_tma_gather=True,
     )
@@ -154,6 +168,43 @@ def test_gemm_varlen_m_tma_gather_matches_cpasync(
     assert (out_tma - out_ref).abs().max() < 2 * (out_pt - out_ref).abs().max() + 1e-5
     assert (out_cpasync - out_ref).abs().max() < 2 * (out_pt - out_ref).abs().max() + 1e-5
     torch.testing.assert_close(out_tma, out_cpasync, atol=3e-2, rtol=1e-3)
+
+
+@sm100_tma_gather_only
+@pytest.mark.parametrize("tile_cluster", [(128, 128, 1), (256, 256, 2)])
+def test_gemm_varlen_m_tma_gather_tile_k128(tile_cluster):
+    """Test TMA gather4 varlen_m with tile_K=128 (k_atoms=2 for bf16)."""
+    tile_M, tile_N, cluster_M = tile_cluster
+    device = "cuda"
+    input_dtype = torch.bfloat16
+    n, k = 1024, 512
+    torch.random.manual_seed(42)
+    num_groups = 4
+    seq_lens = torch.randint(96, 320, (num_groups,), device=device)
+    total_m = seq_lens.sum().item()
+    cu_seqlens_m = torch.cat(
+        [torch.zeros(1, dtype=torch.int32, device=device), seq_lens.cumsum(0).to(torch.int32)]
+    )
+    A, A_idx = generate_A_with_gather(total_m, k, device, input_dtype, gather_A=True)
+    B = torch.randn((num_groups, n, k), device=device, dtype=input_dtype) / math.sqrt(k)
+    out_tma = torch.empty((total_m, n), device=device, dtype=input_dtype)
+
+    run_lowlevel_varlen_m_gemm(
+        A,
+        B,
+        out_tma,
+        cu_seqlens_m,
+        A_idx,
+        tile_M=tile_M,
+        tile_N=tile_N,
+        tile_K=128,
+        cluster_M=cluster_M,
+        use_tma_gather=True,
+    )
+
+    out_ref = gemm_ref(A.float(), B.mT.float(), cu_seqlens_m=cu_seqlens_m, A_idx=A_idx)
+    out_pt = gemm_ref(A, B.mT, cu_seqlens_m=cu_seqlens_m, A_idx=A_idx)
+    assert (out_tma - out_ref).abs().max() < 2 * (out_pt - out_ref).abs().max() + 1e-5
 
 
 @pytest.mark.parametrize("pre_allocate_out", [False, True])
@@ -950,3 +1001,488 @@ def test_gemm_dact_varlen_m_empty(zero_dim):
     dx, postact = out[0], out[1]
     assert dx.shape == (total_m, N)
     assert postact.shape == (total_m, N)
+
+
+def test_gemm_varlen_m_add_to_output_direct():
+    """Direct quack.gemm.gemm(..., add_to_output=True) with varlen_m (TMA reduce-add + ragged D)."""
+    device = "cuda"
+    torch.random.manual_seed(101)
+    seqlens = [100, 0, 260, 150]
+    total_m, n, k = sum(seqlens), 512, 256
+    cu = torch.tensor([0, 100, 100, 360, 510], dtype=torch.int32, device=device)
+    A = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    B = torch.randn((len(seqlens), n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    D_init = torch.randn((total_m, n), device=device, dtype=torch.bfloat16) * 0.5
+    D = D_init.clone()
+    quack_gemm(
+        A,
+        B,
+        D,
+        C=None,
+        tile_count_semaphore=None,
+        tile_M=128,
+        tile_N=128,
+        cluster_M=1,
+        cluster_N=1,
+        persistent=True,
+        cu_seqlens_m=cu,
+        add_to_output=True,
+    )
+    ref = gemm_add_ref(A.float(), B.mT.float(), D_init.float(), cu_seqlens_m=cu)
+    pt = gemm_add_ref(A, B.mT, D_init, cu_seqlens_m=cu)
+    assert (D - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4
+
+
+@pytest.mark.parametrize("num_groups", [4, 40])
+@pytest.mark.parametrize("dynamic_scheduler", [False, True])
+def test_gemm_varlen_m_batch_idx_permute(num_groups, dynamic_scheduler):
+    """VarlenMTileScheduler with batch_idx_permute (small and >32-batch multi-window scans + empty)."""
+    device = "cuda"
+    torch.random.manual_seed(105 + num_groups)
+    if num_groups == 4:
+        seq_lens = torch.tensor([150, 0, 260, 100], dtype=torch.int32, device=device)
+        perm = torch.tensor([1, 3, 0, 2], dtype=torch.int32, device=device)
+    else:
+        seq_lens = torch.randint(0, 200, (num_groups,), dtype=torch.int32, device=device)
+        seq_lens[::7] = 0  # sprinkle empty sequences across multiple 32-lane scan windows
+        perm = torch.randperm(num_groups, dtype=torch.int32, device=device)
+    total_m = int(seq_lens.sum().item())
+    n, k = 384, 256
+    cu = torch.cat(
+        [torch.zeros(1, dtype=torch.int32, device=device), seq_lens.cumsum(0).to(torch.int32)]
+    )
+    A = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    B = torch.randn((num_groups, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    out = gemm(
+        A,
+        B,
+        cu_seqlens_m=cu,
+        batch_idx_permute=perm,
+        dynamic_scheduler=dynamic_scheduler,
+        tuned=False,
+    )
+    ref = gemm_ref(A.float(), B.float(), cu_seqlens_m=cu)
+    pt = gemm_ref(A, B, cu_seqlens_m=cu)
+    assert (out - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4
+
+    # Warm plan must not skip shape validation when a shortened batch_idx_permute is passed.
+    if num_groups == 4 and not dynamic_scheduler:
+        with pytest.raises(AssertionError, match="batch_idx_permute"):
+            quack_gemm(
+                A,
+                B.mT,
+                out,
+                C=None,
+                tile_count_semaphore=None,
+                tile_M=128,
+                tile_N=128,
+                cluster_M=1,
+                cluster_N=1,
+                persistent=True,
+                cu_seqlens_m=cu,
+                batch_idx_permute=perm[:-1],
+            )
+
+
+def test_gemm_varlen_m_gather_dynamic_persistent():
+    """gather_A + is_dynamic_persistent=True must be valid and accurate on both SM90 and SM100."""
+    from quack.gemm_config import GemmConfig
+    from quack.gemm_runtime.autotune import config_valid
+
+    device = "cuda"
+    cap = get_device_capacity(torch.device(device))[0]
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=(cap == 9),
+        is_dynamic_persistent=True,
+        device_capacity=cap,
+    )
+    assert config_valid(cfg, device_capacity=cap, gather_A=True, varlen_m=True)
+    torch.random.manual_seed(102)
+    cu = torch.tensor([0, 100, 0 + 100, 310], dtype=torch.int32, device=device)
+    total_m, n, k = 310, 512, 256
+    A, A_idx = generate_A_with_gather(total_m, k, device, torch.bfloat16, gather_A=True)
+    A = A / math.sqrt(k)
+    B = torch.randn((3, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    out = gemm(A, B, cu_seqlens_m=cu, A_idx=A_idx, config=cfg, tuned=False)
+    ref = gemm_ref(A.float(), B.float(), cu_seqlens_m=cu, A_idx=A_idx)
+    pt = gemm_ref(A, B, cu_seqlens_m=cu, A_idx=A_idx)
+    assert (out - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-5
+
+
+def test_gemm_varlen_m_call_cache_warm_replay():
+    """_DefaultGemmMod._call_cache must cache varlen calls and replay with fresh pointers/seqlens."""
+    from quack.gemm_interface import _DEFAULT_GEMM_MOD
+
+    device = "cuda"
+    torch.random.manual_seed(103)
+    total_m, n, k = 300, 256, 128
+    cu1 = torch.tensor([0, 100, 300], dtype=torch.int32, device=device)
+    cu2 = torch.tensor([0, 210, 300], dtype=torch.int32, device=device)
+    A1 = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    B1 = torch.randn((2, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    A2 = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    B2 = torch.randn((2, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+
+    _DEFAULT_GEMM_MOD._call_cache.clear()
+    out1 = gemm(A1, B1, cu_seqlens_m=cu1, tuned=False)
+    assert len(_DEFAULT_GEMM_MOD._call_cache) == 1
+    out2 = gemm(A2, B2, cu_seqlens_m=cu2, tuned=False)
+    assert len(_DEFAULT_GEMM_MOD._call_cache) == 1
+
+    ref1 = gemm_ref(A1.float(), B1.float(), cu_seqlens_m=cu1)
+    pt1 = gemm_ref(A1, B1, cu_seqlens_m=cu1)
+    ref2 = gemm_ref(A2.float(), B2.float(), cu_seqlens_m=cu2)
+    pt2 = gemm_ref(A2, B2, cu_seqlens_m=cu2)
+    assert (out1 - ref1).abs().max() < 2 * (pt1 - ref1).abs().max() + 1e-5
+    assert (out2 - ref2).abs().max() < 2 * (pt2 - ref2).abs().max() + 1e-5
+
+
+@pytest.mark.parametrize("gather_A", [False, True])
+def test_gemm_rms_and_norm_act_varlen_m(gather_A):
+    """gemm_rms and gemm_norm_act wrappers with cu_seqlens_m (+ gather_A)."""
+    from quack.gemm_interface import gemm_norm_act, gemm_rms
+
+    device = "cuda"
+    torch.random.manual_seed(104)
+    seqlens = [150, 0, 210]
+    total_m, k, n = sum(seqlens), 256, 512
+    L = len(seqlens)
+    cu = torch.tensor([0, 150, 150, 360], dtype=torch.int32, device=device)
+    A, A_idx = generate_A_with_gather(total_m, k, device, torch.bfloat16, gather_A=gather_A)
+    A = A / math.sqrt(k)
+    B = torch.randn((L, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    C = torch.randn((total_m, n), device=device, dtype=torch.bfloat16) * 0.2
+    w = torch.randn((L, n), device=device, dtype=torch.float32) * 0.5 + 1.0
+
+    D_rms, rstd = gemm_rms(A, B, C=C, norm_weight=w, cu_seqlens_m=cu, A_idx=A_idx, tuned=False)
+    raw_ref = gemm_add_ref(A.float(), B.float(), C.float(), cu_seqlens_m=cu, A_idx=A_idx)
+    rstd_ref = torch.rsqrt(raw_ref.square().mean(dim=-1) + 1e-6)
+    w_exp = torch.cat([w[i].expand(s, -1) for i, s in enumerate(seqlens)])
+    assert (D_rms.float() - raw_ref * w_exp).abs().max() < 5e-2
+    torch.testing.assert_close(rstd, rstd_ref, atol=2e-2, rtol=2e-2)
+
+    preact, postact = gemm_norm_act(
+        A,
+        B,
+        rstd=rstd,
+        C=C,
+        activation="silu",
+        store_preact=True,
+        cu_seqlens_m=cu,
+        A_idx=A_idx,
+        tuned=False,
+    )
+    pre_ref = raw_ref * rstd_ref[:, None]
+    post_ref = torch.nn.functional.silu(pre_ref)
+    assert (preact.float() - pre_ref).abs().max() < 5e-2
+    assert (postact.float() - post_ref).abs().max() < 5e-2
+
+
+@pytest.mark.parametrize("mode_name", ["SERIAL", "PARALLEL"])
+@pytest.mark.parametrize("cluster_m", [1, 2])
+def test_gemm_varlen_m_split_k(mode_name, cluster_m):
+    """split_k > 1 under varlen_m (SERIAL/PARALLEL, 1-CTA and 2-CTA clusters, ragged + empty + perm)."""
+    from quack.gemm_config import GemmConfig, SplitKMode
+
+    device = "cuda"
+    cap = get_device_capacity(torch.device(device))[0]
+    if cap == 12 and cluster_m > 1:
+        pytest.skip("SM120 does not support cluster_m > 1")
+    mode = getattr(SplitKMode, mode_name)
+    torch.random.manual_seed(106 + cluster_m)
+    # 100 < 128 tests OOB peer CTA under cluster_m=2 (must not collide with next sequence's sem/ws)
+    seqlens = [100, 0, 260, 150]
+    total_m, n, k = sum(seqlens), 256, 1024
+    L = len(seqlens)
+    cu = torch.tensor([0, 100, 100, 360, 510], dtype=torch.int32, device=device)
+    perm = torch.tensor([2, 1, 3, 0], dtype=torch.int32, device=device)
+    A = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    B = torch.randn((L, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    C = torch.randn((total_m, n), device=device, dtype=torch.bfloat16) * 0.2
+    bias = torch.randn((L, n), device=device, dtype=torch.float32) * 0.1
+    cfg = GemmConfig(
+        tile_m=256 if (cap in (10, 11) and cluster_m == 2) else 128,
+        tile_n=128,
+        cluster_m=cluster_m,
+        cluster_n=1,
+        pingpong=(cap == 9),
+        is_dynamic_persistent=(cap >= 10),
+        device_capacity=cap,
+    )
+    out = gemm(
+        A,
+        B,
+        bias=bias,
+        cu_seqlens_m=cu,
+        batch_idx_permute=perm,
+        split_k=4,
+        split_k_mode=mode,
+        config=cfg,
+        tuned=False,
+    )
+    ref = gemm_ref(A.float(), B.float(), bias=bias, cu_seqlens_m=cu)
+    pt = gemm_ref(A, B, bias=bias, cu_seqlens_m=cu)
+    assert (out - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4
+
+    out_add = gemm_add(
+        A,
+        B,
+        C,
+        bias=bias,
+        cu_seqlens_m=cu,
+        split_k=4,
+        split_k_mode=mode,
+        config=cfg,
+        tuned=False,
+    )
+    ref_add = gemm_add_ref(A.float(), B.float(), C.float(), bias=bias, cu_seqlens_m=cu)
+    pt_add = gemm_add_ref(A, B, C, bias=bias, cu_seqlens_m=cu)
+    assert (out_add - ref_add).abs().max() < 2 * (pt_add - ref_add).abs().max() + 1e-4
+
+
+@pytest.mark.parametrize("mode_name", ["SERIAL", "PARALLEL"])
+def test_gemm_varlen_m_split_k_blockscaled(mode_name):
+    """Blockscaled MXFP8 varlen_m + split_k > 1 on SM100/SM120."""
+    device = "cuda"
+    cap = get_device_capacity(torch.device(device))[0]
+    if cap not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
+        pytest.skip("Blockscaled GEMM requires an SM100/SM110/SM120 compile target")
+    import cutlass
+    from quack.blockscaled.operand import BlockScaledOperand
+    from quack.blockscaled.utils import create_blockscaled_varlen_m_operands
+    from quack.gemm_config import SplitKMode
+
+    mode = getattr(SplitKMode, mode_name)
+    seqlens = [100, 200, 150]
+    n, k = 256, 1024
+    torch.manual_seed(107)
+    a_ref_dq, b_ref_dq, qa, qb, sfa, sfb, cu = create_blockscaled_varlen_m_operands(
+        len(seqlens),
+        0,
+        n,
+        k,
+        32,
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E8M0FNU,
+        seqlens_m=seqlens,
+        b_major="k",
+    )
+    B = qb.permute(2, 1, 0)
+    A_op = BlockScaledOperand.from_parts(qa, sfa, "mxfp8_e4m3")
+    B_op = BlockScaledOperand.from_parts(B, sfb, "mxfp8_e4m3", quant_dim=-2)
+    out = gemm(A_op, B_op, cu_seqlens_m=cu, split_k=4, split_k_mode=mode, tuned=False)
+    cu_list = cu.tolist()
+    ref = torch.cat(
+        [a_ref_dq[cu_list[i] : cu_list[i + 1]] @ b_ref_dq[i].T for i in range(len(seqlens))]
+    )
+    assert (out.float() - ref).abs().max().item() < 1e-2
+
+
+def test_gemm_varlen_m_sfd_col():
+    """Column-direction quantized output (out_quant_dim=-2) under varlen_m with ragged + empty seqs.
+
+    Scales sequence 2 by 100x and adds a large bias to verify OOB rows past a sequence end are
+    zero-masked before the vertical amax reduction (no cross-sequence or bias contamination).
+    """
+    device = "cuda"
+    cap = get_device_capacity(torch.device(device))[0]
+    if cap not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
+        pytest.skip("SFDCol requires an SM100/SM110/SM120 compile target")
+    from quack.blockscaled.utils import dequant_operand, unpack_scale_blocked_to_2d
+
+    torch.random.manual_seed(108)
+    seqlens = [100, 0, 195, 50]
+    total_m, n, k = sum(seqlens), 256, 256
+    L = len(seqlens)
+    cu = torch.tensor([0, 100, 100, 295, 345], dtype=torch.int32, device=device)
+    A = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    A[100:295] *= (
+        50.0  # huge seq 2 right after ragged seq 0 (rows 96..99 share a 32-row block with OOB)
+    )
+    B = torch.randn((L, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    bias = torch.full((L, n), 10.0, device=device, dtype=torch.float32)
+    bias[0] = 0.0  # small output on seq 0; non-zero bias on seq 2/3
+    out_op = gemm(
+        A, B, bias=bias, out_dtype="mxfp8_e4m3", out_quant_dim=-2, cu_seqlens_m=cu, tuned=False
+    )
+    assert out_op.qdata.shape == (total_m, n)
+    assert out_op.quant_dim == -2
+    q_f32 = dequant_operand(out_op.qdata, out_op.format)
+    ref = gemm_ref(A.float(), B.float(), bias=bias, cu_seqlens_m=cu)
+    # Verify every sequence independently using its tile-aligned padded rm_k region
+    cu_list = cu.tolist()
+    for b in range(L):
+        s, e = cu_list[b], cu_list[b + 1]
+        if s == e:
+            continue
+        m_b = e - s
+        rm_k_off = s // 128 + b
+        rm_k_cnt = (m_b + 127) // 128
+        sf_b = out_op.scale[:, :, rm_k_off : rm_k_off + rm_k_cnt]  # (1, rn, rm_k_b, 32, 4, 4)
+        sf_2d = unpack_scale_blocked_to_2d(sf_b, n, rm_k_cnt * 4)[0].float()  # (N, rm_k_b * 4)
+        sf_rows = sf_2d.T.repeat_interleave(32, dim=0)[:m_b]  # (m_b, N)
+        dq_b = q_f32[s:e] * sf_rows
+        ref_b = ref[s:e]
+        assert (dq_b - ref_b).abs().max() < 0.1 * ref_b.abs().max() + 1e-2
+
+
+def test_gemm_varlen_m_dynamic_semaphore_reuse():
+    """VarlenMTileScheduler DYNAMIC auto-resets tile_count_semaphore back to 0 without host memset.
+
+    Reuses one pre-zeroed 1-element semaphore across W==0, 0<W<P, W>P (crossing 31/32 batch
+    window + trailing empties + batch_idx_permute), split_k>1 + cluster_M=2, and CUDA graph
+    replays, checking both numerical correctness on NaN-prefilled outputs and sem == 0.
+    """
+    device = "cuda"
+    if get_device_capacity(torch.device(device))[0] != 9:
+        pytest.skip("SM90 dynamic-persistent semaphore path only")
+
+    sem = torch.zeros(1, dtype=torch.int32, device=device)
+
+    def _run_and_check(
+        seqlens,
+        n,
+        k,
+        *,
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        pingpong=False,
+        split_k=1,
+        permute=False,
+        repeats=2,
+        seed=300,
+    ):
+        torch.manual_seed(seed)
+        L = len(seqlens)
+        cu = torch.tensor(
+            [0] + list(torch.tensor(seqlens).cumsum(0).tolist()),
+            dtype=torch.int32,
+            device=device,
+        )
+        total_m = sum(seqlens)
+        perm = torch.randperm(L, dtype=torch.int32, device=device) if permute else None
+        for r in range(repeats):
+            A = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+            B = torch.randn((L, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+            D = torch.full((total_m, n), float("nan"), device=device, dtype=torch.bfloat16)
+            quack_gemm(
+                A,
+                B,
+                D,
+                C=None,
+                tile_count_semaphore=sem,
+                tile_M=tile_m,
+                tile_N=tile_n,
+                cluster_M=cluster_m,
+                cluster_N=1,
+                pingpong=pingpong,
+                persistent=True,
+                is_dynamic_persistent=True,
+                cu_seqlens_m=cu,
+                batch_idx_permute=perm,
+                split_k=split_k,
+            )
+            assert sem.item() == 0, f"sem not reset to 0 after repeat {r}: got {sem.item()}"
+            if total_m > 0:
+                ref = gemm_ref(A.float(), B.float().mT, cu_seqlens_m=cu)
+                pt = gemm_ref(A, B.mT, cu_seqlens_m=cu)
+                assert torch.isfinite(D).all()
+                assert (D - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4
+
+    # 1. W == 0 (all-empty sequences, both empty storage and non-empty padded storage)
+    _run_and_check([0, 0, 0], n=128, k=128, repeats=2, seed=301)
+    cu_zero = torch.tensor([0, 0, 0, 0], dtype=torch.int32, device=device)
+    A_pad = torch.randn((128, 128), device=device, dtype=torch.bfloat16)
+    B_pad = torch.randn((3, 128, 128), device=device, dtype=torch.bfloat16)
+    D_pad = torch.full((128, 128), float("nan"), device=device, dtype=torch.bfloat16)
+    quack_gemm(
+        A_pad,
+        B_pad,
+        D_pad,
+        C=None,
+        tile_count_semaphore=sem,
+        tile_M=128,
+        tile_N=128,
+        cluster_M=1,
+        cluster_N=1,
+        pingpong=False,
+        persistent=True,
+        is_dynamic_persistent=True,
+        cu_seqlens_m=cu_zero,
+    )
+    assert sem.item() == 0
+
+    # 2. 0 < W < P (2 tiles < P persistent clusters) and exact W == P (L=1 -> total_clusters_max == W)
+    _run_and_check([64, 0, 80], n=128, k=256, repeats=3, seed=302)
+    _run_and_check([128], n=512, k=256, repeats=3, seed=308)
+
+    # 3. W > P across 31/32 batch window boundary + trailing empty groups (unpermuted & permuted)
+    seqlens_many = [130 if i % 3 != 0 else 0 for i in range(34)] + [0, 0]
+    _run_and_check(seqlens_many, n=1024, k=256, pingpong=True, repeats=2, seed=303)
+    _run_and_check(seqlens_many, n=1024, k=256, pingpong=True, permute=True, repeats=2, seed=304)
+
+    # 4. split_k > 1 + cluster_M = 2 (both W < P and W > P)
+    _run_and_check([100, 0, 140], n=128, k=512, cluster_m=2, split_k=4, repeats=2, seed=305)
+    _run_and_check(
+        [260, 0, 390, 270, 520], n=1024, k=512, cluster_m=2, split_k=4, repeats=2, seed=306
+    )
+
+    # 5. CUDA graph capture + 3 replays with W > P (256 tiles > 132 H100 SMs) so replays
+    # exercise actual dynamic work stealing on outputs with NO memset on sem inside the graph.
+    torch.manual_seed(307)
+    seqlens_g = [512, 0, 1024, 512]
+    total_m, n, k, L = sum(seqlens_g), 2048, 256, len(seqlens_g)
+    cu_g = torch.tensor([0, 512, 512, 1536, 2048], dtype=torch.int32, device=device)
+    A_g = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    B_g = torch.randn((L, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    D_g = torch.full((total_m, n), float("nan"), device=device, dtype=torch.bfloat16)
+    # Warmup compile before capture
+    quack_gemm(
+        A_g,
+        B_g,
+        D_g,
+        C=None,
+        tile_count_semaphore=sem,
+        tile_M=128,
+        tile_N=128,
+        cluster_M=1,
+        cluster_N=1,
+        pingpong=True,
+        persistent=True,
+        is_dynamic_persistent=True,
+        cu_seqlens_m=cu_g,
+    )
+    assert sem.item() == 0
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        quack_gemm(
+            A_g,
+            B_g,
+            D_g,
+            C=None,
+            tile_count_semaphore=sem,
+            tile_M=128,
+            tile_N=128,
+            cluster_M=1,
+            cluster_N=1,
+            pingpong=True,
+            persistent=True,
+            is_dynamic_persistent=True,
+            cu_seqlens_m=cu_g,
+        )
+    for r in range(3):
+        A_g.copy_(torch.randn_like(A_g) / math.sqrt(k))
+        B_g.copy_(torch.randn_like(B_g) / math.sqrt(k))
+        D_g.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+        assert sem.item() == 0, f"sem not reset after graph replay {r}: got {sem.item()}"
+        ref = gemm_ref(A_g.float(), B_g.float().mT, cu_seqlens_m=cu_g)
+        pt = gemm_ref(A_g, B_g.mT, cu_seqlens_m=cu_g)
+        assert torch.isfinite(D_g).all()
+        assert (D_g - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4

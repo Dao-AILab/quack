@@ -13,7 +13,6 @@ from quack.gemm_sm80 import GemmSm80
 from quack.gemm_sm90 import GemmSm90
 from quack.gemm_sm100 import GemmSm100
 from quack.gemm_sm120 import GemmSm120
-import quack.layout_utils as layout_utils
 import quack.utils as utils
 
 
@@ -114,10 +113,6 @@ class GemmDefaultEpiMixin(ComposableEpiMixin):
 
     def epi_to_underlying_arguments(self, args, *, loc=None, ip=None):
         d = self._epi_ops_to_params_dict(args)
-        for key in ("mRowVecBroadcast", "mColVecBroadcast"):
-            if key in self.concat_layout and key in d:
-                dim = 0 if cute.rank(d[key]) == 1 else 1
-                d[key] = layout_utils.concat_to_interleave(d[key], dim)
         d["split_k_semaphore"] = getattr(args, "split_k_semaphore", None)
         d["split_k_workspace"] = getattr(args, "split_k_workspace", None)
         return self.EpilogueParams(**d)

@@ -134,3 +134,53 @@ def test_topk_bwd_empty():
     indices = torch.empty(0, k, device="cuda", dtype=torch.int32)
     dx = topk_bwd(dvalues, None, indices, N=N)
     assert dx.shape == (0, N)
+
+
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("softmax", [False, True])
+def test_topk_bwd_zero_k(input_dtype, softmax):
+    """topk_bwd with k=0 must return an all-zero gradient even with dirty allocator memory."""
+    M, N = 37, 512
+    dvalues = torch.empty(M, 0, device="cuda", dtype=input_dtype)
+    values = torch.empty(M, 0, device="cuda", dtype=input_dtype) if softmax else None
+    indices = torch.empty(M, 0, device="cuda", dtype=torch.int32)
+    poison = torch.full((M, N), float("nan"), device="cuda", dtype=input_dtype)
+    del poison
+    dx = topk_bwd(dvalues, values, indices, N=N, softmax=softmax)
+    assert dx.shape == (M, N) and dx.dtype == input_dtype
+    assert torch.equal(dx, torch.zeros_like(dx))
+
+
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("M, N, k", [(37, 256, 16), (17, 600, 16)])
+@pytest.mark.parametrize("softmax", [False, True])
+def test_topk_bwd_dirty_output_memory(M, N, k, input_dtype, softmax):
+    """topk_bwd allocates dx with torch.empty and must overwrite every column of a dirty buffer."""
+    torch.random.manual_seed(0)
+    dvalues = torch.randn(M, k, device="cuda", dtype=input_dtype)
+    values = (
+        torch.softmax(torch.randn(M, k, device="cuda", dtype=torch.float32), dim=-1).to(input_dtype)
+        if softmax
+        else None
+    )
+    indices = torch.stack([torch.randperm(N, device="cuda")[:k] for _ in range(M)]).to(torch.int32)
+
+    # Warm up compilation so the poisoned block below is handed directly to dx.
+    _ = topk_bwd(dvalues, values, indices, N=N, softmax=softmax)
+    poison = torch.full((M, N), float("nan"), device="cuda", dtype=input_dtype)
+    del poison
+
+    dx = topk_bwd(dvalues, values, indices, N=N, softmax=softmax)
+    if softmax:
+        dot = (dvalues.float() * values.float()).sum(dim=1, keepdim=True)
+        grad_topk = (values.float() * (dvalues.float() - dot)).to(input_dtype)
+    else:
+        grad_topk = dvalues
+    dx_ref = torch.zeros((M, N), device="cuda", dtype=input_dtype)
+    dx_ref.scatter_(1, indices.long(), grad_topk)
+
+    unselected = torch.ones((M, N), device="cuda", dtype=torch.bool)
+    unselected.scatter_(1, indices.long(), False)
+    assert torch.equal(dx[unselected], torch.zeros_like(dx[unselected]))
+    atol, rtol = TOLERANCES[input_dtype]
+    torch.testing.assert_close(dx, dx_ref, atol=atol, rtol=rtol)

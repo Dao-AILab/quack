@@ -49,6 +49,7 @@ from quack.epilogue.ops import (
     RowVecLoad,
     RowVecReduce,
     Scalar,
+    ScalarReduce,
     Tile,
     TileStore,
 )
@@ -351,12 +352,94 @@ def rstd_lse_epi(acc, rstd):
     return {"D": v, "lse": v}
 
 
-@gemm_epilogue(reduces={"amax": ColVecReduce("amax", combine="max_abs")})
+@gemm_epilogue(reduces={"amax": ColVecReduce("amax", combine="max", transform="abs")})
 def amax_epi(acc):
     """Per-tile column amax — the quantized-output (SFD) building block.
-    max_abs folds raw inputs with the fused PTX max.abs operation; OOB zeros
-    are its identity, so ragged last N tiles need no per-element mask."""
+    transform="abs" folds raw inputs with the fused PTX max.abs operation; OOB
+    zeros are its identity, so ragged last N tiles need no per-element mask."""
     return {"D": acc, "amax": acc}
+
+
+# --- LLM training-dynamics stats epilogues (ScalarReduce) ---------------------
+# Per-CTA-tile (sqsum, amax) reductions on pre-cast fp32 values: ~0-2% kernel
+# overhead on LLM shapes (both sinks optional, compiled out when omitted; NaNs
+# propagate). Host RMS = sqrt(sqsum / numel), crest factor = amax / RMS.
+
+
+@gemm_epilogue(
+    reduces={
+        "sqsum": ScalarReduce("sqsum", combine="add", transform="sq", optional=True),
+        "amax": ScalarReduce("amax", combine="max", transform="abs", optional=True),
+    }
+)
+def linear_stats_epi(acc, c=Tile()):
+    """Plain / residual-add linear GEMM + optional per-tile (sqsum, amax) stats.
+    Covers QKV, O_proj / MLP_down (with residual ``c``), dgrad, and wgrad
+    (with gradient accumulation ``c``). ``c`` and both sinks compile out when None."""
+    y = acc + c if c is not None else acc
+    return {"D": y, "sqsum": y, "amax": y}
+
+
+@gemm_epilogue(
+    reduces={
+        "sqsum": ScalarReduce("sqsum", combine="add", transform="sq", optional=True),
+        "amax": ScalarReduce("amax", combine="max", transform="abs", optional=True),
+    }
+)
+def scaled_mm_stats_epi(acc, sa=ColVec(), sb=RowVec()):
+    """Rowwise FP8 GEMM (``sa`` per row of A, ``sb`` per col of B) + optional
+    per-tile (sqsum, amax) stats for activation / dgrad dynamic-range monitoring."""
+    if sa is not None:
+        acc = acc * sa
+    if sb is not None:
+        acc = acc * sb
+    return {"D": acc, "sqsum": acc, "amax": acc}
+
+
+@gemm_epilogue(
+    outputs=("postact",),
+    reduces={
+        "sqsum": ScalarReduce("sqsum", combine="add", transform="sq", gated=True, optional=True),
+        "amax": ScalarReduce("amax", combine="max", transform="abs", gated=True, optional=True),
+    },
+    mode="acc_pair",
+)
+def swiglu_stats_epi(acc):
+    """MLP gate+up forward: writes preact D and post-SwiGLU ``postact``, plus
+    optional per-tile (sqsum, amax) stats on ``postact``."""
+    gate, up = unpack(acc)
+    out = swiglu(gate, up)
+    return {"D": pack(gate, up), "postact": out, "sqsum": out, "amax": out}
+
+
+@gemm_epilogue(
+    outputs=("postact",),
+    reduces={
+        "sqsum": ScalarReduce("sqsum", combine="add", transform="sq", packed=True, optional=True),
+        "amax": ScalarReduce("amax", combine="max", transform="abs", packed=True, optional=True),
+    },
+    mode="packed_cd_b16x2",
+)
+def dswiglu_stats_epi(acc, c):
+    """MLP down_proj dgrad + dSwiGLU: writes packed ``dpreact`` to D and
+    recomputed ``postact``, plus optional per-tile (sqsum, amax) on ``dpreact``."""
+    x, y = unpack(c)
+    dx, dy, out = dswiglu(x, y, acc)
+    d = pack(dx, dy)
+    return {"D": d, "postact": out, "sqsum": d, "amax": d}
+
+
+@gemm_epilogue(
+    outs={"lse": OnlineLSEReduce("lse")},
+    reduces={
+        "sqsum": ScalarReduce("sqsum", combine="add", transform="sq", optional=True),
+        "amax": ScalarReduce("amax", combine="max", transform="abs", optional=True),
+    },
+)
+def lse_stats_epi(acc):
+    """LM-head forward: writes logits D + online LSE partials (for CE / z-loss)
+    + optional per-tile logit (sqsum, amax) stats."""
+    return {"D": acc, "lse": acc, "sqsum": acc, "amax": acc}
 
 
 def _sq_prepass(acc):

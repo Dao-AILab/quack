@@ -511,7 +511,8 @@ def topk_bwd(
         Input gradients tensor of shape (M, N)
     """
     M, k = dvalues.shape
-    dx = torch.zeros((M, N), dtype=dvalues.dtype, device=dvalues.device)
+    allocate = torch.empty if k else torch.zeros
+    dx = allocate((M, N), dtype=dvalues.dtype, device=dvalues.device)
     _topk_bwd(dvalues, values, indices, k, softmax, dx)
     return dx
 

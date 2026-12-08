@@ -85,6 +85,9 @@ def active_row_sfd_reqs(epi_ops, epilogue_args):
 
 class _SfdRowState(NamedTuple):
     tDgSFD: cute.Tensor  # partitioned gmem SF view, (CPY, CPY_M, CPY_N, EPI_M, EPI_N)
+    # None when CTA-tiled (whole SF atoms along N); else (em_base, en_base) subtile
+    # origin in the epi-divided logical SF tensor (fractional-atom tiles, e.g. tile_n=192).
+    epi_base: Optional[tuple]
     tDrSFD: cute.Tensor  # whole-tile SF-byte registers, same partitioning
     tDrAmax: cute.Tensor  # per-subtile fp32 amax scratch (broadcast slot layout)
     tDrScale: cute.Tensor  # per-subtile fp32 rescale scratch
@@ -100,15 +103,18 @@ class _SfdRowState(NamedTuple):
     warp_span: int  # static: warps sharing one SF vector (1 = in-warp)
     warp_member: Int32  # this warp's index within its exchange group
     sExch: Optional[cute.Tensor]  # (sf slots of the subtile, warp_span, 2) f32 smem
-    tDcD: Optional[cute.Tensor]  # partitioned (m, n) coords for smem slot indexing
+    tDcD: Optional[cute.Tensor]  # partitioned (m, n) coords for smem slot / OOB masking
+    row_limit_m: Optional[Int32] = None  # varlen_m col-direction unpadded M limit
 
 
 class _SfdColState(NamedTuple):
     tDgSFD: cute.Tensor
+    epi_base: Optional[tuple]
     tDcSFD: cute.Tensor  # partitioned (m, n) coordinate tensor for bounds
     limit_m: Int32
     limit_n: Int32
     norm_const: Optional[Float32]
+    row_limit_m: Optional[Int32] = None  # varlen_m unpadded M limit for OOB zero-masking
 
 
 class _SfdRowLoopState(NamedTuple):
@@ -123,6 +129,7 @@ class _SfdRowLoopState(NamedTuple):
     lane_stride: int
     norm_const: Optional[Float32]
     xwarp: Optional[tuple]  # cross-warp amax exchange bundle (SM120), or None
+    row_mask: Optional[tuple] = None  # (tDcD_cur, row_limit_m) for varlen_m col-direction
 
 
 class _SfdColLoopState(NamedTuple):
@@ -131,6 +138,7 @@ class _SfdColLoopState(NamedTuple):
     limit_m: Int32
     limit_n: Int32
     norm_const: Optional[Float32]
+    row_limit_m: Optional[Int32] = None
 
 
 class BlockScaleFactorStore(EpiOp):
@@ -160,12 +168,15 @@ class BlockScaleFactorStore(EpiOp):
 
     Bounds: SF storage is padded to 128-row x 4-slot atoms, so M is either
     fully covered or fully out for a CTA (tile_M and the padded extent are both
-    multiples of 128 per CTA). Along N: when tile_N covers whole SF atom
-    columns (tile_N % (4 * vec) == 0), the gmem view is CTA-tiled and a fully
-    in-bounds tile flushes with one autovec copy; otherwise (or for a partial
-    last N tile) the flush runs per epi subtile with a uniform bounds check —
-    every epi subtile N width divides the atom coverage, so each subtile is
-    either fully inside or fully outside the padded SF extent.
+    multiples of 128 per CTA). When the CTA tile factors cleanly into SF atoms
+    along both axes (e.g. row direction with tile_N % (4 * vec) == 0), the gmem
+    view is CTA-tiled and a fully in-bounds tile flushes with one autovec copy.
+    Otherwise the gmem view is partitioned at epi_tile granularity with an
+    explicit subtile base; full in-bounds odd half-atom row tiles (e.g.
+    tile_N=192 or 64 for MXFP8) pack complete atoms into STG.32 + STG.16, and
+    partial / remaining tiles flush per epi subtile with a uniform bounds check
+    — every epi subtile divides the atom coverage, so each subtile is either
+    fully inside or fully outside the padded SF extent.
     """
 
     is_mutated = True
@@ -293,14 +304,13 @@ class BlockScaleFactorStore(EpiOp):
         assert gemm.cta_tile_shape_mnk[1] % vec_acc == 0
         epi_tile_n = gemm.epi_tile[1]
         # Each SF vector must be produced within a single epilogue subtile: the
-        # contiguous N run of a subtile must cover whole SF vectors. epi_tile_n
-        # is an int shape normally, or a strided layout from the non-pow2
-        # tile_n fixup in which case mode 0 is the contiguous run.
-        if isinstance(epi_tile_n, cute.Layout):
-            shape = epi_tile_n.shape
-            epi_n_run = shape if isinstance(shape, int) else shape[0]
-        else:
-            epi_n_run = cute.size(epi_tile_n)
+        # contiguous N run of a subtile must cover whole SF vectors. On SM100,
+        # blackwell_helpers.compute_epilogue_tile_shape builds
+        # coalesce((tile_n // warp_n, warp_n):(1, cta_n // warp_n)), which is
+        # strided only when warp_n == 2 (2-CTA CTA-M=64 (2,2) warp grid,
+        # already rejected above); for warp_n == 1 (and SM90/SM120 int tilers)
+        # every surviving epi_tile_n is contiguous.
+        epi_n_run = cute.size(epi_tile_n)
         assert epi_n_run % vec_acc == 0, (
             f"epi tile N run ({epi_n_run}) must cover whole SF vectors of {vec_acc} acc columns"
         )
@@ -328,11 +338,10 @@ class BlockScaleFactorStore(EpiOp):
     def _to_params_col(self, gemm, mSFD, sf_dtype, vec, norm_const):
         """Column-direction SF: vectors of `vec` rows along M. The blocked
         tensor is (L, rn, rm_k, 32, 4, 4) — 128-column atoms with rm_k
-        4-slot groups along M. Build a logical (M_pad, N_pad, L) view whose
-        M mode broadcasts over the vec rows sharing one SF byte."""
-        assert not getattr(gemm, "varlen_m", False) and not getattr(gemm, "varlen_k", False), (
-            "Column-direction SFD does not support varlen yet"
-        )
+        4-slot groups along M (or (1, rn, total_padded_rm_k, 32, 4, 4) under
+        varlen_m with tile-aligned per-batch padding). Build a logical
+        (M_pad, N_pad[, L]) view whose M mode broadcasts over the vec rows
+        sharing one SF byte."""
         if gemm.arch == 120:
             # The slot machinery produces each SF vector within one epilogue
             # subtile; its M extent must cover whole vec-row vectors.
@@ -345,15 +354,22 @@ class BlockScaleFactorStore(EpiOp):
         setattr(gemm, self._val_dtype_attr(), gemm.d_dtype)
         setattr(gemm, self._acc_mult_attr(), 1)
         s = mSFD.stride
-        # (N, M, L): N = ((32, 4), rn) column atoms; M = ((vec, 4), rm_k)
+        # (N, M[, L]): N = ((32, 4), rn) column atoms; M = ((vec, 4), rm_k)
         # with the vec rows broadcast (stride 0) and 4 consecutive M slots at
         # consecutive bytes. M is all-or-nothing per CTA because the host
         # allocates rm_k in whole 128-row stripes (multiples of 128/(4*vec)).
-        layout_nml = cute.make_layout(
-            (((32, 4), mSFD.shape[1]), ((vec, 4), mSFD.shape[2]), mSFD.shape[0]),
-            stride=(((16, 4), s[1]), ((0, 1), s[2]), s[0]),
-        )
-        sfd_layout = cute.select(layout_nml, [1, 0, 2])  # (M_pad, N_pad, L)
+        if getattr(gemm, "varlen_m", False):
+            layout_nm = cute.make_layout(
+                (((32, 4), mSFD.shape[1]), ((vec, 4), mSFD.shape[2])),
+                stride=(((16, 4), s[1]), ((0, 1), s[2])),
+            )
+            sfd_layout = cute.select(layout_nm, [1, 0])  # (M_pad, N_pad)
+        else:
+            layout_nml = cute.make_layout(
+                (((32, 4), mSFD.shape[1]), ((vec, 4), mSFD.shape[2]), mSFD.shape[0]),
+                stride=(((16, 4), s[1]), ((0, 1), s[2]), s[0]),
+            )
+            sfd_layout = cute.select(layout_nml, [1, 0, 2])  # (M_pad, N_pad, L)
         return {self.name: (cute.make_tensor(mSFD.iterator, sfd_layout), norm_const)}
 
     def param_fields(self):
@@ -443,16 +459,20 @@ class BlockScaleFactorStore(EpiOp):
         return getattr(storage_epi, f"s_{self.name}_xw").get_tensor(cute.make_layout(shape))
 
     @cute.jit
-    def _sfd_gmem_view(self, gemm, param, ctx, atom_cols):
-        """Partitioned CTA-tile view of the logical (M_pad, N_pad, L) SF
-        tensor plus the padded-extent limits — shared by the slot-machinery
-        ``begin`` and the SM100 col ``_begin_col``. CTA-tiles directly when
-        the tile covers whole SF atoms along N (``atom_cols``: 4 * vec for
-        row, 128 transposed-atom columns for col) so a fully in-bounds tile
-        can flush with one autovec copy; otherwise (a fractional atom, e.g.
-        tile_n 192 vs 128 columns) shifts the origin (domain_offset only
-        evaluates the layout, no division) and lets partition_for_epilogue
-        tile by epi_tile, with per-subtile bounds checks at the stores.
+    def _sfd_gmem_view(self, gemm, param, ctx, atom_rows, atom_cols):
+        """Partitioned view of the logical (M_pad, N_pad, L) SF tensor plus
+        its subtile base coordinate and padded-extent limits — shared by the
+        slot-machinery ``begin`` and the SM100 col ``_begin_col``.
+
+        CTA-tiles directly when the tile factors cleanly into SF atoms along
+        both axes (``atom_rows`` / ``atom_cols``: 128 x 4*vec for row,
+        4*vec x 128 for col) so a fully in-bounds row tile can flush with one
+        autovec copy (``epi_base = None``). Otherwise (a fractional atom along
+        either axis, e.g. tile_n 192 vs 128 columns), partitions ``mSFD_mn``
+        directly at ``epi_tile`` granularity (avoiding ``domain_offset``,
+        which is not affine across SF atom boundaries) and returns
+        ``epi_base = (tile_m * cnt_m, tile_n * cnt_n)`` so each epilogue
+        subtile indexes cleanly into the divided SF layout.
         Limits are vs the padded SF extents: M is all-or-nothing per CTA
         (tile grid and pad are both 128-quantized; for varlen_m the extent is
         this batch's tile-aligned padded region, same convention as input
@@ -460,18 +480,49 @@ class BlockScaleFactorStore(EpiOp):
         """
         tile_M, tile_N = ctx.tile_M, ctx.tile_N
         if const_expr(ctx.varlen_manager.varlen_m):
-            # Rank-2 M-padded view; shift to this batch's tile-aligned region
-            # (cu_seqlens_m[b] // 128 + b tiles), same formula as input SFA.
-            mSFD_mn = ctx.varlen_manager.offset_batch_SFA(param, ctx.batch_idx)
+            if const_expr(self.direction == "col"):
+                # Rank-2 M-padded col-SF view: shift rm_k by (cu_seqlens_m[b] // 128 + b) * stripe
+                # 128-row stripes (stripe = 128 // atom_rows, 1 for MXFP8 vec=32).
+                stripe = const_expr(128 // atom_rows)
+                offset_rm_k = (
+                    ctx.varlen_manager.params.cu_seqlens_m[ctx.batch_idx] // 128 + ctx.batch_idx
+                ) * stripe
+                mSFD_mn = cute.domain_offset(((None, offset_rm_k), None), param)
+            else:
+                # Rank-2 M-padded row-SF view; shift to this batch's tile-aligned region
+                # (cu_seqlens_m[b] // 128 + b tiles), same formula as input SFA.
+                mSFD_mn = ctx.varlen_manager.offset_batch_SFA(param, ctx.batch_idx)
         else:
             mSFD_mn = param[None, None, ctx.batch_idx]
-        if const_expr(tile_N % atom_cols == 0):
+        cta_tile_ok = const_expr(
+            (tile_M % atom_rows == 0 or atom_rows % tile_M == 0) and tile_N % atom_cols == 0
+        )
+        if const_expr(cta_tile_ok):
             gSFD = cute.local_tile(
                 mSFD_mn, (tile_M, tile_N), (ctx.tile_coord_mnkl[0], ctx.tile_coord_mnkl[1])
             )
+            epi_base = None
         else:
-            gSFD = cute.domain_offset(
-                (ctx.tile_coord_mnkl[0] * tile_M, ctx.tile_coord_mnkl[1] * tile_N), mSFD_mn
+            # Fractional-atom tiles (e.g. tile_n=192): skip domain_offset and
+            # pass the unshifted mSFD_mn straight into partition_for_epilogue_fn,
+            # which runs cute.flat_divide(mSFD_mn, epi_tile). E.g. for epi_n=64
+            # (or 32) on ((32, 4), rk) : ((0, 1), 512), the outer N-subtile mode
+            # becomes (2, rk) : (2, 512) (or (4, rk) : (1, 512)) — (subtile-in-
+            # atom, atom). Indexing with epi_base = (pid_m * cnt_m, pid_n * cnt_n)
+            # (e.g. cnt_n = 192 // 64 = 3) lets CuTe's divided layout resolve
+            # atom boundaries directly (g_en = 3, 4, 5 -> 514, 1024, 1026).
+            epi_m_size = cute.size(ctx.epi_tile[0])
+            epi_n_size = cute.size(ctx.epi_tile[1])
+            assert atom_rows % epi_m_size == 0 or epi_m_size % atom_rows == 0, (
+                f"SFD epi_tile M ({epi_m_size}) incompatible with SF atom height ({atom_rows})"
+            )
+            assert atom_cols % epi_n_size == 0, (
+                f"SFD epi_tile N ({epi_n_size}) must divide SF atom width ({atom_cols})"
+            )
+            gSFD = mSFD_mn
+            epi_base = (
+                Int32(ctx.tile_coord_mnkl[0] * (tile_M // epi_m_size)),
+                Int32(ctx.tile_coord_mnkl[1] * (tile_N // epi_n_size)),
             )
         # (CPY, CPY_M, CPY_N, EPI_M, EPI_N); un-retiled t2r partitions index
         # element-wise compatibly with tRS_rD (same TV layout; see VecReduce).
@@ -483,7 +534,7 @@ class BlockScaleFactorStore(EpiOp):
             m_extent = cute.size(mSFD_mn, mode=[0])
         limit_m = Int32(m_extent - ctx.tile_coord_mnkl[0] * tile_M)
         limit_n = Int32(cute.size(mSFD_mn, mode=[1]) - ctx.tile_coord_mnkl[1] * tile_N)
-        return tDgSFD, limit_m, limit_n
+        return tDgSFD, epi_base, limit_m, limit_n
 
     @cute.jit
     def begin(self, gemm, param, smem_tensor, ctx):
@@ -501,8 +552,12 @@ class BlockScaleFactorStore(EpiOp):
         ax = const_expr(0 if self.direction == "col" else 1)
         vec = getattr(gemm, self._vec_attr())
         tile_M, tile_N = ctx.tile_M, ctx.tile_N
-        tDgSFD, limit_m, limit_n = self._sfd_gmem_view(
-            gemm, param, ctx, atom_cols=const_expr(128 if ax == 0 else 4 * vec)
+        tDgSFD, epi_base, limit_m, limit_n = self._sfd_gmem_view(
+            gemm,
+            param,
+            ctx,
+            atom_rows=const_expr(4 * vec if ax == 0 else 128),
+            atom_cols=const_expr(128 if ax == 0 else 4 * vec),
         )
         # Register SF-slot tensor: same partitioning of a broadcast layout whose
         # codomain is the per-tile SF slot index, so vec elements alias one slot.
@@ -567,6 +622,9 @@ class BlockScaleFactorStore(EpiOp):
         warp_member = Int32(0)
         tDcD = None
         sExch = None
+        need_row_mask = const_expr(self.direction == "col")
+        if const_expr(warp_span > 1 or need_row_mask):
+            tDcD = ctx.partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, tile_N)))
         if const_expr(warp_span > 1):
             assert smem_tensor is not None, (
                 "SFD cross-warp amax exchange needs its smem buffer (smem_struct_field "
@@ -574,8 +632,12 @@ class BlockScaleFactorStore(EpiOp):
             )
             warp_idx = cute.arch.make_warp_uniform(ctx.tidx // cute.arch.WARP_SIZE)
             warp_member = Int32(warp_layout_MN.get_hier_coord(warp_idx)[ax] % warp_span)
-            tDcD = ctx.partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, tile_N)))
             sExch = smem_tensor
+        row_limit_m = (
+            Int32(ctx.varlen_manager.len_m(ctx.batch_idx) - ctx.tile_coord_mnkl[0] * tile_M)
+            if const_expr(need_row_mask)
+            else None
+        )
         # Per-subtile fp32 scratch (amax, then dequantized-scale); all subtiles
         # share the same sliced layout so one buffer is reused across the loop.
         sub_layout = tDrSFD_sub0.layout
@@ -583,6 +645,7 @@ class BlockScaleFactorStore(EpiOp):
         tDrScale = cute.make_rmem_tensor(sub_layout, Float32)
         return _SfdRowState(
             tDgSFD,
+            epi_base,
             tDrSFD,
             tDrAmax,
             tDrScale,
@@ -595,6 +658,7 @@ class BlockScaleFactorStore(EpiOp):
             warp_member,
             sExch,
             tDcD,
+            row_limit_m,
         )
 
     @cute.jit
@@ -616,9 +680,14 @@ class BlockScaleFactorStore(EpiOp):
             "stripe; reducing across warps would need smem (unsupported — use a larger "
             "tile_m or a 16-row SF vector)"
         )
-        tDgSFD, limit_m, limit_n = self._sfd_gmem_view(gemm, param, ctx, atom_cols=128)
+        tDgSFD, epi_base, limit_m, limit_n = self._sfd_gmem_view(
+            gemm, param, ctx, atom_rows=const_expr(4 * vec), atom_cols=128
+        )
         tDcSFD = ctx.partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, tile_N)))
-        return _SfdColState(tDgSFD, tDcSFD, limit_m, limit_n, norm_const)
+        row_limit_m = Int32(
+            ctx.varlen_manager.len_m(ctx.batch_idx) - ctx.tile_coord_mnkl[0] * tile_M
+        )
+        return _SfdColState(tDgSFD, epi_base, tDcSFD, limit_m, limit_n, norm_const, row_limit_m)
 
     @cute.jit
     def begin_loop(self, gemm, state, epi_coord):
@@ -626,18 +695,29 @@ class BlockScaleFactorStore(EpiOp):
         consumes it via epi_loop_tensors (no epi_coord there) in
         :meth:`quantize`."""
         if const_expr(self._col_redux_path(gemm.arch)):
-            tDgSFD_cur = cute.group_modes(state.tDgSFD, 3, cute.rank(state.tDgSFD))[
-                None, None, None, epi_coord
-            ]
+            em, en = epi_coord
+            if const_expr(state.epi_base is not None):
+                em, en = state.epi_base[0] + em, state.epi_base[1] + en
+            tDgSFD_cur = state.tDgSFD[None, None, None, em, en]
             tDcSFD_cur = cute.group_modes(state.tDcSFD, 3, cute.rank(state.tDcSFD))[
                 None, None, None, epi_coord
             ]
             return _SfdColLoopState(
-                tDgSFD_cur, tDcSFD_cur, state.limit_m, state.limit_n, state.norm_const
+                tDgSFD_cur,
+                tDcSFD_cur,
+                state.limit_m,
+                state.limit_n,
+                state.norm_const,
+                state.row_limit_m,
             )
         tDrSFD_cur = cute.group_modes(state.tDrSFD, 3, cute.rank(state.tDrSFD))[
             None, None, None, epi_coord
         ]
+        tDcD_cur = (
+            cute.group_modes(state.tDcD, 3, cute.rank(state.tDcD))[None, None, None, epi_coord]
+            if const_expr(state.tDcD is not None)
+            else None
+        )
         xwarp = None
         if const_expr(state.warp_span > 1):
             # Cross-warp amax exchange for this subtile: parity-picked half
@@ -654,9 +734,6 @@ class BlockScaleFactorStore(EpiOp):
                 linear = epi_coord[1] * cnt_m + epi_coord[0]
             else:
                 linear = epi_coord[0] * cnt_n + epi_coord[1]
-            tDcD_cur = cute.group_modes(state.tDcD, 3, cute.rank(state.tDcD))[
-                None, None, None, epi_coord
-            ]
             # Exchange slot = the SF vector's coordinate within the subtile:
             # the vector axis is divided by the vector width, the other axis
             # is per-element.
@@ -671,6 +748,9 @@ class BlockScaleFactorStore(EpiOp):
                 state.warp_span,
                 gemm.epilogue_barrier,
             )
+        row_mask = (
+            (tDcD_cur, state.row_limit_m) if const_expr(state.row_limit_m is not None) else None
+        )
         return _SfdRowLoopState(
             state.tDrAmax,
             state.tDrScale,
@@ -679,6 +759,7 @@ class BlockScaleFactorStore(EpiOp):
             state.lane_stride,
             state.norm_const,
             xwarp,
+            row_mask,
         )
 
     @cute.jit
@@ -702,6 +783,7 @@ class BlockScaleFactorStore(EpiOp):
                 frag,
                 norm_const=loop_state.norm_const,
                 value_dtype=value_dtype,
+                row_limit_m=loop_state.row_limit_m,
             )
         else:
             sfd_quantize_subtile(
@@ -716,6 +798,7 @@ class BlockScaleFactorStore(EpiOp):
                 value_dtype=value_dtype,
                 acc_stride=getattr(gemm, self._acc_mult_attr()),
                 xwarp=loop_state.xwarp,
+                row_mask=loop_state.row_mask,
             )
 
     @staticmethod
@@ -761,7 +844,7 @@ class BlockScaleFactorStore(EpiOp):
             cute.autovec_copy(tDr_flt, tDg_flt)
 
     @cute.jit
-    def _flush_per_subtile(self, gemm, tDgSFD, tDrSFD, epi_tile, limit_m, limit_n):
+    def _flush_per_subtile(self, gemm, tDgSFD, tDrSFD, epi_tile, limit_m, limit_n, epi_base=None):
         """Per-subtile flush with a uniform bounds check. Every epi subtile
         width divides the SF atom coverage along both axes (epi_m divides the
         128-row pad, epi tile N divides the 4*vec atom columns), so each
@@ -775,12 +858,47 @@ class BlockScaleFactorStore(EpiOp):
             for en in cutlass.range_constexpr(cnt_n):
                 if (em + 1) * epi_m_size <= limit_m and (en + 1) * epi_n_size <= limit_n:
                     tDrSFD_cur = tDrSFD_g[None, None, None, (em, en)]
-                    tDgSFD_cur = cute.filter_zeros(tDgSFD[None, None, None, em, en])
+                    g_em = em if const_expr(epi_base is None) else epi_base[0] + em
+                    g_en = en if const_expr(epi_base is None) else epi_base[1] + en
+                    tDgSFD_cur = cute.filter_zeros(tDgSFD[None, None, None, g_em, g_en])
                     self._sf_packed_copy(
                         cute.filter_zeros(tDrSFD_cur),
                         tDgSFD_cur,
                         self._sf_pack_width(tDgSFD_cur),
                     )
+
+    @staticmethod
+    @cute.jit
+    def _store_packed_chunks(tDgSFD, tDr_u8, em_base, en_base, epi_per_half, chunks):
+        """Store static (slot, count) chunks (count in {2, 4}) as aligned
+        STG.16/STG.32. Scalar byte reads keep tDrSFD scalarized in registers."""
+        for slot, count in chunks:
+            wide = cutlass.Uint32 if count == 4 else cutlass.Uint16
+            v = cutlass.Uint32(0)
+            for i in cutlass.range_constexpr(count):
+                v = v | (cutlass.Uint32(tDr_u8[slot + i]) << (8 * i))
+            ptr = cute.filter_zeros(
+                tDgSFD[None, None, None, em_base, en_base + (slot // 2) * epi_per_half]
+            ).iterator
+            cute.recast_tensor(cute.make_tensor(ptr.align(count), cute.make_layout(count)), wide)[
+                0
+            ] = wide(v)
+
+    @cute.jit
+    def _flush_half_atom_packed(
+        self, tDgSFD, tDrSFD_flt, em_base, en_base, tile_n_idx, epi_per_half, half_atoms
+    ):
+        """Pack an odd-half-atom in-bounds row tile (e.g. tile_n=192 -> STG.32 + STG.16,
+        tile_n=64 -> STG.16) into full 4-byte atoms plus one 2-byte half-atom."""
+        tDr_u8 = cute.recast_tensor(tDrSFD_flt, cutlass.Uint8)
+        even = tuple((4 * a, 4) for a in range(half_atoms // 2)) + ((2 * half_atoms - 2, 2),)
+        odd = ((0, 2),) + tuple((2 + 4 * a, 4) for a in range(half_atoms // 2))
+        if const_expr(half_atoms == 1):
+            self._store_packed_chunks(tDgSFD, tDr_u8, em_base, en_base, epi_per_half, even)
+        elif (tile_n_idx & 1) == 0:
+            self._store_packed_chunks(tDgSFD, tDr_u8, em_base, en_base, epi_per_half, even)
+        else:
+            self._store_packed_chunks(tDgSFD, tDr_u8, em_base, en_base, epi_per_half, odd)
 
     @cute.jit
     def end(
@@ -815,23 +933,51 @@ class BlockScaleFactorStore(EpiOp):
         if const_expr(state.warp_span > 1):
             is_leader = is_leader & (state.warp_member == 0)
         # Whole-tile autovec flush only when begin() CTA-tiled the gmem view
-        # (row direction, tile_N covering whole atoms); the col transposed
-        # atom stores per byte anyway, so per-subtile costs nothing extra.
-        whole_tile_ok = const_expr(self.direction == "row" and tile_N % (4 * vec) == 0)
+        # (row direction, tile factoring cleanly into SF atoms); the col
+        # transposed atom stores per byte anyway, so per-subtile costs nothing extra.
+        whole_tile_ok = const_expr(self.direction == "row" and state.epi_base is None)
+        tDrSFD_flt = cute.coalesce(cute.filter_zeros(tDrSFD))
+        epi_m_size = cute.size(epi_tile[0])
+        epi_n_size = cute.size(epi_tile[1])
+        # Partitioning row*(tile_N/vec)+slot with shape == tile_N//vec and
+        # stride == 1 guarantees each thread owns one full contiguous row of SF
+        # slots in N order (excluding multi-row SM120 and interleaved 16dp).
+        half_atom_ok = const_expr(
+            self.direction == "row"
+            and state.epi_base is not None
+            and gemm.cta_tile_shape_mnk[0] == epi_m_size
+            and tile_N % (2 * vec) == 0
+            and tile_N % (4 * vec) != 0
+            and (2 * vec) % epi_n_size == 0
+            and tDrSFD_flt.layout.shape == tile_N // vec
+            and tDrSFD_flt.layout.stride == 1
+        )
         if is_leader and limit_m > 0:
-            if const_expr(whole_tile_ok):
+            if const_expr(whole_tile_ok or half_atom_ok):
                 if limit_m >= gemm.cta_tile_shape_mnk[0] and limit_n >= tile_N:
-                    # Whole tile in bounds: vectorized stores (4 consecutive SF
-                    # slots of a row are consecutive bytes -> 4-byte stores,
-                    # when this thread's slots are actually adjacent).
-                    tDgSFD_flt = cute.filter_zeros(tDgSFD)
-                    self._sf_packed_copy(
-                        cute.filter_zeros(tDrSFD), tDgSFD_flt, self._sf_pack_width(tDgSFD_flt)
-                    )
+                    if const_expr(whole_tile_ok):
+                        tDgSFD_flt = cute.filter_zeros(tDgSFD)
+                        self._sf_packed_copy(
+                            cute.filter_zeros(tDrSFD), tDgSFD_flt, self._sf_pack_width(tDgSFD_flt)
+                        )
+                    else:
+                        self._flush_half_atom_packed(
+                            tDgSFD,
+                            tDrSFD_flt,
+                            state.epi_base[0],
+                            state.epi_base[1],
+                            tile_coord_mnkl[1],
+                            const_expr((2 * vec) // epi_n_size),
+                            const_expr(tile_N // (2 * vec)),
+                        )
                 else:
-                    self._flush_per_subtile(gemm, tDgSFD, tDrSFD, epi_tile, limit_m, limit_n)
+                    self._flush_per_subtile(
+                        gemm, tDgSFD, tDrSFD, epi_tile, limit_m, limit_n, state.epi_base
+                    )
             else:
-                self._flush_per_subtile(gemm, tDgSFD, tDrSFD, epi_tile, limit_m, limit_n)
+                self._flush_per_subtile(
+                    gemm, tDgSFD, tDrSFD, epi_tile, limit_m, limit_n, state.epi_base
+                )
 
 
 @cute.jit
@@ -847,6 +993,7 @@ def sfd_quantize_subtile(
     value_dtype=None,
     acc_stride=1,
     xwarp=None,
+    row_mask=None,
 ):
     """Compute + quantize SF for one subtile and rescale tRS_rD in place.
 
@@ -886,12 +1033,14 @@ def sfd_quantize_subtile(
     # the two-input xorsign form would defeat.
     xorsign = const_expr(gemm.arch != 100)
     for i in cutlass.range(cute.size(tRS_rD), unroll_full=True):
+        val = tRS_rD[i]
+        if const_expr(row_mask is not None):
+            tDcD_cur_m, row_limit_m = row_mask
+            val = val if tDcD_cur_m[acc_stride * i][0] < row_limit_m else Float32(0.0)
         if const_expr(xorsign):
-            tDrAmax[acc_stride * i] = cute.arch.fmax(tDrAmax[acc_stride * i], tRS_rD[i], abs=True)
+            tDrAmax[acc_stride * i] = cute.arch.fmax(tDrAmax[acc_stride * i], val, abs=True)
         else:
-            tDrAmax[acc_stride * i] = cute.arch.fmax(
-                tDrAmax[acc_stride * i], cute.math.absf(tRS_rD[i])
-            )
+            tDrAmax[acc_stride * i] = cute.arch.fmax(tDrAmax[acc_stride * i], cute.math.absf(val))
     if const_expr(lane_span > 1):
         # SF vectors split across lane_span consecutive lane subgroups along
         # the vector's axis: butterfly-combine the per-lane partial amaxes;
@@ -946,19 +1095,30 @@ def sfd_quantize_subtile(
 
 @cute.jit
 def sfd_quantize_subtile_col(
-    gemm, tDgSFD_cur, tDcSFD_cur, vec, limit_m, limit_n, tRS_rD, norm_const=None, value_dtype=None
+    gemm,
+    tDgSFD_cur,
+    tDcSFD_cur,
+    vec,
+    limit_m,
+    limit_n,
+    tRS_rD,
+    norm_const=None,
+    value_dtype=None,
+    row_limit_m=None,
 ):
     """Column-direction variant of sfd_quantize_subtile: one SF byte per
-    (32/16-row block, column). Each column's amax is one
-    ``redux.sync.max.abs.NaN.f32`` across the `vec` lanes of the row group
-    (lane == row within the warp stripe; SM100a, same instruction the CUTLASS
-    C++ ColStore uses — a 5-round shuffle butterfly otherwise). Every lane
-    then rescales its own value and a designated lane per group stores the SF
-    byte. All per-byte stores — the transposed atom puts adjacent columns'
-    bytes 16 B apart, so there is nothing to pack.
+    (32/16-row block, column). Each column's amax reduces across the `vec`
+    lanes of the row group (lane == row within the warp stripe): one
+    ``redux.sync.max.abs.NaN.f32`` on SM100f for full-warp ``vec == 32``
+    (``absf`` + ``REDUX.MAX.S32`` on SM80/90/110/120), or a NaN-propagating
+    shuffle butterfly for sub-warp ``vec < 32``. Every lane then rescales its
+    own value and a designated lane per group stores the SF byte. All per-byte
+    stores — the transposed atom puts adjacent columns' bytes 16 B apart, so
+    there is nothing to pack.
 
-    NaN semantics: redux propagates (a NaN anywhere in the vector poisons the
-    SF byte, matching CUTLASS); the row direction's thread-local FMNMX chain
+    NaN semantics: ``warp_reduce(..., nan=True)`` propagates NaNs on both the
+    redux and butterfly paths (a NaN anywhere in the vector poisons the SF
+    byte, matching CUTLASS); the row direction's thread-local FMNMX chain
     currently drops NaNs instead.
     """
     if const_expr(value_dtype is None):
@@ -971,17 +1131,20 @@ def sfd_quantize_subtile_col(
     sf_dtype = tDgSFD_cur.element_type
     is_e8m0 = const_expr(sf_dtype is cutlass.Float8E8M0FNU)
     # 1-slot scratch for the exact e8m0 integer reciprocal (254 - exponent
-    # byte); scalar setitem to dodge the degenerate-view store bug.
+    # byte).
     tScratchB = cute.make_rmem_tensor(cute.make_layout(1), cutlass.Uint8)
     tScratch_sf = cute.recast_tensor(tScratchB, sf_dtype)
     tScratch_e8 = cute.recast_tensor(tScratchB, cutlass.Float8E8M0FNU)
     lane = cute.arch.lane_idx()
     m_ok = limit_m > 0  # all-or-nothing per CTA (128-row stripes)
     for i in cutlass.range_constexpr(cute.size(tRS_rD)):
-        # Amax over the vec-lane row group; every lane gets it. One
-        # redux.sync.max.abs.NaN on the SM100 family, shuffle butterfly on
-        # arches without fp32 redux (SM120).
-        amax = warp_reduce(tRS_rD[i], cute.arch.fmax, threads_in_group=vec, abs=True, nan=True)
+        # Amax over the vec-lane row group; every lane gets it. Under varlen_m,
+        # mask OOB rows past the sequence end to 0.0 so neither the next sequence's
+        # rows nor bias can contaminate the last partial block's column scale.
+        val = tRS_rD[i]
+        if const_expr(row_limit_m is not None):
+            val = val if tDcSFD_cur[i][0] < row_limit_m else Float32(0.0)
+        amax = warp_reduce(val, cute.arch.fmax, threads_in_group=vec, abs=True, nan=True)
         tScratch_sf[0] = sf_dtype(amax * norm_scaled)
         # One lane per group stores this column's byte; distribute columns
         # round-robin over the group so stores go out in parallel.

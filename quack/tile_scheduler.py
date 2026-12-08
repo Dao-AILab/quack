@@ -6,14 +6,13 @@ from enum import IntEnum
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Uint32, Float32, Boolean, const_expr
+from cutlass import Int32, Int64, Uint32, Float32, Boolean, const_expr
 from cutlass.cute.experimental import iket
 from cutlass.experimental import primitives as prims
 
 
 import quack.utils as utils
 from quack.fast_math import FastDivmod
-from quack.pipeline import PipelineStateWAdvance
 from quack.cute_dsl_utils import mlir_namedtuple
 
 
@@ -67,6 +66,14 @@ def cluster_idx_from_block_idx(
 
 
 @cute.jit
+def cluster_tile_offset(
+    block_mn: cute.Coord, cluster_shape_mnk: cutlass.Constexpr[cute.Shape], *, loc=None, ip=None
+) -> Tuple[Int32, Int32]:
+    """Offset of an initial or stolen CTA inside the *preferred* cluster footprint."""
+    return tuple(Int32(Uint32(b) % s) for b, s in zip(block_mn, cluster_shape_mnk[:2]))
+
+
+@cute.jit
 def get_raster_order_from_option(
     raster_order_option: RasterOrderOption, problem_shape_ncluster_mn: cute.Shape, group_size: Int32
 ) -> RasterOrder:
@@ -85,14 +92,14 @@ def get_raster_order_from_option(
 
 
 class WorkTileInfo:
-    """Drop-in generalization of WorkTileInfo for split-K.
+    """Work tile: tile_idx is (pid_m, pid_n, split_idx, batch_idx), with split_idx a
+    dynamic value only when num_split_k > 1 (a static None otherwise).
 
-    tile_idx is (pid_m, pid_n, split_idx, batch_idx), with split_idx a dynamic value
-    only when num_split_k > 1 (a static None otherwise, keeping the non-split case
-    identical to the DSL class). The DSL's WorkTileInfo asserts exactly 4 dynamic
-    loop-carried values in __new_from_mlir_values__; this one derives the counts from
-    the template so the decoded split-K coordinate can cross persistent-loop
-    boundaries.
+    Stateless: __new_from_mlir_values__ re-derives the tile_idx value count from the
+    template, so any instance can rebuild. cutlass.utils' WorkTileInfo (>= 4.8.1) emits
+    identical code but records the count in __extract_mlir_values__ (a rebuild needs
+    that call on the same object first), and lives in a module the wheel marks for
+    removal.
     """
 
     def __init__(self, tile_idx: cute.Coord, is_valid_tile: Boolean):
@@ -324,8 +331,8 @@ class TileScheduler:
                 else problem_shape_ncluster_mn_swz[0]
             )
             group_size = min(args.group_size, ncluster_fast)
-            group_size_tail = ncluster_fast % group_size
             num_groups_regular = ncluster_fast // group_size
+            group_size_tail = ncluster_fast - num_groups_regular * group_size
             num_clusters_in_group = group_size * ncluster_slow
             if const_expr(args.persistence_mode == PersistenceMode.DYNAMIC):
                 assert args.tile_count_semaphore is not None
@@ -359,7 +366,7 @@ class TileScheduler:
         phantom_retire: Int32,
         sched_smem: Optional[cute.Tensor],
         scheduler_pipeline: Optional[cutlass.pipeline.PipelineAsync],
-        pipeline_state: PipelineStateWAdvance,
+        pipeline_state: cutlass.pipeline.PipelineState,
         throttle_barrier: Optional[cutlass.pipeline.NamedBarrier],
         params: Params,
         *,
@@ -389,11 +396,11 @@ class TileScheduler:
     def to_underlying_arguments(args: TileSchedulerArguments, *, loc=None, ip=None) -> Params:
         return TileScheduler.Params.create(args, loc=loc, ip=ip)
 
-    def _producer_state(self) -> PipelineStateWAdvance:
+    def _producer_state(self) -> cutlass.pipeline.PipelineState:
         """Producer-side view of this warp's consumer pipeline state: same stage
         index/count, phase flipped — the producer's phase is always the consumer's
         phase ^ 1, since each slot is filled exactly once per consume cycle."""
-        return PipelineStateWAdvance(
+        return cutlass.pipeline.PipelineState(
             self._pipeline_state.stages,
             self._pipeline_state.count,
             self._pipeline_state.index,
@@ -449,7 +456,7 @@ class TileScheduler:
             Int32(0),  # phantom_retire (set on a decoded-phantom steal)
             sched_smem,
             scheduler_pipeline,
-            PipelineStateWAdvance(stages, Int32(0), Int32(0), Int32(0)),
+            cutlass.pipeline.PipelineState(stages, Int32(0), Int32(0), Int32(0)),
             throttle_barrier,
             params,
             loc=loc,
@@ -502,7 +509,7 @@ class TileScheduler:
             cid_slow, cid_fast_in_group = divmod(id_in_group, params.group_size_fdd)
         else:  # tail part
             cid_slow, cid_fast_in_group = divmod(id_in_group, params.group_size_tail_fdd)
-        if group_id % 2 == 1:  # serpentine order
+        if (group_id & 1) == 1:  # serpentine order
             ncluster_slow = (
                 params.problem_shape_ncluster_mnl[1]
                 if params.raster_order == RasterOrder.AlongM
@@ -523,12 +530,21 @@ class TileScheduler:
 
     @cute.jit
     def _cluster_id_to_cta_id(
-        self, cid_m: Int32, cid_n: Int32, *, block_zero_only: bool = False, loc=None, ip=None
+        self,
+        cid_m: Int32,
+        cid_n: Int32,
+        rem_mn: Optional[Tuple[Int32, Int32]] = None,
+        *,
+        block_zero_only: bool = False,
+        loc=None,
+        ip=None,
     ) -> Tuple[Int32, Int32]:
         if const_expr(
             block_zero_only or cute.size(self.params.cluster_shape_mnk, loc=loc, ip=ip) == 1
         ):
             bidx_in_cluster = (Int32(0), Int32(0))
+        elif const_expr(rem_mn is not None):
+            bidx_in_cluster = rem_mn
         else:
             # Get the pid from cluster id
             bidx_in_cluster = cute.arch.block_in_cluster_idx()
@@ -542,8 +558,10 @@ class TileScheduler:
         work_idx: Int32,
         bidz: Optional[Int32] = None,
         is_valid: Optional[Boolean] = None,
+        rem_mn: Optional[Tuple[Int32, Int32]] = None,
         *,
         block_zero_only: bool = False,
+        is_dynamic_fetch: cutlass.Constexpr[bool] = False,
         loc=None,
         ip=None,
     ) -> WorkTileInfo:
@@ -613,7 +631,7 @@ class TileScheduler:
             if const_expr(params.ag is not None):
                 cid_m = cid_m + ag_shard * params.ag.nclusters_m_per_shard
             pid_m, pid_n = self._cluster_id_to_cta_id(
-                cid_m, cid_n, block_zero_only=block_zero_only, loc=loc, ip=ip
+                cid_m, cid_n, rem_mn, block_zero_only=block_zero_only, loc=loc, ip=ip
             )
             if const_expr(params.num_split_k == 1):
                 batch_idx = (
@@ -706,7 +724,6 @@ class TileScheduler:
         into this CTA's smem slot (completing the local full barrier), so each warp
         decodes the response and computes the swizzle itself instead of reading
         coordinates decoded once by the scheduler warp."""
-        params = self.params
         iket.range_push("fetch_wait")
         self._scheduler_pipeline.consumer_wait(self._pipeline_state)
         iket.range_pop()
@@ -723,13 +740,29 @@ class TileScheduler:
         # needs the slot; freeing it here lets the scheduler warp recycle the stage
         # for the next query while this warp runs the (possibly expensive, e.g.
         # varlen scan) delinearization.
+        ret = self._decode_clc_grant(bidx, bidy, bidz, valid, loc=loc, ip=ip)
+        iket.range_pop()
+        return ret
+
+    @cute.jit
+    def _decode_clc_grant(self, bidx, bidy, bidz, valid, *, loc=None, ip=None) -> WorkTileInfo:
+        params = self.params
+        # The grant names the *first* CTA of a runtime-sized cluster. All its CTAs
+        # lie in one preferred footprint, but the grant need not start at offset 0.
+        vx, vy = Int32(bidx), Int32(bidy)
+        if const_expr(cute.size(params.cluster_shape_mnk) > 1):
+            bidx_in_cluster = cute.arch.block_in_cluster_idx()
+            vx, vy = vx + bidx_in_cluster[0], vy + bidx_in_cluster[1]
         cluster_idx = (
             Int32(Uint32(bidx) // params.cluster_shape_mnk[0]),
             Int32(Uint32(bidy) // params.cluster_shape_mnk[1]),
             Int32(Uint32(bidz) // params.cluster_shape_mnk[2]),
         )
+        rem_mn = cluster_tile_offset((vx, vy), params.cluster_shape_mnk, loc=loc, ip=ip)
         work_idx, batch_idx = self._cluster_idx_to_work_idx_batch(params, cluster_idx)
-        ret = self._delinearize_work_idx(work_idx, batch_idx, Boolean(valid), loc=loc, ip=ip)
+        ret = self._delinearize_work_idx(
+            work_idx, batch_idx, Boolean(valid), rem_mn, loc=loc, ip=ip
+        )
         if Boolean(valid):
             # Track the last GRANTED work index only (bidx of an invalid
             # response is garbage; trusting it fed the drain a bogus
@@ -743,7 +776,6 @@ class TileScheduler:
                 # INVALID response does NOT: try_cancel fails spuriously
                 # under contention long before the pool is empty.
                 self._phantom_retire = Int32(1)
-        iket.range_pop()
         return ret
 
     @cute.jit
@@ -758,7 +790,15 @@ class TileScheduler:
         self._scheduler_pipeline.producer_acquire(pipeline_state_producer)
         mbar_ptr = self._scheduler_pipeline.producer_get_barrier(pipeline_state_producer)
         lane_idx = cute.arch.lane_idx()
-        if lane_idx < cute.size(params.cluster_shape_mnk):
+        # Arm one full barrier per CTA of the ACTUAL cluster. Under a mixed
+        # preferred/fallback launch this cluster may be fallback-shaped, and
+        # params.cluster_shape_mnk is the (larger) preferred shape — arming a
+        # rank beyond the actual cluster is a mapa to a nonexistent CTA (UB).
+        if const_expr(cute.size(params.cluster_shape_mnk) == 1):
+            num_cluster_ctas = Int32(1)
+        else:
+            num_cluster_ctas = cute.arch.cluster_size()
+        if lane_idx < num_cluster_ctas:
             # Arm each CTA's full barrier: fused arrive (count 1, matching the
             # producer group) + expect_tx(16) for the multicast response.
             cute.arch.mbarrier_arrive_and_expect_tx(mbar_ptr, SCHED_SLOT_BYTES, lane_idx)
@@ -845,6 +885,12 @@ class TileScheduler:
         ):
             params = self.params
             grid_total = Int32(Uint32(cute.arch.grid_dim()[0]) // params.cluster_shape_mnk[0])
+            # Budget is in PREFERRED-cluster work-id units. Only preferred-shaped
+            # clusters drain: gemm_sm100 compiles this call out of the fallback
+            # branch, because a fallback grid with several rows breaks the
+            # monotonicity argument below (ids regress at row crossings) and a
+            # drain there could cancel REAL pending clusters. Fallback retirees
+            # skip the drain; excess phantoms launch as cheap empty waves.
             # Remaining tail <= total work indices - the phantom index we drew.
             # Zero budget unless this cluster retired on a DECODED phantom:
             # retiring on an invalid response says NOTHING about the pool
@@ -883,7 +929,10 @@ class TileScheduler:
                     k = budget  # pool empty: done
 
     def initial_work_tile_info(self, *, loc=None, ip=None) -> WorkTileInfo:
-        return self._delinearize_work_idx(self._current_work_idx, loc=loc, ip=ip)
+        rem_mn = None
+        if const_expr(self.params.persistence_mode == PersistenceMode.CLC):
+            rem_mn = cluster_tile_offset(cute.arch.block_idx()[:2], self.params.cluster_shape_mnk)
+        return self._delinearize_work_idx(self._current_work_idx, rem_mn=rem_mn, loc=loc, ip=ip)
 
     @cute.jit
     def _fetch_next_work_idx(self, *, loc=None, ip=None) -> Int32:
@@ -897,21 +946,31 @@ class TileScheduler:
         elif const_expr(params.persistence_mode == PersistenceMode.DYNAMIC):
             next_work_linear_idx = Int32(0)
             if cute.arch.lane_idx() == 0:
-                # If varlen_m, problem_shape_ncluster_mnl[0] is None, so we use atomic_add
-                # instead of atomic_inc, and at the end of the kernel must reset the semaphore to 0.
+                # If varlen_m, problem_shape_ncluster_mnl[0] is None (exact tile count W is
+                # unknown on host), so use atomic_add(1) here; the unique W-th (final)
+                # fetcher resets tile_count_semaphore back to 0 in
+                # VarlenMTileScheduler._delinearize_work_idx once it learns W.
                 if const_expr(params.problem_shape_ncluster_mnl[0] is not None):
                     next_work_linear_idx = num_persistent_clusters + prims.atomicrmw(
                         prims.AtomicOp.INC,
                         params.tile_count_semaphore.llvm_ptr,
                         Int32(
-                            cute.size(params.problem_shape_ncluster_mnl) * params.num_split_k - 1
+                            params.num_clusters_per_problem_fdd.divisor
+                            * params.problem_shape_ncluster_mnl[2]
+                            * params.num_split_k
+                            - 1
                         ),
                         loc=loc,
                         ip=ip,
                     )
                 else:  # varlen_m
                     next_work_linear_idx = num_persistent_clusters + cute.arch.atomic_add(
-                        params.tile_count_semaphore, Int32(1), loc=loc, ip=ip
+                        params.tile_count_semaphore,
+                        Int32(1),
+                        sem="relaxed",
+                        scope="gpu",
+                        loc=loc,
+                        ip=ip,
                     )
             return cute.arch.shuffle_sync(next_work_linear_idx, 0)
 
@@ -951,11 +1010,13 @@ class TileScheduler:
                     cute.arch.mbarrier_arrive_and_expect_tx(
                         mbar_ptr, SCHED_SLOT_BYTES, peer_cta_rank_in_cluster
                     )
-                    utils.store_shared_remote_x4(
-                        sched_data[0] + bidx_in_cluster,
-                        sched_data[1] + bidy_in_cluster,
-                        sched_data[2],
-                        sched_data[3],
+                    utils.store_shared_remote(
+                        (
+                            sched_data[0] + bidx_in_cluster,
+                            sched_data[1] + bidy_in_cluster,
+                            sched_data[2],
+                            sched_data[3],
+                        ),
                         smem_ptr=self._sched_smem[None, pipeline_idx].iterator,
                         mbar_ptr=mbar_ptr,
                         peer_cta_rank_in_cluster=peer_cta_rank_in_cluster,
@@ -977,13 +1038,17 @@ class TileScheduler:
         params = self.params
         self.num_tiles_executed += Int32(advance_count)
         if const_expr(self._pipeline_state is not None and advance_count > 1):
-            self._pipeline_state.advance_iters(advance_count - 1)
+            self._pipeline_state.advance(advance_count - 1)
         if const_expr(params.persistence_mode in [PersistenceMode.STATIC, PersistenceMode.DYNAMIC]):
             # We assume here that advance_count is 1 for scheduler_warp
             if is_scheduler_warp:
                 self._current_work_idx = self._fetch_next_work_idx(loc=loc, ip=ip)
                 work_tile_info = self._delinearize_work_idx(
-                    self._current_work_idx, block_zero_only=True, loc=loc, ip=ip
+                    self._current_work_idx,
+                    block_zero_only=True,
+                    is_dynamic_fetch=const_expr(params.persistence_mode == PersistenceMode.DYNAMIC),
+                    loc=loc,
+                    ip=ip,
                 )
                 self.write_work_tile_to_smem(work_tile_info, loc=loc, ip=ip)
         elif const_expr(params.persistence_mode == PersistenceMode.CLC):
@@ -1204,8 +1269,10 @@ class TriangularTileScheduler(TileScheduler):
         work_idx: Int32,
         bidz: Optional[Int32] = None,
         is_valid: Optional[Boolean] = None,
+        rem_mn: Optional[Tuple[Int32, Int32]] = None,
         *,
         block_zero_only: bool = False,
+        is_dynamic_fetch: cutlass.Constexpr[bool] = False,
         loc=None,
         ip=None,
     ) -> WorkTileInfo:
@@ -1233,7 +1300,7 @@ class TriangularTileScheduler(TileScheduler):
                 cluster_id_in_problem = Int32(cluster_id_in_problem)  # divmod returns IntValue
             cid_m, cid_n = self._swizzle_cta(cluster_id_in_problem, loc=loc, ip=ip)
             pid_m, pid_n = self._cluster_id_to_cta_id(
-                cid_m, cid_n, block_zero_only=block_zero_only, loc=loc, ip=ip
+                cid_m, cid_n, rem_mn, block_zero_only=block_zero_only, loc=loc, ip=ip
             )
             batch_idx = bidz_
         tile_coord_mnkl = (pid_m, pid_n, None, batch_idx)
@@ -1250,6 +1317,7 @@ class VarlenMTileSchedulerArguments:
     tile_shape_mn: cutlass.Constexpr[cute.Shape]
     cluster_shape_mnk: cutlass.Constexpr[cute.Shape]
     tile_count_semaphore: Optional[cute.Pointer] = None
+    batch_idx_permute: Optional[cute.Tensor] = None
     persistence_mode: cutlass.Constexpr[PersistenceMode] = PersistenceMode.NONE
     num_split_k: cutlass.Constexpr[int] = 1
 
@@ -1269,6 +1337,7 @@ class VarlenMTileScheduler(TileScheduler):
         num_clusters_in_group_fdd: FastDivmod
         tile_shape_mn: cutlass.Constexpr[cute.Shape]
         tile_count_semaphore: Optional[cute.Pointer]
+        batch_idx_permute: Optional[cute.Tensor]
         cluster_shape_mnk: cutlass.Constexpr[cute.Shape]
         persistence_mode: cutlass.Constexpr[PersistenceMode]
         num_split_k: cutlass.Constexpr[int] = 1
@@ -1278,7 +1347,6 @@ class VarlenMTileScheduler(TileScheduler):
         def create(
             args: TileSchedulerArguments, *, loc=None, ip=None
         ) -> "VarlenMTileScheduler.Params":
-            assert args.num_split_k == 1, "split_k is not supported by VarlenMTileScheduler"
             # problem_shape_ntile_mnl[0] will be None for VarlenM
             problem_shape_ntile_mn = cute.select(args.problem_shape_ntile_mnl, mode=[0, 1])
             problem_shape_ncluster_mn = (
@@ -1288,10 +1356,12 @@ class VarlenMTileScheduler(TileScheduler):
             problem_shape_ncluster_mnl = problem_shape_ncluster_mn + (
                 args.problem_shape_ntile_mnl[2],
             )
+            # Keep raster_order compile-time Constexpr so FastDivmod fields specialize cleanly:
+            # Heuristic picks AlongN because ncluster_n is statically host-known.
             raster_order = const_expr(
                 RasterOrder.AlongM
                 if args.raster_order == RasterOrderOption.AlongM
-                else RasterOrder.AlongN  # For Heuristic we also use AlongN
+                else RasterOrder.AlongN
             )
             ncluster_fast = problem_shape_ncluster_mn[
                 0 if raster_order == RasterOrder.AlongM else 1
@@ -1325,8 +1395,10 @@ class VarlenMTileScheduler(TileScheduler):
                 args.tile_count_semaphore
                 if const_expr(args.persistence_mode == PersistenceMode.DYNAMIC)
                 else None,
+                args.batch_idx_permute,
                 args.cluster_shape_mnk,
                 args.persistence_mode,
+                args.num_split_k,
             )
 
     @staticmethod
@@ -1360,8 +1432,17 @@ class VarlenMTileScheduler(TileScheduler):
         # achieved by adversarial lengths ≡ 1 (mod block), so no smaller grid is safe
         # without per-batch seqlens (a too-small grid = tiles with no work index =
         # wrong results under CLC). cancel_pending_tail makes the padding slots cheap.
-        total_clusters_m_max = (params.total_m + num_batch * (block_size - 1)) // block_size
-        total_clusters_max = total_clusters_m_max * params.problem_shape_ncluster_mnl[1]
+        # 64-bit numerator: at block_size=512 (cluster_M=4, cta tile_m=128),
+        # 2^22 one-row sequences give total_m + L*(block-1) = 2^31, which wraps
+        # Int32 negative even though the true cluster count (2^22) fits easily.
+        total_clusters_m_max = (Int64(params.total_m) + Int64(num_batch) * (block_size - 1)) // (
+            block_size
+        )
+        total_clusters_max = Int32(
+            total_clusters_m_max
+            * Int64(params.problem_shape_ncluster_mnl[1])
+            * Int64(params.num_split_k)
+        )
         if const_expr(params.persistence_mode in [PersistenceMode.NONE, PersistenceMode.CLC]):
             return (
                 params.cluster_shape_mnk[0] * total_clusters_max,
@@ -1404,7 +1485,7 @@ class VarlenMTileScheduler(TileScheduler):
             )
             cid_slow = id_in_group // group_size_actual
             cid_fast_in_group = id_in_group - cid_slow * group_size_actual
-        if group_id % 2 == 1:  # serpentine order
+        if (group_id & 1) == 1:  # serpentine order
             ncluster_slow = (
                 params.problem_shape_ncluster_mnl[1]
                 if params.raster_order == RasterOrder.AlongM
@@ -1422,17 +1503,25 @@ class VarlenMTileScheduler(TileScheduler):
         self, lane: Int32, bidb_start: Int32, block_size: cutlass.Constexpr[int]
     ) -> Int32:
         num_batch = self.params.problem_shape_ncluster_mnl[2]
-        batch_idx = lane + bidb_start
-        cur_cu_seqlen = Int32(0)
-        if batch_idx <= num_batch:
-            cur_cu_seqlen = self.params.cu_seqlens_m[batch_idx]
-        next_cu_seqlen = cute.arch.shuffle_sync_down(cur_cu_seqlen, offset=1)
-        seqlen = next_cu_seqlen - cur_cu_seqlen
-        return (
-            cute.ceil_div(seqlen, block_size)
-            if batch_idx < num_batch and lane < cute.arch.WARP_SIZE - 1
-            else Int32(0)
-        )
+        if const_expr(self.params.batch_idx_permute is None):
+            batch_idx = lane + bidb_start
+            cur_cu_seqlen = Int32(0)
+            if batch_idx <= num_batch:
+                cur_cu_seqlen = self.params.cu_seqlens_m[batch_idx]
+            next_cu_seqlen = cute.arch.shuffle_sync_down(cur_cu_seqlen, offset=1)
+            seqlen = next_cu_seqlen - cur_cu_seqlen
+            return (
+                cute.ceil_div(seqlen, block_size)
+                if batch_idx < num_batch and lane < cute.arch.WARP_SIZE - 1
+                else Int32(0)
+            )
+        else:
+            step_idx = lane + bidb_start
+            seqlen = Int32(0)
+            if step_idx < num_batch:
+                b = self.params.batch_idx_permute[step_idx]
+                seqlen = self.params.cu_seqlens_m[b + 1] - self.params.cu_seqlens_m[b]
+            return cute.ceil_div(seqlen, block_size) if step_idx < num_batch else Int32(0)
 
     @cute.jit
     def _delinearize_work_idx(
@@ -1440,8 +1529,10 @@ class VarlenMTileScheduler(TileScheduler):
         work_idx: Int32,
         bidz: Optional[Int32] = None,  # not used
         is_valid_: Optional[Boolean] = None,
+        rem_mn: Optional[Tuple[Int32, Int32]] = None,
         *,
         block_zero_only: bool = False,
+        is_dynamic_fetch: cutlass.Constexpr[bool] = False,
         loc=None,
         ip=None,
     ) -> WorkTileInfo:
@@ -1451,7 +1542,13 @@ class VarlenMTileScheduler(TileScheduler):
         num_batch = self.params.problem_shape_ncluster_mnl[2]
         block_size = params.tile_shape_mn[0] * params.cluster_shape_mnk[0]
         batch_idx = self._current_batch_idx
-        next_tile_idx = work_idx
+        if const_expr(params.num_split_k == 1):
+            next_tile_idx = work_idx
+            split_idx = None
+        else:
+            # Split index is fastest-varying so sibling splits of an output tile are adjacent.
+            next_tile_idx = work_idx // params.num_split_k
+            split_idx = work_idx - next_tile_idx * params.num_split_k
 
         problems_end_tile = self._num_work_idx_before_cur_batch
         # Pre-init: assigned under a dynamic `if` below, but read outside it (DSL
@@ -1481,6 +1578,11 @@ class VarlenMTileScheduler(TileScheduler):
         )
         if is_valid:
             if need_scan:
+                # Fallback grants can cross a raster row and go backwards. Don't
+                # resume a forward-only batch scan past the requested work id.
+                if next_tile_idx < problems_end_tile:
+                    batch_idx = Int32(0)
+                    problems_end_tile = Int32(0)
                 while problems_end_tile <= next_tile_idx:
                     num_clusters_m = self._get_num_m_blocks(
                         lane_idx, bidb_start=batch_idx, block_size=block_size
@@ -1492,9 +1594,36 @@ class VarlenMTileScheduler(TileScheduler):
                         num_clusters_cumulative, cute.arch.WARP_SIZE - 1
                     )
                     problems_end_tile += clusters_in_problems
+                    step_stride = const_expr(
+                        cute.arch.WARP_SIZE - 1
+                        if params.batch_idx_permute is None
+                        else cute.arch.WARP_SIZE
+                    )
                     if problems_end_tile <= next_tile_idx:
-                        batch_idx += cute.arch.WARP_SIZE - 1
+                        batch_idx += step_stride
                     if batch_idx >= num_batch:
+                        if const_expr(is_dynamic_fetch):
+                            # problems_end_tile is the exact total cluster count T across all
+                            # num_batch groups, so total_work == W. Across the whole grid,
+                            # exactly W dynamic fetches happen (max(W - P, 0) valid +
+                            # min(W, P) terminating), so the unique cluster receiving
+                            # work_idx == W + P - 1 is strictly the final atomic_add(sem, 1).
+                            total_work = problems_end_tile * params.num_split_k
+                            num_persistent_clusters = Int32(
+                                Uint32(cute.arch.grid_dim()[2]) // params.cluster_shape_mnk[2]
+                            )
+                            if (
+                                work_idx == total_work + num_persistent_clusters - 1
+                                and lane_idx == 0
+                            ):
+                                cute.arch.atomic_exch(
+                                    params.tile_count_semaphore,
+                                    Int32(0),
+                                    sem="relaxed",
+                                    scope="gpu",
+                                    loc=loc,
+                                    ip=ip,
+                                )
                         batch_idx = Int32(num_batch)
                         problems_end_tile = next_tile_idx + 1
                 if batch_idx < num_batch:
@@ -1531,9 +1660,12 @@ class VarlenMTileScheduler(TileScheduler):
             cluster_id_in_problem = next_tile_idx - num_work_idx_before_cur_batch
             cid_m, cid_n = self._swizzle_cta(cluster_id_in_problem, num_clusters_m, loc=loc, ip=ip)
         pid_m, pid_n = self._cluster_id_to_cta_id(
-            cid_m, cid_n, block_zero_only=block_zero_only, loc=loc, ip=ip
+            cid_m, cid_n, rem_mn, block_zero_only=block_zero_only, loc=loc, ip=ip
         )
-        tile_coord_mnkl = (pid_m, pid_n, None, batch_idx)
+        out_batch_idx = batch_idx
+        if const_expr(params.batch_idx_permute is not None):
+            out_batch_idx = params.batch_idx_permute[batch_idx] if is_valid else Int32(num_batch)
+        tile_coord_mnkl = (pid_m, pid_n, split_idx, out_batch_idx)
         self._current_batch_idx = batch_idx
         self._num_work_idx_before_cur_batch = num_work_idx_before_cur_batch
         self._cur_batch_end = cur_batch_end

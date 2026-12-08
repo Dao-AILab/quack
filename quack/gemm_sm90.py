@@ -24,14 +24,14 @@ from cutlass.tensor_utils import LayoutEnum
 
 from quack import layout_utils
 from quack import pipeline_checks
+from quack.cute_dsl_utils import per_cta_smem_capacity
 from quack.gemm_base import GemmTmaBase, NamedBarrierGemm, reinterpret_packed_fp6
 from quack.gemm_config import SplitKMode
 from quack.operand_transform.transform import TransformAOperand
 from quack.tile_scheduler import TileSchedulerOptions, ag_wait_m_tile
 from quack.varlen_utils import VarlenArguments, VarlenManager
 
-# return PipelineStateWAdvance instead of PipelineState
-from quack.pipeline import PipelineAsync as QuackPipelineAsync, make_pipeline_state
+from quack.pipeline import PipelineAsync as QuackPipelineAsync
 import quack.copy_utils as copy_utils
 import quack.sm90_utils as quack_sm90_utils
 
@@ -578,14 +578,6 @@ class GemmSm90(GemmTmaBase):
             mA, mB, mD, mC, epilogue_args = self.rotate_batch_last(
                 mA, mB, mD, mC, epilogue_args, append_batch_if_2d=const_expr(varlen_args is None)
             )
-
-            # Concat layout: interleave the non-contiguous dim (detected via leading_dim).
-            mA, mB, mD, mC = [
-                layout_utils.concat_to_interleave(mT, 1 - mT.leading_dim)
-                if const_expr(name in self.concat_layout and mT is not None)
-                else mT
-                for name, mT in [("A", mA), ("B", mB), ("out", mD), ("C", mC)]
-            ]
         else:
             # Layout-owning transform: mA (the storage blob) and mAuxA cross
             # kernel-native and untouched; B/D/C are ordinary operands and
@@ -732,18 +724,21 @@ class GemmSm90(GemmTmaBase):
             # share one scale), which TMA can't express in E8M0/E4M3 element
             # units; Int16 internal type views each 512-B atom as 256 x Int16
             # boxes (same trick as the SM100 path and the CUTLASS SM120 example).
-            tma_atom_sfa, tma_tensor_sfa = cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileG2SOp(),
+            # Non-multicast atoms (mcast_dim=1): blockscaled here is SM120-only
+            # and GemmSm120 asserts a 1x1 cluster, so the copy sites' cluster
+            # layouts are size 1 and atom and copy site agree.
+            tma_atom_sfa, tma_tensor_sfa = self._make_tma_atoms_and_tensors(
                 mSFA,
                 sfa_smem_layout,
                 (self.cta_tile_shape_mnk[0], self.cta_tile_shape_mnk[2]),
+                1,
                 internal_type=cutlass.Int16,
             )
-            tma_atom_sfb, tma_tensor_sfb = cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileG2SOp(),
+            tma_atom_sfb, tma_tensor_sfb = self._make_tma_atoms_and_tensors(
                 mSFB,
                 sfb_smem_layout,
                 (self.cta_tile_shape_mnk[1], self.cta_tile_shape_mnk[2]),
+                1,
                 internal_type=cutlass.Int16,
             )
             self.num_tma_load_bytes += cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
@@ -776,9 +771,13 @@ class GemmSm90(GemmTmaBase):
             mA, mB, mD, scheduler_args, varlen_args, epilogue_args
         )
         tile_sched_params = TileSchedulerCls.to_underlying_arguments(tile_sched_args)
-        grid = TileSchedulerCls.get_grid_shape(
-            tile_sched_params, scheduler_args.max_active_clusters
-        )
+        # max_active_clusters assumes 1 CTA/SM; with occupancy > 1 (launched with
+        # min_blocks_per_mp=occupancy) a persistent grid must scale with it,
+        # else the second resident CTA per SM is never launched.
+        max_active_clusters = scheduler_args.max_active_clusters
+        if const_expr(self.occupancy > 1):
+            max_active_clusters = max_active_clusters * self.occupancy
+        grid = TileSchedulerCls.get_grid_shape(tile_sched_params, max_active_clusters)
 
         epi_smem_size = cute.cosize(self.epi_smem_layout_staged) if mD is not None else 0
         epi_c_smem_size = cute.cosize(self.epi_c_smem_layout_staged) if mC is not None else 0
@@ -866,6 +865,11 @@ class GemmSm90(GemmTmaBase):
             # occupancy > 1 (e.g. W4 decode shapes) needs the launch bound so
             # ptxas caps registers for 2 resident CTAs
             min_blocks_per_mp=self.occupancy,
+            # _compute_stages fills capacity // occupancy per CTA, so the DSL's
+            # auto carveout here is 100% (W4 decode: 2 x (113 + 1) KiB = 228 KiB).
+            # Pass it explicitly: the auto path needs a live device matching the
+            # target, which GPU-blind async-compile workers do not have.
+            preferred_smem_carveout=100 if self.occupancy > 1 else None,
             use_pdl=self.use_pdl,
         )
         return
@@ -967,9 +971,9 @@ class GemmSm90(GemmTmaBase):
         if const_expr(self.is_persistent):
             sched_pipeline = self.make_sched_pipeline(
                 cluster_layout_mnk,
-                # split_k > 1 makes per-tile k-tile counts dynamic, so pingpong consumes
-                # work tiles one at a time, exactly like varlen_k.
-                varlen_k=varlen_k or self.split_k > 1,
+                # varlen_k / split_k > 1 make per-tile k-tile counts dynamic, so pingpong
+                # consumes work tiles one at a time instead of skipping alternate slots.
+                consume_every_slot=varlen_k or self.split_k > 1,
             )
             # Keep scheduler scratch out of SharedStorage. A small buffer before
             # the 1024-byte aligned epilogue tensors can add a 1 KiB pad; CLC
@@ -1039,18 +1043,22 @@ class GemmSm90(GemmTmaBase):
                 # PDL: wait for prior kernel before any TMA loads (matches cutlass C++ sm90 mainloop producer)
                 if const_expr(self.use_pdl):
                     prims.griddepcontrol(prims.GridDepAction.WAIT)
-                # block_copy's lowering wants the coordinate held fixed by the
-                # multicast mask: A is same-M across N peers, while B is
-                # same-N across M peers. Degenerate cluster dimensions are
-                # left for the compiler lowering to simplify.
-                a_tma_multicast = {
-                    "cluster_shape": self.cluster_shape_mnk[:2],
-                    "multicast_dim": "M",
-                }
-                b_tma_multicast = {
-                    "cluster_shape": self.cluster_shape_mnk[:2],
-                    "multicast_dim": "N",
-                }
+                # Multicast geometry for the load TMA copies: the atoms carry
+                # the multicast op + box split, and each copy site partitions
+                # over its operand's CTA layout with the matching mask. A-side
+                # operands are same-M across N peers, B same-N across M peers.
+                cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+                block_in_cluster_coord_mnk = cluster_layout_mnk.get_flat_coord(cta_rank_in_cluster)
+                a_mcast_mask = cute.make_layout_image_mask(
+                    cluster_layout_mnk, block_in_cluster_coord_mnk, mode=1
+                )
+                b_mcast_mask = cute.make_layout_image_mask(
+                    cluster_layout_mnk, block_in_cluster_coord_mnk, mode=0
+                )
+                a_mcast_mask = a_mcast_mask if self.is_a_mcast else 0
+                b_mcast_mask = b_mcast_mask if self.is_b_mcast else 0
+                a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_mnk, (0, None, 0)).shape)
+                b_cta_layout = cute.make_layout(cute.slice_(cluster_layout_mnk, (None, 0, 0)).shape)
 
                 # Persistent tile scheduling loop
                 is_scheduler_warp = self.num_ab_load_warps == 1 or warp_idx == self.ab_load_warp_id
@@ -1059,7 +1067,7 @@ class GemmSm90(GemmTmaBase):
                 tile_scheduler = TileSchedulerCls()
                 work_tile = tile_scheduler.initial_work_tile_info()
                 ag_last_gate = Int32(-1)  # 1-entry satisfied-gate cache (see ag_wait_m_tile)
-                ab_producer_state = make_pipeline_state(
+                ab_producer_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Producer, self.ab_stage
                 )
                 while work_tile.is_valid_tile:
@@ -1088,11 +1096,13 @@ class GemmSm90(GemmTmaBase):
                     if const_expr(a_owned):
                         # the transform owns A's gmem interpretation
                         gA_owned = self.transform_a.a_gmem_slice(mA_mkl, tile_coord_mnkl, batch_idx)
-                        copy_A = copy_utils.tma_get_block_copy_fn(
+                        copy_A, _, _ = copy_utils.tma_get_copy_fn(
                             tma_atom_a,
+                            cta_coord=block_in_cluster_coord_mnk[1],
+                            cta_layout=a_cta_layout,
                             src_tensor=gA_owned,
                             dst_tensor=sA,
-                            tma_multicast=a_tma_multicast,
+                            mcast_mask=a_mcast_mask,
                         )
                     elif const_expr(not self.gather_A):
                         mA_mk = varlen_manager.offset_batch_A(mA_mkl, batch_idx)
@@ -1103,11 +1113,13 @@ class GemmSm90(GemmTmaBase):
                             (tile_coord_mnkl[0], None),
                         )
                         #  TMA load A partition_S/D
-                        copy_A = copy_utils.tma_get_block_copy_fn(
+                        copy_A, _, _ = copy_utils.tma_get_copy_fn(
                             tma_atom_a,
+                            cta_coord=block_in_cluster_coord_mnk[1],
+                            cta_layout=a_cta_layout,
                             src_tensor=gA_mk,
                             dst_tensor=sA,
-                            tma_multicast=a_tma_multicast,
+                            mcast_mask=a_mcast_mask,
                         )
                     else:
                         copy_A, prefetch_A = self._make_gather_A_copy(
@@ -1115,18 +1127,20 @@ class GemmSm90(GemmTmaBase):
                         )
                     copy_AuxA = None
                     if const_expr(self.aux_a is not None):
-                        # aux A-side operand: one box per k-tile alongside A/B
+                        # aux A-side operand: one box per k-tile alongside A/B.
+                        # Small-box aux operands (e.g. 128 B scale strips) may
+                        # opt out of the A-side multicast: each CTA loads its
+                        # own copy instead of splitting the box, matching the
+                        # non-multicast atom its make_tma built.
                         gAux = self.aux_a.gmem_slice(mAuxA_mkl, tile_coord_mnkl, batch_idx)
-                        copy_AuxA = copy_utils.tma_get_block_copy_fn(
+                        aux_multicast = const_expr(getattr(self.aux_a, "multicast", True))
+                        copy_AuxA, _, _ = copy_utils.tma_get_copy_fn(
                             tma_atom_aux_a,
+                            cta_coord=block_in_cluster_coord_mnk[1] if aux_multicast else 0,
+                            cta_layout=a_cta_layout if aux_multicast else cute.make_layout(1),
                             src_tensor=gAux,
                             dst_tensor=sAuxA,
-                            # small-box aux operands (e.g. 128 B scale strips)
-                            # may opt out of the A-side multicast: each CTA
-                            # loads its own copy instead of splitting the box
-                            tma_multicast=a_tma_multicast
-                            if const_expr(getattr(self.aux_a, "multicast", True))
-                            else None,
+                            mcast_mask=a_mcast_mask if aux_multicast else 0,
                         )
                     # (bN, bK, RestK)
                     gB_nk = cute.local_tile(
@@ -1135,11 +1149,13 @@ class GemmSm90(GemmTmaBase):
                         (tile_coord_mnkl[1], None),
                     )
                     # TMA load B partition_S/D
-                    copy_B = copy_utils.tma_get_block_copy_fn(
+                    copy_B, _, _ = copy_utils.tma_get_copy_fn(
                         tma_atom_b,
+                        cta_coord=block_in_cluster_coord_mnk[0],
+                        cta_layout=b_cta_layout,
                         src_tensor=gB_nk,
                         dst_tensor=sB,
-                        tma_multicast=b_tma_multicast,
+                        mcast_mask=b_mcast_mask,
                     )
                     len_k = varlen_manager.len_k(batch_idx)
                     k_tile_total = cute.ceil_div(len_k, self.cta_tile_shape_mnk[2])
@@ -1243,35 +1259,47 @@ class GemmSm90(GemmTmaBase):
             )
             c_tile_cnt = cute.size(self.epi_tile_shape)
 
-            ab_read_state = make_pipeline_state(pipeline.PipelineUserType.Consumer, self.ab_stage)
+            ab_read_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Consumer, self.ab_stage
+            )
             epi_store_pipeline = self.make_epi_store_pipeline()
-            epi_read_state = make_pipeline_state(
+            epi_read_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.epi_c_stage
             )
-            epi_producer_state = make_pipeline_state(
+            epi_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.epi_c_stage
             )
+            # PDL: the varlen initial-work scan reads cu_seqlens from gmem
+            # the predecessor may still be writing; decoding (and caching) a
+            # stale partition desyncs the math warps from the load warp.
+            # Varlen only: dense decode reads no gmem.
+            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
+                prims.griddepcontrol(prims.GridDepAction.WAIT)
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
             if const_expr(self.pingpong):
                 if warp_idx >= 4:
                     # Advance 2nd Math WG pipeline states to the end of 1st Math WG
                     if const_expr(not varlen_k and self.split_k == 1):
-                        epi_read_state.advance_iters(c_tile_cnt)
-                        epi_producer_state.advance_iters(c_tile_cnt)
-                        ab_read_state.advance_iters(k_tile_cnt_static)
+                        epi_read_state.advance(c_tile_cnt)
+                        epi_producer_state.advance(c_tile_cnt)
+                        ab_read_state.advance(k_tile_cnt_static)
+                        tile_scheduler.advance_to_next_work()
+                        work_tile = tile_scheduler.get_current_work()
                     else:
                         # varlen_k and split_k > 1 both make the per-tile k-tile count dynamic
                         batch_idx_pp, split_idx_pp = (
                             work_tile.tile_idx[3],
                             work_tile.tile_idx[2],
                         )
+                        if not work_tile.is_valid_tile:
+                            # Padding cluster: cu_seqlens read must stay in bounds
+                            batch_idx_pp = Int32(0)
                         len_k = varlen_manager.len_k(batch_idx=batch_idx_pp)
                         k_tile_total = cute.ceil_div(len_k, self.cta_tile_shape_mnk[2])
                         _, k_tile_cnt = tile_scheduler.get_split_k_tile_range(
                             k_tile_total, split_idx_pp
                         )
-                        ab_read_state.advance_iters(k_tile_cnt)
                         # Under split-K, only finalizer tiles run the epilogue (and thus
                         # produce/consume C stages); the peer advance must match.
                         c_cnt = Int32(c_tile_cnt)
@@ -1280,11 +1308,12 @@ class GemmSm90(GemmTmaBase):
                         ):
                             if split_idx_pp != self.split_k - 1:
                                 c_cnt = Int32(0)
-                        epi_read_state.advance_iters(c_cnt)
-                        epi_producer_state.advance_iters(c_cnt)
-                    # TODO: do we need to check if work_tile is valid?
-                    tile_scheduler.advance_to_next_work()
-                    work_tile = tile_scheduler.get_current_work()
+                        if work_tile.is_valid_tile:
+                            ab_read_state.advance(k_tile_cnt)
+                            epi_read_state.advance(c_cnt)
+                            epi_producer_state.advance(c_cnt)
+                            tile_scheduler.advance_to_next_work()
+                            work_tile = tile_scheduler.get_current_work()
             while work_tile.is_valid_tile:
                 # (pid_m, pid_n, split_idx | None, batch_idx), decoded by the scheduler
                 tile_coord_mnkl = work_tile.tile_idx
@@ -1438,6 +1467,7 @@ class GemmSm90(GemmTmaBase):
                     self.epilogue_barrier,
                     tidx,
                     is_tma_warp,
+                    varlen_manager=varlen_manager,
                 )
 
                 if const_expr(self.pingpong):
@@ -1455,9 +1485,9 @@ class GemmSm90(GemmTmaBase):
                 else:  # Skip a tile for pingpong
                     # Update starting load/store/mainloop pipeline states for the next tile
                     if const_expr(not varlen_k and self.split_k == 1):
-                        epi_read_state.advance_iters(c_tile_cnt)
-                        epi_producer_state.advance_iters(c_tile_cnt)
-                        ab_read_state.advance_iters(k_tile_cnt_static)
+                        epi_read_state.advance(c_tile_cnt)
+                        epi_producer_state.advance(c_tile_cnt)
+                        ab_read_state.advance(k_tile_cnt_static)
                         tile_scheduler.advance_to_next_work(advance_count=self.mma_warp_groups)
                         work_tile = tile_scheduler.get_current_work()
                     else:
@@ -1473,7 +1503,7 @@ class GemmSm90(GemmTmaBase):
                             _, k_tile_cnt = tile_scheduler.get_split_k_tile_range(
                                 k_tile_total, split_idx_pp
                             )
-                            ab_read_state.advance_iters(k_tile_cnt)
+                            ab_read_state.advance(k_tile_cnt)
                             # Under split-K, only finalizer tiles run the epilogue (and
                             # thus produce/consume C stages); the peer advance must match.
                             c_cnt = Int32(c_tile_cnt)
@@ -1482,8 +1512,8 @@ class GemmSm90(GemmTmaBase):
                             ):
                                 if split_idx_pp != self.split_k - 1:
                                     c_cnt = Int32(0)
-                            epi_read_state.advance_iters(c_cnt)
-                            epi_producer_state.advance_iters(c_cnt)
+                            epi_read_state.advance(c_cnt)
+                            epi_producer_state.advance(c_cnt)
                             tile_scheduler.advance_to_next_work()
                             work_tile = tile_scheduler.get_current_work()
                 # End of persistent scheduler loop
@@ -1933,14 +1963,14 @@ class GemmSm90(GemmTmaBase):
             number_of_threads=2 * self.num_threads_per_warp_group,
         )
 
-    def make_sched_pipeline(self, cluster_layout_mnk: cute.Layout, varlen_k: bool):
+    def make_sched_pipeline(self, cluster_layout_mnk: cute.Layout, consume_every_slot: bool):
         sched_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
         cluster_size = cute.size(cluster_layout_mnk)
-        # Each warp will contribute 1 to the arrive count
-        # If pingpong and varlen_k, then all 8 mma warps will participate in the scheduler barrier
-        # at each round. If pingpong and not varlen_k, then only 4 mma warp will participate.
+        # Each warp will contribute 1 to the arrive count.
+        # When pingpong consumes every slot (varlen_k, split_k, CLC), all 8 mma warps
+        # participate in each scheduler round; in skip mode only 4 mma warps do.
         sched_consumer_warps_per_cta = (
-            self.mma_warp_groups if not (self.pingpong and not varlen_k) else 1
+            self.mma_warp_groups if not (self.pingpong and not consume_every_slot) else 1
         ) * 4 + self.num_ab_load_warps
         consumer_arrive_cnt = sched_consumer_warps_per_cta * cluster_size
         # One arrive per consumer warp (elected lane); consumer_mask=0 routes every CTA
@@ -2062,10 +2092,20 @@ class GemmSm90(GemmTmaBase):
             1024 if ab_extra_bytes_per_stage % 1024 else 0
         )
 
-        remaining_bytes = (
-            smem_capacity // occupancy - mbar_helpers_bytes - align_pad_bytes - epi_bytes
-        )
+        per_cta_smem = per_cta_smem_capacity(smem_capacity, occupancy)
+        remaining_bytes = per_cta_smem - mbar_helpers_bytes - align_pad_bytes - epi_bytes
         ab_stage = remaining_bytes // ab_bytes_per_stage
+        # If initial epi_stage leaves < 1 AB stage on a tight budget (e.g. SM120
+        # occupancy-2 with a large M tile), trade D stages down to 1 before rejecting.
+        while ab_stage < 1 and epi_stage > 1 and epi_bytes_per_stage > 0:
+            epi_stage -= 1
+            remaining_bytes += epi_bytes_per_stage
+            ab_stage = remaining_bytes // ab_bytes_per_stage
+        if ab_stage < 1:
+            raise ValueError(
+                f"SMEM budget ({per_cta_smem} B at occupancy={occupancy}) cannot fit 1 AB stage "
+                f"({ab_bytes_per_stage} B) + epilogue/helpers"
+            )
 
         # Refine epilogue stages with the smem left below one more A/B stage,
         # C first (one extra C stage measured ~2.6% on dgated at

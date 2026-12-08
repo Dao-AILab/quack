@@ -980,6 +980,28 @@ def test_rmsnorm_bwd_tuned_dispatch():
     torch.testing.assert_close(dw, dw_ref, atol=2 * TOLERANCES[dtype], rtol=1e-3)
 
 
+def test_rmsnorm_fwd_config_narrow_rows_tpr():
+    """LayerNorm keeps 1 warp/row up to N=1536 across architectures and dtypes; RMSNorm
+    bumps to tpr=64 above N=1024, and both use tpr=64 for 1536 < N <= 2048."""
+
+    def tpr(N, width, arch_major, is_layernorm):
+        return RmsNormFwdConfig.from_analytical_heuristic(
+            N, width, arch_major=arch_major, arch_minor=0, is_layernorm=is_layernorm
+        ).threads_per_row
+
+    for arch_major in (8, 9, 10, 12):
+        for width in (16, 32):
+            assert tpr(1024, width, arch_major, False) == 32
+            assert tpr(1024, width, arch_major, True) == 32
+            for N in (1152, 1280, 1536):
+                assert tpr(N, width, arch_major, True) == 32
+                assert tpr(N, width, arch_major, False) == 64
+            for N in (1792, 2048):
+                assert tpr(N, width, arch_major, True) == 64
+                assert tpr(N, width, arch_major, False) == 64
+            assert tpr(2304, width, arch_major, True) == 128
+
+
 def test_rmsnorm_fwd_tuned_requires_config():
     """rmsnorm_fwd_tuned.fn (bypassing autotune) must raise without a config."""
     _device_capacity_or_skip()
@@ -1176,6 +1198,123 @@ def test_rmsnorm_bwd_config_sm120_smem_budget():
             resolve_rmsnorm_fwd_config(4096, 32, vecsize=4, config=too_big_fwd_cfg)
 
 
+def test_rmsnorm_bwd_config_wide_16bit_cp_async():
+    """SM90/SM100 load wide 256-thread 16-bit clustered tiles (>= 96 B/thread) with cp.async;
+    128-thread, narrower, fp32, and mixed-width tiles keep TMA."""
+
+    def cfg(N, width, num_acc=1, arch_major=10, dout_width=None):
+        return RmsNormBwdConfig.from_analytical_heuristic(
+            N,
+            width,
+            width if dout_width is None else dout_width,
+            arch_major=arch_major,
+            num_acc=num_acc,
+            is_layernorm=num_acc >= 2,
+        )
+
+    for arch_major in (9, 10):
+        # 256-thread 16-bit clustered tiles >= 96 B/thread use cp.async for both RMSNorm and LN.
+        for N in (196608, 262144):
+            for num_acc in (1, 2):
+                c = cfg(N, 16, num_acc=num_acc, arch_major=arch_major)
+                assert c.cluster_n >= 2 and c.threads_per_row == 256 and not c.use_tma, (
+                    arch_major,
+                    N,
+                    num_acc,
+                    c,
+                )
+        # 128-thread tiles and 256-thread tiles < 96 B/thread keep TMA.
+        for N in (65536, 81920, 98304, 131072, 139264, 163840):
+            assert cfg(N, 16, num_acc=1, arch_major=arch_major).use_tma, (arch_major, N)
+        for N in (65536, 81920, 98304, 131072, 163840):
+            assert cfg(N, 16, num_acc=2, arch_major=arch_major).use_tma, (arch_major, N)
+        # fp32 and mixed-width tiles keep TMA.
+        for N in (65536, 98304, 131072, 262144):
+            assert cfg(N, 32, num_acc=1, arch_major=arch_major).use_tma
+            assert cfg(N, 32, num_acc=2, arch_major=arch_major).use_tma
+            assert cfg(N, 16, dout_width=32, arch_major=arch_major).use_tma
+
+
+def test_rmsnorm_bwd_config_wide_cluster_tiles():
+    """Clustered bwd tiles with > 8K elems/CTA must use 256 threads across all SM90+ archs
+    (128 threads spill fp32 dw accumulators: up to 23x on H100, 22x on B200, 10.6x on Thor,
+    8x on RTX 5090). At exactly 8K elems/CTA, 16-bit RMSNorm stays at 128 threads while
+    LayerNorm and fp32 x use 256 threads.
+    """
+    # SM90 & SM100 (cluster_n=16): 128K < N < 256K -> 256 threads for every dtype pair.
+    for arch_major in (9, 10):
+        for dw, dout_w in ((16, 16), (32, 32), (16, 32), (32, 16)):
+            for N in (131080, 139264, 163840, 196608, 229376, 245760):
+                cfg = RmsNormBwdConfig.from_analytical_heuristic(
+                    N, dw, dout_w, arch_major=arch_major
+                )
+                assert cfg.cluster_n == 16 and cfg.threads_per_row == 256, (
+                    arch_major,
+                    N,
+                    dw,
+                    dout_w,
+                    cfg,
+                )
+        # 8K elems/CTA boundary (N=131072): 16-bit RMSNorm stays 128; fp32 x and LN use 256.
+        assert (
+            RmsNormBwdConfig.from_analytical_heuristic(
+                131072, 16, 16, arch_major=arch_major
+            ).threads_per_row
+            == 128
+        )
+        assert (
+            RmsNormBwdConfig.from_analytical_heuristic(
+                131072, 32, 32, arch_major=arch_major
+            ).threads_per_row
+            == 256
+        )
+        assert (
+            RmsNormBwdConfig.from_analytical_heuristic(
+                131072, 16, 16, arch_major=arch_major, num_acc=2, is_layernorm=True
+            ).threads_per_row
+            == 256
+        )
+        assert (
+            RmsNormBwdConfig.from_analytical_heuristic(
+                262144, 16, 16, arch_major=arch_major
+            ).threads_per_row
+            == 256
+        )
+
+    # SM120 (cluster_n=8): 64K < N < 128K -> 256 threads; 64K bf16 stays 128, fp32/LN use 256.
+    for N in (65544, 69632, 81920, 98304, 114688, 122880):
+        cfg = RmsNormBwdConfig.from_analytical_heuristic(N, 16, 16, arch_major=12)
+        assert cfg.cluster_n == 8 and cfg.threads_per_row == 256, (N, cfg)
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(65536, 16, 16, arch_major=12).threads_per_row
+        == 128
+    )
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(65536, 32, 32, arch_major=12).threads_per_row
+        == 256
+    )
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(
+            65536, 16, 16, arch_major=12, num_acc=2, is_layernorm=True
+        ).threads_per_row
+        == 256
+    )
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(131072, 16, 16, arch_major=12).threads_per_row
+        == 256
+    )
+
+    # SM110 (spread_cluster=4): 32K < N < 64K -> 256 threads; 32K bf16 stays 128.
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(32768, 16, 16, arch_major=11).threads_per_row
+        == 128
+    )
+    assert (
+        RmsNormBwdConfig.from_analytical_heuristic(49152, 16, 16, arch_major=11).threads_per_row
+        == 256
+    )
+
+
 @pytest.mark.parametrize(
     "kind,N,dtype,res_dtype,is_ln,cfg",
     [
@@ -1360,11 +1499,15 @@ def test_rmsnorm_smem_bytes_matches_compiled_kernel(kind, N, dtype, res_dtype, i
         (199, 12304, torch.bfloat16),  # ragged tile_n rounding over 99 KB at cn=1
         (199, 16384, torch.bfloat16),  # row_bytes=32 KB
         (1024, 65536, torch.float32),  # SM120 single-stage fallback, multi-iter persistent loop
+        (199, 98304, torch.bfloat16),  # SM120 c8 12K elems/CTA: 256 threads
         (1024, 131072, torch.bfloat16),  # SM120 single-stage fallback, multi-iter persistent loop
+        (199, 180224, torch.float32),  # SM90/SM100 c16 11K elems/CTA fp32: 256 threads
+        (199, 196608, torch.bfloat16),  # SM90/SM100 c16 12K elems/CTA: 256 threads, cp.async
     ],
 )
 def test_rmsnorm_layernorm_bwd_smem_boundary_shapes(M, N, dtype):
-    """End-to-end numerical regression test on SM120 smem-boundary shapes for RMSNorm & LayerNorm."""
+    """End-to-end numerical regression test on SM120 smem-boundary and SM90/SM100 cp.async shapes
+    for RMSNorm & LayerNorm."""
     major = _device_capacity_or_skip()
     cap = _max_dynamic_smem_bytes()
     x_bits = dtype.itemsize * 8
@@ -1744,11 +1887,11 @@ def test_rmsnorm_bwd_multiwave_mixed_sync_async_and_shifted_db(x_dtype, dout_dty
     torch.testing.assert_close(db_partial.sum(dim=0), b_ref.grad, atol=5e-3, rtol=2e-2)
 
 
-def test_rmsnorm_alignment_tuning_key_empty_and_overlap_edges():
+def test_rmsnorm_alignment_tuning_key_empty_and_overlap_edges(monkeypatch):
     """Verify: (1) alignment-sensitive autotune keys distinguish aligned vs shifted views
     that have different smem footprints; (2) empty M=0 bwd zeros dw/db_partial;
     (3) M>0,N=0 fwd raises; (4) overlapping outputs raise and singleton last-dim works."""
-    from quack.rmsnorm import _rmsnorm_bwd, _rmsnorm_fwd
+    from quack.rmsnorm import _compile_rmsnorm_bwd_kernel, _rmsnorm_bwd, _rmsnorm_fwd
     from quack.rmsnorm_config import prune_invalid_rmsnorm_bwd_configs, rmsnorm_bwd_tuning_key
 
     _device_capacity_or_skip()
@@ -1782,6 +1925,60 @@ def test_rmsnorm_alignment_tuning_key_empty_and_overlap_edges():
             prune_invalid_rmsnorm_bwd_configs(
                 [edge_cfg], dict(x=x_aligned, dout=dout_aligned, dx=dx_aligned)
             )
+        # Launching edge_cfg on x_shifted must succeed (speculative vec=8 resolution
+        # overflows smem, so the fast path must fall through to actual vec=1 resolution).
+        rstd_edge = torch.rsqrt(x_shifted.float().pow(2).mean(dim=-1) + 1e-6)
+        dx_shifted = torch.empty_like(dx_aligned)
+        rmsnorm_bwd_tuned.fn(
+            x_shifted,
+            None,
+            dout_aligned,
+            rstd_edge,
+            dx_shifted,
+            sm_count=16,
+            config=edge_cfg.kwargs["config"],
+        )
+        dx_ref, _ = rmsnorm_bwd_ref(x_shifted.contiguous(), None, dout_aligned, rstd_edge)
+        torch.testing.assert_close(dx_shifted, dx_ref, atol=TOLERANCES[torch.bfloat16], rtol=1e-3)
+
+        # Warm M=1 TMA cache entry must NOT be dispatched for an odd row stride on x or dout
+        # (TVM-FFI skips stride checks for extent-1 dims).
+        w_tma = torch.randn(4096, device=device, dtype=torch.float32)
+        x_m1 = torch.randn(1, 4096, device=device, dtype=torch.bfloat16)
+        d_m1 = torch.randn(1, 4096, device=device, dtype=torch.bfloat16)
+        r_m1 = torch.rand(1, device=device, dtype=torch.float32) + 0.5
+        rmsnorm_bwd(x_m1, w_tma, d_m1, r_m1)
+        tma_keys = [
+            k
+            for k in _compile_rmsnorm_bwd_kernel.cache
+            if k[0] == 4096 and k[-1] is True and k[-2].use_tma
+        ]
+        assert tma_keys, "Expected warmed N=4096 TMA backward kernel in cache"
+        for k in tma_keys:
+            orig_fn = _compile_rmsnorm_bwd_kernel.cache[k]
+
+            def _guarded_tma(x_arg, w_arg, d_arg, *rest, _fn=orig_fn):
+                assert (x_arg.stride(0) * x_arg.element_size()) % 16 == 0, x_arg.stride()
+                assert (d_arg.stride(0) * d_arg.element_size()) % 16 == 0, d_arg.stride()
+                return _fn(x_arg, w_arg, d_arg, *rest)
+
+            monkeypatch.setitem(_compile_rmsnorm_bwd_kernel.cache, k, _guarded_tma)
+
+        x_m1_odd = torch.randn(2 * 4097, device=device, dtype=torch.bfloat16).as_strided(
+            (1, 4096), (4097, 1)
+        )
+        d_m1_odd = torch.randn(2 * 4097, device=device, dtype=torch.bfloat16).as_strided(
+            (1, 4096), (4097, 1)
+        )
+        for x_case, d_case in ((x_m1_odd, d_m1), (x_m1, d_m1_odd)):
+            dx_odd, dw_odd, _, _ = rmsnorm_bwd(x_case, w_tma, d_case, r_m1)
+            dx_odd_ref, dw_odd_ref = rmsnorm_bwd_ref(
+                x_case.contiguous(), w_tma, d_case.contiguous(), r_m1
+            )
+            torch.testing.assert_close(
+                dx_odd, dx_odd_ref, atol=TOLERANCES[torch.bfloat16], rtol=1e-3
+            )
+            torch.testing.assert_close(dw_odd, dw_odd_ref, atol=1e-3, rtol=1e-3)
 
     # Empty M=0 bwd must zero non-empty dw_partial / db_partial through both direct and tuned paths.
     dw_p = torch.full((4, 16), 99.0, device=device, dtype=torch.float32)

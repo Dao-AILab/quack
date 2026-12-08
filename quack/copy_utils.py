@@ -1,17 +1,13 @@
 # Copyright (c) 2025-2026, QuACK team.
 
 from typing import Any, Optional, Type, Tuple, Callable, Sequence
-from functools import partial
 
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils
 
-from cutlass import Int32, Int16, Boolean, const_expr
-from cutlass.base_dsl.enums import Arch
-from cutlass.block import block_copy
+from cutlass import Arch, Int32, Uint32, Boolean, const_expr
 from cutlass.cute.nvgpu import cpasync, tcgen05, warp
-from cutlass.cute.nvgpu.tcgen05.mma import CtaGroup  # noqa
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.tensor_utils import LayoutEnum
 import cutlass.pipeline
@@ -20,12 +16,9 @@ from cutlass._mlir.dialects import llvm
 from cutlass._mlir.dialects import cute_nvgpu as _cute_nvgpu_ir
 from cutlass.experimental import primitives as prims
 
-from quack import layout_utils
 from quack.utils import make_vector
-from quack.cute_dsl_utils import append_s2t_broadcast_mode
 
 
-Sm100MmaPeerBitMask = 0xFEFFFFFF
 _TCGEN05_TMEM_OPS = (
     tcgen05.Ld16x128bOp,
     tcgen05.Ld16x256bOp,
@@ -131,7 +124,7 @@ def cvt_copy(
     ip=None,
     **kwargs,
 ) -> None:
-    assert isinstance(src.iterator, cute.Pointer) and src.memspace == cute.AddressSpace.rmem
+    assert isinstance(src.iterator, cute.Pointer) and src.memspace == cutlass.AddressSpace.rmem
     if const_expr(src.element_type != dst.element_type):
         src = src.to(dst.element_type, loc=loc, ip=ip)
     if const_expr(retile):
@@ -196,7 +189,7 @@ def cvt_copy_pair_xor_sts32(
     """
     from cutlass.cute.tensor import TensorSSA
 
-    assert isinstance(src.iterator, cute.Pointer) and src.memspace == cute.AddressSpace.rmem
+    assert isinstance(src.iterator, cute.Pointer) and src.memspace == cutlass.AddressSpace.rmem
     if const_expr(src.element_type != dst.element_type):
         src = src.to(dst.element_type, loc=loc, ip=ip)
     assert const_expr(dst.element_type.width == 32)
@@ -231,7 +224,7 @@ def sr_cvt_copy(
     ip=None,
 ) -> None:
     """Like cvt_copy but uses stochastic rounding for FP32 -> BF16/FP16 conversion."""
-    assert isinstance(src.iterator, cute.Pointer) and src.memspace == cute.AddressSpace.rmem
+    assert isinstance(src.iterator, cute.Pointer) and src.memspace == cutlass.AddressSpace.rmem
     from quack.rounding import convert_f32_to_bf16_sr, convert_f32_to_f16_sr
     from cutlass.cute.tensor import TensorSSA
 
@@ -415,45 +408,75 @@ def predicate_k(tAcA: cute.Tensor, limit: Int32) -> cute.Tensor:
 #     return cute.make_tiled_copy_tv(copy_atom, thr_layout, val_layout)
 
 
-# Ragged tensor trick for TMA: encodes variable-length sequences into a higher-rank
-# tensor so that TMA's out-of-bounds checking handles sequence boundaries.
+# Ragged tensor trick for TMA (adapted from Triton's python/triton/tools/ragged_tma.py).
 #
-# Given a tensor T with a ragged dimension (variable-length across batches), we create
-# a higher-rank tensor where the ragged dim is replaced with a fixed size `big_int`, and
-# extra dim(s) are appended. When indexing into a specific sequence at (offset, length),
-# `offset_ragged_tensor` computes coordinates such that:
-#   ragged_coord = big_int - length   (OOB check clamps reads past the sequence end)
-#   extra_coord(s) = f(offset, length) (selects the correct memory region)
+# Why:
+#   Packed variable-length tensors concatenate sequences back-to-back along `ragged_dim`
+#   (delimited by `cu_seqlens`), whereas a static TMA descriptor has only one fixed upper bound
+#   `R = globalDim[ragged_dim]`. A plain `domain_offset` lets sequence `b`'s last tile overhang
+#   into sequence `b + 1` instead of zero-filling (loads) or masking (stores). Mutating TMA
+#   descriptors per batch in-kernel (`tensormap.replace` + proxy fences) adds scratch and overhead.
 #
-# ptr_shift=True: 1-extra-dim approach (adds 1 dim, supports up to 4D input):
-#   Shape:  (*before, big_int, *after, max_int)
-#   Stride: (*original_strides, stride_r)     where stride_r = T.stride[ragged_dim]
-#   Pointer shifted backward by big_int * stride_r elements.
-#   Address for coords (big_int - length) in ragged dim, (offset + length) in extra dim:
-#     addr = (base - big_int * s_r) + (big_int - length) * s_r + (offset + length) * s_r
-#          = base + offset * s_r                                                      [correct]
-#   Works for epilogue TMA store. Does NOT work for TMA load with large big_int
-#   — the shifted pointer must land in physically mapped GPU memory.
+# Core idea:
+#   Replace `ragged_dim`'s extent with a single fixed cliff `R` and slide every sequence
+#   `(offset, length)` flush against that cliff:
+#     - Valid rows `r in [0, length)` get ragged coord `R - length + r < R` (in-bounds).
+#     - Past-end rows `r >= length` hit `>= R` (hardware OOB: zero-filled on load, dropped on store).
+#   Because starting at `R - length` shifts the address by `+(R - length) * s_r`, we cancel `+R * s_r`
+#   and add `+(offset + length) * s_r` so row `r` resolves to `base + (offset + r) * s_r`.
+#   Requires `ragged_dim` not to be the contiguous dim (`s_r * elem_bytes` must be 16B-aligned).
 #
-# ptr_shift=False: 2-extra-dim approach (adds 2 dims, supports up to 3D input):
-#   Shape:  (*before, big_int, *after, big_int + 1, T.shape[ragged_dim] + 1)
-#   Stride: (*before_strides, stride_r, *after_strides, 2^34 - stride_r, stride_r)
-#   No pointer shift. Uses 64-bit address wraparound to cancel the ragged offset.
-#   Let W = 2^34 - stride_r. Address for coords (big_int - length) in ragged dim,
-#   big_int in extra dim 0, (offset + length) in extra dim 1:
-#     addr = base + (big_int - length) * s_r + big_int * W + (offset + length) * s_r
-#          = base + big_int * (s_r + W) - length * s_r + (offset + length) * s_r
-#          = base + big_int * 2^34 + offset * s_r
-#   Since big_int = 2^30: big_int * 2^34 = 2^64 ≡ 0 (mod 2^64), so:
-#     addr = base + offset * s_r                                                      [correct]
-#   Works for all TMA paths since the base pointer is never shifted.
+# Two ways to cancel `+R * s_r`:
 #
-# Ragged tensor was adapted from the implementation from Triton, but here we have an option that
-# only needs 1 extra dimension instead of 2.
-# https://github.com/triton-lang/triton/blob/main/python/triton/tools/ragged_tma.py
-BIG_INT = 2**30
-MAX_INT = 2**31 - 1
-BIG_INT_INV = 2**64 // BIG_INT
+# 1. ptr_shift=True (1 extra dim, supports up to 4D input, TMA store / reduce-add ONLY):
+#    Let R = max(total, 1), where total = T.shape[ragged_dim].
+#      Shape:  (*before, R, *after, total + 1)
+#      Stride: (*original_strides, s_r)
+#      Base:   base - R * s_r
+#      Coords: ragged = R - length, extra = offset + length
+#      Addr:   (base - R * s_r) + (R - length + r) * s_r + (offset + length) * s_r
+#            = base + (offset + r) * s_r
+#    Store-only: TMA loads touch `globalAddress` on fully-OOB boxes (Hopper & Blackwell) and on
+#    partially-OOB boxes in Blackwell LARGE mode (bit 85 = 1), faulting if `base - R * s_r` is
+#    unmapped. TMA stores mask OOB elements without probing `globalAddress`.
+#
+# 2. ptr_shift=False (2 extra dims, supports up to 3D input, safe for all TMA loads & stores):
+#    Keep `globalAddress = base` unshifted and cancel `+R * s_r` via 64-bit address wraparound
+#    using two extra dims with strides `(W, s_r)`, where `W = BIG_INT_INV - s_r`:
+#      Shape:  (*before, BIG_INT, *after, BIG_INT + 1, total + 1)
+#      Stride: (*before_s, s_r, *after_s, BIG_INT_INV - s_r, s_r)
+#      Coords: ragged = BIG_INT - length, extra0 = BIG_INT, extra1 = offset + length
+#      Addr:   base + (BIG_INT - length + r) * s_r + BIG_INT * (BIG_INT_INV - s_r)
+#                   + (offset + length) * s_r
+#            = base + BIG_INT * BIG_INT_INV + (offset + r) * s_r
+#            ≡ base + (offset + r) * s_r  (mod 2^64)
+#
+#    Why BIG_INT = 15 * 2^27 and BIG_INT_INV = 2^37 (2^39 for sub-byte TMA):
+#      - Wraparound requires `BIG_INT * inv * (elem_bits / 8) ≡ 0 (mod 2^64)` in BYTES.
+#      - TMA byte strides must be `< 2^40`, so `inv * elem_bytes <= 2^40`. For CUDA's
+#        widest 8B TMA types (fp64/int64/uint64), the max power-of-2 is `BIG_INT_INV = 2^37`,
+#        forcing `2^27 | BIG_INT`.
+#      - TMA coordinates/extents are signed 32-bit (`BIG_INT + 1 <= 2^31 - 1`). The largest
+#        multiple of `2^27` below `2^31 - 1` is `15 * 2^27 = 0x78000000` (~2.01B rows).
+#      - Sub-byte TMA types (4-bit fp4 = 1/2 B, 6-bit fp6 = 3/4 B) divide the byte product by
+#        up to 4, so `create_ragged_tensor_for_tma` scales `inv = BIG_INT_INV * 4 = 2^39` when
+#        `elem_bits < 8` (`2^39 * 0.75 B = 3*2^37 < 2^40`, and `15*2^27 * 2^39 * (bits/8)` is
+#        `30*2^64` for fp4 / `45*2^64` for fp6 — both ≡ 0 mod 2^64) while keeping the full
+#        2.01B-row cliff across all dtypes.
+#
+#    Why extra-dim extents must be tight `(BIG_INT + 1, total + 1)` on Blackwell (#243):
+#      Descriptor bit 85 (`q1` bit 21) selects Blackwell's LARGE (>= 128 KiB) vs SMALL (< 128 KiB)
+#      TMA allocation class. In LARGE mode, partially-OOB loads may speculatively read inside
+#      `[base, base + 128 KiB)`, faulting (Xid 31) if `< 128 KiB` is mapped from `base`. Both
+#      `cuTensorMapEncodeTiled` and CuTe-DSL set bit 85 from the tensor's byte span computed in
+#      wrapping 64-bit arithmetic. With tight extents `(BIG_INT + 1, total + 1)`, the extra dims
+#      cancel mod 2^64 inside that span sum too:
+#        (BIG_INT - 1) * s_r + BIG_INT * (inv - s_r) + total * s_r ≡ (total - 1) * s_r
+#      so the span collapses to the real tensor size and `< 128 KiB` tensors get bit 85 = 0.
+#      (Note: relies on wrapping 64-bit span math in the descriptor encoder; an overflow-checked
+#      future encoder would require explicit SMALL allocation class / clearing bit 85.)
+BIG_INT = 15 * 2**27  # 2^31 - 2^27 = 0x78000000 (~2.01B rows; max multiple of 2^27 < INT32_MAX)
+BIG_INT_INV = 2**37  # BIG_INT * BIG_INT_INV = 15 * 2^64 ≡ 0 (mod 2^64); 2^37 * 8B = 2^40 (TMA max)
 
 
 @dsl_user_op
@@ -470,31 +493,40 @@ def create_ragged_tensor_for_tma(
         ragged_dim += rank
     if ptr_shift:
         assert rank <= 4, "ptr_shift ragged tensor only supports up to 4 dimensions"
-        new_shape = T.shape[:ragged_dim] + (BIG_INT,) + T.shape[ragged_dim + 1 :] + (MAX_INT,)
+        # TMA descriptors encode each globalDim as (dim - 1) in uint32, so dim == 0
+        # underflows to 0xFFFFFFFF (illegal descriptor). Clamp empty tensors to 1.
+        ragged_size = cutlass.max(T.shape[ragged_dim], 1)
+        new_shape = (
+            T.shape[:ragged_dim]
+            + (ragged_size,)
+            + T.shape[ragged_dim + 1 :]
+            + (T.shape[ragged_dim] + 1,)
+        )
         new_stride = T.stride + (T.stride[ragged_dim],)
-        ptr_offset = (None,) * ragged_dim + (-BIG_INT,) + (None,) * (rank - ragged_dim - 1)
+        ptr_offset = (None,) * ragged_dim + (-ragged_size,) + (None,) * (rank - ragged_dim - 1)
         new_ptr = cute.domain_offset(ptr_offset, T).iterator
         return cute.make_tensor(new_ptr, cute.make_layout(new_shape, stride=new_stride))
     else:
         assert rank <= 3, "non-ptr_shift ragged tensor only supports up to 3 dimensions"
         stride_r = T.stride[ragged_dim]
-        # Keep the extra-dim extents tight: extra dim 0 is only ever indexed at big_int and
-        # extra dim 1 at offset + length <= T.shape[ragged_dim]. With MAX_INT extents, a TMA
-        # load whose box is partially OOB in the ragged dim also touches ~128 KiB starting at
-        # the base address (measured on B200 and B300), faulting when T sits near the end of a
-        # mapping (issue #243). The tight extents still cover every extra-dim coordinate we
-        # issue; the address math (64-bit wraparound) is unchanged.
+        # Tight extents (BIG_INT + 1, total + 1) keep the 64-bit-wrapped span equal to T's real
+        # size so Blackwell clears descriptor bit 85 (SMALL mode) for < 128 KiB tensors (#243).
+        # Keep extra dim 1 dynamic (Int32) so static-shape inputs don't overflow MemRefType's
+        # static element-count product (BIG_INT * (BIG_INT + 1) > 2^62).
         new_shape = (
             T.shape[:ragged_dim]
             + (BIG_INT,)
             + T.shape[ragged_dim + 1 :]
-            + (BIG_INT + 1, T.shape[ragged_dim] + 1)
+            + (BIG_INT + 1, Int32(T.shape[ragged_dim] + 1))
         )
+        wrap_inv = BIG_INT_INV * 4 if const_expr(T.element_type.width < 8) else BIG_INT_INV
         new_stride = (
             T.stride[:ragged_dim]
             + (stride_r,)
             + T.stride[ragged_dim + 1 :]
-            + (BIG_INT_INV - stride_r, stride_r)
+            # Cast to Int64: wrap_inv exceeds MLIR's static 32-bit stride range when
+            # T has a static layout, so the wrap stride must be a 64-bit dynamic value.
+            + (cutlass.Int64(wrap_inv) - stride_r, stride_r)
         )
         return cute.make_tensor(T.iterator, cute.make_layout(new_shape, stride=new_stride))
 
@@ -511,19 +543,37 @@ def offset_ragged_tensor(
     ip=None,
 ) -> cute.Tensor:
     rank = cute.rank(T)
+    extra_dims = 1 if ptr_shift else 2
+    orig_rank = rank - extra_dims
+    assert orig_rank >= 1, (
+        f"ragged TMA tensor rank {rank} too small for ptr_shift={ptr_shift} "
+        f"(needs at least {extra_dims + 1} dims)"
+    )
     if ragged_dim < 0:
-        ragged_dim += rank
+        ragged_dim += orig_rank
+    assert 0 <= ragged_dim < orig_rank, (
+        f"ragged_dim={ragged_dim} out of range for logical rank {orig_rank} "
+        f"(TMA rank={rank}, ptr_shift={ptr_shift})"
+    )
     big_int = cute.size(T, mode=[ragged_dim])
+    if const_expr(not ptr_shift):
+        # Catch host/device mode drift (e.g. a ptr_shift tensor passed with ptr_shift=False):
+        # when static extents survive TMA construction, wrap mode must match BIG_INT / BIG_INT + 1.
+        if const_expr(isinstance(big_int, int)):
+            assert big_int == BIG_INT, (
+                f"expected static ragged extent BIG_INT={BIG_INT} for ptr_shift=False, got {big_int}"
+            )
+        extra0 = cute.size(T, mode=[rank - 2])
+        if const_expr(isinstance(extra0, int)):
+            assert extra0 == BIG_INT + 1, (
+                f"expected static extra0 extent BIG_INT+1={BIG_INT + 1} for ptr_shift=False, "
+                f"got {extra0}"
+            )
     offset_val = big_int - length
+    offset_tuple = (None,) * ragged_dim + (offset_val,) + (None,) * (orig_rank - ragged_dim - 1)
     if ptr_shift:
-        # 1-extra-dim: rank = original_rank + 1
-        assert rank >= ragged_dim + 2
-        offset_tuple = (None,) * ragged_dim + (offset_val,) + (None,) * (rank - ragged_dim - 2)
         index_tuple = (None,) * (rank - 1) + (offset + length,)
     else:
-        # 2-extra-dim: rank = original_rank + 2, last 2 modes are the wraparound dims
-        assert rank >= ragged_dim + 3
-        offset_tuple = (None,) * ragged_dim + (offset_val,) + (None,) * (rank - ragged_dim - 3)
         index_tuple = (None,) * (rank - 2) + (big_int, offset + length)
     return cute.domain_offset(offset_tuple, T[index_tuple])
 
@@ -927,121 +977,13 @@ def get_tma_desc_addr(tma_atom: cute.CopyAtom, *, loc=None, ip=None) -> cute.Poi
     :return: Pointer to TMA descriptor in constant memory
 
     Example:
-        >>> desc_ptr = get_tma_descriptor_address(tma_atom)
+        >>> desc_ptr = get_tma_desc_addr(tma_atom)
     """
     exec_atom = _cute_nvgpu_ir.atom_make_exec_tma(tma_atom._trait.value, loc=loc, ip=ip)
     tma_desc_ptr_type = ir.Type.parse(
         "!cute.ptr<!cute_nvgpu.tma_descriptor_tiled, generic, align<128>>"
     )
     return _cute_nvgpu_ir.get_tma_desc_addr(tma_desc_ptr_type, exec_atom, loc=loc, ip=ip)
-
-
-@dsl_user_op
-def tma_gather4_load(
-    tma_desc_ptr: cute.Pointer,
-    dst_smem_ptr: cute.Pointer,
-    mbarrier_ptr: cute.Pointer,
-    col_idx: Int32,
-    row_indices: Sequence[Int32],
-    *,
-    num_cta: int = 1,
-    multicast_mask=None,
-    loc=None,
-    ip=None,
-) -> None:
-    """
-    Perform TMA gather4 load from global memory to shared memory.
-
-    Issues PTX instruction:
-    cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes
-        [dstMem], [tensorMap, {col_idx, row0, row1, row2, row3}], [smem_bar];
-
-    This loads 4 rows (specified by row_indices) from a 2D tensor at the given
-    column index into shared memory, using the TMA descriptor.
-
-    :param tma_desc_ptr: Pointer to TMA descriptor in constant memory (128-byte aligned)
-    :type tma_desc_ptr:  Pointer
-    :param dst_smem_ptr: Destination address in shared memory
-    :type dst_smem_ptr:  Pointer
-    :param mbarrier_ptr: Pointer to mbarrier in shared memory for completion tracking
-    :type mbarrier_ptr:  Pointer
-    :param col_idx:      Column index
-    :type col_idx:       Int32
-    :param row_indices:  Sequence of exactly 4 row indices
-    :type row_indices:   Sequence[Int32]
-    :param num_cta:      Number of CTAs participating (default: 1)
-    :type num_cta:       int
-    :param multicast_mask: Optional multicast mask
-    :type multicast_mask: Int16
-
-    Requirements:
-        - row_indices must contain exactly 4 elements
-        - Compute capability >= SM_100 (Blackwell)
-        - TMA descriptor must be properly initialized for 2D tensor
-
-    Example:
-        >>> from cutlass.cute.nvgpu import cpasync
-        >>> from cutlass.cute import core
-        >>>
-        >>> # Create TMA descriptor
-        >>> tma_atom, tma_tensor = cpasync.make_tiled_tma_atom(...)
-        >>> tma_desc_ptr = get_tma_descriptor_address(tma_atom)
-        >>>
-        >>> # Compute indices (typically from kernel logic)
-        >>> col_idx = core.get(...) or 5  # Int32 value
-        >>> row_indices = [core.get(...) for _ in range(4)]  # 4 Int32 values
-        >>>
-        >>> # Gather 4 rows at computed column
-        >>> tma_gather4_load(
-        ...     tma_desc_ptr=tma_desc_ptr,
-        ...     dst_smem_ptr=smem_ptr,
-        ...     mbarrier_ptr=barrier_ptr,
-        ...     col_idx=col_idx,
-        ...     row_indices=row_indices
-        ... )
-    """
-    if len(row_indices) != 4:
-        raise ValueError(f"gather4 requires exactly 4 row indices, got {len(row_indices)}")
-    col_val = Int32(col_idx)
-    row_vals = [Int32(row_idx) for row_idx in row_indices]
-    # Convert pointers to integer addresses
-    desc_addr = tma_desc_ptr.toint(loc=loc, ip=ip)
-    dst_addr = dst_smem_ptr.toint(loc=loc, ip=ip)
-    mbar_addr = mbarrier_ptr.toint(loc=loc, ip=ip)
-    if num_cta > 1:
-        # Executed by both CTAs. Set peer bit to 0 so that the
-        # transaction bytes will update CTA0's barrier.
-        mbar_addr = mbar_addr & Sm100MmaPeerBitMask
-    mbar_addr = Int32(mbar_addr)
-    # Handle multicast_mask - may already be ir.Value or Python int
-    multicast_mask_val = None
-    if multicast_mask is not None:
-        multicast_mask_val = Int16(multicast_mask)
-    assert multicast_mask_val is None, "multicast is not supported yet"
-    # Emit inline PTX for TMA gather4
-    # PTX: cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes
-    #      [dstMem], [tensorMap, {col, row0, row1, row2, row3}], [smem_bar];
-    ptx = (
-        "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes."
-        f"cta_group::{num_cta} "
-        "[{$r0}], [{$r1}, {{$r2}, {$r3}, {$r4}, {$r5}, {$r6}}], [{$r7}];"
-    )
-
-    cute.arch.inline_ptx(
-        ptx,
-        read_only_args=[
-            dst_addr,
-            desc_addr,
-            col_val,
-            row_vals[0],
-            row_vals[1],
-            row_vals[2],
-            row_vals[3],
-            mbar_addr,
-        ],
-        loc=loc,
-        ip=ip,
-    )
 
 
 def cpasync_bulk_get_copy_fn(
@@ -1053,11 +995,11 @@ def cpasync_bulk_get_copy_fn(
 ) -> Callable:
     src_is_smem = const_expr(
         isinstance(src_tensor.iterator, cute.Pointer)
-        and src_tensor.memspace == cute.AddressSpace.smem
+        and src_tensor.memspace == cutlass.AddressSpace.smem
     )
     dst_is_smem = const_expr(
         isinstance(dst_tensor.iterator, cute.Pointer)
-        and dst_tensor.memspace == cute.AddressSpace.smem
+        and dst_tensor.memspace == cutlass.AddressSpace.smem
     )
     if const_expr(reduction_kind is not None):
         assert src_is_smem and not dst_is_smem, "cp.reduce.async.bulk only supports SMEM -> GMEM"
@@ -1129,11 +1071,11 @@ def cpasync_bulk_get_store_or_add_fn(
     assert not single_stage, "store-or-add helper only supports staged SMEM -> GMEM tensors"
     src_is_smem = const_expr(
         isinstance(src_tensor.iterator, cute.Pointer)
-        and src_tensor.memspace == cute.AddressSpace.smem
+        and src_tensor.memspace == cutlass.AddressSpace.smem
     )
     dst_is_smem = const_expr(
         isinstance(dst_tensor.iterator, cute.Pointer)
-        and dst_tensor.memspace == cute.AddressSpace.smem
+        and dst_tensor.memspace == cutlass.AddressSpace.smem
     )
     assert src_is_smem and not dst_is_smem, "store-or-add helper only supports SMEM -> GMEM"
     group_rank_src = const_expr(cute.rank(src_tensor))
@@ -1197,7 +1139,7 @@ def tma_get_copy_fn(
 ) -> Callable:
     src_is_smem = const_expr(
         isinstance(src_tensor.iterator, cute.Pointer)
-        and src_tensor.memspace == cute.AddressSpace.smem
+        and src_tensor.memspace == cutlass.AddressSpace.smem
     )
     smem_tensor, gmem_tensor = (src_tensor, dst_tensor) if src_is_smem else (dst_tensor, src_tensor)
     group_rank_smem = const_expr(cute.rank(smem_tensor) - (1 if not single_stage else 0))
@@ -1230,72 +1172,6 @@ def tma_get_copy_fn(
     return (copy_tma if const_expr(not single_stage) else copy_tma_single_stage), s, g
 
 
-@dsl_user_op
-def tma_get_block_copy_fn(
-    atom: cute.CopyAtom,
-    src_tensor: cute.Tensor,
-    dst_tensor: cute.Tensor,
-    tma_multicast: Optional[dict] = None,
-    single_stage: bool = False,
-    *,
-    loc=None,
-    ip=None,
-    **kwargs,
-) -> Callable:
-    src_is_smem = const_expr(
-        isinstance(src_tensor.iterator, cute.Pointer)
-        and src_tensor.memspace == cute.AddressSpace.smem
-    )
-    if const_expr(tma_multicast is not None and "use_2cta_mma_inst" not in tma_multicast):
-        op = atom.op if const_expr(hasattr(atom, "op")) else atom
-        tma_multicast = {
-            **tma_multicast,
-            "use_2cta_mma_inst": getattr(op, "cta_group", None) == tcgen05.CtaGroup.TWO,
-        }
-    smem_tensor, gmem_tensor = (src_tensor, dst_tensor) if src_is_smem else (dst_tensor, src_tensor)
-    group_rank_smem = const_expr(cute.rank(smem_tensor) - (1 if not single_stage else 0))
-    group_rank_gmem = const_expr(cute.rank(gmem_tensor) - (1 if not single_stage else 0))
-    s = cute.group_modes(smem_tensor, 0, group_rank_smem)
-    g = cute.group_modes(gmem_tensor, 0, group_rank_gmem)
-    src, dst = (s, g) if src_is_smem else (g, s)
-
-    @dsl_user_op
-    def copy_tma(src_idx, dst_idx, *, loc=None, ip=None, **new_kwargs):
-        src_cur = src[None, src_idx]
-        dst_cur = dst[None, dst_idx]
-        if const_expr(tma_multicast is None):
-            block_copy(atom, src_cur, dst_cur, **new_kwargs, **kwargs, loc=loc, ip=ip)
-        else:
-            block_copy(
-                atom,
-                src_cur,
-                dst_cur,
-                tma_multicast=tma_multicast,
-                **new_kwargs,
-                **kwargs,
-                loc=loc,
-                ip=ip,
-            )
-
-    @dsl_user_op
-    def copy_tma_single_stage(*, loc=None, ip=None, **new_kwargs):
-        if const_expr(tma_multicast is None):
-            block_copy(atom, src, dst, **new_kwargs, **kwargs, loc=loc, ip=ip)
-        else:
-            block_copy(
-                atom,
-                src,
-                dst,
-                tma_multicast=tma_multicast,
-                **new_kwargs,
-                **kwargs,
-                loc=loc,
-                ip=ip,
-            )
-
-    return copy_tma if const_expr(not single_stage) else copy_tma_single_stage
-
-
 def s2t_get_copy_fn(
     src_tensor: cute.Tensor,
     dst_tensor: cute.Tensor,
@@ -1304,31 +1180,35 @@ def s2t_get_copy_fn(
     """
     Make tiledCopy for smem to tmem load, then return a copy function over stages.
 
-    :param src_tensor: The source tensor in smem
-    :param dst_tensor: The destination tensor in tmem
+    :param src_tensor: The source tensor in smem, shape (MMA, MMA_MN, MMA_K, SRC_STAGE)
+    :param dst_tensor: The destination tensor in tmem, shape (MMA, MMA_MN, MMA_K, DST_STAGE)
     """
     assert src_tensor.element_type == dst_tensor.element_type
-    # (MMA, MMA_MN, MMA_K, STAGE)
+    # (MMA, MMA_MN, MMA_K, SRC_STAGE)
     src_compact = cute.filter_zeros(src_tensor)
-    # (MMA, MMA_MN, MMA_K)
+    # (MMA, MMA_MN, MMA_K, DST_STAGE)
     dst_compact = cute.filter_zeros(dst_tensor)
+    assert const_expr(cute.rank(dst_compact) == 4)
     # Make S2T CopyAtom and tiledCopy.
     copy_atom = cute.make_copy_atom(tcgen05.Cp4x32x128bOp(cta_group), dst_tensor.element_type)
-    tiled_copy = tcgen05.make_s2t_copy(copy_atom, dst_compact)
+    tiled_copy = tcgen05.make_s2t_copy(copy_atom, dst_compact[None, None, None, 0])
     thr_copy = tiled_copy.get_slice(0)
     # Make the copy's SMEM->TMEM replication explicit in the source layout.
-    src_compact = append_s2t_broadcast_mode(copy_atom.op, src_compact)
-    # ((ATOM_V, REST_V), Rest_Tiler, MMA_MN, MMA_K, STAGE)
+    src_compact = tcgen05.append_s2t_broadcast_mode(copy_atom.op, src_compact)
+    # ((ATOM_V, REST_V), Rest_Tiler, MMA_MN, MMA_K, SRC_STAGE)
     src_partition = tcgen05.get_s2t_smem_desc_tensor(tiled_copy, thr_copy.partition_S(src_compact))
-    # ((ATOM_V, REST_V), Rest_Tiler, MMA_MN, MMA_K)
+    # ((ATOM_V, REST_V), Rest_Tiler, MMA_MN, MMA_K, DST_STAGE)
     dst_partition = thr_copy.partition_D(dst_compact)
 
     @dsl_user_op
-    def copy_s2t(stage_idx, *, loc=None, ip=None, **new_kwargs):
-        # Stage slice of partitioned source tensor: ((ATOM_V, REST_V), Rest_Tiler, MMA_MN, MMA_K)
-        stage_coord = (None, None, None, None, stage_idx)
+    def copy_s2t(src_stage_idx, dst_stage_idx, *, loc=None, ip=None, **new_kwargs):
         cute.copy(
-            tiled_copy, src_partition[stage_coord], dst_partition, loc=loc, ip=ip, **new_kwargs
+            tiled_copy,
+            src_partition[None, None, None, None, src_stage_idx],
+            dst_partition[None, None, None, None, dst_stage_idx],
+            loc=loc,
+            ip=ip,
+            **new_kwargs,
         )
 
     return copy_s2t
@@ -1511,21 +1391,26 @@ def gather_m_get_copy_fn(
     # Instead of comparing tAcA to limit_m, we instead compare t0AcA to limit_m - tAcA[0][0]
     # since we know that tAcA[m][0] = t0AcA[m][0] + tAcA[0][0].
     # This is so that when we do the comparison, t0AcA is known at compile time.
+    is_full_tile_m = limit_m >= tile_M
     limit_m = limit_m - tAcA[0][0]
     limit_k = limit_k - tAcA[0][1]
     # Read and cache indices for A
     rows_per_thread = const_expr(cute.size(tAcA.shape, mode=[1]))
     cols_per_thread = const_expr(cute.size(tAcA.shape, mode=[2]))
     tApA_m = cute.make_rmem_tensor(rows_per_thread, Boolean)
+    tApA_tile_m = cute.make_rmem_tensor(rows_per_thread, Boolean)
     for m in cutlass.range(rows_per_thread, unroll_full=True):
         tApA_m[m] = t0AcA[0, m, 0][0] < limit_m
+        tApA_tile_m[m] = t0AcA[0, m, 0][0] < tile_M - tAcA[0][0]
     m_idx = cute.make_rmem_tensor(rows_per_thread, Int32)
     for m in cutlass.range(rows_per_thread, unroll_full=True):
         row_idx = tAcA[0, m, 0][0]
         if tApA_m[m]:
             m_idx[m] = gsAIdx[row_idx]
         else:
-            m_idx[m] = 0  # It's ok to load row 0 in the case of OOB
+            # Safe address for the predicated-off copy below (cp.async
+            # zero-fills); the row itself is never loaded.
+            m_idx[m] = 0
 
     mA_k = cute.logical_divide(mA, (None, tile_K))
 
@@ -1537,19 +1422,32 @@ def gather_m_get_copy_fn(
             for k in cutlass.range(cols_per_thread, unroll_full=True):
                 tApA_k[k] = t0AcA[0, 0, k][1] < limit_k_cur
         mA_cur = mA_k[None, (None, src_idx)]
-        for m in cutlass.range_constexpr(tAcA.shape[1]):
-            # cute.tiled_divide(mA_cur[m_idx[m], None], (elems_per_load,)) would give shape
-            # ((elems_per_load), thread_per_row)
-            # But we actually want shape ((elems_per_load, 1), thread_per_row) to match tAsA
-            # So we append 1s to the last dimension and then do tiled_divide, then slice.
-            mA_row = cute.tiled_divide(
-                cute.append_ones(mA_cur[m_idx[m], None], up_to_rank=2), (elems_per_load, 1)
-            )[None, None, 0]
-            if const_expr(is_even_m_smem) or tApA_m[m]:
-                # There's only 1 load per row
-                assert cute.size(tAcA.shape, mode=[2]) == 1
-                ki = tAcA[0, 0, 0][1] // elems_per_load
-                cute.copy(thr_copy_A, mA_row[None, ki], tAsA[(None, m), dst_idx], pred=tApA_k)
+        # There's only 1 load per row
+        assert cute.size(tAcA.shape, mode=[2]) == 1
+        ki = tAcA[0, 0, 0][1] // elems_per_load
+        # Full tiles keep the unpredicated copy (predicated cp.async costs
+        # ~1% on SM120 gather); ragged tiles predicate on row validity so
+        # cp.async zero-fills OOB rows (the M-fold sink contract) instead of
+        # loading row 0 or leaving stale smem. Partition rows past tile_M
+        # (uneven tiler) are skipped — their smem slice may alias a valid row.
+        pred_k = tApA_k[0] if const_expr(pred) else Boolean(True)
+        if is_full_tile_m:
+            for m in cutlass.range_constexpr(tAcA.shape[1]):
+                mA_row = cute.tiled_divide(
+                    cute.append_ones(mA_cur[m_idx[m], None], up_to_rank=2), (elems_per_load, 1)
+                )[None, None, 0]
+                if const_expr(is_even_m_smem) or tApA_tile_m[m]:
+                    cute.copy(thr_copy_A, mA_row[None, ki], tAsA[(None, m), dst_idx], pred=tApA_k)
+        else:
+            for m in cutlass.range_constexpr(tAcA.shape[1]):
+                mA_row = cute.tiled_divide(
+                    cute.append_ones(mA_cur[m_idx[m], None], up_to_rank=2), (elems_per_load, 1)
+                )[None, None, 0]
+                if const_expr(is_even_m_smem) or tApA_tile_m[m]:
+                    pred_mk = cute.make_rmem_tensor(cols_per_thread, Boolean)
+                    for k in cutlass.range(cols_per_thread, unroll_full=True):
+                        pred_mk[k] = tApA_m[m] & pred_k
+                    cute.copy(thr_copy_A, mA_row[None, ki], tAsA[(None, m), dst_idx], pred=pred_mk)
 
     return copy_fn
 
@@ -1564,10 +1462,10 @@ def gather_k_get_copy_fn(
     limit_k: Int32,
 ) -> Callable:
     gAIdx, sAIdx = None, None
-    if const_expr(gsAIdx.memspace == cute.AddressSpace.gmem):
+    if const_expr(gsAIdx.memspace == cutlass.AddressSpace.gmem):
         gAIdx = gsAIdx
     else:
-        assert gsAIdx.memspace == cute.AddressSpace.smem
+        assert gsAIdx.memspace == cutlass.AddressSpace.smem
         sAIdx = gsAIdx
     tile_shape_mk = (cute.size(sA, mode=[0]), cute.size(sA, mode=[1]))
     # (atom_v, CPY_M, 1, STAGE)
@@ -1585,14 +1483,17 @@ def gather_k_get_copy_fn(
     # Instead of comparing tAcA to limit_m, we instead compare t0AcA to limit_m - tAcA[0][0]
     # since we know that tAcA[m][0] = t0AcA[m][0] + tAcA[0][0].
     # This is so that when we do the comparison, t0AcA is known at compile time.
+    is_full_tile_m = limit_m >= tile_shape_mk[0]
     limit_m = limit_m - tAcA[0][0]
     limit_k = limit_k - tAcA[0][1]
     # Read and cache indices for A
     rows_per_thread = const_expr(cute.size(tAcA.shape, mode=[1]))
     cols_per_thread = const_expr(cute.size(tAcA.shape, mode=[2]))
     tApA_m = cute.make_rmem_tensor(rows_per_thread, Boolean)
+    tApA_tile_m = cute.make_rmem_tensor(rows_per_thread, Boolean)
     for m in cutlass.range(rows_per_thread, unroll_full=True):
         tApA_m[m] = t0AcA[0, m, 0][0] < limit_m
+        tApA_tile_m[m] = t0AcA[0, m, 0][0] < tile_shape_mk[0] - tAcA[0][0]
     threads_per_col = const_expr(thr_copy_A.tiler_mn[0].shape // elems_per_load)
     # This is very convoluted but idk a better way
     # for tile_M=128, flat_divide gives (8, 16, K),
@@ -1600,7 +1501,7 @@ def gather_k_get_copy_fn(
     tidx = thr_copy_A.thr_idx
     tAmA = cute.logical_divide(
         cute.flat_divide(mA, (elems_per_load,)), (elems_per_load, threads_per_col)
-    )[None, (tidx % threads_per_col, None), None]  # ((8, 1), 2, K)
+    )[None, (Int32(Uint32(tidx) % threads_per_col), None), None]  # ((8, 1), 2, K)
 
     def prefetch_from_gmem_fn(src_idx, pred: bool = False) -> Tuple[cute.Tensor, cute.Tensor]:
         # Prefetch mAIdx early, even before smem is free
@@ -1645,19 +1546,43 @@ def gather_k_get_copy_fn(
         src_idx, dst_idx, k_idx_tApA_k: Tuple[cute.Tensor, cute.Tensor], pred: bool = False
     ):
         k_idx, tApA_k = k_idx_tApA_k
-        tApA_k_pred = None
-        if const_expr(pred):
-            tApA_k_pred = cute.prepend_ones(tApA_k, up_to_rank=2)  # (1, cols_per_thread)
-        for k in cutlass.range_constexpr(tAcA.shape[2]):
-            # copy_A(tAmA[None, None, k_idx[k]], tAsA[(None, None, k), smem_idx], pred=cute.prepend_ones(tApA_m, up_to_rank=2))
-            for m in cutlass.range_constexpr(tAcA.shape[1]):
-                if tApA_m[m]:
-                    cute.copy(
-                        thr_copy_A,
-                        tAmA[None, m, k_idx[k]],
-                        tAsA[(None, m, k), dst_idx],
-                        pred=None if const_expr(tApA_k_pred is None) else tApA_k_pred[None, k],
-                    )
+        tApA_k_pred = (
+            cute.prepend_ones(tApA_k, up_to_rank=2) if const_expr(pred) else None
+        )  # (1, cols_per_thread)
+        # Full tiles keep the base copy (k-predicate only); ragged tiles
+        # also predicate on M validity so cp.async zero-fills fully-OOB M
+        # chunks instead of leaving stale smem (see gather_m_get_copy_fn).
+        # Partition rows past tile_M are skipped (smem may alias).
+        pred_ks = [
+            tApA_k[k] if const_expr(pred) else Boolean(True)
+            for k in range(const_expr(cute.size(tAcA.shape, mode=[2])))
+        ]
+        pred_full_ks = [
+            tApA_k_pred[None, k] if const_expr(pred) else None
+            for k in range(const_expr(cute.size(tAcA.shape, mode=[2])))
+        ]
+        if is_full_tile_m:
+            for k in cutlass.range_constexpr(tAcA.shape[2]):
+                for m in cutlass.range_constexpr(tAcA.shape[1]):
+                    if const_expr(is_even_m_smem) or tApA_tile_m[m]:
+                        cute.copy(
+                            thr_copy_A,
+                            tAmA[None, m, k_idx[k]],
+                            tAsA[(None, m, k), dst_idx],
+                            pred=pred_full_ks[k],
+                        )
+        else:
+            for k in cutlass.range_constexpr(tAcA.shape[2]):
+                for m in cutlass.range_constexpr(tAcA.shape[1]):
+                    if const_expr(is_even_m_smem) or tApA_tile_m[m]:
+                        pred_mk = cute.make_rmem_tensor(1, Boolean)
+                        pred_mk[0] = tApA_m[m] & pred_ks[k]
+                        cute.copy(
+                            thr_copy_A,
+                            tAmA[None, m, k_idx[k]],
+                            tAsA[(None, m, k), dst_idx],
+                            pred=cute.prepend_ones(pred_mk, up_to_rank=2),
+                        )
 
     return copy_fn, prefetch_from_gmem_fn if const_expr(
         gAIdx is not None
@@ -1667,40 +1592,63 @@ def gather_k_get_copy_fn(
 @cute.jit
 def gather_m_get_tma_copy_fn(
     tma_atom: cute.CopyAtom,
-    mA: cute.Tensor,  # (whatever, K)
-    sA: cute.Tensor,  # ((4, 32), (64, 1), STAGE)
-    sAIdx: cute.Tensor,  # (tile_M),
+    mA: cute.Tensor,  # TMA coord tensor (total_m, K)
+    sA: cute.Tensor,  # ((4, tile_M/4), (atom_K, k_atoms), STAGE) — pointer-swizzled
+    sAIdx: cute.Tensor,  # (tile_M,)
     warp_idx: Int32,
     num_warps: int,
-    num_cta: int = 1,
+    limit_m: Int32,
 ) -> Callable:
     tile_M = cute.size(sAIdx, mode=[0])
     tile_K = cute.size(sA[None, None, 0]) // tile_M
-    assert tile_M % 4 == 0
-    # cta_group = 1 if tma_atom.op.cta_group == CtaGroup.ONE else 2
-    cta_group = num_cta  # Somehow all tma_atom has CtaGroup.ONE inside the kernel
+    atom_K = (
+        cute.size(sA.shape[1][0])
+        if const_expr(isinstance(sA.shape[1], tuple))
+        else cute.size(sA.shape[1])
+    )
+    k_atoms = tile_K // atom_K
+    assert tile_M % 4 == 0 and tile_K % atom_K == 0
 
     copy_AIdx_s2r = cute.make_tiled_copy_tv(
         cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), Int32, num_bits_per_copy=128),
         cute.make_layout(num_warps),  # thr_layout
         cute.make_layout(4),  # val_layout
     )
+    warp_idx = cute.arch.make_warp_uniform(warp_idx)
     warp_copy_AIdx_s2r = copy_AIdx_s2r.get_slice(warp_idx)
     tSR_sAIdx = warp_copy_AIdx_s2r.partition_S(sAIdx)
-    # ((4, 1), 8, (64, 1), STAGE)
-    tSR_sA = warp_copy_AIdx_s2r.partition_S(sA)
-    tSR_rAIdx = load_s2r(tSR_sAIdx)
-    tma_desc_ptr = get_tma_desc_addr(tma_atom)
-    tma_gather4_load_fn = partial(tma_gather4_load, tma_desc_ptr, num_cta=cta_group)
+    tSR_rAIdx = load_s2r(tSR_sAIdx)  # ((4, 1), m_per_warp), compact stride ((1, 4), 4)
+    m_per_warp = cute.size(tSR_rAIdx, mode=[1])
+    # OOB rows (past limit_m in a ragged tile) must read as zero, not row 0
+    # (the prefetched index there is zero-filled): clamp their gather index
+    # to -1, an OOB TMA coordinate, which hardware zero-fills.
+    tSR_cAIdx = warp_copy_AIdx_s2r.partition_S(cute.make_identity_tensor(tile_M))
+    for m in cutlass.range(m_per_warp, unroll_full=True):
+        for v in range(4):
+            tSR_rAIdx[v, m] = Int32(
+                cutlass.select_(tSR_cAIdx[v, m] < limit_m, tSR_rAIdx[v, m], Int32(-1))
+            )
+
+    # Partition sA into single-instruction (4, atom_K) sub-tiles and pair with
+    # the warp's RMEM index broadcast view via CopyBulkTensor2DGather4G2SOp.
+    sA_4 = cute.group_modes(cute.zipped_divide(sA, (4, atom_K, 1))[(None, None, 0), None], 0, 2)
+    gA_4 = cute.zipped_divide(mA, (4, atom_K))
+    rI_4 = cute.make_tensor(
+        tSR_rAIdx.iterator,
+        cute.make_layout(((4, atom_K), m_per_warp), stride=((1, 0), 4)),
+    )
+    tAsA, tAgA, tArI = cpasync.tma_partition(tma_atom, 0, cute.make_layout(1), sA_4, [gA_4, rI_4])
 
     def copy_fn(src_idx, dst_idx, tma_bar_ptr: cute.Pointer):
-        tSR_sA_cur = tSR_sA[None, None, None, dst_idx]
-        col_idx = tile_K * src_idx
-        for m in cutlass.range(cute.size(tSR_rAIdx, mode=[1]), unroll_full=True):
-            row_indices = [tSR_rAIdx[v, m] for v in range(4)]
-            smem_ptr = tSR_sA_cur[None, m, None].iterator
-            with cute.arch.elect_one():
-                tma_gather4_load_fn(smem_ptr, tma_bar_ptr, col_idx, row_indices)
+        for m in cutlass.range(m_per_warp, unroll_full=True):
+            smem_m = warp_idx + m * num_warps
+            for k_a in cutlass.range(k_atoms, unroll_full=True):
+                cute.copy(
+                    tma_atom,
+                    [tAgA[None, (0, src_idx * k_atoms + k_a)], tArI[None, m]],
+                    tAsA[None, (smem_m, k_a, dst_idx)],
+                    tma_bar_ptr=tma_bar_ptr,
+                )
 
     return copy_fn
 
@@ -1708,25 +1656,27 @@ def gather_m_get_tma_copy_fn(
 @cute.jit
 def gather_k_get_tma_copy_fn(
     tma_atom: cute.CopyAtom,
-    sA: cute.Tensor,  # ((4, tile_K/4), (tile_M,), STAGE) — K-grouped load layout
+    mA: cute.Tensor,  # TMA coord tensor sliced to (tile_M, total_k)
+    sA: cute.Tensor,  # ((atom_M, m_atoms), (4, tile_K/4), STAGE) — pointer-swizzled
     sAIdx: cute.Tensor,  # (tile_K, a_prefetch_stage) — K indices in smem
-    col_idx: Int32,  # M offset in global tensor (contiguous dim for M-major)
     warp_idx: Int32,
     num_warps: int,
-    num_cta: int = 1,
+    limit_k: Int32,
 ) -> Tuple[Callable, Callable]:
     """Build a copy function for TMA gather4 in K dimension (M-major A).
 
-    Each gather4 instruction loads 4 K-columns × tile_M contiguous M-elements.
-    col_idx is the absolute M position in the global tensor.
-    K indices come from sAIdx (prefetched to smem by the scheduler warp).
-
-    Returns copy_fn(src_idx, dst_idx, tma_bar_ptr) which:
-      Issues gather4 calls with those K indices as row_indices
+    Each gather4 instruction loads 4 K-columns × atom_M contiguous M-elements.
+    K indices come from sAIdx (prefetched to smem by the prefetch warp).
     """
     tile_K = cute.size(sAIdx, mode=[0])
-    assert tile_K % 4 == 0
-    cta_group = num_cta
+    tile_M = cute.size(sA, mode=[0])
+    atom_M = (
+        cute.size(sA.shape[0][0])
+        if const_expr(isinstance(sA.shape[0], tuple))
+        else cute.size(sA.shape[0])
+    )
+    m_atoms = tile_M // atom_M
+    assert tile_K % 4 == 0 and tile_M % atom_M == 0
 
     # Tiled copy for loading K indices from smem to registers (4 per vector, across warps)
     copy_AIdx_s2r = cute.make_tiled_copy_tv(
@@ -1736,11 +1686,10 @@ def gather_k_get_tma_copy_fn(
     )
     warp_idx = cute.arch.make_warp_uniform(warp_idx)
     warp_copy_AIdx_s2r = copy_AIdx_s2r.get_slice(warp_idx)
-    tSR_sAIdx = warp_copy_AIdx_s2r.partition_S(sAIdx)  # (((4,1),4,4))
-    # ((4,1),4,(64,2),(1,4)):((64,0),1024,(1,4096),(0,8192))
-    tSR_sA = warp_copy_AIdx_s2r.partition_S(layout_utils.transpose_view(sA))
-    tma_desc_ptr = get_tma_desc_addr(tma_atom)
-    tma_gather4_load_fn = partial(tma_gather4_load, tma_desc_ptr, num_cta=cta_group)
+    tSR_sAIdx = warp_copy_AIdx_s2r.partition_S(sAIdx)
+    tSR_cAIdx = warp_copy_AIdx_s2r.partition_S(cute.make_identity_tensor(tile_K))
+    sA_4 = cute.group_modes(cute.zipped_divide(sA, (atom_M, 4, 1))[(None, None, 0), None], 0, 2)
+    gA_4 = cute.zipped_divide(mA, (atom_M, 4))
 
     def prefetch_from_smem_fn(
         a_prefetch_pipeline,
@@ -1751,20 +1700,37 @@ def gather_k_get_tma_copy_fn(
         a_prefetch_pipeline.consumer_wait(a_prefetch_consumer_state)
         tSR_rAIdx = load_s2r(tSR_sAIdx[None, None, dst_idx])
         a_prefetch_pipeline.consumer_release(a_prefetch_consumer_state)
+        # OOB K columns (past limit_k on the ragged last k-tile) must read as zero,
+        # not col 0 of A (the prefetched index there is zero-filled by cp.async, so
+        # NaN/Inf in A[:, 0] would poison 0 * Inf); clamp to -1 (hardware zero-fill).
+        k_limit_cur = limit_k - src_idx * tile_K
+        if k_limit_cur < tile_K:
+            k_per_warp = cute.size(tSR_rAIdx, mode=[1])
+            for k in cutlass.range(k_per_warp, unroll_full=True):
+                for v in range(4):
+                    tSR_rAIdx[v, k] = Int32(
+                        cutlass.select_(tSR_cAIdx[v, k] < k_limit_cur, tSR_rAIdx[v, k], Int32(-1))
+                    )
         return tSR_rAIdx
 
     def copy_fn(src_idx, dst_idx, tSR_rAIdx, tma_bar_ptr: cute.Pointer):
-        # Issue gather4: col_idx = M position, row_indices = 4 K positions
-        tSR_sA_cur = tSR_sA[None, None, None, dst_idx]
-        gather_dim = cute.size(tSR_sA_cur, mode=[2, 0])  # Typically 64
-        for k in cutlass.range(cute.size(tSR_rAIdx, mode=[1]), unroll_full=True):
-            row_indices = [tSR_rAIdx[v, k] for v in range(4)]
-            for m in cutlass.range(cute.size(tSR_sA_cur, mode=[2, 1]), unroll_full=True):
-                smem_ptr = tSR_sA_cur[None, k, (None, m)].iterator
-                with cute.arch.elect_one():
-                    tma_gather4_load_fn(
-                        smem_ptr, tma_bar_ptr, col_idx + m * gather_dim, row_indices
-                    )
+        k_per_warp = cute.size(tSR_rAIdx, mode=[1])
+        rI_4 = cute.make_tensor(
+            tSR_rAIdx.iterator,
+            cute.make_layout(((atom_M, 4), k_per_warp), stride=((0, 1), 4)),
+        )
+        tAsA, tAgA, tArI = cpasync.tma_partition(
+            tma_atom, 0, cute.make_layout(1), sA_4, [gA_4, rI_4]
+        )
+        for k in cutlass.range(k_per_warp, unroll_full=True):
+            smem_k = warp_idx + k * num_warps
+            for m in cutlass.range(m_atoms, unroll_full=True):
+                cute.copy(
+                    tma_atom,
+                    [tAgA[None, (m, 0)], tArI[None, k]],
+                    tAsA[None, (m, smem_k, dst_idx)],
+                    tma_bar_ptr=tma_bar_ptr,
+                )
 
     return copy_fn, prefetch_from_smem_fn
 

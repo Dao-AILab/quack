@@ -5,6 +5,7 @@ from functools import partial
 
 import torch
 
+import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Float32, Float4E2M1FN
 from cutlass.cute.runtime import make_ptr
@@ -259,7 +260,9 @@ def make_fake_scheduler_args(has_semaphore, has_batch_idx_permute, l_sym, has_ag
         max_active_clusters=Int32(1),
         max_swizzle_size=Int32(8),
         tile_count_semaphore=(
-            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4) if has_semaphore else None
+            make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=4)
+            if has_semaphore
+            else None
         ),
         ag=(
             AgSchedulerArguments(
@@ -283,30 +286,17 @@ def make_fake_scheduler_args(has_semaphore, has_batch_idx_permute, l_sym, has_ag
     )
 
 
-def make_varlen_args(cu_seqlens_m, cu_seqlens_k, A_idx, cu_tiles_m=None):
+def make_varlen_args(cu_seqlens_m, cu_seqlens_k, A_idx):
     if cu_seqlens_m is None and cu_seqlens_k is None:
         return None
     return VarlenArguments(
         mCuSeqlensM=cu_seqlens_m,
         mCuSeqlensK=cu_seqlens_k,
         mAIdx=A_idx,
-        mCuTilesM=cu_tiles_m,
     )
 
 
-def compute_cu_tiles_m(cu_seqlens_m, tile_m_cta):
-    """Per-sequence M-tile prefix for varlen M-fold reduce sinks:
-    cumsum of ceil(seqlen / tile_m_cta), zero-padded, (num_seqs + 1,) int32.
-    Device-only ops (graph-safe); recomputed per launch from the live
-    cu_seqlens values."""
-    import torch
-
-    seqlens = cu_seqlens_m[1:] - cu_seqlens_m[:-1]
-    tiles = torch.div(seqlens + (tile_m_cta - 1), tile_m_cta, rounding_mode="floor")
-    return torch.cat([tiles.new_zeros(1), tiles.cumsum(0, dtype=torch.int32)])
-
-
-def make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len, has_cu_tiles_m=False):
+def make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len):
     if not varlen_m and not varlen_k:
         return None
     num_seqlens = cute.sym_int()
@@ -319,12 +309,6 @@ def make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len, has_cu_tiles_m
         ),
         mAIdx=(
             fake_tensor(Int32, (aidx_len,), leading_dim=0, divisibility=4) if gather_A else None
-        ),
-        # cu_tiles_m has num_seqs + 1 entries, same as cu_seqlens_m — share the sym.
-        mCuTilesM=(
-            fake_tensor(Int32, (num_seqlens,), leading_dim=0, divisibility=4)
-            if has_cu_tiles_m
-            else None
         ),
     )
 
@@ -506,8 +490,10 @@ def make_fake_gemm_tensors(
     storage tensor is raw bytes.
     """
     assert batched or not (varlen_m or varlen_k), "varlen operands are 2D already"
-    assert not (swap_ab and (varlen_m or varlen_k or b_kn)), "swap_ab: dense, b_kn folded in"
-    assert packed_cd is None or (not swap_ab and not varlen_k), "packed_cd: dense/varlen_m only"
+    assert not (swap_ab and (varlen_m or gather_A or b_kn)), (
+        "swap_ab: dense or non-gather varlen_k, b_kn folded in"
+    )
+    assert packed_cd is None or not swap_ab, "packed_cd: non-swapped only"
     assert packed_cd != "m" or not varlen_m, "varlen packed C/D is n-major"
     a_leading = 1 if a_major == "k" else 0
     b_leading = 1 if b_major == "k" else 0
@@ -564,14 +550,24 @@ def make_fake_gemm_tensors(
     elif varlen_k:
         # k is total_k in this case: the flattened K dimension of A/B
         k = cute.sym_int()
+        if swap_ab:
+            # Swap-at-trace (dims are KERNEL m/n; m = caller n). Slot-A is
+            # caller's (total_k, m_k) B crossing natively -> a_transposed;
+            # slot-B is caller's (n_k, total_k) A; D/C cross (l, n_k, m_k) -> cd_transposed.
+            mA = fake_batched(a_dtype, k, m, None, 1 - a_leading, div_a)
+            mB = fake_batched(b_dtype, n, k, None, b_leading, div_b)
+            mD = fake_batched(d_dtype, n, m, l, 1 - d_leading, div_d)
+            mC = fake_batched(c_dtype, n, m, l, 1 - c_leading, div_c)
+            return mA, mB, mD, mC, m, n, k, l
         a_k = cute.sym_int() if gather_A else k
         mA = fake_batched(a_dtype, m, a_k, None, a_leading, div_a)
         if b_kn:
             mB = fake_batched(b_dtype, k, n, None, 1 - b_leading, div_b)
         else:
             mB = fake_batched(b_dtype, n, k, None, b_leading, div_b)
-        mD = fake_batched(d_dtype, m, n, l, d_leading, div_d)
-        mC = fake_batched(c_dtype, m, n, l, c_leading, div_c)
+        dc_x, dc_y = (m, pd) if packed_cd == "n" else (pd, n) if packed_cd == "m" else (m, n)
+        mD = fake_batched(d_dtype, dc_x, dc_y, l, d_leading, div_d)
+        mC = fake_batched(c_dtype, dc_x, dc_y, l, c_leading, div_c)
     else:
         bl = l if batched else None
         if swap_ab:

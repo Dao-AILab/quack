@@ -28,7 +28,7 @@ inputs:
     default: ''
   gpu_wait_seconds:
     description: >-
-      Maximum time to wait for a GPU with at least 50 GB free when contention
+      Maximum time to wait for a GPU with at least 50 GB free per worker when contention
       races with runner assignment.
     required: false
     default: '300'
@@ -323,7 +323,8 @@ runs:
         # kernel it should have.
         # Pin the Triton 3.9 FP fusion behavior for torch.compile reference paths.
         export TRITON_DEFAULT_FP_FUSION=1
-        CUDA_VISIBLE_DEVICES="$FREE_GPUS" pytest tests/ -n "$NUM_GPUS" --dist worksteal --max-worker-restart "$NUM_GPUS" --async-compile="$((8 * NUM_GPUS))" --async-compile-strict
+        workers=$((NUM_GPUS * ${QUACK_CI_WORKERS_PER_GPU:-1}))
+        CUDA_VISIBLE_DEVICES="$FREE_GPUS" pytest tests/ -n "$workers" --dist worksteal --max-worker-restart "$workers" --async-compile="$((8 * workers))" --async-compile-strict
         INNER_EOF
         )
 
@@ -406,7 +407,7 @@ runs:
               --security-opt no-new-privileges --shm-size 16g --memory "${QUACK_CI_DOCKER_MEMORY:-200g}" "${devices[@]}" \
               "${docker_mounts[@]}" -w /tmp \
               -e PYTHONNOUSERSITE=1 -e ISOLATED -e ARCH -e CUDA \
-              -e GPU_WAIT_SECONDS -e GPU_POLL_SECONDS -e QUACK_CI_UNIFIED_MEMORY \
+              -e GPU_WAIT_SECONDS -e GPU_POLL_SECONDS -e QUACK_CI_UNIFIED_MEMORY -e QUACK_CI_WORKERS_PER_GPU \
               "$IMAGE" timeout --verbose --kill-after=60s "${QUACK_CI_DOCKER_TIMEOUT:-30m}" \
               bash -ec 'source /ci-action/free-gpus.sh; exec bash -ec "$1"' _ "$INNER"
             ;;

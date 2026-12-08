@@ -25,17 +25,8 @@ def load_scalar_or_pointer(x, dtype=Float32):
 
 
 @dsl_user_op
-def set_block_rank(
-    smem_ptr: cute.Pointer, peer_cta_rank_in_cluster: Int32, *, loc=None, ip=None
-) -> Int32:
-    """Map the given smem pointer to the address at another CTA rank in the cluster."""
-    dsmem_ptr = cute.arch.map_dsmem_ptr(smem_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip)
-    return Int32(dsmem_ptr.toint(loc=loc, ip=ip))
-
-
-@dsl_user_op
 def store_shared_remote(
-    val: float | Float32 | Int32 | cutlass.Int64,
+    val,
     smem_ptr: cute.Pointer,
     mbar_ptr: cute.Pointer,
     peer_cta_rank_in_cluster: cute.typing.Int,
@@ -43,59 +34,46 @@ def store_shared_remote(
     loc=None,
     ip=None,
 ) -> None:
-    remote_smem_ptr_i32 = set_block_rank(smem_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip)
-    remote_mbar_ptr_i32 = set_block_rank(mbar_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip)
-    if const_expr(isinstance(val, float)):
-        val = Float32(val)
-    assert isinstance(val, (Float32, Int32, cutlass.Int64)), "val must be Float32, Int32, or Int64"
-    suffix = {Float32: "f32", Int32: "s32", cutlass.Int64: "s64"}[type(val)]
-    cute.arch.inline_ptx(
-        f"st.async.shared::cluster.mbarrier::complete_tx::bytes.{suffix} "
-        "[{$r0}], {$r1}, [{$r2}];",
-        read_only_args=[remote_smem_ptr_i32, val, remote_mbar_ptr_i32],
-        loc=loc,
-        ip=ip,
+    """Async store 4, 8, or 16 bytes to a peer CTA's shared memory via st.async.shared::cluster.
+
+    Accepts a single numeric scalar (e.g. Float32, Int32, Int64, Float64) or a tuple/list of
+    values whose total width is 32, 64, or 128 bits, bitcasting internally to 1, 2, or 4 Int32s.
+    """
+    vals = val if isinstance(val, (tuple, list)) else (val,)
+    vals = tuple(
+        Float32(v) if isinstance(v, float) else Int32(v) if isinstance(v, int) else v for v in vals
     )
-
-
-@dsl_user_op
-def store_shared_remote_x4(
-    val0: Float32 | Int32,
-    val1: Float32 | Int32,
-    val2: Float32 | Int32,
-    val3: Float32 | Int32,
-    smem_ptr: cute.Pointer,
-    mbar_ptr: cute.Pointer,
-    peer_cta_rank_in_cluster: cute.typing.Int,
-    *,
-    loc=None,
-    ip=None,
-) -> None:
-    remote_smem_ptr_i32 = set_block_rank(smem_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip)
-    remote_mbar_ptr_i32 = set_block_rank(mbar_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip)
-    assert isinstance(val0, (Float32, Int32)), "val must be Float32, or Int32"
-    dtype = Float32 if isinstance(val0, Float32) else Int32
-    suffix = {Float32: "f32", Int32: "s32"}[dtype]
-    cute.arch.inline_ptx(
-        "{\n\t"
-        f".reg .v4 .{suffix} abcd;\n\t"
-        f"mov.{suffix} abcd.x, {{$r2}};\n\t"
-        f"mov.{suffix} abcd.y, {{$r3}};\n\t"
-        f"mov.{suffix} abcd.z, {{$r4}};\n\t"
-        f"mov.{suffix} abcd.w, {{$r5}};\n\t"
-        f"st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.{suffix} "
-        "[{$r0}], abcd, [{$r1}];\n\t"
-        "}\n",
-        read_only_args=[
-            remote_smem_ptr_i32,
-            remote_mbar_ptr_i32,
-            dtype(val0),
-            dtype(val1),
-            dtype(val2),
-            dtype(val3),
-        ],
-        loc=loc,
-        ip=ip,
+    if const_expr(len({type(v) for v in vals}) == 1):
+        elem_ty = type(vals[0])
+        if const_expr(elem_ty is Int32):
+            i32s = vals
+        else:
+            i32s = tuple(
+                Vector.from_elements(vals, elem_ty, loc=loc, ip=ip)
+                .bitcast(Int32, loc=loc, ip=ip)
+                .to_elements(loc=loc, ip=ip)
+            )
+    else:
+        i32s = []
+        for v in vals:
+            elem_ty = type(v)
+            if const_expr(elem_ty is Int32):
+                i32s.append(v)
+            elif const_expr(elem_ty.width == 32):
+                i32s.append(v.bitcast(Int32, loc=loc, ip=ip))
+            else:
+                i32s.extend(
+                    Vector.from_elements((v,), elem_ty, loc=loc, ip=ip)
+                    .bitcast(Int32, loc=loc, ip=ip)
+                    .to_elements(loc=loc, ip=ip)
+                )
+        i32s = tuple(i32s)
+    assert len(i32s) in (1, 2, 4), (
+        f"store_shared_remote expects 4, 8, or 16 bytes total, got {4 * len(i32s)}"
+    )
+    packed = i32s[0] if const_expr(len(i32s) == 1) else i32s
+    cute.arch.store_async_dsmem(
+        smem_ptr, packed, mbar_ptr, peer_cta_rank_in_cluster, loc=loc, ip=ip
     )
 
 

@@ -56,6 +56,23 @@ class TransformModBase(GemmMod):
         """Cheap plan-cache identity (the digest is precomputed)."""
         return ("mod", self.semantic_digest)
 
+    def target_occupancy(self, arch_major: int, tile_m: int, tile_n: int) -> int:
+        """Target CTAs/SM configured by this transform (1 unless overridden).
+
+        Shared by ``TransformAW4.configure`` (kernel-side occupancy + register
+        budget) and ``gemm_runtime.host`` (split-K one-wave resident CTA cap).
+        Excludes 3-WG SM90 tiles (``tile_m == 192``, 512 threads/CTA) whose
+        register budget cannot fit 2 resident CTAs/SM.
+        """
+        if (
+            self.owned_fmt is not None
+            and arch_major in (9, 12)
+            and tile_n <= 32
+            and not (arch_major == 9 and tile_m == 192)
+        ):
+            return 2
+        return 1
+
     def config_ok(self, cfg, device_capacity=None):
         """Cheap autotune prune and legality check: can this GemmConfig run
         this transform on ``device_capacity``?"""

@@ -185,8 +185,8 @@ def sfd_config_valid(
         # both vec sizes (32 for mx, 16 for nvfp4). Per-CTA tile M must be 128
         # (the (4,1) epilogue warp shape, one full epi row per thread): dense
         # (128, *, 2, *) selects 2-CTA MMA whose 64-row CTA tile uses the (2,2)
-        # warp shape, splitting SF vectors across threads and producing strided
-        # fixup epi tiles the SF atom layout cannot divide; blockscaled
+        # warp shape, splitting SF vectors across threads and producing a strided
+        # (n/2, 2) epi N tile the SF atom layout cannot divide; blockscaled
         # (128, *, 2, *) stays 1-CTA MMA (CTA M = 128).
         return (
             c.tile_n % max(64, min_tile_n) == 0
@@ -235,7 +235,6 @@ def config_valid(
     varlen_m: bool = False,
     varlen_k: bool = False,
     blockscaled: bool = False,
-    has_concat: bool = False,
     b_kn: bool = True,
     sfd: bool = False,
     sfd_col: bool = False,
@@ -264,7 +263,7 @@ def config_valid(
     if c.use_tma_gather and not (allow_tma_gather and gather_A and device_capacity in (10, 11)):
         return False
     if blockscaled:
-        if gather_A or has_concat or not blockscaled_config_ok(c, device_capacity=device_capacity):
+        if gather_A or not blockscaled_config_ok(c, device_capacity=device_capacity):
             return False
     if (sfd or sfd_col) and not sfd_config_valid(
         c,
@@ -287,15 +286,7 @@ def config_valid(
             return False  # blob tiles kernel-M in whole CTA tiles
     if mod is not None:
         if getattr(mod, "swap_at_trace", True) and c.swap_ab:
-            if (
-                not b_kn
-                or varlen_m
-                or varlen_k
-                or gather_A
-                or has_concat
-                or mod.mode != "element"
-                or bool(active_sinks)
-            ):
+            if not b_kn or varlen_m or gather_A or mod.mode != "element" or bool(active_sinks):
                 return False
         if mod.mode == "acc_pair":
             if c.tile_n % 2 != 0:
@@ -313,10 +304,10 @@ def config_valid(
             for sname in active_sinks:
                 op = mod.sinks[sname]
                 if not getattr(op, "check_oob", True):
-                    if getattr(op, "dim", 0) == 0:
+                    if getattr(op, "folds_n", False):
                         if n is not None and not isinstance(n, torch.SymInt) and n % c.tile_n != 0:
                             return False
-                    else:
+                    if getattr(op, "folds_m", False):
                         if num_seqs is not None or (
                             m is not None
                             and not isinstance(m, torch.SymInt)
@@ -331,7 +322,7 @@ def config_valid(
                             n,
                             cta_tile_m,
                             c.tile_n,
-                            num_seqs=num_seqs if getattr(op, "dim", 0) == 1 else None,
+                            num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
                         )
                         buf = caller_sinks[sname]
                         if buf.ndim != len(need):
@@ -412,7 +403,7 @@ def _config_space(mod, device, transform_a=None):
         cap == 9
         and mod is not None
         and any(
-            not getattr(op, "check_oob", True) and getattr(op, "dim", 0) == 0
+            not getattr(op, "check_oob", True) and getattr(op, "folds_n", False)
             for op in mod.sinks.values()
         )
     ):
@@ -469,7 +460,6 @@ def select_valid_config(
     gather_A: bool = False,
     varlen_m: bool = False,
     varlen_k: bool = False,
-    has_concat: bool = False,
     sfd: bool = False,
     sfd_col: bool = False,
     sfd_min_tile_n: int = 32,
@@ -515,7 +505,6 @@ def select_valid_config(
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             blockscaled=blockscaled,
-            has_concat=has_concat,
             sfd=sfd,
             sfd_col=sfd_col,
             sfd_min_tile_n=sfd_min_tile_n,
@@ -558,9 +547,11 @@ def _gemm_mn(A, B, b_kn):
     return m, n
 
 
-def _lead(A, A_idx, m_gemm):
+def _lead(A, A_idx, m_gemm, cu_seqlens_k=None):
     """(batch?, m) lead shape matching EpiMod._lead_shape (m_gemm already
     accounts for gather)."""
+    if cu_seqlens_k is not None:
+        return (cu_seqlens_k.shape[0] - 1, m_gemm)
     return (A.shape[0], m_gemm) if A.ndim == 3 else (m_gemm,)
 
 
@@ -594,7 +585,7 @@ def sink_arg_shapes(mod, m, n_gemm, l=None, device="cuda", num_seqs=None, transf
             n_gemm,
             min_tile_m,
             min_tile_n,
-            num_seqs=num_seqs if getattr(op, "dim", 0) == 1 else None,
+            num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
         )
     return shapes
 
@@ -615,7 +606,7 @@ def _slice_sinks(mod, epi_args, config, lead, n_gemm, blockscaled=False, num_seq
                 n_gemm,
                 cta_tile_m,
                 config.tile_n,
-                num_seqs=num_seqs if getattr(op, "dim", 0) == 1 else None,
+                num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
             ),
         )
     return views
@@ -627,13 +618,15 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
     n_full = transform_a.padded_n(B) if transform_a is not None else None
     cap = get_device_capacity(A.device)[0]
     A_idx = kwargs.get("A_idx")
-    m_gemm, n_gemm = _gemm_mn(A, B, kwargs.get("b_kn", False))
-    if A_idx is not None:
-        m_gemm = A_idx.shape[0]
     cu_seqlens_m = kwargs.get("cu_seqlens_m")
+    cu_seqlens_k = kwargs.get("cu_seqlens_k")
     varlen_m = cu_seqlens_m is not None
+    varlen_k = cu_seqlens_k is not None
+    m_gemm, n_gemm = _gemm_mn(A, B, kwargs.get("b_kn", False))
+    if A_idx is not None and not varlen_k:
+        m_gemm = A_idx.shape[0]
     num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
-    lead = _lead(A, A_idx, m_gemm)
+    lead = _lead(A, A_idx, m_gemm, cu_seqlens_k=cu_seqlens_k)
     active_sinks = tuple(
         name
         for name, op in mod.sinks.items()
@@ -642,8 +635,6 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
     caller_sinks = {name: kwargs[name] for name in active_sinks if kwargs.get(name) is not None}
     b_kn_call = kwargs.get("b_kn", False)
     blockscaled = kwargs.get("SFA") is not None
-    has_concat = bool(kwargs.get("concat_layout"))
-    varlen_k = kwargs.get("cu_seqlens_k") is not None
     sfd, sfd_col, sfd_min_tile_n = active_sfd_flags(mod, kwargs)
     return [
         conf
@@ -663,7 +654,6 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             blockscaled=blockscaled,
-            has_concat=has_concat,
             b_kn=b_kn_call,
             sfd=sfd,
             sfd_col=sfd_col,
@@ -688,6 +678,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
         mod_digest=None,
         b_kn=False,
         cu_seqlens_m=None,
+        cu_seqlens_k=None,
         A_idx=None,
         dynamic_scheduler=False,
         SFA=None,
@@ -705,16 +696,16 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
         m_gemm, n_gemm = _gemm_mn(A, B, b_kn)
         if transform_a is not None and transform_a.padded_n(B) is not None:
             n_gemm = transform_a.padded_n(B)  # B is the repacked blob
-        if A_idx is not None:
+        if A_idx is not None and cu_seqlens_k is None:
             m_gemm = A_idx.shape[0]
-        lead = _lead(A, A_idx, m_gemm)
+        lead = _lead(A, A_idx, m_gemm, cu_seqlens_k=cu_seqlens_k)
         num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
         epi_args = {}
         for name in epi_names:
             v = epi_flat[name]
             alloc = sink_allocs.get(name)
             if alloc is not None and isinstance(v, torch.Tensor):
-                op_dim = getattr(mod.sinks.get(name), "dim", 0)
+                folds_m = getattr(mod.sinks.get(name), "folds_m", False)
                 cta_tile_m = cta_tile_shape_m(
                     c.tile_m, c.cluster_m, c.device_capacity, SFA is not None
                 )
@@ -725,7 +716,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
                         n_gemm,
                         cta_tile_m,
                         c.tile_n,
-                        num_seqs=num_seqs if op_dim == 1 else None,
+                        num_seqs=num_seqs if folds_m else None,
                     ),
                 )
             epi_args[name] = v
@@ -765,6 +756,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
                 num_warps=c.num_warps,
                 tile_count_semaphore=sem,
                 cu_seqlens_m=cu_seqlens_m,
+                cu_seqlens_k=cu_seqlens_k,
                 A_idx=A_idx,
                 SFA=SFA,
                 SFB=SFB,
@@ -793,6 +785,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
             "C",
             "mod_digest",
             "cu_seqlens_m",
+            "cu_seqlens_k",
             "A_idx",
             "SFA",
             "SFB",
@@ -858,6 +851,7 @@ def tuned_mod_gemm(
     epi_args,
     b_kn=False,
     cu_seqlens_m=None,
+    cu_seqlens_k=None,
     A_idx=None,
     dynamic_scheduler=False,
     SFA=None,
@@ -902,6 +896,7 @@ def tuned_mod_gemm(
         mod_digest=mod.semantic_digest,
         b_kn=b_kn,
         cu_seqlens_m=cu_seqlens_m,
+        cu_seqlens_k=cu_seqlens_k,
         A_idx=A_idx,
         dynamic_scheduler=dynamic_scheduler,
         SFA=SFA,
@@ -918,7 +913,7 @@ def tuned_mod_gemm(
     m_gemm, n_gemm = _gemm_mn(A, B, b_kn)
     if transform_a is not None and transform_a.padded_n(B) is not None:
         n_gemm = transform_a.padded_n(B)
-    if A_idx is not None:
+    if A_idx is not None and cu_seqlens_k is None:
         m_gemm = A_idx.shape[0]
     return TunedModGemm(
         plan,
@@ -927,7 +922,7 @@ def tuned_mod_gemm(
             mod,
             epi_args,
             best,
-            _lead(A, A_idx, m_gemm),
+            _lead(A, A_idx, m_gemm, cu_seqlens_k=cu_seqlens_k),
             n_gemm,
             SFA is not None,
             num_seqs=None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1,

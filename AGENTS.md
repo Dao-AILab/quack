@@ -134,10 +134,12 @@ Benchmarking (see tools/matmul_heuristic/common.py for the reference protocol):
   path floor is ~3.5us and drifts 2-3x unpinned.
 
 CuTe-DSL:
-- Dtype views of swizzled smem drop the swizzle: re-attach the SAME
-  byte-addressed swizzle via `recast_ptr`, never plain `recast_tensor`.
-- TensorSSA `.store` on all-zero-stride filtered rmem views is silently
-  dropped — use scalar setitem.
+- Dtype views of pointer-swizzled smem drop the swizzle (`recast_tensor`
+  ignores its `swizzle_` arg), so they touch different bytes than the
+  original: re-attach the SAME byte-addressed swizzle via
+  `recast_ptr(ptr, swizzle, dtype=...)`.
+- A TensorSSA f32->e8m0 `.store` into the SF slot views spills the SF
+  register buffer to local memory: keep the scalar setitem there.
 - Data-independent per-element selects hoist above the load and spill
   registers; make both select arms consume the loaded value.
 - Never `partition_D` a tile smaller than the epilogue tiler (warp

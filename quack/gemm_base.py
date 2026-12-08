@@ -17,7 +17,7 @@ import quack.layout_utils as layout_utils
 import quack.utils as utils
 from quack import pipeline_checks
 from quack.cute_dsl_utils import ParamsBase
-from quack.epilogue.ops import DStore, EpiSmemBytes, TileLoad, TileStore, VecReduce
+from quack.epilogue.ops import DStore, EpiSmemBytes, ScalarReduce, TileLoad, TileStore, VecReduce
 from quack.gemm_config import SplitKMode
 from quack.pipeline import PipelineTmaAsync, PipelineTmaCpAsync
 from quack.rounding import RoundingMode
@@ -90,9 +90,13 @@ class GemmBase:
     # the completed f32 sum — CUTLASS-3.x stream-K fixup semantics. Non-finalizing splits
     # run no epilogue at all: they dump raw f32 accumulator fragments into a per-tile
     # workspace region (split_k_partial_commit) and bump the tile's completion flag.
-    # SERIAL: commits are turnstile-ordered by split index (bitwise deterministic); the
-    #   last split waits flag == S-1, folds the workspace into its accumulator, and runs
-    #   the full epilogue.
+    # SERIAL: bitwise deterministic; the last split waits flag == S-1, folds the
+    #   workspace into its accumulator, and runs the full epilogue. The host picks the
+    #   commit protocol through the workspace size (see alloc_split_k_kernel_buffers):
+    #   - sliced (one slice per non-finalizing split): every split stores its partial to
+    #     its own slice concurrently, no waiting; the finalizer sums the slices in split
+    #     order. Used when all the work fits in one wave.
+    #   - turnstile (one shared region): commits are ordered by split index.
     # PARALLEL: commits are release-counted in arrival order, no waiting (lowest latency,
     #   NOT deterministic); the last split finalizes identically.
     # SEPARATE: every split runs the (op-less) epilogue storing raw f32 partials to its own
@@ -116,6 +120,10 @@ class GemmBase:
     # contiguous N dim; "m": along the contiguous M dim (the AB-swapped-caller
     # layout). Replaces the per-call torch .view(float32) host views.
     cd_packed = None
+    # Explicit kernel-mode concat relabels ((slot_name, mode), ...), applied at
+    # trace time in rotate_batch_last (main operands) and _epi_ops_to_params_dict
+    # (epilogue vec operands).
+    concat_layout = ()
 
     def _recast_packed_cd(self, mT):
         """Trace-time f32 view of a kernel-order 16-bit packed tensor: halve
@@ -175,6 +183,14 @@ class GemmBase:
                 mD = self._recast_packed_cd(mD)
             if const_expr(mC is not None):
                 mC = self._recast_packed_cd(mC)
+        if const_expr(self.concat_layout):
+            concat_map = dict(self.concat_layout)
+            mA, mB, mD, mC = (
+                layout_utils.concat_to_interleave(mT, concat_map[name])
+                if const_expr(name in concat_map and mT is not None)
+                else mT
+                for name, mT in (("A", mA), ("B", mB), ("out", mD), ("C", mC))
+            )
         return mA, mB, mD, mC, self.permute_batch_last_epi_args(epilogue_args, append_batch_if_2d)
 
     def permute_batch_last(
@@ -202,14 +218,17 @@ class GemmBase:
         mColVecReduce) are batch-first natively. Rank-2 tile fields pass
         through like the main operands (varlen-flattened), or — for dense
         ``append_batch_if_2d`` calls — get the trivial batch mode appended.
-        Unbatched rank-2 VecReduce outputs get it PREPENDED (they are
-        batch-first, and their rank-2 form otherwise means varlen).
+        Unbatched rank-2 VecReduce/ScalarReduce outputs get it PREPENDED (they
+        are batch-first, and their rank-2 form otherwise means varlen).
         """
         if const_expr(epilogue_args is None):
             return epilogue_args
         epi_ops = getattr(self, "_epi_ops", ())
         tile_fields = {op.name for op in epi_ops if isinstance(op, (TileLoad, TileStore))}
-        reduce_fields = {op.name for op in epi_ops if isinstance(op, VecReduce)}
+        # Dense 2D VecReduce/ScalarReduce partials arrive rank-2 (e.g. (m_tiles, n_tiles)),
+        # while non-varlen kernel code indexes batch-first (l, ...), so prepend batch=1 below.
+        reduce_fields = {op.name for op in epi_ops if isinstance(op, (VecReduce, ScalarReduce))}
+        concat_map = dict(self.concat_layout) if const_expr(self.concat_layout) else {}
         rotated = {}
         for name, v in zip(epilogue_args._fields, epilogue_args):
             if not isinstance(v, cute.Tensor):
@@ -221,6 +240,10 @@ class GemmBase:
                     rotated[name] = layout_utils.expand(v, 2, 1)
                 if const_expr(self.cd_transposed) and name in rotated:
                     rotated[name] = layout_utils.select(rotated[name], [1, 0, 2])
+                if const_expr(name in concat_map):
+                    rotated[name] = layout_utils.concat_to_interleave(
+                        rotated.get(name, v), concat_map[name]
+                    )
             elif name in reduce_fields and append_batch_if_2d and cute.rank(v) == 2:
                 rotated[name] = layout_utils.expand(v, 0, 1)
         return epilogue_args._replace(**rotated) if rotated else epilogue_args
@@ -526,18 +549,23 @@ class GemmBase:
         split_k_sem: Semaphore,
         split_idx: Int32,
         tidx: Int32,
+        sliced: Optional[Boolean],
     ) -> None:
         """Non-finalizing split: commit the raw f32 accumulator partial, run no epilogue.
 
-        The tile's workspace region is a flat (epi_subtile, vector, thread, 4) stripe of
+        A workspace slice is a flat (epi_subtile, vector, thread, 4) stripe of
         accumulator fragments — no (m, n) semantics, no predication; the finalizer reads
         it back with the identical partitioning (the load_acc_and_fold closure in
         epilogue_split_k).
-        SERIAL: a turnstile (flag == number of committed splits) orders the f32 adds in
-        split order — bitwise deterministic; split 0's plain store initializes the
-        region, later splits red.add into it. PARALLEL: the workspace is host-zeroed and
-        every split red.adds immediately in arrival order (no waiting, NOT
-        deterministic), then release-increments the flag.
+        SERIAL, ``sliced``: split i plain-stores into its own slice i (``ws_ptr`` is the
+        tile's slice 0), so the commits run concurrently and need no initialized memory;
+        the finalizer sums the slices in split order — bitwise deterministic.
+        SERIAL, not ``sliced``: a turnstile (flag == number of committed splits) orders
+        the f32 adds in split order — bitwise deterministic; split 0's plain store
+        initializes the one shared region, later splits red.add into it.
+        PARALLEL: the workspace is host-zeroed and every split red.adds immediately in
+        arrival order (no waiting, NOT deterministic).
+        Every split then release-increments the flag, which counts committed splits.
 
         ``split_k_sem`` carries the epi-group barrier as its sync policy, so every
         epi thread must call this; the sem broadcasts the acquire after wait_eq and
@@ -551,16 +579,24 @@ class GemmBase:
         )
         num_epi_threads = self.num_epi_warps * cute.arch.WARP_SIZE
         frag_elems = cute.size(tRS_rD)
+        slice_offset = Int32(0)
         if const_expr(self.split_k_mode == SplitKMode.SERIAL):
-            # Wait until all preceding splits have committed.
-            split_k_sem.wait_eq(split_idx, skip_zero=True)
+            if const_expr(sliced is not None) and sliced:
+                slice_offset = split_idx * (self.cta_tile_shape_mnk[0] * self.cta_tile_shape_mnk[1])
+            else:
+                # Turnstile: wait until all preceding splits have committed.
+                split_k_sem.wait_eq(split_idx, skip_zero=True)
+        ws_ptr = ws_ptr + cute.assume(slice_offset, divby=4)
+        # Own slice, or the first split initializing the shared region: plain store.
+        commit_store = split_idx == 0
+        if const_expr(sliced is not None):
+            commit_store = sliced | commit_store
         for epi_idx in cutlass.range_constexpr(cute.size(epi_tile_shape)):
             epi_coord = epi_tile_layout.get_hier_coord(epi_idx)
             load_acc_subtile(tRS_rD, epi_coord)
             frag_base = ws_ptr + epi_idx * num_epi_threads * frag_elems
             if const_expr(self.split_k_mode == SplitKMode.SERIAL):
-                if split_idx == 0:
-                    # First split initializes the (uninitialized) region in-order.
+                if commit_store:
                     self._frag_stripe_op("store", frag_base, tidx, num_epi_threads, tRS_rD)
                 else:
                     self._frag_stripe_op("red_add", frag_base, tidx, num_epi_threads, tRS_rD)
@@ -568,15 +604,12 @@ class GemmBase:
                 # PARALLEL: no initializing store (the host zero-fills the workspace),
                 # every split reduces — in arrival order, hence not deterministic.
                 self._frag_stripe_op("red_add", frag_base, tidx, num_epi_threads, tRS_rD)
-        if const_expr(self.split_k_mode == SplitKMode.SERIAL):
-            split_k_sem.release_store(split_idx + 1)
-        else:
-            split_k_sem.release_add()
+        split_k_sem.release_add()
 
     @cute.jit
     def _frag_stripe_op(
         self,
-        op: cutlass.Constexpr[Literal["store", "red_add", "load_add"]],
+        op: cutlass.Constexpr[Literal["store", "red_add", "load", "load_add"]],
         frag_base: cute.Pointer,
         tidx: Int32,
         num_threads: cutlass.Constexpr,
@@ -590,11 +623,13 @@ class GemmBase:
         this addressing exactly, which is what makes the write and read sides
         provably consistent:
 
-        - "store":    plain store of the fragment (split 0's in-order init)
-        - "red_add":  one-way L2 red.add, no read-back (later splits' commits)
+        - "store":    plain store of the fragment (sliced commits, turnstile init)
+        - "red_add":  one-way L2 red.add, no read-back (turnstile / PARALLEL commits)
+        - "load":     read the stripe INTO the fragment (finalizer fold)
         - "load_add": read the stripe and add it INTO the fragment (finalizer fold)
         """
         frag_elems = cute.size(tRS_rD)
+        is_load = const_expr(op in ("load", "load_add"))
         if const_expr(op == "load_add"):
             tRS_rWs = cute.make_rmem_tensor(tRS_rD.shape, self.acc_dtype)
             frag = tRS_rWs
@@ -603,7 +638,7 @@ class GemmBase:
         if const_expr(frag_elems % 4 == 0 and self.acc_dtype == cutlass.Float32):
             gWs = cute.make_tensor(frag_base, cute.make_layout(num_threads * frag_elems))
             thr_copy, tCgWs = copy_utils.vectorized_thread_partition(
-                gWs, tidx, num_threads, 4, is_source=const_expr(op == "load_add")
+                gWs, tidx, num_threads, 4, is_source=is_load
             )
             for v in cutlass.range_constexpr(frag_elems // 4):
                 chunk = cute.make_tensor(frag.iterator + 4 * v, cute.make_layout(4))
@@ -657,6 +692,7 @@ class GemmBase:
         epilogue_barrier: cutlass.pipeline.NamedBarrier,
         tidx: Int32,
         is_tma_warp: cutlass.Boolean,
+        varlen_manager: Optional[VarlenManager] = None,
     ) -> Tuple[cutlass.pipeline.PipelineState, cutlass.pipeline.PipelineState]:
         """The split-K finalization protocol around an epilogue closure.
 
@@ -687,17 +723,29 @@ class GemmBase:
             # domain — their layouts own the address computation.
             assert self.acc_dtype == cutlass.Float32, "split_k workspace is f32"
             batch_idx, split_idx = tile_coord_mnkl[3], tile_coord_mnkl[2]
+            if const_expr(varlen_manager is not None and varlen_manager.varlen_m):
+                # Closed-form cluster-aligned per-sequence CTA-M row offset so sibling
+                # CTAs of a cluster (including OOB cluster peers when cluster_M > 1)
+                # stay strictly disjoint across sequences without a host prefix tensor.
+                cluster_m = self.cluster_shape_mnk[0]
+                block_m = self.cta_tile_shape_mnk[0] * cluster_m
+                sem_m = (
+                    varlen_manager.tile_m_offset(batch_idx, block_m) * cluster_m
+                    + (tile_coord_mnkl[0])
+                )
+                sem_b = Int32(0)
+            else:
+                sem_m = tile_coord_mnkl[0]
+                sem_b = batch_idx
             # Per-tile flag; the epi-group barrier is the sem's sync policy, so all
             # epi threads make the sem calls (thread_idx is epi-group-relative).
             split_k_sem = Semaphore(
-                utils.elem_pointer(
-                    params.split_k_semaphore, (tile_coord_mnkl[0], tile_coord_mnkl[1], batch_idx)
-                ),
+                utils.elem_pointer(params.split_k_semaphore, (sem_m, tile_coord_mnkl[1], sem_b)),
                 tidx,
                 sync=epilogue_barrier,
             )
             ws_ptr = utils.elem_pointer(
-                params.split_k_workspace, (0, tile_coord_mnkl[0], tile_coord_mnkl[1], batch_idx)
+                params.split_k_workspace, (0, sem_m, tile_coord_mnkl[1], sem_b)
             )
             # The stripe must tile the host-allocated region exactly.
             epi_tile_shape = cute.zipped_divide(
@@ -705,10 +753,15 @@ class GemmBase:
             ).shape[1]
             epi_tile_num = cute.size(epi_tile_shape)
             num_epi_threads = self.num_epi_warps * cute.arch.WARP_SIZE
-            assert (
-                cute.size(tRS_rD) * num_epi_threads * epi_tile_num
-                == self.cta_tile_shape_mnk[0] * self.cta_tile_shape_mnk[1]
-            ), "split-K workspace stripe does not tile cta_tile_m * cta_tile_n"
+            tile_elems = self.cta_tile_shape_mnk[0] * self.cta_tile_shape_mnk[1]
+            assert cute.size(tRS_rD) * num_epi_threads * epi_tile_num == tile_elems, (
+                "split-K workspace stripe does not tile cta_tile_m * cta_tile_n"
+            )
+            # SERIAL protocol choice made by the host: a workspace with one slice per
+            # non-finalizing split selects the sliced commits (uniform across the grid).
+            sliced = None
+            if const_expr(self.split_k_mode == SplitKMode.SERIAL and self.split_k > 2):
+                sliced = cute.size(params.split_k_workspace, mode=[0]) > tile_elems
             # Same subtile ordering as split_k_partial_commit's write side, so
             # crd2idx recovers the flat stripe index from the epilogue's coord.
             epi_tile_layout = cute.make_ordered_layout(
@@ -716,14 +769,28 @@ class GemmBase:
             )
 
             def load_acc_and_fold(tRS_rD_, epi_coord, **kwargs):
-                load_acc_subtile(tRS_rD_, epi_coord, **kwargs)
                 epi_idx = cute.crd2idx(epi_coord, epi_tile_layout)
                 frag_base = ws_ptr + epi_idx * num_epi_threads * cute.size(tRS_rD_)
-                self._frag_stripe_op("load_add", frag_base, tidx, num_epi_threads, tRS_rD_)
+                if const_expr(sliced is not None) and sliced:
+                    # Sum the S-1 slices in split order, then add the result to this
+                    # split's partial: the same order of f32 adds as the turnstile, so
+                    # the result is bitwise deterministic. The partial is loaded only
+                    # after the fold so that it isn't live across the slice loads.
+                    tRS_rWs = cute.make_rmem_tensor(tRS_rD_.shape, self.acc_dtype)
+                    self._frag_stripe_op("load", frag_base, tidx, num_epi_threads, tRS_rWs)
+                    for sl in cutlass.range_constexpr(1, self.split_k - 1):
+                        self._frag_stripe_op(
+                            "load_add", frag_base + sl * tile_elems, tidx, num_epi_threads, tRS_rWs
+                        )
+                    load_acc_subtile(tRS_rD_, epi_coord, **kwargs)
+                    tRS_rD_.store(tRS_rD_.load() + tRS_rWs.load())
+                else:
+                    load_acc_subtile(tRS_rD_, epi_coord, **kwargs)
+                    self._frag_stripe_op("load_add", frag_base, tidx, num_epi_threads, tRS_rD_)
 
             finalizer_load_acc = load_acc_and_fold
         else:
-            split_k_sem, ws_ptr = None, None
+            split_k_sem, ws_ptr, sliced = None, None, None
         # Mixed static/dynamic test (quack.dsl.mixed_constexpr_if): the const_expr
         # prefix folds at trace time, so split_k == 1 / SEPARATE codegen is a bare
         # epilogue call with no dynamic if, while SERIAL/PARALLEL non-finalizing
@@ -733,7 +800,7 @@ class GemmBase:
             and split_idx < self.split_k - 1
         ):
             self.split_k_partial_commit(
-                load_acc_subtile, tRS_rD, epi_tile, ws_ptr, split_k_sem, split_idx, tidx
+                load_acc_subtile, tRS_rD, epi_tile, ws_ptr, split_k_sem, split_idx, tidx, sliced
             )
         else:
             if const_expr(self.split_k > 1 and self.split_k_mode != SplitKMode.SEPARATE):
@@ -798,8 +865,12 @@ class GemmBase:
             if const_expr(self.split_k > 1 and self.split_k_mode == SplitKMode.SEPARATE):
                 # mD is the f32 partials workspace whose batch extent is L * split_k; the
                 # scheduler needs the true L (it scales the work-id space by num_split_k
-                # itself). B always carries the true L here (varlen is rejected).
-                num_problems = mB.shape[2]
+                # itself).
+                num_problems = (
+                    varlen_args.mCuSeqlensK.shape[0] - 1
+                    if varlen_args.mCuSeqlensK is not None
+                    else mB.shape[2]
+                )
             # Layout-owning transform_a: mA is not an (M, K) operand (e.g. a
             # repacked blob), so the M extent comes from D instead.
             a_owned = (
@@ -826,13 +897,9 @@ class GemmBase:
             assert getattr(scheduler_args, "ag", None) is None, (
                 "AllGather+GEMM does not support varlen_m"
             )
-            assert self.split_k == 1, "split_k does not support varlen_m"
-            has_epi_tile_store = any(
-                getattr(epilogue_args, op.name, None) is not None
-                for op in getattr(type(self), "_epi_ops", ())
-                if op.is_tile_store()
+            assert self.split_k == 1 or self.split_k_mode != SplitKMode.SEPARATE, (
+                "SplitKMode.SEPARATE does not support varlen_m; use SERIAL or PARALLEL"
             )
-            assert (mD is not None) or has_epi_tile_store or (not self.gather_A)
             problem_shape_ntile_mnl = (
                 None,
                 cute.ceil_div(cute.size(mB, mode=[0]), self.cta_tile_shape_mnk[1]),
@@ -841,7 +908,7 @@ class GemmBase:
             tile_sched_args = VarlenMTileSchedulerArguments(
                 problem_shape_ntile_mnl=problem_shape_ntile_mnl,
                 total_m=(
-                    mD.shape[0]
+                    cute.size(mD, mode=[0])
                     if mD is not None
                     else (
                         varlen_args.mAIdx.shape[0]
@@ -855,7 +922,9 @@ class GemmBase:
                 tile_shape_mn=self.cta_tile_shape_mnk[:2],
                 cluster_shape_mnk=self.cluster_shape_mnk,
                 tile_count_semaphore=scheduler_args.tile_count_semaphore,
+                batch_idx_permute=scheduler_args.batch_idx_permute,
                 persistence_mode=persistence_mode,
+                num_split_k=self.split_k,
             )
         return tile_sched_args
 
@@ -1042,7 +1111,7 @@ class GemmTmaBase(GemmBase):
 
     def _make_gmem_tiled_copy_A(self, dtype, major_mode, num_threads, copy_bits=128):
         atom_async_copy = cute.make_copy_atom(
-            cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+            cpasync.CopyG2SOp(cache_mode=cute.nvgpu.LoadCacheMode.GLOBAL),
             dtype,
             num_bits_per_copy=copy_bits,
         )
@@ -1071,15 +1140,15 @@ class GemmTmaBase(GemmBase):
         return cute.make_tiled_copy_tv(atom_async_copy, thread_layout, value_layout)
 
     def epilogue_zero_fill_varlen_m(self, epilogue_args):
-        """True when an active M-fold (dim==1) reduce sink demands zero-filled
-        OOB rows from every varlen_m TMA load (A, C): the fold across a tile's
-        M rows is unpredicated, so rows past a sequence end must read as zero
-        (identity for add), not as the next sequence's data. Without such a
-        sink, garbage rows die at the (predicated) stores and the loads keep
-        their plain 2-D descriptors."""
+        """True when an active M-fold reduce sink (RowVecReduce / ScalarReduce)
+        demands zero-filled OOB rows from every varlen_m TMA load (A, C): the
+        fold across a tile's M rows is unpredicated, so rows past a sequence
+        end must read as zero (identity for add), not as the next sequence's
+        data. Without such a sink, garbage rows die at the (predicated) stores
+        and the loads keep their plain 2-D descriptors."""
         return any(
             getattr(op, "fn_port", None) == "sink"
-            and getattr(op, "dim", None) == 1
+            and getattr(op, "folds_m", False)
             and getattr(epilogue_args, op.name, None) is not None
             for op in getattr(self, "_epi_ops", ())
         )
@@ -1139,7 +1208,7 @@ class GemmTmaBase(GemmBase):
         tma_atom_d, tma_tensor_d = None, None
         if const_expr(mD is not None):
             tma_atom_d, tma_tensor_d = self._make_tma_epi_atoms_and_tensors(
-                copy_utils.create_ragged_tensor_for_tma(mD, ragged_dim=0, ptr_shift=True)
+                copy_utils.create_ragged_tensor_for_tma(mD, ragged_dim=0, ptr_shift=False)
                 if varlen_m
                 else mD,
                 self.epi_smem_layout_staged,
@@ -1183,8 +1252,8 @@ class GemmTmaBase(GemmBase):
             (sD, tDgD_for_tma_partition) if is_s2g else (tDgD_for_tma_partition, sD)
         )
         # NOTE(l2-hints, tried July 2026): a cache_policy kwarg (PTX
-        # createpolicy Int64) flows through tma_get_copy_fn -> block_copy ->
-        # cute.copy if ever needed — we wired D stores as evict_first here and
+        # createpolicy Int64) flows through tma_get_copy_fn -> cute.copy if
+        # ever needed — we wired D stores as evict_first here and
         # B loads as evict_last in the mainloop and measured a net REGRESSION
         # (-0.9% plain / -3.5% AG at TP4 16384x4096x8192 settled). Don't
         # retry without profiling data showing D/B L2 residency is the
@@ -1317,14 +1386,28 @@ class GemmTmaBase(GemmBase):
     ) -> Tuple[cute.CopyAtom, cute.Tensor]:
         """Create TMA atoms and tensors for input tensors.
 
+        ``mcast_dim`` is the size of the operand's multicast group (cluster_N
+        for A-side operands, cluster_M for B-side; 1 = no multicast): the
+        multicast op variant and the box split (``num_multicast``) are baked
+        into the atom, and the copy site must partition over a CTA layout of
+        the same size with the matching mask (see ``tma_get_copy_fn``).
+
         ``internal_type=Int8`` with a packed-fp4 gmem tensor selects the
         16U4_ALIGN8B tensormap (SM120 mixed fp4 x fp8): each 16-element group
         lands as 8 packed-nibble bytes + 8 pad bytes of smem footprint, ready
         for the ldsm.b4x16_p64 unpacking ldmatrix."""
-        # block_copy takes compiler-driven multicast metadata at the copy site,
-        # so the TMA atom itself must stay the non-multicast variant here.
-        op = cpasync.CopyBulkTensorTileG2SOp()
+        assert mcast_dim >= 1, f"mcast_dim must be >= 1, got {mcast_dim}"
+        op = (
+            cpasync.CopyBulkTensorTileG2SOp()
+            if mcast_dim == 1
+            else cpasync.CopyBulkTensorTileG2SMulticastOp()
+        )
         tma_atom, tma_tensor = cpasync.make_tiled_tma_atom(
-            op, tensor, smem_layout, smem_tile, internal_type=internal_type
+            op,
+            tensor,
+            smem_layout,
+            smem_tile,
+            num_multicast=mcast_dim,
+            internal_type=internal_type,
         )
         return tma_atom, tma_tensor

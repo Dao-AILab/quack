@@ -1,23 +1,22 @@
 # Copyright (c) 2026, Tri Dao.
-"""Tests for the software e2m1 (fp4) stochastic-rounding emulation.
+"""Tests for hardware and software stochastic-rounding converters (all 5 dtypes).
 
-Contract under test (PTX cvt.rs semantics on the e2m1 grid): with D_top the
-top 8 discarded mantissa bits of |x| relative to its grid cell's ulp, the
-value rounds away from zero iff D_top + r8 >= 256 — bits of x below the top 8
-can never bridge the carry (integer-plus-residue argument in quack/rounding.py).
-Specials follow satfinite: NaN -> 0x7 (+6.0, sign dropped), |x| > 6 incl Inf
--> sign|0x7, +-0 keeps its sign. The reference model below encodes exactly
-this rule; the emulation must match it BITWISE, and — independently of the
-model — an exhaustive 256-value rand sweep per grid cell must show round-up
-count == D_top on every quad slot (the unbiasedness probe used against the
-B300 hardware instruction).
+Contract under test (Blackwell sm_100a / sm_103a PTX cvt.rs.satfinite semantics):
+- bf16x2: 16 rbits/value (v0 <- r[15:0], v1 <- r[31:16]), exact for all f32.
+- f16x2: 13 rbits/value (v0 <- r[12:0], v1 <- r[28:16]), exact for normals,
+  13-bit add-and-truncate on subnormals.
+- e4m3x4 / e5m2x4: 16 rbits/value shared across pairs with odd lanes
+  bit-reversed (v0 <- r[15:0], v1 <- bitrev16(r[15:0]), v2 <- r[31:16],
+  v3 <- bitrev16(r[31:16])).
+- e2m1x4: 16 rbits/value shared across {b2,b0}/{b3,b1} byte pairs with odd
+  lanes bit-reversed (v0 <- {b2,b0}, v1 <- bitrev16({b2,b0}), v2 <- {b3,b1},
+  v3 <- bitrev16({b3,b1})).
 
-The sw rand mapping is the straight byte order (v_i <- rand[8i+7:8i], the
-sm_100a f8x4 convention), NOT sm_103a's permuted/bit-reversed order. The
-emulation is explicit cvt.rz/fma/integer PTX, so calling it DIRECTLY compiles
-and behaves identically on every target, hw-cvt ones included — those tests
-run everywhere. Only the fragment-level test skips on hw-cvt targets: it goes
-through convert_f32_frag_sr, which dispatches to the hw instruction there.
+All software emulations match hardware BITWISE on both sm_100a and sm_103a, so
+every bitwise test and the end-to-end Philox fragment test run against the same
+reference model on both hw and sw targets (no hw skips). Independently of the
+reference model, exhaustive 65536-pair sweeps verify round-up count ==
+floor(65536 * frac) on every slot for both sw and hw.
 """
 
 import numpy as np
@@ -26,178 +25,339 @@ import torch
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Uint32, Float32
+from cutlass import Arch, Float32, Int32, Uint32
 from cutlass.cute.runtime import from_dlpack
 
 from quack.cute_dsl_utils import get_compile_target_capacity
 from quack.rounding import (
+    BF16_MAX_NORM,
     PHILOX_KEY_A,
     PHILOX_KEY_B,
     PHILOX_N_ROUNDS_DEFAULT,
     PHILOX_ROUND_A,
     PHILOX_ROUND_B,
+    _has_e2m1_cvt,
+    _use_hw_cvt,
     convert_f32_frag_sr,
+    cvt_f32x2_bf16x2_rs,
+    cvt_f32x2_bf16x2_rs_sw,
+    cvt_f32x2_e4m3x2_rs_sw,
+    cvt_f32x2_e5m2x2_rs_sw,
+    cvt_f32x2_f16x2_rs,
+    cvt_f32x2_f16x2_rs_sw,
+    cvt_f32x4_e2m1x4_rs,
     cvt_f32x4_e2m1x4_rs_direct,
     cvt_f32x4_e2m1x4_rs_sw,
+    cvt_f32x4_f8x4_rs,
+    cvt_f32x4_f8x4_rs_sw,
 )
 
 if not torch.cuda.is_available():
     pytest.skip(reason="needs CUDA", allow_module_level=True)
 
-# The sw emulation itself compiles on sm_100a/103a too, but convert_f32_frag_sr
-# would pick the hw instruction there (different rand byte mapping), and the
-# bitwise reference below intentionally encodes the sw mapping.
-IS_HW_CVT_TARGET = get_compile_target_capacity()[0] == 10
+TARGET_CAP = tuple(get_compile_target_capacity())
+TARGET_ARCH = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+# Independently derived from the target arch enum (not from production predicates)
+# so a broken _use_hw_cvt() / _has_e2m1_cvt() cannot silently skip HW tests.
+HAS_HW_CVT = TARGET_ARCH in (Arch.sm_100a, Arch.sm_103a)
+HAS_DIRECT_E2M1_CVT = (
+    TARGET_ARCH.name[-1] in ("a", "f") and int(TARGET_ARCH.name.split("_")[1][:-1]) >= 100
+)
+HAS_F8_CVT = TARGET_CAP >= (8, 9)
 
-E2M1_GRID = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float64)
-E2M1_VALUES = np.concatenate([E2M1_GRID, -E2M1_GRID])  # decode table, code -> value
+
+def test_arch_dispatch_predicates():
+    assert _use_hw_cvt() == HAS_HW_CVT
+    assert _has_e2m1_cvt() == HAS_DIRECT_E2M1_CVT
 
 
-def ref_e2m1_rs(x: np.ndarray, r8: np.ndarray) -> np.ndarray:
-    """Exact reference: nibble = sign | (cell + [D_top + r8 >= 256]), satfinite.
+# ---------------------------------------------------------------------------
+# Exact host reference models
+# ---------------------------------------------------------------------------
 
-    All arithmetic is exact: |x| and the grid points are exact in float64,
-    cell ulps are powers of two, and D_top = floor(frac * 256) needs at most
-    32 significand bits.
-    """
+
+def bitrev16(x: np.ndarray) -> np.ndarray:
+    x = x.astype(np.uint32) & 0xFFFF
+    x = ((x & 0x5555) << 1) | ((x >> 1) & 0x5555)
+    x = ((x & 0x3333) << 2) | ((x >> 2) & 0x3333)
+    x = ((x & 0x0F0F) << 4) | ((x >> 4) & 0x0F0F)
+    x = ((x & 0x00FF) << 8) | ((x >> 8) & 0x00FF)
+    return x
+
+
+def _build_grid(ebits: int, mbits: int, max_code: int) -> np.ndarray:
+    """Sorted non-negative finite representable grid values for an IEEE-like float."""
+    bias = (1 << (ebits - 1)) - 1
+    codes = np.arange(max_code + 1, dtype=np.int64)
+    e = codes >> mbits
+    m = codes & ((1 << mbits) - 1)
+    scale = float(1 << mbits)
+    return np.where(
+        e == 0,
+        (m / scale) * (2.0 ** (1 - bias)),
+        (1.0 + m / scale) * np.exp2(e - bias),
+    ).astype(np.float64)
+
+
+F16_GRID = _build_grid(5, 10, 0x7BFF)
+E4M3_GRID = _build_grid(4, 3, 0x7E)
+E5M2_GRID = _build_grid(5, 2, 0x7B)
+E2M1_GRID = _build_grid(2, 1, 0x7)
+E2M1_VALUES = np.concatenate([E2M1_GRID, -E2M1_GRID])
+
+
+def _ref_grid_rs(
+    x: np.ndarray,
+    r_k: np.ndarray,
+    grid: np.ndarray,
+    k: int,
+    sign_shift: int,
+    nan_code: int,
+    max_code: int,
+) -> np.ndarray:
+    """Exact K-rbit add-and-truncate SR reference on a representable float grid."""
     assert x.dtype == np.float32
     xb = x.view(np.uint32)
-    sign = (xb >> 31).astype(np.int64)
-    with np.errstate(invalid="ignore"):  # signaling-NaN cast warning
+    sign = (xb >> 31).astype(np.uint32)
+    with np.errstate(invalid="ignore"):
         a = np.abs(x.astype(np.float64))
-    cell = np.clip(np.searchsorted(E2M1_GRID, a, side="right") - 1, 0, 7)
-    g = E2M1_GRID[cell]
-    ulp = E2M1_GRID[np.minimum(cell + 1, 7)] - g
-    interior = cell < 7  # cell 7 (a >= 6) has no upward neighbor: clamp region
+    cell = np.clip(np.searchsorted(grid, a, side="right") - 1, 0, max_code)
+    g = grid[cell]
+    ulp = grid[np.minimum(cell + 1, max_code)] - g
+    interior = cell < max_code
     frac = np.where(interior, (a - g) / np.where(interior, ulp, 1.0), 0.0)
-    dtop = np.floor(frac * 256.0).astype(np.int64)
-    assert (dtop >= 0).all() and (dtop <= 255).all()
-    carry = (dtop + r8.astype(np.int64)) >= 256
-    code = cell + np.where(interior, carry, 0)
-    code = np.where(a > 6.0, 7, code)  # satfinite clamp, incl +-Inf
-    nib = (sign << 3) | code
-    return np.where(np.isnan(x), 7, nib).astype(np.uint8)
+    dtop = np.floor(frac * float(1 << k)).astype(np.int64)
+    carry = (dtop + r_k.astype(np.int64)) >= (1 << k)
+    code = (cell + np.where(interior, carry, 0)).astype(np.uint32)
+    code = np.where(a > grid[max_code], max_code, code)
+    res = (sign << sign_shift) | code
+    return np.where(np.isnan(x), nan_code, res).astype(np.uint32)
+
+
+def ref_bf16_rs(x: np.ndarray, r16: np.ndarray) -> np.ndarray:
+    """Exact bf16 16-rbit SR reference (uint16 codes)."""
+    assert x.dtype == np.float32
+    xb = x.view(np.uint32)
+    sign = (xb >> 31).astype(np.uint32)
+    mag = xb & np.uint32(0x7FFFFFFF)
+    in_range = mag <= np.uint32(0x7F7F0000)
+    added = np.where(in_range, (xb.astype(np.uint64) + r16.astype(np.uint64)).astype(np.uint32), xb)
+    code = np.where(in_range, added >> 16, (sign << 15) | np.uint32(0x7F7F))
+    return np.where(np.isnan(x), np.uint32(0x7FFF), code).astype(np.uint16)
+
+
+def ref_f16_rs(x: np.ndarray, r13: np.ndarray) -> np.ndarray:
+    return _ref_grid_rs(x, r13 & 0x1FFF, F16_GRID, 13, 15, 0x7FFF, 0x7BFF).astype(np.uint16)
+
+
+def ref_e4m3_rs(x: np.ndarray, r16: np.ndarray) -> np.ndarray:
+    return _ref_grid_rs(x, r16, E4M3_GRID, 16, 7, 0x7F, 0x7E).astype(np.uint8)
+
+
+def ref_e5m2_rs(x: np.ndarray, r16: np.ndarray) -> np.ndarray:
+    return _ref_grid_rs(x, r16, E5M2_GRID, 16, 7, 0x7F, 0x7B).astype(np.uint8)
+
+
+def ref_e2m1_rs(x: np.ndarray, r16: np.ndarray) -> np.ndarray:
+    return _ref_grid_rs(x, r16, E2M1_GRID, 16, 3, 0x7, 0x7).astype(np.uint8)
+
+
+def f8_quad_r16(r_np: np.ndarray) -> list[np.ndarray]:
+    """Hardware/software 16-rbit mapping for f8x4: {b1,b0} and {b3,b2}, odd lanes bitrev16."""
+    lo = r_np & 0xFFFF
+    hi = (r_np >> 16) & 0xFFFF
+    return [lo, bitrev16(lo), hi, bitrev16(hi)]
+
+
+def e2m1_quad_r16(r_np: np.ndarray) -> list[np.ndarray]:
+    """Hardware/software 16-rbit mapping for e2m1x4: {b2,b0} and {b3,b1}, odd lanes bitrev16."""
+    b0 = r_np & 0xFF
+    b1 = (r_np >> 8) & 0xFF
+    b2 = (r_np >> 16) & 0xFF
+    b3 = (r_np >> 24) & 0xFF
+    p01 = (b2 << 8) | b0
+    p23 = (b3 << 8) | b1
+    return [p01, bitrev16(p01), p23, bitrev16(p23)]
 
 
 def decode_e2m1(nib: np.ndarray) -> np.ndarray:
     return E2M1_VALUES[nib.astype(np.int64)]
 
 
-_QUAD_CVTS = {"sw": cvt_f32x4_e2m1x4_rs_sw, "direct": cvt_f32x4_e2m1x4_rs_direct}
-# The direct-closer variant needs the sm_100+ e2m1 cvt; bit-identical to "sw"
-# by construction, which these tests prove against the same reference model.
-QUAD_VARIANTS = ["sw"] + (["direct"] if get_compile_target_capacity()[0] >= 10 else [])
+def decode_f8(code: np.ndarray, f8_kind: str) -> np.ndarray:
+    grid = E4M3_GRID if f8_kind == "e4m3" else E5M2_GRID
+    sign = np.where((code >> 7) != 0, -1.0, 1.0)
+    return sign * grid[(code & 0x7F).astype(np.int64)]
 
 
-def _make_quad_launch(cvt_fn):
+# ---------------------------------------------------------------------------
+# Generic x2 / x4 kernel runners
+# ---------------------------------------------------------------------------
+
+
+def _make_cvt_launch(cvt_fn, group: int):
     @cute.kernel
-    def _quad_kernel(mX: cute.Tensor, mR: cute.Tensor, mOut: cute.Tensor):
+    def _cvt_kernel(mX: cute.Tensor, mR: cute.Tensor, mOut: cute.Tensor):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         i = bidx * 256 + tidx
         if i < cute.size(mR.shape):
-            packed = cvt_fn(mX[4 * i], mX[4 * i + 1], mX[4 * i + 2], mX[4 * i + 3], Uint32(mR[i]))
+            vals = [mX[group * i + j] for j in range(group)]
+            packed = cvt_fn(*vals, Uint32(mR[i]))
             mOut[i] = Uint32(packed).to(Int32)
 
     @cute.jit
-    def _quad_launch(mX: cute.Tensor, mR: cute.Tensor, mOut: cute.Tensor):
-        _quad_kernel(mX, mR, mOut).launch(
+    def _cvt_launch(mX: cute.Tensor, mR: cute.Tensor, mOut: cute.Tensor):
+        _cvt_kernel(mX, mR, mOut).launch(
             grid=(cute.ceil_div(cute.size(mR.shape), 256), 1, 1), block=(256, 1, 1)
         )
 
-    return _quad_launch
+    return _cvt_launch
 
 
-_quad_fn_cache = {}
+_fn_cache = {}
 
 
-def run_quads(x: torch.Tensor, rand: torch.Tensor, variant: str = "sw") -> np.ndarray:
-    """x: (4*n,) float32 cuda; rand: (n,) int32 cuda. Returns (n,) uint16 packed."""
+def _run_cvt(key: str, group: int, cvt_fn, x: torch.Tensor, rand: torch.Tensor) -> np.ndarray:
     n = rand.numel()
-    assert x.numel() == 4 * n
     out = torch.empty(n, dtype=torch.int32, device="cuda")
-    # cute.compile specializes on the tensor shapes; key the cache on them
-    if (n, variant) not in _quad_fn_cache:
-        _quad_fn_cache[(n, variant)] = cute.compile(
-            _make_quad_launch(_QUAD_CVTS[variant]),
+    if (key, n) not in _fn_cache:
+        _fn_cache[(key, n)] = cute.compile(
+            _make_cvt_launch(cvt_fn, group),
             from_dlpack(x),
             from_dlpack(rand),
             from_dlpack(out),
         )
-    _quad_fn_cache[(n, variant)](from_dlpack(x), from_dlpack(rand), from_dlpack(out))
+    _fn_cache[(key, n)](from_dlpack(x), from_dlpack(rand), from_dlpack(out))
     torch.cuda.synchronize()
-    return out.cpu().numpy().astype(np.uint32).astype(np.uint16)
+    return out.cpu().numpy().view(np.uint32)
 
 
-def check_bitwise(x: torch.Tensor, rand: torch.Tensor, variant: str = "sw"):
-    packed = run_quads(x, rand, variant)
-    x_np = x.cpu().numpy()
+_E2M1_CVTS = {
+    "sw": cvt_f32x4_e2m1x4_rs_sw,
+    "direct": cvt_f32x4_e2m1x4_rs_direct,
+    "hw": cvt_f32x4_e2m1x4_rs,
+}
+E2M1_VARIANTS = (
+    ["sw"] + (["direct"] if HAS_DIRECT_E2M1_CVT else []) + (["hw"] if HAS_HW_CVT else [])
+)
+
+
+def _f8_pair_as_quad(f8_kind: str):
+    pair_fn = cvt_f32x2_e4m3x2_rs_sw if f8_kind == "e4m3" else cvt_f32x2_e5m2x2_rs_sw
+
+    def fn(v0, v1, v2, v3, rand, *, loc=None, ip=None):
+        lo = pair_fn(v0, v1, rand, loc=loc, ip=ip)
+        hi = pair_fn(v2, v3, Uint32(rand) >> 16, loc=loc, ip=ip)
+        return Int32(Uint32(lo) | (Uint32(hi) << 16))
+
+    return fn
+
+
+_F8_CVTS = {
+    ("e4m3", "sw"): lambda a, b, c, d, r, **kw: cvt_f32x4_f8x4_rs_sw(a, b, c, d, r, "e4m3", **kw),
+    ("e4m3", "sw_pair"): _f8_pair_as_quad("e4m3"),
+    ("e4m3", "hw"): lambda a, b, c, d, r, **kw: cvt_f32x4_f8x4_rs(a, b, c, d, r, "e4m3", **kw),
+    ("e5m2", "sw"): lambda a, b, c, d, r, **kw: cvt_f32x4_f8x4_rs_sw(a, b, c, d, r, "e5m2", **kw),
+    ("e5m2", "sw_pair"): _f8_pair_as_quad("e5m2"),
+    ("e5m2", "hw"): lambda a, b, c, d, r, **kw: cvt_f32x4_f8x4_rs(a, b, c, d, r, "e5m2", **kw),
+}
+F8_VARIANTS = (["sw", "sw_pair"] if HAS_F8_CVT else []) + (["hw"] if HAS_HW_CVT else [])
+
+_F16_BF16_CVTS = {
+    ("bf16", "sw"): cvt_f32x2_bf16x2_rs_sw,
+    ("bf16", "hw"): cvt_f32x2_bf16x2_rs,
+    ("f16", "sw"): cvt_f32x2_f16x2_rs_sw,
+    ("f16", "hw"): cvt_f32x2_f16x2_rs,
+}
+PAIR_VARIANTS = ["sw"] + (["hw"] if HAS_HW_CVT else [])
+
+
+def run_e2m1_quads(x: torch.Tensor, rand: torch.Tensor, variant: str = "sw") -> np.ndarray:
+    return _run_cvt(f"e2m1_{variant}", 4, _E2M1_CVTS[variant], x, rand).astype(np.uint16)
+
+
+def run_f8_quads(x: torch.Tensor, rand: torch.Tensor, f8_kind: str, variant: str) -> np.ndarray:
+    return _run_cvt(f"{f8_kind}_{variant}", 4, _F8_CVTS[(f8_kind, variant)], x, rand)
+
+
+def run_pairs(x: torch.Tensor, rand: torch.Tensor, kind: str, variant: str) -> np.ndarray:
+    return _run_cvt(f"{kind}_{variant}", 2, _F16_BF16_CVTS[(kind, variant)], x, rand)
+
+
+# ---------------------------------------------------------------------------
+# Bitwise checking helpers
+# ---------------------------------------------------------------------------
+
+
+def check_e2m1_bitwise(x: torch.Tensor, rand: torch.Tensor, variant: str):
+    packed = run_e2m1_quads(x, rand, variant)
+    x_np = x.cpu().numpy().reshape(-1, 4)
     r_np = rand.cpu().numpy().view(np.uint32)
-    nibs_ref = np.zeros((r_np.size, 4), dtype=np.uint8)
+    r16s = e2m1_quad_r16(r_np)
+    packed_ref = np.zeros(r_np.size, dtype=np.uint16)
     for j in range(4):
-        r8 = ((r_np >> (8 * j)) & 0xFF).astype(np.uint8)
-        nibs_ref[:, j] = ref_e2m1_rs(np.ascontiguousarray(x_np.reshape(-1, 4)[:, j]), r8)
-    packed_ref = (
-        nibs_ref[:, 0]
-        | (nibs_ref[:, 1].astype(np.uint16) << 4)
-        | (nibs_ref[:, 2].astype(np.uint16) << 8)
-        | (nibs_ref[:, 3].astype(np.uint16) << 12)
-    ).astype(np.uint16)
+        nibs = ref_e2m1_rs(np.ascontiguousarray(x_np[:, j]), r16s[j]).astype(np.uint16)
+        packed_ref |= nibs << (4 * j)
     mismatch = packed != packed_ref
     if mismatch.any():
         idx = np.flatnonzero(mismatch)[:10]
-        xs = x_np.reshape(-1, 4)[idx]
         detail = "\n".join(
-            f"  quad {i}: x={xs[k]} bits={[hex(b) for b in xs[k].view(np.uint32)]} "
+            f"  quad {i}: x={x_np[i]} bits={[hex(b) for b in x_np[i].view(np.uint32)]} "
             f"rand={r_np[i]:#010x} got={packed[i]:#06x} want={packed_ref[i]:#06x}"
-            for k, i in enumerate(idx)
+            for i in idx
         )
-        pytest.fail(f"{mismatch.sum()}/{packed.size} quads mismatch:\n{detail}")
+        pytest.fail(f"{variant}: {mismatch.sum()}/{packed.size} quads mismatch:\n{detail}")
 
 
-@pytest.mark.parametrize("variant", QUAD_VARIANTS)
-@pytest.mark.parametrize("seed", [0, 1])
-def test_e2m1_rs_sw_random_bits(seed, variant):
-    """4M pure-bit-random f32 (covers NaN payloads, Infs, denormals, the whole
-    exponent range) x random rand words, bitwise vs the reference model."""
-    gen = torch.Generator(device="cuda").manual_seed(seed)
-    n_vals = 1 << 22
-    x = torch.randint(
-        -(2**31), 2**31 - 1, (n_vals,), generator=gen, dtype=torch.int32, device="cuda"
-    ).view(torch.float32)
-    rand = torch.randint(
-        -(2**31), 2**31 - 1, (n_vals // 4,), generator=gen, dtype=torch.int32, device="cuda"
-    )
-    check_bitwise(x, rand, variant)
+def check_f8_bitwise(x: torch.Tensor, rand: torch.Tensor, f8_kind: str, variant: str):
+    packed = run_f8_quads(x, rand, f8_kind, variant)
+    x_np = x.cpu().numpy().reshape(-1, 4)
+    r_np = rand.cpu().numpy().view(np.uint32)
+    r16s = f8_quad_r16(r_np)
+    ref_fn = ref_e4m3_rs if f8_kind == "e4m3" else ref_e5m2_rs
+    packed_ref = np.zeros(r_np.size, dtype=np.uint32)
+    for j in range(4):
+        b = ref_fn(np.ascontiguousarray(x_np[:, j]), r16s[j]).astype(np.uint32)
+        packed_ref |= b << (8 * j)
+    mismatch = packed != packed_ref
+    if mismatch.any():
+        idx = np.flatnonzero(mismatch)[:10]
+        detail = "\n".join(
+            f"  quad {i}: x={x_np[i]} bits={[hex(b) for b in x_np[i].view(np.uint32)]} "
+            f"rand={r_np[i]:#010x} got={packed[i]:#010x} want={packed_ref[i]:#010x}"
+            for i in idx
+        )
+        pytest.fail(
+            f"{f8_kind}/{variant}: {mismatch.sum()}/{packed.size} quads mismatch:\n{detail}"
+        )
 
 
-@pytest.mark.parametrize("variant", QUAD_VARIANTS)
-@pytest.mark.parametrize("seed", [0])
-def test_e2m1_rs_sw_in_range(seed, variant):
-    """4M values concentrated where the grid actually lives (uniform [-8, 8]
-    and scaled normals), so every cell and both knees get dense coverage."""
-    gen = torch.Generator(device="cuda").manual_seed(seed)
-    n_vals = 1 << 22
-    u = torch.rand(n_vals // 2, generator=gen, device="cuda") * 16 - 8
-    exps = torch.randint(-20, 5, (n_vals // 2,), generator=gen, device="cuda", dtype=torch.int32)
-    m = torch.rand(n_vals // 2, generator=gen, device="cuda") * 2 - 1
-    x = torch.cat([u, m * torch.pow(2.0, exps.float())]).float()
-    rand = torch.randint(
-        -(2**31), 2**31 - 1, (n_vals // 4,), generator=gen, dtype=torch.int32, device="cuda"
-    )
-    check_bitwise(x, rand, variant)
-
-
-def _special_values() -> np.ndarray:
-    grid = E2M1_GRID[1:]
-    vals = [0.0, 6.5, 7.0, 8.0, 100.0, 3.4028235e38, np.inf]
-    for g in grid:
+def _special_values(grid: np.ndarray) -> np.ndarray:
+    vals = [
+        0.0,
+        6.5,
+        7.0,
+        8.0,
+        100.0,
+        448.0,
+        480.0,
+        57344.0,
+        65504.0,
+        65536.0,
+        3.4028235e38,
+        np.inf,
+    ]
+    for g in grid[1:]:
+        g32 = np.float32(g)
         vals += [
-            g,
-            np.nextafter(np.float32(g), np.float32(-np.inf)),
-            np.nextafter(np.float32(g), np.float32(np.inf)),
-            g + 0.25 * (0.5 if g < 2 else 1.0),
+            g32,
+            np.nextafter(g32, np.float32(-np.inf)),
+            np.nextafter(g32, np.float32(np.inf)),
         ]
+    for e in range(-149, 128, 3):
+        p = np.float32(2.0**e)
+        vals += [p, np.nextafter(p, np.float32(-np.inf)), np.nextafter(p, np.float32(np.inf))]
     bits = [
         0x00000001,  # min subnormal
         0x007FFFFF,  # max subnormal
@@ -205,6 +365,8 @@ def _special_values() -> np.ndarray:
         0x33800000,  # 2^-24
         0x38000000,  # 2^-15
         0x3F7FFFFF,  # just under 1.0
+        0x7F7F0000,  # BF16_MAX_NORM
+        0x7F7F0001,  # just above BF16_MAX_NORM
         0x7F800001,  # signaling NaN, min payload
         0x7FC00000,  # canonical quiet NaN
         0x7FFFFFFF,  # max-payload NaN
@@ -216,91 +378,269 @@ def _special_values() -> np.ndarray:
     )
 
 
-@pytest.mark.parametrize("variant", QUAD_VARIANTS)
-def test_e2m1_rs_sw_specials(variant):
-    """Every special (NaNs both signs and payload extremes, +-Inf, +-0,
-    subnormals, grid points and their f32 neighbors, clamp region) x rand in
-    {all-zeros, all-ones, random}, in every quad slot (values are tiled so
-    each special visits each slot)."""
-    sp = _special_values()
+# ---------------------------------------------------------------------------
+# E2M1 (FP4) bitwise & 16-rbit exhaustive tests (sw, direct, AND hw)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("variant", E2M1_VARIANTS)
+@pytest.mark.parametrize("seed", [0, 1])
+def test_e2m1_rs_random_bits(seed, variant):
+    """4M pure-bit-random f32 (NaN payloads, Infs, denormals, full exponent
+    range) x random rand words, bitwise vs the 16-rbit reference model."""
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    n_vals = 1 << 22
+    x = torch.randint(
+        -(2**31), 2**31 - 1, (n_vals,), generator=gen, dtype=torch.int32, device="cuda"
+    ).view(torch.float32)
+    rand = torch.randint(
+        -(2**31), 2**31 - 1, (n_vals // 4,), generator=gen, dtype=torch.int32, device="cuda"
+    )
+    check_e2m1_bitwise(x, rand, variant)
+
+
+@pytest.mark.parametrize("variant", E2M1_VARIANTS)
+def test_e2m1_rs_in_range(variant):
+    """4M values concentrated across every e2m1 cell and subnormal knee."""
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    n_vals = 1 << 22
+    u = torch.rand(n_vals // 2, generator=gen, device="cuda") * 16 - 8
+    exps = torch.randint(-20, 5, (n_vals // 2,), generator=gen, device="cuda", dtype=torch.int32)
+    m = torch.rand(n_vals // 2, generator=gen, device="cuda") * 2 - 1
+    x = torch.cat([u, m * torch.pow(2.0, exps.float())]).float()
+    rand = torch.randint(
+        -(2**31), 2**31 - 1, (n_vals // 4,), generator=gen, dtype=torch.int32, device="cuda"
+    )
+    check_e2m1_bitwise(x, rand, variant)
+
+
+@pytest.mark.parametrize("variant", E2M1_VARIANTS)
+def test_e2m1_rs_specials(variant):
+    """Specials (NaNs, +-Inf, +-0, subnormals, grid neighbors, clamp) across all 4 slots."""
+    sp = _special_values(E2M1_GRID)
     n = ((sp.size + 3) // 4) * 4
-    reps = []
-    for shift in range(4):
-        reps.append(np.roll(np.resize(sp, n), shift))
-    x_np = np.concatenate(reps)
+    x_np = np.concatenate([np.roll(np.resize(sp, n), shift) for shift in range(4)])
     rng = np.random.default_rng(0)
     for rand_np in [
         np.zeros(x_np.size // 4, dtype=np.uint32),
         np.full(x_np.size // 4, 0xFFFFFFFF, dtype=np.uint32),
+        np.full(x_np.size // 4, 0x55555555, dtype=np.uint32),
         rng.integers(0, 1 << 32, x_np.size // 4, dtype=np.uint32),
     ]:
-        x = torch.from_numpy(x_np).cuda()
-        rand = torch.from_numpy(rand_np.view(np.int32)).cuda()
-        check_bitwise(x, rand, variant)
-
-
-@pytest.mark.parametrize("variant", QUAD_VARIANTS)
-def test_e2m1_rs_sw_unbiased_exhaustive(variant):
-    """Model-independent probe (the same one run against the B300 hw): for
-    fixed x, sweep all 256 rand bytes in one quad slot; the round-up count
-    must equal D_top exactly — SR is unbiased at 8-bit granularity and the
-    byte routing per slot is correct. Runs a handful of x per grid cell,
-    including exact grid points (count 0) and cell-edge values (count 255)."""
-    rng = np.random.default_rng(0)
-    xs = []
-    for c in range(7):
-        lo, hi = E2M1_GRID[c], E2M1_GRID[c + 1]
-        xs += [lo, np.nextafter(np.float32(hi), np.float32(0.0))]
-        xs += list(rng.uniform(lo, hi, 6))
-    xs = np.array(xs, dtype=np.float32)
-    xs = np.concatenate([xs, -xs])
-    for slot in range(4):
-        x_np = np.zeros((xs.size * 256, 4), dtype=np.float32)
-        x_np[:, slot] = np.repeat(xs, 256)
-        r_np = np.tile(np.arange(256, dtype=np.uint32), xs.size) << (8 * slot)
-        packed = run_quads(
-            torch.from_numpy(x_np.reshape(-1)).cuda(),
-            torch.from_numpy(r_np.view(np.int32)).cuda(),
+        check_e2m1_bitwise(
+            torch.from_numpy(x_np).cuda(),
+            torch.from_numpy(rand_np.view(np.int32)).cuda(),
             variant,
         )
-        nib = (packed >> (4 * slot)) & 0xF
-        vals = decode_e2m1(nib).reshape(xs.size, 256)
-        base = decode_e2m1(ref_e2m1_rs(xs, np.zeros(xs.size, dtype=np.uint8)))
-        up_count = (vals != base[:, None]).sum(axis=1)
-        # D_top computed directly (not via the model's carry path)
-        a = np.abs(xs.astype(np.float64))
-        cell = np.clip(np.searchsorted(E2M1_GRID, a, side="right") - 1, 0, 7)
-        g = E2M1_GRID[cell]
-        ulp = E2M1_GRID[np.minimum(cell + 1, 7)] - g
-        dtop = np.floor((a - g) / ulp * 256.0).astype(np.int64)
-        np.testing.assert_array_equal(
-            up_count, dtop, err_msg=f"slot {slot}: round-up count != D_top"
-        )
+
+
+@pytest.mark.parametrize("variant", E2M1_VARIANTS)
+def test_e2m1_rs_16_rbits_exhaustive(variant):
+    """16-rbit probe on sw, direct, and hw (sm_100a & sm_103a): sweep all 65536
+    values of each slot's shared byte pair ({2,0} for v0/v1, {3,1} for v2/v3).
+    Checks both round-up count == floor(65536 * frac) and exact per-rand carry
+    pattern (catches missing bit-reversal or byte permutation), plus the exact
+    16-rbit underflow cutoff at 2^-17."""
+    rng = np.random.default_rng(0)
+    hi, lo = np.meshgrid(np.arange(256, dtype=np.uint32), np.arange(256, dtype=np.uint32))
+    for slot, (bh, bl) in {0: (2, 0), 1: (0, 2), 2: (3, 1), 3: (1, 3)}.items():
+        r_np = (hi.reshape(-1) << (8 * bh)) | (lo.reshape(-1) << (8 * bl))
+        r_t = torch.from_numpy(r_np.view(np.int32)).cuda()
+        r16_slot = e2m1_quad_r16(r_np)[slot]
+        for c in range(7):
+            for sign in (1.0, -1.0):
+                x = np.float32(sign * rng.uniform(E2M1_GRID[c], E2M1_GRID[c + 1]))
+                x_np = np.zeros((65536, 4), dtype=np.float32)
+                x_np[:, slot] = x
+                packed = run_e2m1_quads(torch.from_numpy(x_np.reshape(-1)).cuda(), r_t, variant)
+                nibs = ((packed >> (4 * slot)) & 0xF).astype(np.uint8)
+                vals = np.abs(decode_e2m1(nibs))
+                up_count = int((vals > abs(float(x))).sum())
+                frac = (abs(np.float64(x)) - E2M1_GRID[c]) / (E2M1_GRID[c + 1] - E2M1_GRID[c])
+                want = int(np.floor(frac * 65536.0))
+                assert up_count == want, (variant, slot, c, float(x), up_count, want)
+                ref_nibs = ref_e2m1_rs(np.full(65536, x, dtype=np.float32), r16_slot)
+                np.testing.assert_array_equal(nibs, ref_nibs)
+    # Deterministic 16-rbit underflow cutoff: min subnormal 0.5 * 2^-16 = 2^-17
+    cut = np.float32(2.0**-17)
+    x_cut = np.array([np.nextafter(cut, np.float32(0.0)), cut, 0.0, 0.0], dtype=np.float32)
+    r_all1 = np.array([0xFFFFFFFF], dtype=np.uint32)
+    packed = run_e2m1_quads(
+        torch.from_numpy(x_cut).cuda(), torch.from_numpy(r_all1.view(np.int32)).cuda(), variant
+    )
+    assert (packed[0] & 0xF) == 0 and ((packed[0] >> 4) & 0xF) == 1
 
 
 # ---------------------------------------------------------------------------
-# Fragment-level: convert_f32_frag_sr through the Philox plumbing
+# FP8 (E4M3 / E5M2) bitwise & 16-rbit exhaustive tests (sw, sw_pair, AND hw)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not F8_VARIANTS, reason="f8 sw/hw cvt requires sm_89+")
+@pytest.mark.parametrize("f8_kind", ["e4m3", "e5m2"])
+@pytest.mark.parametrize("variant", F8_VARIANTS)
+def test_f8_rs_bitwise(f8_kind, variant):
+    """2M bit-random + in-range/subnormal f32 values, bitwise vs 16-rbit reference."""
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    n_vals = 1 << 21
+    x_bit = torch.randint(
+        -(2**31), 2**31 - 1, (n_vals // 2,), generator=gen, dtype=torch.int32, device="cuda"
+    ).view(torch.float32)
+    exps = torch.randint(-26, 17, (n_vals // 2,), generator=gen, device="cuda", dtype=torch.int32)
+    mant = torch.rand(n_vals // 2, generator=gen, device="cuda") * 2 - 1
+    x = torch.cat([x_bit, (mant * torch.pow(2.0, exps.float())).float()]).contiguous()
+    rand = torch.randint(
+        -(2**31), 2**31 - 1, (n_vals // 4,), generator=gen, dtype=torch.int32, device="cuda"
+    )
+    check_f8_bitwise(x, rand, f8_kind, variant)
+
+
+@pytest.mark.skipif(not F8_VARIANTS, reason="f8 sw/hw cvt requires sm_89+")
+@pytest.mark.parametrize("f8_kind", ["e4m3", "e5m2"])
+@pytest.mark.parametrize("variant", F8_VARIANTS)
+def test_f8_rs_specials(f8_kind, variant):
+    grid = E4M3_GRID if f8_kind == "e4m3" else E5M2_GRID
+    sp = _special_values(grid)
+    n = ((sp.size + 3) // 4) * 4
+    x_np = np.concatenate([np.roll(np.resize(sp, n), shift) for shift in range(4)])
+    rng = np.random.default_rng(1)
+    for rand_np in [
+        np.zeros(x_np.size // 4, dtype=np.uint32),
+        np.full(x_np.size // 4, 0xFFFFFFFF, dtype=np.uint32),
+        np.full(x_np.size // 4, 0x55555555, dtype=np.uint32),
+        rng.integers(0, 1 << 32, x_np.size // 4, dtype=np.uint32),
+    ]:
+        check_f8_bitwise(
+            torch.from_numpy(x_np).cuda(),
+            torch.from_numpy(rand_np.view(np.int32)).cuda(),
+            f8_kind,
+            variant,
+        )
+
+
+@pytest.mark.skipif(not F8_VARIANTS, reason="f8 sw/hw cvt requires sm_89+")
+@pytest.mark.parametrize("f8_kind", ["e4m3", "e5m2"])
+@pytest.mark.parametrize("variant", [v for v in F8_VARIANTS if v != "sw_pair"])
+def test_f8_rs_16_rbits_exhaustive(f8_kind, variant):
+    """16-rbit probe for e4m3/e5m2 (sw & hw): sweep all 65536 values of each
+    pair's 16-bit half ({1,0} for v0/v1, {3,2} for v2/v3) on subnormal, knee,
+    normal, and top cells — checking both count == floor(65536 * frac) and
+    exact per-rand carry bitmap, plus the exact 16-rbit underflow cutoff."""
+    if f8_kind == "e4m3":
+        grid, ref_fn = E4M3_GRID, ref_e4m3_rs
+        cells = [0, 1, 7, 8, 56, 57, len(grid) - 2]  # knee at cell 8 (2^-6)
+        cutoff = np.float32(2.0**-25)  # min subnormal 2^-9 * 2^-16
+    else:
+        grid, ref_fn = E5M2_GRID, ref_e5m2_rs
+        cells = [0, 1, 3, 4, 60, 61, len(grid) - 2]  # knee at cell 4 (2^-14)
+        cutoff = np.float32(2.0**-32)  # min subnormal 2^-16 * 2^-16
+    rng = np.random.default_rng(2)
+    hi, lo = np.meshgrid(np.arange(256, dtype=np.uint32), np.arange(256, dtype=np.uint32))
+    for slot, (bh, bl) in {0: (1, 0), 1: (0, 1), 2: (3, 2), 3: (2, 3)}.items():
+        r_np = (hi.reshape(-1) << (8 * bh)) | (lo.reshape(-1) << (8 * bl))
+        r_t = torch.from_numpy(r_np.view(np.int32)).cuda()
+        r16_slot = f8_quad_r16(r_np)[slot]
+        for c in cells:
+            x = np.float32(rng.uniform(grid[c], grid[c + 1]))
+            x_np = np.zeros((65536, 4), dtype=np.float32)
+            x_np[:, slot] = x
+            packed = run_f8_quads(torch.from_numpy(x_np.reshape(-1)).cuda(), r_t, f8_kind, variant)
+            codes = ((packed >> (8 * slot)) & 0xFF).astype(np.uint8)
+            vals = np.abs(decode_f8(codes, f8_kind))
+            up_count = int((vals > float(x)).sum())
+            frac = (np.float64(x) - grid[c]) / (grid[c + 1] - grid[c])
+            want = int(np.floor(frac * 65536.0))
+            assert up_count == want, (f8_kind, variant, slot, c, float(x), up_count, want)
+            ref_codes = ref_fn(np.full(65536, x, dtype=np.float32), r16_slot)
+            np.testing.assert_array_equal(codes, ref_codes)
+    # Deterministic 16-rbit underflow cutoff: nextafter(cutoff, 0) -> 0, cutoff -> 1
+    x_cut = np.array([np.nextafter(cutoff, np.float32(0.0)), cutoff, 0.0, 0.0], dtype=np.float32)
+    r_all1 = np.array([0xFFFFFFFF], dtype=np.uint32)
+    packed = run_f8_quads(
+        torch.from_numpy(x_cut).cuda(),
+        torch.from_numpy(r_all1.view(np.int32)).cuda(),
+        f8_kind,
+        variant,
+    )
+    assert (packed[0] & 0xFF) == 0 and ((packed[0] >> 8) & 0xFF) == 1
+
+
+# ---------------------------------------------------------------------------
+# BF16 / FP16 bitwise tests (sw AND hw)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["bf16", "f16"])
+@pytest.mark.parametrize("variant", PAIR_VARIANTS)
+def test_f16_bf16_rs_bitwise(kind, variant):
+    """Bit-random + in-range + subnormal + special f32 values vs exact reference."""
+    gen = torch.Generator(device="cuda").manual_seed(3)
+    n_vals = 1 << 20
+    x_bit = torch.randint(
+        -(2**31), 2**31 - 1, (n_vals // 2,), generator=gen, dtype=torch.int32, device="cuda"
+    ).view(torch.float32)
+    exps = torch.randint(-28, 18, (n_vals // 2,), generator=gen, device="cuda", dtype=torch.int32)
+    mant = torch.rand(n_vals // 2, generator=gen, device="cuda") * 2 - 1
+    sp_anchors = np.array(
+        [
+            0.0,
+            2.0**-133,
+            2.0**-126,
+            2.0**-37,
+            2.0**-24,
+            2.0**-15,
+            2.0**-14,
+            65504.0,
+            BF16_MAX_NORM,
+        ],
+        dtype=np.float64,
+    )
+    sp = _special_values(sp_anchors)
+    sp = sp[: (sp.size // 2) * 2]
+    x = torch.cat(
+        [x_bit, (mant * torch.pow(2.0, exps.float())).float(), torch.from_numpy(sp).cuda()]
+    ).contiguous()
+    rand = torch.randint(
+        -(2**31), 2**31 - 1, (x.numel() // 2,), generator=gen, dtype=torch.int32, device="cuda"
+    )
+    packed = run_pairs(x, rand, kind, variant)
+    x_np = x.cpu().numpy().reshape(-1, 2)
+    r_np = rand.cpu().numpy().view(np.uint32)
+    ref_fn = ref_bf16_rs if kind == "bf16" else ref_f16_rs
+    c0 = ref_fn(np.ascontiguousarray(x_np[:, 0]), r_np & 0xFFFF).astype(np.uint32)
+    c1 = ref_fn(np.ascontiguousarray(x_np[:, 1]), (r_np >> 16) & 0xFFFF).astype(np.uint32)
+    packed_ref = c0 | (c1 << 16)
+    mismatch = packed != packed_ref
+    assert not mismatch.any(), f"{kind}/{variant}: {mismatch.sum()}/{packed.size} pairs mismatch"
+
+
+# ---------------------------------------------------------------------------
+# Fragment-level: convert_f32_frag_sr through Philox (runs on BOTH hw and sw)
 # ---------------------------------------------------------------------------
 
 N_PER_THREAD = 32
 N_THREADS = 128
 
 
-@cute.kernel
-def _frag_kernel(mX: cute.Tensor, mOut: cute.Tensor, seed: Int32):
-    tidx, _, _ = cute.arch.thread_idx()
-    frag = cute.make_rmem_tensor(cute.make_layout(N_PER_THREAD), Float32)
-    for j in cutlass.range_constexpr(N_PER_THREAD):
-        frag[j] = mX[tidx * N_PER_THREAD + j]
-    out = convert_f32_frag_sr(frag, cutlass.Float4E2M1FN, seed, tidx)
-    out_i32 = cute.recast_tensor(out, Int32)
-    for j in cutlass.range_constexpr(N_PER_THREAD // 8):
-        mOut[tidx * (N_PER_THREAD // 8) + j] = out_i32[j]
+def _make_frag_launch(dst_dtype):
+    elems_per_i32 = 32 // dst_dtype.width
 
+    @cute.kernel
+    def _frag_kernel(mX: cute.Tensor, mOut: cute.Tensor, seed: Int32):
+        tidx, _, _ = cute.arch.thread_idx()
+        frag = cute.make_rmem_tensor(cute.make_layout(N_PER_THREAD), Float32)
+        for j in cutlass.range_constexpr(N_PER_THREAD):
+            frag[j] = mX[tidx * N_PER_THREAD + j]
+        out = convert_f32_frag_sr(frag, dst_dtype, seed, tidx)
+        out_i32 = cute.recast_tensor(out, Int32)
+        for j in cutlass.range_constexpr(N_PER_THREAD // elems_per_i32):
+            mOut[tidx * (N_PER_THREAD // elems_per_i32) + j] = out_i32[j]
 
-@cute.jit
-def _frag_launch(mX: cute.Tensor, mOut: cute.Tensor, seed: Int32):
-    _frag_kernel(mX, mOut, seed).launch(grid=(1, 1, 1), block=(N_THREADS, 1, 1))
+    @cute.jit
+    def _frag_launch(mX: cute.Tensor, mOut: cute.Tensor, seed: Int32):
+        _frag_kernel(mX, mOut, seed).launch(grid=(1, 1, 1), block=(N_THREADS, 1, 1))
+
+    return _frag_launch
 
 
 def philox4_py(counter: int, key: int, n_rounds: int = PHILOX_N_ROUNDS_DEFAULT):
@@ -319,34 +659,108 @@ def philox4_py(counter: int, key: int, n_rounds: int = PHILOX_N_ROUNDS_DEFAULT):
     return c0, c1, c2, c3
 
 
-@pytest.mark.skipif(
-    IS_HW_CVT_TARGET, reason="convert_f32_frag_sr dispatches to the hw cvt.rs on this target"
+FRAG_DTYPES = [cutlass.BFloat16, cutlass.Float16, cutlass.Float4E2M1FN] + (
+    [cutlass.Float8E4M3FN, cutlass.Float8E5M2] if HAS_F8_CVT else []
 )
+
+
+FRAG_PATHS = ["hw", "sw"] if HAS_HW_CVT else ["sw"]
+
+
+@pytest.mark.parametrize("path", FRAG_PATHS)
+@pytest.mark.parametrize("dst_dtype", FRAG_DTYPES)
 @pytest.mark.parametrize("seed", [0, 12345])
 @pytest.mark.filterwarnings("error:(?s).*TYPE_INT_LITERAL_OUT_OF_RANGE")
-def test_e2m1_frag_sr_philox_wiring(seed):
-    """convert_f32_frag_sr(Float4E2M1FN) end to end: Philox counter layout
-    (one word per quad, (group<<16)|tid counter, 4 quads per batch), straight
-    byte mapping, and the packed-nibble vector bitcast, vs a host model."""
+def test_frag_sr_philox_wiring(path, dst_dtype, seed, monkeypatch):
+    """convert_f32_frag_sr end-to-end on BOTH hw and sw dispatch paths:
+    verifies actual converter dispatch (via trace-time spy + poisoned opposite
+    path), Philox counter layout, bit-exact hw/sw parity, and packed vector
+    bitcast against the exact host model."""
+    import quack.rounding as rounding_mod
+
+    if path == "sw":
+        monkeypatch.setattr(rounding_mod, "_use_hw_cvt", lambda: False)
+
+    hw_attr, sw_attr = {
+        cutlass.BFloat16: ("cvt_f32x2_bf16x2_rs", "cvt_f32x2_bf16x2_rs_sw"),
+        cutlass.Float16: ("cvt_f32x2_f16x2_rs", "cvt_f32x2_f16x2_rs_sw"),
+        cutlass.Float8E4M3FN: ("cvt_f32x4_f8x4_rs", "cvt_f32x4_f8x4_rs_sw"),
+        cutlass.Float8E5M2: ("cvt_f32x4_f8x4_rs", "cvt_f32x4_f8x4_rs_sw"),
+        cutlass.Float4E2M1FN: (
+            "cvt_f32x4_e2m1x4_rs",
+            "cvt_f32x4_e2m1x4_rs_direct" if HAS_DIRECT_E2M1_CVT else "cvt_f32x4_e2m1x4_rs_sw",
+        ),
+    }[dst_dtype]
+    want_attr, forbid_attr = (hw_attr, sw_attr) if path == "hw" else (sw_attr, hw_attr)
+
     gen = torch.Generator(device="cuda").manual_seed(seed)
     n_vals = N_THREADS * N_PER_THREAD
-    x = torch.rand(n_vals, generator=gen, device="cuda") * 16 - 8
-    x = x.float()
-    out = torch.empty(n_vals // 8, dtype=torch.int32, device="cuda")
-    fn = cute.compile(_frag_launch, from_dlpack(x), from_dlpack(out), Int32(seed))
-    fn(from_dlpack(x), from_dlpack(out), Int32(seed))
+    x = (torch.rand(n_vals, generator=gen, device="cuda") * 16 - 8).float()
+    elems_per_i32 = 32 // dst_dtype.width
+    out = torch.empty(n_vals // elems_per_i32, dtype=torch.int32, device="cuda")
+    key = f"frag_{path}_{dst_dtype.__name__}"
+    if key not in _fn_cache:
+        orig_want = getattr(rounding_mod, want_attr)
+        calls = [0]
+
+        def spy(*args, **kwargs):
+            calls[0] += 1
+            return orig_want(*args, **kwargs)
+
+        def forbid(*args, **kwargs):
+            raise AssertionError(f"path={path!r} unexpectedly dispatched to {forbid_attr}")
+
+        monkeypatch.setattr(rounding_mod, want_attr, spy)
+        monkeypatch.setattr(rounding_mod, forbid_attr, forbid)
+        _fn_cache[key] = cute.compile(
+            _make_frag_launch(dst_dtype), from_dlpack(x), from_dlpack(out), Int32(seed)
+        )
+        assert calls[0] > 0, f"path={path!r} did not dispatch to {want_attr}"
+    _fn_cache[key](from_dlpack(x), from_dlpack(out), Int32(seed))
     torch.cuda.synchronize()
-    got = out.cpu().numpy().view(np.uint8)  # nibble pairs, little-endian per byte
+    got = out.cpu().numpy().view(np.uint32)
 
     x_np = x.cpu().numpy().reshape(N_THREADS, N_PER_THREAD)
-    nib_ref = np.zeros((N_THREADS, N_PER_THREAD), dtype=np.uint8)
-    for t in range(N_THREADS):
-        for q in range(N_PER_THREAD // 4):
-            group, intra = q // 4, q % 4
-            words = philox4_py((group << 16) | t, seed & 0xFFFFFFFF)
-            word = words[intra]
-            for j in range(4):
-                r8 = np.array([(word >> (8 * j)) & 0xFF], dtype=np.uint8)
-                nib_ref[t, 4 * q + j] = ref_e2m1_rs(x_np[t, 4 * q + j : 4 * q + j + 1], r8)[0]
-    ref_bytes = (nib_ref[:, 0::2] | (nib_ref[:, 1::2] << 4)).reshape(-1)
-    np.testing.assert_array_equal(got, ref_bytes)
+    ref_words = np.zeros((N_THREADS, N_PER_THREAD // elems_per_i32), dtype=np.uint32)
+    if dst_dtype.width == 16:
+        ref_fn = ref_bf16_rs if dst_dtype is cutlass.BFloat16 else ref_f16_rs
+        for t in range(N_THREADS):
+            for p in range(N_PER_THREAD // 2):
+                word = np.uint32(philox4_py(((p // 4) << 16) | t, seed & 0xFFFFFFFF)[p % 4])
+                c0 = ref_fn(x_np[t, 2 * p : 2 * p + 1], np.array([word & 0xFFFF], dtype=np.uint32))[
+                    0
+                ]
+                c1 = ref_fn(
+                    x_np[t, 2 * p + 1 : 2 * p + 2], np.array([word >> 16], dtype=np.uint32)
+                )[0]
+                ref_words[t, p] = np.uint32(c0) | (np.uint32(c1) << 16)
+    elif dst_dtype.width == 8:
+        ref_fn = ref_e4m3_rs if dst_dtype is cutlass.Float8E4M3FN else ref_e5m2_rs
+        for t in range(N_THREADS):
+            for q in range(N_PER_THREAD // 4):
+                word = np.array(
+                    [philox4_py(((q // 4) << 16) | t, seed & 0xFFFFFFFF)[q % 4]], dtype=np.uint32
+                )
+                r16s = f8_quad_r16(word)
+                w = np.uint32(0)
+                for j in range(4):
+                    c = ref_fn(x_np[t, 4 * q + j : 4 * q + j + 1], r16s[j])[0]
+                    w |= np.uint32(c) << (8 * j)
+                ref_words[t, q] = w
+    else:
+        for t in range(N_THREADS):
+            nib = np.zeros(N_PER_THREAD, dtype=np.uint32)
+            for q in range(N_PER_THREAD // 4):
+                word = np.array(
+                    [philox4_py(((q // 4) << 16) | t, seed & 0xFFFFFFFF)[q % 4]], dtype=np.uint32
+                )
+                r16s = e2m1_quad_r16(word)
+                for j in range(4):
+                    nib[4 * q + j] = ref_e2m1_rs(x_np[t, 4 * q + j : 4 * q + j + 1], r16s[j])[0]
+            for g in range(N_PER_THREAD // 8):
+                w = np.uint32(0)
+                for j in range(8):
+                    w |= nib[8 * g + j] << (4 * j)
+                ref_words[t, g] = w
+
+    np.testing.assert_array_equal(got, ref_words.reshape(-1))

@@ -128,6 +128,7 @@ def gemm_symmetric(
     bs_format_a: Optional[str] = None,
     bs_format_b: Optional[str] = None,
     b_kn: bool = False,
+    cu_seqlens_k: Optional[Tensor] = None,
 ) -> GemmEpiPlan:
     alpha_mode = scalar_mode(alpha)
     beta_mode = scalar_mode(beta)
@@ -136,6 +137,7 @@ def gemm_symmetric(
         tensor_key(B),
         tensor_key(D),
         tensor_key(C),
+        tensor_key(cu_seqlens_k),
         tile_count_semaphore is not None,
         A.device,
         tile_M,
@@ -179,6 +181,7 @@ def gemm_symmetric(
             bs_format_a=bs_format_a,
             bs_format_b=bs_format_b,
             b_kn=b_kn,
+            cu_seqlens_k=cu_seqlens_k,
         )
         _gemm_symmetric_plan_cache[key] = plan
     epi_values = (
@@ -198,6 +201,7 @@ def gemm_symmetric(
         C,
         epi_values,
         tile_count_semaphore=tile_count_semaphore,
+        cu_seqlens_k=cu_seqlens_k,
         SFA=SFA,
         SFB=SFB,
     )
@@ -227,7 +231,9 @@ def _build_gemm_symmetric_plan(
     bs_format_a=None,
     bs_format_b=None,
     b_kn=False,
+    cu_seqlens_k=None,
 ) -> GemmEpiPlan:
+    varlen_k = cu_seqlens_k is not None
     device_capacity = get_device_capacity(A.device)
     assert device_capacity[0] in [8, 9, 10, 11, 12], (
         "Only SM8x, SM90, SM100, SM110, and SM120 are supported"
@@ -235,6 +241,14 @@ def _build_gemm_symmetric_plan(
     trace_aux = device_capacity[0] >= 9
     if b_kn:
         assert device_capacity[0] >= 9, "b_kn requires SM90+"
+    if varlen_k:
+        assert A.ndim == 2 and A.stride(-2) == 1, "varlen_k requires A to be (m, total_k) m-major"
+        assert B.ndim == 2 and ((B.stride(-1) == 1) if b_kn else (B.stride(-2) == 1)), (
+            "varlen_k requires B to be (total_k, m)/(m, total_k) n-major"
+        )
+        assert D.ndim == 3 and D.shape[0] == cu_seqlens_k.shape[0] - 1, (
+            f"varlen_k D batch dim mismatch: {tuple(D.shape)} vs {cu_seqlens_k.shape[0] - 1}"
+        )
 
     # The compiled fakes share no m/n sym, so squareness is enforced here.
     n_ext = B.shape[-1] if b_kn else B.shape[-2]
@@ -250,12 +264,21 @@ def _build_gemm_symmetric_plan(
         a_mma_dtype = fmt_a.to_cutlass_dtype()
         b_mma_dtype = fmt_b.to_cutlass_dtype()
         sf_dtype, sf_vec_size = validate_blockscaled_sf(
-            A, B, SFA, SFB, device_capacity, b_kn=b_kn, fmt_a=fmt_a, fmt_b=fmt_b
+            A,
+            B,
+            SFA,
+            SFB,
+            device_capacity,
+            num_batches=cu_seqlens_k.shape[0] - 1 if varlen_k else None,
+            varlen_k=varlen_k,
+            b_kn=b_kn,
+            fmt_a=fmt_a,
+            fmt_b=fmt_b,
         )
         sf_batched = SFA.ndim == 6
         sfa_batched = SFA.ndim == 6
         sfb_batched = SFB.ndim == 6
-    if A.ndim != 3:
+    if A.ndim != 3 and not varlen_k:
         assert B.ndim == 2 and D.ndim == 2 and (C is None or C.ndim == 2), (
             "2D (unbatched) A requires 2D B, D, and C"
         )
@@ -295,6 +318,7 @@ def _build_gemm_symmetric_plan(
         persistent=persistent,
         is_dynamic_persistent=is_dynamic_persistent,
         max_swizzle_size=max_swizzle_size,
+        varlen_k=varlen_k,
         b_kn=b_kn,
         sf_dtype=sf_dtype,
         sf_vec_size=sf_vec_size,

@@ -38,9 +38,8 @@ requires_sm100 = pytest.mark.skipif(
 )
 
 
-def _run_gemm(mA, mB, mD, mSFA, mSFB, fmt, mma_tiler_mn, cluster_shape_mn):
-    """quack.gemm.gemm on batch-last (mn, k, l) operands with an explicit tile and cluster,
-    on the CLC (dynamic persistent) scheduler."""
+def _run_gemm(mA, mB, mD, mSFA, mSFB, fmt, mma_tiler_mn, cluster_shape_mn, *, use_clc=True):
+    """quack.gemm.gemm on batch-last (mn, k, l) operands with an explicit tile and cluster."""
     gemm(
         mA.permute(2, 0, 1),
         mB.permute(2, 0, 1),
@@ -51,7 +50,7 @@ def _run_gemm(mA, mB, mD, mSFA, mSFB, fmt, mma_tiler_mn, cluster_shape_mn):
         tile_N=mma_tiler_mn[1],
         cluster_M=cluster_shape_mn[0],
         cluster_N=cluster_shape_mn[1],
-        is_dynamic_persistent=True,
+        is_dynamic_persistent=use_clc,
         SFA=mSFA,
         SFB=mSFB,
         bs_format_a=fmt,
@@ -464,9 +463,9 @@ def test_direct_quantized_generator_rejects_packed_fp6():
         # straddles past the last allocated SF atom (ceil(448/128)=4).
         # Regression: the old overlapped-window TMA remap presented atoms in
         # groups of 4 and zero-filled past the presented extent, silently
-        # zeroing the last 64 output columns; the chunk-granular SFB load
-        # bounds-checks the atom-n dim and zero-fills only the truly
-        # out-of-range atom.
+        # zeroing the last 64 output columns; domain_offset on the logical
+        # (N, K, L) SF layout keeps the true allocated atom-n extent and
+        # hardware-zero-fills only the truly out-of-range atom.
         (
             cutlass.Float8E4M3FN,
             cutlass.Float8E8M0FNU,
@@ -476,6 +475,47 @@ def test_direct_quantized_generator_rejects_packed_fp6():
             (1, 1),
             256,
             448,
+            256,
+            1,
+        ),
+        # tile_n=64 with multiple N-tiles + M-multicast: exercises shared SF
+        # atoms and odd-tile TMEM +2 col offset across >1 N-tiles.
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (128, 64),
+            (2, 1),
+            256,
+            320,
+            256,
+            1,
+        ),
+        # tile_n=192 with 4-way cluster-M SFB multicast across 2-CTA pairs and
+        # straddling tail atom.
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (256, 192),
+            (4, 1),
+            512,
+            448,
+            256,
+            1,
+        ),
+        # tile_n=192 with N=64 (RN=1 < 2-atom SFB TMA window).
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (128, 192),
+            (1, 1),
+            256,
+            64,
             256,
             1,
         ),
@@ -592,6 +632,11 @@ def test_scale_layout_matches_cublas(mn, sf_k, l):
         ((256, 192), (2, 1), 256, 384, 256),
         ((256, 192), (2, 1), 512, 192, 512),
         ((256, 256), (2, 1), 512, 256, 512),
+        # Size-8 preferred shapes: test their multicast partitions without CLC stealing.
+        ((256, 256), (4, 2), 1024, 512, 512),
+        ((256, 128), (4, 2), 1024, 256, 512),
+        ((256, 256), (2, 4), 512, 1024, 512),
+        ((256, 128), (2, 4), 512, 512, 512),
     ],
 )
 def test_blockscaled_mxfp8_quantized(mma_tiler_mn, cluster_shape_mn, m, n, k):
@@ -605,14 +650,25 @@ def test_blockscaled_mxfp8_quantized(mma_tiler_mn, cluster_shape_mn, m, n, k):
     mSFA = scale_view_for_kernel(a_sc, m, k // sf_vec, l)
     mSFB = scale_view_for_kernel(b_sc, n, k // sf_vec, l)
 
-    _run_gemm(mA, mB, mD, mSFA, mSFB, "mxfp8_e4m3", mma_tiler_mn, cluster_shape_mn)
+    _run_gemm(
+        mA,
+        mB,
+        mD,
+        mSFA,
+        mSFB,
+        "mxfp8_e4m3",
+        mma_tiler_mn,
+        cluster_shape_mn,
+        use_clc=cluster_shape_mn not in ((4, 2), (2, 4)),
+    )
 
     # Reference: dequant matmul (a_ref/b_ref are already dequantized)
     d_ref = torch.einsum("mkl,nkl->mnl", a_ref, b_ref)
     err = (mD.float() - d_ref).abs().max().item()
     assert err < 5e-3, f"quack vs dequant max_err={err}"
 
-    # Compare cuBLAS on identical operand bits and scale bytes, at BF16 precision.
+    # Compare cuBLAS on identical operand bits and scale bytes: bit-exact
+    # (same tcgen05 accumulation), so assert exact equality, not 1-ulp.
     from torch.nn.functional import scaled_mm as F_scaled_mm, ScalingType, SwizzleType
 
     a_cub = mA[:, :, 0].contiguous()
@@ -630,9 +686,176 @@ def test_blockscaled_mxfp8_quantized(mma_tiler_mn, cluster_shape_mn, m, n, k):
         swizzle_b=SwizzleType.SWIZZLE_32_4_4,
         output_dtype=torch.bfloat16,
     )
-    torch.testing.assert_close(
-        mD.squeeze(-1), out_cublas, rtol=torch.finfo(mD.dtype).eps, atol=1e-7
+    torch.testing.assert_close(mD.squeeze(-1), out_cublas, rtol=0, atol=0)
+
+
+@requires_sm100
+@pytest.mark.parametrize(
+    "mma_tiler_mn,cluster_shape_mn,n",
+    [
+        ((128, 192), (1, 1), 448),
+        ((256, 192), (2, 1), 448),
+        ((128, 64), (1, 1), 320),
+    ],
+)
+def test_blockscaled_varlen_k_non128_tile_n_pitched_sfb(mma_tiler_mn, cluster_shape_mn, n):
+    """varlen_k across multiple experts with tile_n in {64, 192}, odd N-tiles,
+    and a pitched (non-packed) SFB buffer — exercises offset_batch_SFB +
+    domain_offset on the outer 128-N atom mode + TMEM +2 col shift together."""
+    from quack.blockscaled.utils import create_blockscaled_varlen_k_operands
+
+    seqlens_k = [96, 160, 128]
+    m, sf_vec = 256, 32
+    torch.manual_seed(0)
+    a_ref_list, b_ref_list, qa, qb, SFA, SFB, cu_seqlens_k = create_blockscaled_varlen_k_operands(
+        len(seqlens_k),
+        0,
+        m,
+        n,
+        sf_vec,
+        cutlass.Float8E4M3FN,
+        seqlens_k=seqlens_k,
+        sf_pad_byte=0xFF,
     )
+    # Embed SFB in a larger buffer so both RN and RK strides are non-packed (512-B multiples).
+    big_sfb = torch.zeros(
+        (SFB.shape[0], SFB.shape[1] + 2, SFB.shape[2] + 3, 32, 4, 4),
+        dtype=SFB.dtype,
+        device=SFB.device,
+    )
+    big_sfb[:, : SFB.shape[1], : SFB.shape[2]] = SFB
+    SFB_pitched = big_sfb[:, : SFB.shape[1], : SFB.shape[2]]
+
+    out = torch.empty((len(seqlens_k), m, n), dtype=torch.bfloat16, device="cuda")
+    gemm(
+        qa,
+        qb,
+        out,
+        None,
+        None,
+        tile_M=mma_tiler_mn[0],
+        tile_N=mma_tiler_mn[1],
+        cluster_M=cluster_shape_mn[0],
+        cluster_N=cluster_shape_mn[1],
+        is_dynamic_persistent=True,
+        cu_seqlens_k=cu_seqlens_k,
+        SFA=SFA,
+        SFB=SFB_pitched,
+        bs_format_a="mxfp8_e4m3",
+        bs_format_b="mxfp8_e4m3",
+    )
+    ref = torch.stack([a_ref_list[i] @ b_ref_list[i].T for i in range(len(seqlens_k))])
+    err = (out.float() - ref.to(torch.bfloat16).float()).abs().max().item()
+    assert err < 5e-3, f"max_err={err}"
+
+
+@requires_sm100
+@pytest.mark.parametrize(
+    "ab_dtype,sf_dtype,sf_vec_size,d_dtype,mma_tiler_mn,cluster_shape_mn,k,is_dynamic_persistent",
+    [
+        # Static persistent launches cap the grid at SM count (<=148 CTAs / <=74 2-CTA clusters),
+        # deterministically forcing every CTA/cluster through multiple even/odd/even waves.
+        # 1-ktile cases stress immediate early acc_pipeline release; k=512 (>=2*tile_k) cycles
+        # AB source stages while holding one SF TMEM destination stage per output tile.
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (128, 256),
+            (1, 1),
+            128,
+            False,
+        ),
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (256, 256),
+            (2, 1),
+            128,
+            False,
+        ),
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (256, 256),
+            (2, 1),
+            512,
+            False,
+        ),
+        (
+            cutlass.Float4E2M1FN,
+            cutlass.Float8E4M3FN,
+            16,
+            cutlass.BFloat16,
+            (256, 256),
+            (2, 1),
+            256,
+            False,
+        ),
+        (
+            cutlass.Float4E2M1FN,
+            cutlass.Float8E4M3FN,
+            16,
+            cutlass.BFloat16,
+            (256, 256),
+            (2, 1),
+            512,
+            True,
+        ),
+        (
+            cutlass.Float4E2M1FN,
+            cutlass.Float8E4M3FN,
+            16,
+            cutlass.Float32,
+            (128, 256),
+            (1, 1),
+            256,
+            True,
+        ),
+    ],
+)
+def test_blockscaled_overlap_accum_sf_multi_tile(
+    ab_dtype,
+    sf_dtype,
+    sf_vec_size,
+    d_dtype,
+    mma_tiler_mn,
+    cluster_shape_mn,
+    k,
+    is_dynamic_persistent,
+):
+    l, m, n = 4, 2048, 2048
+    fmt = BlockScaledFormat.from_cutlass_dtypes(ab_dtype, sf_dtype, sf_vec_size).name
+    a_ref, mA = create_blockscaled_operand_tensor(l, m, k, False, ab_dtype)
+    b_ref, mB = create_blockscaled_operand_tensor(l, n, k, False, ab_dtype)
+    _, mD = create_blockscaled_operand_tensor(l, m, n, False, d_dtype, init="empty")
+    sfa_ref, mSFA = create_blockscaled_scale_tensor(l, m, k, sf_vec_size, sf_dtype)
+    sfb_ref, mSFB = create_blockscaled_scale_tensor(l, n, k, sf_vec_size, sf_dtype)
+    gemm(
+        mA.permute(2, 0, 1),
+        mB.permute(2, 0, 1),
+        mD.permute(2, 0, 1),
+        None,
+        None,
+        tile_M=mma_tiler_mn[0],
+        tile_N=mma_tiler_mn[1],
+        cluster_M=cluster_shape_mn[0],
+        cluster_N=cluster_shape_mn[1],
+        is_dynamic_persistent=is_dynamic_persistent,
+        SFA=mSFA,
+        SFB=mSFB,
+        bs_format_a=fmt,
+        bs_format_b=fmt,
+    )
+
+    ref = blockscaled_gemm_reference(a_ref, b_ref, sfa_ref, sfb_ref).to(mD.dtype).float()
+    err = (mD.float() - ref).abs().max().item()
+    assert err < 1e-3, f"max_err={err}"
 
 
 def test_mma_kind_mirrors_kernel_kind():
@@ -694,3 +917,24 @@ def test_sm100_dtype_gate():
     # vec-16 (nvfp4 scale config) requires fp4 on BOTH operands
     assert not ok(f4, e4m3, e4m3, 16, bf16)
     assert not ok(f6a, f6a, e4m3, 16, bf16, a_copy_dtype=u8, b_copy_dtype=u8)
+
+
+def test_make_tiled_mma_rejects_mxfp4_vec32_non_e8m0():
+    """The DSL's vec-32 fp4 op (MmaMXF4Op) hard-codes e8m0 scales and would
+    silently accept e4m3; make_tiled_mma must reject non-e8m0 directly rather
+    than relying on GemmSm100's outer assert."""
+    from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
+    from quack.sm100_utils import make_tiled_mma
+
+    with pytest.raises(ValueError, match="e8m0"):
+        make_tiled_mma(
+            MmaKind.MXF4NVF4,
+            (128, 128, 64),
+            cutlass.Float4E2M1FN,
+            cutlass.Float4E2M1FN,
+            OperandMajorMode.K,
+            OperandMajorMode.K,
+            tcgen05.CtaGroup.ONE,
+            sf_dtype=cutlass.Float8E4M3FN,
+            sf_vec_size=32,
+        )

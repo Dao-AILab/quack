@@ -93,7 +93,9 @@ class _StripAux:
         gemm = self.gemm
         box = self._box()
         smem_layout = cute.make_ordered_layout(box, order=(0, 1))
-        return gemm._make_tma_atoms_and_tensors(mAux, smem_layout, box, gemm.cluster_shape_mnk[1])
+        # multicast=False: build the non-multicast atom (mcast_dim=1) so the
+        # atom agrees with the copy site's per-CTA duplicate load.
+        return gemm._make_tma_atoms_and_tensors(mAux, smem_layout, box, 1)
 
     def gmem_slice(self, mAux, tile_coord_mnkl, batch_idx):
         # (inner, outer, Gm, RestK, L) -> (inner, outer, RestK)

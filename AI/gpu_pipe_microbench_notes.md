@@ -217,10 +217,8 @@ CuTe DSL dump for loop-body checks:
 ```bash
 rm -rf /tmp/cute_cred_dump
 mkdir -p /tmp/cute_cred_dump
-CUTE_DSL_KEEP_PTX=1 \
-CUTE_DSL_KEEP_CUBIN=1 \
+CUTE_DSL_KEEP=ptx,cubin \
 CUTE_DSL_DUMP_DIR=/tmp/cute_cred_dump \
-CUTE_DSL_PTXAS_PATH="$(command -v ptxas)" \
 python microbenchmarks/gpu_pipe_microbench.py \
   --no-suite --cred-f32 4 --iterations 50000 --threads 256 \
   --rep 1 --warmup 0 --reserve-smem-kib 1

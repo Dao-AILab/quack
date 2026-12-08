@@ -175,7 +175,7 @@ def gemm(
         tensor_key(cu_seqlens_m),
         tensor_key(cu_seqlens_k),
         A_idx is not None,
-        batch_idx_permute is not None,
+        tensor_key(batch_idx_permute),
         tile_count_semaphore is not None,
         A.device,
         tile_M,
@@ -345,8 +345,13 @@ def _build_gemm_plan(
         assert not varlen and not gather_A, "AllGather+GEMM requires a dense GEMM"
         assert persistent, "AllGather+GEMM requires the persistent scheduler"
         assert split_k == 1, "AllGather+GEMM does not support split_k yet"
-    if add_to_output:
-        assert not varlen_m, "Add to output not supported with varlen_m"
+    if batch_idx_permute is not None and varlen_m:
+        assert (
+            batch_idx_permute.ndim == 1 and batch_idx_permute.shape[0] == cu_seqlens_m.shape[0] - 1
+        ), (
+            f"batch_idx_permute must have shape ({cu_seqlens_m.shape[0] - 1},), "
+            f"got {tuple(batch_idx_permute.shape)}"
+        )
     assert split_k >= 1, "split_k must be >= 1"
     if split_k > 1:
         if split_k_mode not in tuple(SplitKMode):
@@ -355,8 +360,12 @@ def _build_gemm_plan(
                 f"got {split_k_mode!r}"
             )
         split_k_mode = SplitKMode(split_k_mode)
-        if varlen or gather_A:
-            raise ValueError("split_k requires a dense GEMM (no varlen_m/varlen_k/gather_A)")
+        if gather_A:
+            raise ValueError("split_k does not support gather_A")
+        if varlen_m and split_k_mode == SplitKMode.SEPARATE:
+            raise ValueError(
+                "varlen_m split_k does not support SplitKMode.SEPARATE; use SERIAL or PARALLEL"
+            )
         if rounding_mode != RoundingMode.RN:
             raise ValueError("split_k does not support stochastic rounding")
         if blockscaled and split_k_mode == SplitKMode.SEPARATE:
@@ -367,7 +376,9 @@ def _build_gemm_plan(
         assert A.stride(-1) == 1, "varlen_m requires A to be k-major"
         assert D.stride(-1) == 1, "varlen_m requires D to be n-major"
     if varlen_k:
-        assert A.stride(-2) == 1, "varlen_k requires A to be m-major"
+        assert (A.stride(-1) == 1) if swap_ab else (A.stride(-2) == 1), (
+            "varlen_k requires A to be m-major"
+        )
         assert (B.stride(-1) == 1) if b_kn else (B.stride(-2) == 1), (
             "varlen_k requires B to be n-major"
         )
@@ -390,7 +401,6 @@ def _build_gemm_plan(
         a_mma_dtype = fmt_a.to_cutlass_dtype()
         b_mma_dtype = fmt_b.to_cutlass_dtype()
         assert not gather_A, "Blockscaled GEMM does not support gather_A yet"
-        assert not concat_layout, "Blockscaled GEMM does not support concat_layout"
         assert tile_K is None, "Blockscaled GEMM derives tile_K from the MMA instruction"
         if varlen_m:
             num_batches = cu_seqlens_m.shape[0] - 1
@@ -430,21 +440,33 @@ def _build_gemm_plan(
         assert device_capacity[0] in [10, 11, 12], (
             "Column-direction quantized output (SFDCol) requires SM100/SM110/SM120"
         )
-        assert not varlen, "Column-direction SFD does not support varlen yet"
         vec_col = 32 if SFDCol.dtype == torch.float8_e8m0fnu else 16
+        stripe = 128 // (4 * vec_col)
         assert SFDCol.dim() == 6 and SFDCol.shape[-3:] == (32, 4, 4), (
             f"SFDCol must be (l, rn, rm_k, 32, 4, 4), got {tuple(SFDCol.shape)}"
         )
         assert SFDCol.stride()[-3:] == (16, 4, 1), (
             f"SFDCol inner (32, 4, 4) atom must be contiguous, got {SFDCol.stride()[-3:]}"
         )
-        assert SFDCol.shape[2] % (128 // (4 * vec_col)) == 0, (
+        assert SFDCol.shape[2] % stripe == 0, (
             "SFDCol rm_k must pad the M extent to whole 128-row stripes"
         )
-        assert SFDCol.shape[1] >= -(-d_n // 128) and SFDCol.shape[2] >= -(-d_m // (4 * vec_col)), (
-            f"SFDCol (rn={SFDCol.shape[1]}, rm_k={SFDCol.shape[2]}) does not cover the "
-            f"({d_m}, {d_n}) output"
+        assert SFDCol.shape[1] >= -(-d_n // 128), (
+            f"SFDCol rn={SFDCol.shape[1]} does not cover N={d_n}"
         )
+        if not varlen_m:
+            assert SFDCol.shape[2] >= -(-d_m // (4 * vec_col)), (
+                f"SFDCol (rn={SFDCol.shape[1]}, rm_k={SFDCol.shape[2]}) does not cover the "
+                f"({d_m}, {d_n}) output"
+            )
+        else:
+            num_batches = cu_seqlens_m.shape[0] - 1
+            total_m = A_idx.shape[0] if A_idx is not None else A.shape[0]
+            min_rm_k = (-(-total_m // 128) + (num_batches - 1)) * stripe
+            assert SFDCol.shape[0] == 1 and SFDCol.shape[2] >= min_rm_k, (
+                f"varlen_m SFDCol must be (1, rn, total_padded_rm_k >= {min_rm_k}, 32, 4, 4), "
+                f"got {tuple(SFDCol.shape)}"
+            )
     if SFD is not None:
         assert device_capacity[0] in [10, 11, 12], (
             "Quantized output (SFD) requires SM100/SM110/SM120"
@@ -497,24 +519,21 @@ def _build_gemm_plan(
         )
         assert device_capacity[0] in [9, 10, 11, 12], "2D (unbatched) operands require SM90+"
         assert split_k == 1, "2D (unbatched) operands do not support split_k"
-        assert not concat_layout, "2D (unbatched) operands do not support concat_layout"
         assert batch_idx_permute is None, "2D (unbatched) operands do not support batch_idx_permute"
     if b_kn:
         assert device_capacity[0] in [9, 10, 11, 12], "b_kn requires SM90+"
-        assert not concat_layout, "b_kn does not support concat_layout"
     if swap_ab:
         assert device_capacity[0] in [9, 10, 11, 12], "swap_ab at trace requires SM90+"
         assert not (
             b_kn
-            or varlen
+            or varlen_m
             or gather_A
-            or concat_layout
             or blockscaled
             or SFD is not None
             or SFDCol is not None
             or split_k > 1
             or has_ag
-        ), "swap_ab at trace requires dense non-blockscaled non-concat split_k=1 GEMM"
+        ), "swap_ab at trace requires dense or non-gather varlen_k non-blockscaled split_k=1 GEMM"
 
     post_init_attrs = []
     if rounding_mode != RoundingMode.RN:

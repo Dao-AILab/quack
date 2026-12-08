@@ -38,8 +38,9 @@ from dataclasses import make_dataclass, MISSING
 import cutlass.cute as cute
 from cutlass import Int32, const_expr
 
+import quack.layout_utils as layout_utils
 from quack.cute_dsl_utils import ParamsBase
-from quack.epilogue.ops import EpiContext, EpiSmemBytes, Scalar
+from quack.epilogue.ops import EpiContext, EpiSmemBytes, Scalar, VecLoad
 
 
 def _make_epi_params(epi_ops, extra_fields, bases):
@@ -100,6 +101,15 @@ class ComposableEpiMixin:
         d = {}
         for op in self._epi_ops:
             d.update(op.to_params(self, args))
+        concat_layout = getattr(self, "concat_layout", ())
+        if concat_layout:
+            # TileLoad/TileStore concat is applied in GemmBase.permute_batch_last_epi_args
+            # before to_params builds their TMA descriptors; VecLoad applies here after
+            # assume_stride_divisibility.
+            vec_names = {op.name for op in self._epi_ops if isinstance(op, VecLoad)}
+            for key, dim in concat_layout:
+                if key in vec_names and key in d and d[key] is not None:
+                    d[key] = layout_utils.concat_to_interleave(d[key], dim)
         return d
 
     def resolve_epi_m_major(self, args):

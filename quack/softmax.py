@@ -25,7 +25,7 @@ from quack.reduce import row_reduce, online_softmax_reduce
 from quack.reduction_base import ReductionBase
 from quack.cache import jit_cache
 from quack.cute_dsl_utils import max_cluster_size, torch2cute_dtype_map
-from cutlass.base_dsl.enums import Arch
+from cutlass import Arch
 
 
 class Softmax(ReductionBase):
@@ -220,20 +220,29 @@ def _softmax_fwd(x: torch.Tensor, out: torch.Tensor) -> None:
         Softmax output tensor of same shape as x
     """
     assert x.dim() == 2, "Input must be 2D"
-    assert out.dim() == 2 and out.shape == x.shape, "out must match x shape"
     assert x.dtype in [torch.float16, torch.bfloat16, torch.float32], "Unsupported dtype"
     if x.numel() == 0:
+        assert out.dim() == 2 and out.shape == x.shape, "out must match x shape"
         return
+    N = x.size(1)
+    dtype, out_dtype = torch2cute_dtype_map[x.dtype], torch2cute_dtype_map[out.dtype]
+    key = (dtype, out_dtype, N)
+    if (compiled := Softmax.compile.cache.get(key)) is not None:
+        try:
+            compiled(x, out)
+            return
+        except ValueError:
+            pass
+    assert out.dim() == 2 and out.shape == x.shape, "out must match x shape"
     validate_writable_output(out, "out")
     x = ensure_last_dim_contiguous(x)
-    N = x.size(1)
-    dtype, out_dtype = [torch2cute_dtype_map[t.dtype] for t in [x, out]]
     vecsize = common_vecsize(N, x, out)
-    Softmax.compile(dtype, out_dtype, N, vecsize)(x, out)
+    max_vec = math.gcd(128 // max(dtype.width, out_dtype.width), N)
+    (Softmax.compile(*key) if vecsize == max_vec else Softmax.compile(*key, vecsize))(x, out)
 
 
 def softmax_fwd(x: torch.Tensor) -> torch.Tensor:
-    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
     _softmax_fwd(x, out)
     return out
 
@@ -425,22 +434,37 @@ def _softmax_backward(dy: torch.Tensor, y: torch.Tensor, dx: torch.Tensor) -> No
     assert dy.dim() == 2, "dy must be 2D"
     assert y.dim() == 2, "y must be 2D"
     assert dy.shape == y.shape, "dy and y must have same shape"
-    assert dx.dim() == 2 and dx.shape == dy.shape, "dx must match dy shape"
     assert dy.dtype in [torch.float16, torch.bfloat16, torch.float32], "Unsupported dtype"
     assert y.dtype == dy.dtype, "dy and y must have same dtype"
     if dy.numel() == 0:
+        assert dx.dim() == 2 and dx.shape == dy.shape, "dx must match dy shape"
         return
+    N = dy.size(1)
+    dtype = torch2cute_dtype_map[dy.dtype]
+    y_dtype = torch2cute_dtype_map[y.dtype]
+    dx_dtype = torch2cute_dtype_map[dx.dtype]
+    key = (dtype, y_dtype, dx_dtype, N)
+    if (compiled := SoftmaxBackward.compile.cache.get(key)) is not None:
+        try:
+            compiled(dy, y, dx)
+            return
+        except ValueError:
+            pass
+    assert dx.dim() == 2 and dx.shape == dy.shape, "dx must match dy shape"
     validate_writable_output(dx, "dx")
     dy = ensure_last_dim_contiguous(dy)
     y = ensure_last_dim_contiguous(y)
-    N = dy.size(1)
-    dtype, y_dtype, dx_dtype = [torch2cute_dtype_map[t.dtype] for t in [dy, y, dx]]
     vecsize = common_vecsize(N, dy, y, dx)
-    SoftmaxBackward.compile(dtype, y_dtype, dx_dtype, N, vecsize)(dy, y, dx)
+    max_vec = math.gcd(128 // max(dtype.width, y_dtype.width, dx_dtype.width), N)
+    (
+        SoftmaxBackward.compile(*key)
+        if vecsize == max_vec
+        else SoftmaxBackward.compile(*key, vecsize)
+    )(dy, y, dx)
 
 
 def softmax_bwd(dy: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    dx = torch.empty(dy.shape, dtype=dy.dtype, device=dy.device)
+    dx = torch.empty_like(dy, memory_format=torch.contiguous_format)
     _softmax_backward(dy, y, dx)
     return dx
 

@@ -72,9 +72,12 @@ class AuxOperandA:
       - ``bytes_per_stage()``: smem bytes per pipeline stage (stage-count
         heuristic input; must match the staged layout below).
       - ``make_smem_layout_staged(ab_stage)``: the (…, ab_stage) smem layout.
-      - ``make_tma(mAux)``: TMA atom + tma tensor for the gmem operand.
+      - ``make_tma(mAux)``: TMA atom + tma tensor for the gmem operand. The
+        atom's multicast config is baked in, so it must match ``multicast``
+        below: ``_make_tma_atoms_and_tensors`` with ``mcast_dim=cluster_N``
+        when multicasting, ``mcast_dim=1`` (non-multicast atom) otherwise.
       - ``gmem_slice(mAux, tile_coord_mnkl, batch_idx)``: the per-CTA-tile
-        gmem view whose last mode walks k-tiles (source for the block copy).
+        gmem view whose last mode walks k-tiles (source for the TMA copy).
       - ``multicast`` (optional, default True): False opts out of the A-side
         cluster multicast — small boxes (e.g. 128 B scale strips) load a full
         copy per CTA instead of splitting the box.
@@ -266,29 +269,24 @@ class TransformAW4(TransformA):
             # the format's SF words: a compressed colvec-per-k-group instance
             # of the k-tile strip geometry, consumed inside decode_k16
             self.aux = AuxKTileStrip(gemm, self.fmt.sf_bytes)
-        if gemm.arch == 120:
-            # Small-N decode shapes stall at occupancy 1 (RTX 5090 measured:
-            # ~500 GB/s of weight BW at (64, 32) vs ~1.5 TB/s machine peak;
-            # split-k sweeps 1-8 move it < 1.3x, so it's consumer-side stall
-            # latency, not grid coverage). Same fix as the SM90 rule below:
-            # 2 CTAs/SM, with the budget arithmetic keyed on the CTA's warp
-            # group count (2 mma WGs -> 384 threads, launch cap 80; 1 mma WG
-            # ((4,1,1) decode layout) -> 256 threads, launch cap 128).
-            if gemm.cta_tile_shape_mnk[1] <= 32:
-                gemm.occupancy = 2
-                if gemm.mma_warp_groups == 2:
-                    gemm.num_regs_load, gemm.num_regs_mma = 32, 104
-                else:
-                    gemm.num_regs_load, gemm.num_regs_mma = 40, 152
-        elif const_expr(gemm.cta_tile_shape_mnk[1] <= 32):
-            # Small-N (decode) shapes are latency-bound: consumers need few
-            # regs (small acc + A frag), so shrink budgets to fit 2 CTAs/SM
-            # and double the warps available to hide LDS/decode latency.
+        occ = self.fmt.target_occupancy(
+            gemm.arch // 10, gemm.cta_tile_shape_mnk[0], gemm.cta_tile_shape_mnk[1]
+        )
+        if const_expr(occ > 1):
+            # Small-N (decode) shapes are latency-bound on both SM90 and SM120
+            # (RTX 5090 measured: ~500 GB/s at (64, 32) vs ~1.5 TB/s peak; H100:
+            # 128x16/32 and 64x16/32 both win at occ=2 across int4/qtip2s/nvfp4).
+            # Consumers need few regs (small acc + A frag), so shrink budgets to
+            # fit 2 CTAs/SM and double the warps hiding LDS/decode latency.
             # Budget: with min_blocks_per_mp=2 ptxas caps launch regs at
             # floor(65536 / (2*threads) / 8) * 8, and setmaxnreg deadlocks if
             # the inc demand exceeds what the producer's dec released, so
             # keep 128*load + 256*mma (2 WG) within threads*launch_regs.
-            gemm.occupancy = 2
+            assert gemm.mma_warp_groups in (1, 2), (
+                f"occupancy-2 register budget requires 1 or 2 MMA warp groups, "
+                f"got {gemm.mma_warp_groups}"
+            )
+            gemm.occupancy = occ
             if gemm.mma_warp_groups == 2:
                 gemm.num_regs_load, gemm.num_regs_mma = 32, 104  # 384thr @ 80
             else:
