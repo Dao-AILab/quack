@@ -655,3 +655,264 @@ def test_topk_fwd_bwd_cpp_compile_parity(dtype, use_softmax):
         dx_ref.scatter_(1, idxs.long(), grad_k)
         torch.testing.assert_close(vals, vals_ref.to(dtype), atol=atol, rtol=rtol)
         torch.testing.assert_close(x.grad, dx_ref, atol=1e-3, rtol=1e-3)
+
+
+def test_gemm_compile_call_cpp_dispatch_variants(monkeypatch):
+    """Verify generic C++ dispatch through compile_call (kDynamicTuple + kStaticTuple)
+    for gemm+bias, gemm_add (alpha/beta), gemm_act (postact), gemm_rms (sink),
+    varlen_m, swap_ab, and 3D batched GEMM under fullgraph=True + cpp_wrapper=True."""
+    from quack.gemm_config import GemmConfig
+    from quack.gemm_interface import gemm, gemm_act, gemm_add, gemm_rms
+
+    torch.manual_seed(42)
+    N, K = 1024, 1024
+    B = torch.randn(K, N, device="cuda", dtype=torch.bfloat16) * 0.05
+    C = torch.randn(256, N, device="cuda", dtype=torch.bfloat16) * 0.05
+    bias = torch.randn(N, device="cuda", dtype=torch.bfloat16) * 0.05
+    A = torch.randn(256, K, device="cuda", dtype=torch.bfloat16) * 0.05
+
+    # 1. Plain gemm + bias (dynamic M, static N/K) + zero-Python cpp_wrapper codegen check
+    def fn_bias(a, b, bi):
+        return gemm(a, b, bias=bi, tuned=False)
+
+    torch._dynamo.mark_dynamic(A, 0)
+    ops_bias = _capture_op_names(fn_bias, A, B, bias)
+    assert any("quack_c.run_tvm_ffi" in s for s in ops_bias), f"Got {ops_bias}"
+    with tempfile.TemporaryDirectory() as tmp_cache:
+        monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", tmp_cache)
+        c_bias = torch.compile(fn_bias, fullgraph=True, options={"cpp_wrapper": True})
+        for M in (128, 256, 512):
+            am = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) * 0.05
+            if M == 128:
+                torch._dynamo.mark_dynamic(am, 0)
+            yc = c_bias(am, B, bias)
+            ye = fn_bias(am, B, bias)
+            yref = (am.float() @ B.float() + bias.float()).to(torch.bfloat16)
+            torch.cuda.synchronize()
+            assert (yc - ye).abs().max().item() == 0.0
+            torch.testing.assert_close(yc, yref, atol=2e-2, rtol=2e-2)
+        cpp_files = glob.glob(os.path.join(tmp_cache, "**", "*.main.cpp"), recursive=True)
+        matched = [p for p in cpp_files if "quack_c::run_tvm_ffi" in open(p).read()]
+        assert matched, f"Expected quack_c::run_tvm_ffi in emitted .main.cpp under {tmp_cache}"
+        src = open(matched[0]).read()
+        assert "PyObject_CallObject" not in src
+        assert "custom_op_wrapper" not in src
+
+    # 2. gemm_add with runtime alpha/beta floats inside kDynamicTuple
+    def fn_add(a, b, c):
+        return gemm_add(a, b, c, alpha=0.5, beta=0.25, tuned=False)
+
+    ops_add = _capture_op_names(fn_add, A, B, C)
+    assert any("quack_c.run_tvm_ffi" in s for s in ops_add), f"Got {ops_add}"
+    c_add = torch.compile(fn_add, fullgraph=True, options={"cpp_wrapper": True})
+    y_add_c = c_add(A, B, C)
+    y_add_e = fn_add(A, B, C)
+    y_add_ref = (0.5 * (A.float() @ B.float()) + 0.25 * C.float()).to(torch.bfloat16)
+    torch.cuda.synchronize()
+    assert (y_add_c - y_add_e).abs().max().item() == 0.0
+    torch.testing.assert_close(y_add_c, y_add_ref, atol=2e-2, rtol=2e-2)
+
+    # 3. gemm_act (epilogue auxiliary output tensor `postact` inside kDynamicTuple)
+    def fn_act(a, b):
+        return gemm_act(a, b, activation="silu", tuned=False)
+
+    ops_act = _capture_op_names(fn_act, A, B)
+    assert any("quack_c.run_tvm_ffi" in s for s in ops_act), f"Got {ops_act}"
+    c_act = torch.compile(fn_act, fullgraph=True, options={"cpp_wrapper": True})
+    pre_c, post_c = c_act(A, B)
+    pre_e, post_e = fn_act(A, B)
+    pre_ref = (A.float() @ B.float()).to(torch.bfloat16)
+    post_ref = F.silu(A.float() @ B.float()).to(torch.bfloat16)
+    torch.cuda.synchronize()
+    assert (pre_c - pre_e).abs().max().item() == 0.0
+    assert (post_c - post_e).abs().max().item() == 0.0
+    torch.testing.assert_close(pre_c, pre_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(post_c, post_ref, atol=2e-2, rtol=2e-2)
+
+    # 4. gemm_rms (fused reduce sink partial inside kDynamicTuple + Inductor-fused rsqrt finalizer)
+    def fn_rms(a, b):
+        return gemm_rms(a, b, tuned=False)
+
+    ops_rms = _capture_op_names(fn_rms, A, B)
+    assert any("quack_c.run_tvm_ffi" in s for s in ops_rms), f"Got {ops_rms}"
+    c_rms = torch.compile(fn_rms, fullgraph=True, options={"cpp_wrapper": True})
+    d_rms_c, rstd_c = c_rms(A, B)
+    d_rms_e, rstd_e = fn_rms(A, B)
+    ref_mm = A.float() @ B.float()
+    rstd_ref = torch.rsqrt(ref_mm.square().mean(dim=-1) + 1e-6)
+    torch.cuda.synchronize()
+    assert (d_rms_c - d_rms_e).abs().max().item() == 0.0
+    # Finalizer rsqrt is fused by Inductor Triton vs eager ATen (~1 fp32 ULP)
+    torch.testing.assert_close(rstd_c, rstd_e, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(rstd_c, rstd_ref, atol=2e-2, rtol=2e-2)
+
+    # 5. varlen_m GEMM (cu_seqlens_m inside kDynamicTuple VarlenArguments)
+    B_3d = torch.randn(2, K, N, device="cuda", dtype=torch.bfloat16) * 0.05
+    cu = torch.tensor([0, 96, 256], device="cuda", dtype=torch.int32)
+
+    def fn_varlen(a, b, cu_m):
+        return gemm(a, b, cu_seqlens_m=cu_m, tuned=False)
+
+    ops_vl = _capture_op_names(fn_varlen, A, B_3d, cu)
+    assert any("quack_c.run_tvm_ffi" in s for s in ops_vl), f"Got {ops_vl}"
+    c_vl = torch.compile(fn_varlen, fullgraph=True, options={"cpp_wrapper": True})
+    y_vl_c = c_vl(A, B_3d, cu)
+    y_vl_e = fn_varlen(A, B_3d, cu)
+    y_vl_ref = torch.cat(
+        [
+            (A[:96].float() @ B_3d[0].float()).to(torch.bfloat16),
+            (A[96:].float() @ B_3d[1].float()).to(torch.bfloat16),
+        ],
+        dim=0,
+    )
+    torch.cuda.synchronize()
+    assert (y_vl_c - y_vl_e).abs().max().item() == 0.0
+    torch.testing.assert_close(y_vl_c, y_vl_ref, atol=2e-2, rtol=2e-2)
+
+    # 6. swap_ab=True with bias (zero-view SM90+ swap-at-trace)
+    cap = torch.cuda.get_device_capability()[0]
+    swap_cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        cluster_n=1,
+        swap_ab=True,
+        pingpong=(cap == 9),
+        is_dynamic_persistent=(cap >= 10),
+        device_capacity=cap,
+    )
+
+    def fn_swap(a, b, bi):
+        return gemm(a, b, bias=bi, config=swap_cfg, tuned=False)
+
+    ops_swap = _capture_op_names(fn_swap, A, B, bias)
+    assert any("quack_c.run_tvm_ffi" in s for s in ops_swap), f"Got {ops_swap}"
+    c_swap = torch.compile(fn_swap, fullgraph=True, options={"cpp_wrapper": True})
+    y_sw_c = c_swap(A, B, bias)
+    y_sw_e = fn_swap(A, B, bias)
+    y_sw_ref = (A.float() @ B.float() + bias.float()).to(torch.bfloat16)
+    torch.cuda.synchronize()
+    assert (y_sw_c - y_sw_e).abs().max().item() == 0.0
+    torch.testing.assert_close(y_sw_c, y_sw_ref, atol=2e-2, rtol=2e-2)
+
+    # 7. 3D batched GEMM
+    from quack.gemm_config import default_config
+
+    A_3d = torch.randn(3, 128, K, device="cuda", dtype=torch.bfloat16) * 0.05
+    B_3d_b = torch.randn(3, K, N, device="cuda", dtype=torch.bfloat16) * 0.05
+    batched_cfg = default_config(A_3d.device)
+
+    def fn_batched(a, b):
+        return gemm(a, b, config=batched_cfg, tuned=False)
+
+    ops_3d = _capture_op_names(fn_batched, A_3d, B_3d_b)
+    assert any("quack_c.run_tvm_ffi" in s for s in ops_3d), f"Got {ops_3d}"
+    c_3d = torch.compile(fn_batched, fullgraph=True, options={"cpp_wrapper": True})
+    y_3d_c = c_3d(A_3d, B_3d_b)
+    y_3d_e = fn_batched(A_3d, B_3d_b)
+    y_3d_ref = torch.bmm(A_3d.float(), B_3d_b.float()).to(torch.bfloat16)
+    torch.cuda.synchronize()
+    assert (y_3d_c - y_3d_e).abs().max().item() == 0.0
+    torch.testing.assert_close(y_3d_c, y_3d_ref, atol=2e-2, rtol=2e-2)
+
+    # 8. Exact compiled_fn identity with eager (catches dropped is_dynamic_persistent / tile_k / num_warps)
+    from quack.gemm_interface import _DEFAULT_GEMM_MOD
+    from quack.gemm_runtime.torch_op import _build_gemm_cpp_plan_cached, _cfg_to_tuple
+
+    _DEFAULT_GEMM_MOD._call_cache.clear()
+    _ = gemm(A, B, bias=bias, tuned=False)
+    eager_plan = next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[0]
+    cfg_eager = _DEFAULT_GEMM_MOD._default_cpp_config(A, B, None, {"bias": bias}, False, cap)
+    cpp_res = _build_gemm_cpp_plan_cached(
+        _DEFAULT_GEMM_MOD.semantic_digest,
+        _DEFAULT_GEMM_MOD._module_locator(),
+        A.device.index or 0,
+        _cfg_to_tuple(cfg_eager),
+        (2, "bfloat16", -1),
+        (2, "bfloat16", -1),
+        None,
+        (2, "bfloat16", -1),
+        (),
+        (),
+        (("bias", "row", "bfloat16", "tensor", 1, -1),),
+        False,
+        False,
+    )
+    assert cpp_res is not None
+    assert cpp_res[1] is eager_plan.compiled_fn
+
+    # 9. _SymmetricGemmMod must NOT misdispatch to _DefaultGemmMod (declines quack_c cleanly)
+    from quack.gemm_interface import gemm_symmetric
+
+    As = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16) * 0.05
+    Bs = As.T.contiguous()
+
+    def fn_sym(a, b):
+        return gemm_symmetric(a, b)
+
+    ops_sym = _capture_op_names(fn_sym, As, Bs)
+    assert not any("quack_c" in s for s in ops_sym), (
+        f"Symmetric GEMM leaked into quack_c: {ops_sym}"
+    )
+    c_sym = torch.compile(fn_sym, fullgraph=True)
+    y_sym_c = c_sym(As, Bs)
+    y_sym_e = fn_sym(As, Bs)
+    torch.cuda.synchronize()
+    assert (y_sym_c - y_sym_e).abs().max().item() == 0.0
+
+    # 10. Importing softmax/topk must not pull in torch._dynamo or quack.torch_ffi
+    import subprocess
+    import sys
+
+    probe = (
+        "import sys, quack.softmax, quack.topk; "
+        "assert 'torch._dynamo' not in sys.modules, 'torch._dynamo imported eagerly!'; "
+        "assert 'quack.torch_ffi' not in sys.modules, 'quack.torch_ffi imported eagerly!'"
+    )
+    subprocess.run([sys.executable, "-c", probe], check=True)
+
+    # 11. Grad-enabled direct gemm with requires_grad=True declines quack_c (preserves autograd error)
+    a_rg = A.detach().clone().requires_grad_(True)
+    b_rg = B.detach().clone().requires_grad_(True)
+
+    def fn_rg(a, b, bi):
+        return gemm(a, b, bias=bi, tuned=False)
+
+    ops_rg = _capture_op_names(fn_rg, a_rg, b_rg, bias)
+    assert not any("quack_c" in s for s in ops_rg), (
+        f"requires_grad gemm leaked into quack_c: {ops_rg}"
+    )
+    c_rg = torch.compile(fn_rg, fullgraph=True)
+    with pytest.raises(RuntimeError, match="does not support autograd|autograd"):
+        c_rg(a_rg, b_rg, bias).sum().backward()
+
+    # 12. Undersized caller sink with explicit config + default tuned=True declines quack_c & raises
+    from quack.epilogue.library import sq_reduce_mod
+
+    sq_mod = sq_reduce_mod()
+    bad_sink = torch.empty((256, 1), device="cuda", dtype=torch.float32)
+
+    def fn_bad_sink(a, b, s):
+        return sq_mod(a, b, config=batched_cfg, tuned=True, mColVecReduce=s)["D"]
+
+    captured_bs: list[str] = []
+
+    def _cap_bs(gm, example_inputs):
+        captured_bs.extend(str(n.target) for n in gm.graph.nodes if n.op == "call_function")
+        return gm.forward
+
+    c_bs = torch.compile(fn_bad_sink, backend=_cap_bs, fullgraph=True)
+    with pytest.raises(ValueError, match="Invalid GemmConfig|mColVecReduce|shape"):
+        c_bs(A, B, bad_sink)
+    assert not any("quack_c" in s for s in captured_bs), f"Leaked into quack_c: {captured_bs}"
+
+    # 13. varlen_m with dynamic B batch vs cu_seqlens_m rejects mismatch at runtime
+    B_dyn = torch.randn(2, K, N, device="cuda", dtype=torch.bfloat16) * 0.05
+    cu_dyn = torch.tensor([0, 96, 256], device="cuda", dtype=torch.int32)
+    torch._dynamo.mark_dynamic(B_dyn, 0)
+    torch._dynamo.mark_dynamic(cu_dyn, 0)
+    c_vl_dyn = torch.compile(fn_varlen, fullgraph=True)
+    _ = c_vl_dyn(A, B_dyn, cu_dyn)
+    B_bad = torch.randn(1, K, N, device="cuda", dtype=torch.bfloat16) * 0.05
+    with pytest.raises((RuntimeError, ValueError)):
+        c_vl_dyn(A, B_bad, cu_dyn)

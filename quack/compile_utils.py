@@ -47,6 +47,11 @@ def ensure_last_dim_contiguous(t):
     return t.contiguous()
 
 
+def default_vecsize(N: int, *dtypes) -> int:
+    """Default 16-byte vector width (in elements) for ``N`` and non-None CuTe dtypes."""
+    return math.gcd(N, 128 // max(dt.width for dt in dtypes if dt is not None))
+
+
 def common_vecsize(
     N: int,
     *tensors,

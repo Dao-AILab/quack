@@ -16,6 +16,7 @@ import quack.utils as utils
 import quack.copy_utils as copy_utils
 from quack.compile_utils import (
     common_vecsize,
+    default_vecsize,
     ensure_last_dim_contiguous,
     make_fake_tensor as fake_tensor,
     validate_writable_output,
@@ -200,7 +201,7 @@ class Softmax(ReductionBase):
     @jit_cache
     def compile(dtype, out_dtype, N, vecsize=None):
         batch_sym = cute.sym_int()
-        div = math.gcd(128 // max(dtype.width, out_dtype.width), N) if vecsize is None else vecsize
+        div = default_vecsize(N, dtype, out_dtype) if vecsize is None else vecsize
         x_cute, out_cute = [fake_tensor(dt, (batch_sym, N), div) for dt in [dtype, out_dtype]]
         return cute.compile(
             Softmax(dtype, N, vecsize=div),
@@ -211,18 +212,19 @@ class Softmax(ReductionBase):
         )
 
 
+_SOFTMAX_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
 def _softmax_fwd_cpp(x: torch.Tensor, out: torch.Tensor):
-    supported = (torch.float16, torch.bfloat16, torch.float32)
     if x.dim() != 2 or out.dim() != 2 or x.shape != out.shape:
         return None
-    if x.dtype not in supported or out.dtype not in supported:
+    if x.dtype not in _SOFTMAX_DTYPES or out.dtype not in _SOFTMAX_DTYPES:
         return None
     N = x.size(1)
     if not is_static(N) or N <= 0:
         return None
     dt, odt = torch2cute_dtype_map[x.dtype], torch2cute_dtype_map[out.dtype]
-    div = math.gcd(128 // max(dt.width, odt.width), N)
-    return Kernel(Softmax.compile, (dt, odt, N), (x, out), div=div)
+    return Kernel(Softmax.compile, (dt, odt, N), (x, out), div=default_vecsize(N, dt, odt))
 
 
 @cute_op("quack::_softmax_fwd", mutates_args={"out"}, cpp=_softmax_fwd_cpp)
@@ -418,11 +420,7 @@ class SoftmaxBackward(ReductionBase):
     @jit_cache
     def compile(dtype, y_dtype, dx_dtype, N, vecsize=None):
         batch_sym = cute.sym_int()
-        div = (
-            math.gcd(128 // max(dtype.width, y_dtype.width, dx_dtype.width), N)
-            if vecsize is None
-            else vecsize
-        )
+        div = default_vecsize(N, dtype, y_dtype, dx_dtype) if vecsize is None else vecsize
         dy_cute, y_cute, dx_cute = [
             fake_tensor(dt, (batch_sym, N), div) for dt in [dtype, y_dtype, dx_dtype]
         ]
@@ -437,7 +435,6 @@ class SoftmaxBackward(ReductionBase):
 
 
 def _softmax_bwd_cpp(dy: torch.Tensor, y: torch.Tensor, dx: torch.Tensor):
-    supported = (torch.float16, torch.bfloat16, torch.float32)
     if (
         dy.dim() != 2
         or y.dim() != 2
@@ -446,7 +443,7 @@ def _softmax_bwd_cpp(dy: torch.Tensor, y: torch.Tensor, dx: torch.Tensor):
         or dy.shape != dx.shape
     ):
         return None
-    if dy.dtype not in supported or y.dtype != dy.dtype or dx.dtype not in supported:
+    if dy.dtype not in _SOFTMAX_DTYPES or y.dtype != dy.dtype or dx.dtype not in _SOFTMAX_DTYPES:
         return None
     N = dy.size(1)
     if not is_static(N) or N <= 0:
@@ -456,8 +453,12 @@ def _softmax_bwd_cpp(dy: torch.Tensor, y: torch.Tensor, dx: torch.Tensor):
         torch2cute_dtype_map[y.dtype],
         torch2cute_dtype_map[dx.dtype],
     )
-    div = math.gcd(128 // max(dt.width, ydt.width, dxdt.width), N)
-    return Kernel(SoftmaxBackward.compile, (dt, ydt, dxdt, N), (dy, y, dx), div=div)
+    return Kernel(
+        SoftmaxBackward.compile,
+        (dt, ydt, dxdt, N),
+        (dy, y, dx),
+        div=default_vecsize(N, dt, ydt, dxdt),
+    )
 
 
 @cute_op("quack::_softmax_backward", mutates_args={"dx"}, cpp=_softmax_bwd_cpp)

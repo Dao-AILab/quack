@@ -1494,6 +1494,66 @@ class EpiMod(GemmMod):
         )
         return res.config, 1
 
+    def _build_cpp_plan(
+        self,
+        A_syn,
+        B_syn,
+        D_syn,
+        C_syn,
+        *,
+        cfg,
+        epi_args,
+        cu_seqlens_m=None,
+        dynamic_scheduler: bool = False,
+    ):
+        varlen_m = cu_seqlens_m is not None
+        active_sinks = tuple(s for s in self.sinks if epi_args.get(s) is not None)
+        lead = self._lead_shape(A_syn, cu_seqlens_m, None)
+        self._validate_explicit_config(
+            cfg,
+            A=A_syn,
+            transform_a=None,
+            n_full=B_syn.shape[-1],
+            m=lead[-1],
+            n=B_syn.shape[-1],
+            lead=lead,
+            cu_seqlens_m=cu_seqlens_m,
+            A_idx=None,
+            SFA=None,
+            b_kn=True,
+            sfd=False,
+            sfd_col=False,
+            active_sinks=active_sinks,
+            caller_sinks={},
+            operands=epi_args,
+            caller="torch_ffi",
+        )
+        dyn = bool(dynamic_scheduler or cfg.is_dynamic_persistent)
+        plan = self.gemm(
+            A_syn,
+            B_syn,
+            D_syn,
+            C_syn,
+            epi_args=epi_args,
+            tile_M=cfg.tile_m,
+            tile_N=cfg.tile_n,
+            tile_K=cfg.tile_k,
+            num_warps=cfg.num_warps,
+            cluster_M=cfg.cluster_m,
+            cluster_N=cfg.cluster_n,
+            pingpong=cfg.pingpong,
+            persistent=True,
+            is_dynamic_persistent=dyn,
+            max_swizzle_size=cfg.max_swizzle_size,
+            cu_seqlens_m=cu_seqlens_m,
+            b_kn=True,
+            swap_ab=cfg.swap_ab,
+            split_k=1,
+            use_tma_gather=cfg.use_tma_gather,
+            _launch=False,
+        )
+        return plan, {}
+
     def _alloc_sinks(
         self,
         epi_args,

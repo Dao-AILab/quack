@@ -21,7 +21,7 @@ This document explains the architecture of QuACK's C++ `TORCH_LIBRARY` → Apach
   - PyTorch's zero-allocation `StableIValue` C++ fast path in `cpp_wrapper` supports flat optional tensor/scalar schemas on all `torch>=2.10` releases, whereas variadic `ListType` (`Tensor[]`/`float[]`/`int[]`) avoids Python fallback only via C++ `callBoxed` on `torch>=2.14` (at a small `c10::List` boxing cost).
 - **CuTe-DSL & Apache TVM-FFI C ABI:**
   - CuTe-DSL kernels are JIT-compiled in Python (MLIR → PTX → relocatable `.o` via `@jit_cache`) and invoked through `TVMFFIFunctionCall(handle, TVMFFIAny*, nargs, &result)` with `TVMFFIEnvSetStream`. C++ cannot compile a missing kernel on its own.
-  - Flat top-level tensor arguments cross zero-copy as borrowed stack `DLTensor*` (`kTVMFFIDLTensorPtr`). However, `apache-tvm-ffi` disallows storing borrowed `DLTensor*` inside owning `tvm::ffi::Array` containers (used by CuTe-DSL's nested `@mlir_namedtuple` arguments such as `EpilogueArguments` and `TileSchedulerOptions`).
+  - Flat top-level tensor arguments cross zero-copy as borrowed stack `DLTensor*` (`kTVMFFIDLTensorPtr`). Inside owning `tvm::ffi::Array` containers (used by CuTe-DSL's nested `@mlir_namedtuple` arguments such as `EpilogueArguments`, `TileSchedulerOptions`, and `VarlenArguments`), `apache-tvm-ffi` disallows raw `kTVMFFIDLTensorPtr`, so tensors inside dynamic tuples cross zero-copy as owning `tvm::ffi::Tensor` objects backed by `FromNDAllocStrided` retaining an `at::Tensor` refcount.
 - **Dynamo / `FakeTensorMode` limitations:**
   - At trace time, tensors are `FakeTensor`s with no `data_ptr()`; `t.storage_offset()` is disallowed inside `torch.autograd.Function` Higher-Order Operators (`fullgraph=True`); symbolic dimensions (`SymNodeVariable`) cannot cross `@torch._dynamo.assume_constant_result` or `math.gcd`.
 - **Process-local handles & Inductor disk caching:**
@@ -62,7 +62,7 @@ The bridge consists of two generic files with **zero kernel-specific imports**:
 - [`quack/torch_ffi/_torch_ffi.cpp`](../quack/torch_ffi/_torch_ffi.cpp): Lock-free C++ plan table, `StackDLTensor` marshaling, RAII device/stream/result guards, alignment repair, version bumping, and `TORCH_LIBRARY(quack_c)`.
 - [`quack/torch_ffi/__init__.py`](../quack/torch_ffi/__init__.py): Lazy `torch.utils.cpp_extension.load` compilation, `Kernel`/`arg`/`is_static`/`try_launch`, plan caching, and `quack_c` fake registrations (`Kernel`, `arg`, and `is_static` are re-exported from `quack.dsl` alongside `cute_op`).
 
-Ops opt in declaratively at [`quack/dsl/torch_library_op.py`](../quack/dsl/torch_library_op.py) via `@cute_op(..., cpp=plan_fn)`.
+Ops opt in declaratively at [`quack/dsl/torch_library_op.py`](../quack/dsl/torch_library_op.py) via `@cute_op(..., cpp=plan_fn)`, or directly via `try_launch(...)` for multi-dispatch subsystems such as GEMM [`compile_call`](../quack/gemm_runtime/torch_op.py).
 
 ---
 
@@ -105,11 +105,13 @@ Every CuTe-DSL kernel declares its alignment contract via `make_fake_tensor(dtyp
 
 Rather than exposing a per-op `skip_if_empty_out` boolean (or checking only `outs[0]`, which would silently skip kernels with a non-empty secondary output such as `rms_final_reduce` at `N = 0` or `topk_bwd` at `k = 0`), C++ skips launching **iff at least one defined output exists and every defined output has `numel() == 0`**. This check runs *after* `lookup_plan(plan_id, nonce)` so stale nonces are always caught.
 
-### 3.6 Pre-Built Static Tuples & Type/Signbit-Exact Caching
+### 3.6 Static & Dynamic Tuple Marshaling and Type/Signbit-Exact Caching
 
-- **Zero-alloc CuTe-DSL `TupleParam`s:** Static `tuple`/`NamedTuple` kernel arguments (containing `None`, `bool`, `int`, `float`, or CuTe numeric scalars) are encoded into canonical `(tag, bits)` pairs at registration and materialized once as persistent `tvm::ffi::Array<tvm::ffi::Any>` objects inside `LaunchPlan::static_arrays`. Runtime launches pass an `AnyView` with zero heap allocation.
+- **Zero-alloc static tuples (`kStaticTuple`):** Constant `tuple`/`NamedTuple` kernel arguments (containing `None`, `bool`, `int`, `float`, or CuTe numeric scalars, e.g. `TileSchedulerOptions` and plain `EpilogueArguments`) are encoded into canonical `(tag, bits)` pairs at registration and materialized once as persistent `tvm::ffi::Array<tvm::ffi::Any>` objects inside `LaunchPlan::static_arrays`. Runtime launches pass an `AnyView` with zero heap allocation.
+- **Zero-copy dynamic tuples (`kDynamicTuple`):** Tuples containing runtime tensors or dynamic scalars (e.g. GEMM `EpilogueArguments` with `bias`/`postact`/reduce sinks/`alpha`/`beta`, or `VarlenArguments` with `cu_seqlens_m`) store a flat child-node slice in `LaunchPlan::tuple_children` and assemble a stack-backed `tvm::ffi::Array<tvm::ffi::Any>` per call. Child tensors reuse the exact same alignment/device preparation path and wrap zero-copy via `tvm::ffi::Tensor::FromNDAllocStrided` with `AtTensorNDAlloc{at::Tensor keep}` (retaining an `at::Tensor` refcount without copying device memory).
 - **No Python equality collisions:** Both `ArgSpec.tuple_const` (recipe) and `_typed_cache_key` (`_PLAN_CACHE` compile key) preserve exact type tags and IEEE-754 float bit patterns so `(True,)`, `(1,)`, `(1.0,)`, `(+0.0,)`, and `(-0.0,)` never alias the wrong kernel.
 - **Static-key guard:** `try_launch` verifies `is_static` (via `symbolic_shapes.has_static_value`, covering `bool`, `int`, `float`, and nested tuples) on every element of `key`, `div`, and any static tuple arg before crossing `@torch._dynamo.assume_constant_result`.
+- **GEMM `compile_call` integration (`_try_gemm_epi_cpp`):** On SM90+ when the `GemmConfig` is already trace-time resolved (explicit `config=`, `tuned=False`, active sinks, or `m_bins` + `tuned=True`—never injecting extra shape guards on unbucketed `tuned=True`), `compile_call` builds the `GemmEpiPlan` once on minimal aligned synthetic tensors outside `FakeTensorMode`, derives a declarative slot recipe from `plan.gemm_cls.EpilogueArguments` (`Scalar`, `TileLoad`/`TileStore`, `VecLoad`, `VecReduce`/`ScalarReduce`), and dispatches directly through `try_launch` (zero host `.mT` views via `b_kn`/`swap_at_trace`). Specialized modes (blockscaled `SFA`/`SFB`, `transform_a`, `split_k > 1`, stochastic rounding, pointer scalars, `SFD`/`GroupStats`/`Rotary`) decline cleanly to `quack::gemm_epi` / `quack::gemm_epi_f`.
 
 ### 3.7 Lifecycle, Cross-Process Safety, Multi-Device, and Ecosystem Gates
 
@@ -117,9 +119,11 @@ Rather than exposing a per-op `skip_if_empty_out` boolean (or checking only `out
 - **Cross-process nonce guard:** Each process generates a random non-zero 64-bit `g_process_nonce` baked into the FX graph alongside `plan_id`. This partitions Inductor's FX disk cache across processes and causes any stale cross-process replay to fail loudly instead of invoking the wrong kernel.
 - **Race-free & GIL-safe shutdown:** Plans live in an immortal heap vector published into a fixed-capacity lock-free atomic table (`kMaxPlans = 16384`, strictly monotonic IDs, never reused). An `atexit` handler zeroes `g_process_nonce` (`seq_cst`), releases the Python GIL while spinning until `g_active_calls == 0` (preventing deadlock if an in-flight call invokes a Python-backed TVM-FFI object), then reacquires the GIL before destroying plans (preventing `TVMFFIPyObjectDeleter` segfaults after `Py_FinalizeEx`).
 - **Multi-device & stream isolation:** `invoke_tvm_ffi_checked` activates `c10::cuda::CUDAGuard(dev_id)`, binds `c10::cuda::getCurrentCUDAStream(dev_id)` via RAII `TVMFFIEnvSetStream` (always restoring the previous stream on error), and wraps `TVMFFIFunctionCall`'s return value in RAII `OwnedAnyGuard` (decref'ing any owned object). `_resolve_generic_plan` guards against mixed-architecture GPUs in one process (`_FIRST_DEVICE_CAP`) because `@jit_cache` keys only by function arguments.
-- **`torch.export` & `--async-compile` gates:**
-  - `try_launch` and `_EagerBypassOp` opt out under `torch.compiler.is_exporting()` so exported `.pt2` graphs remain portable across processes (in-process AOTI users can invoke `quack_c::run_tvm_ffi*` directly).
-  - `is_available()` returns `False` while `quack.cache.async_compile.get_active_pool() is not None` so trace-time compilation never raises `CompilePending(BaseException)` inside Dynamo.
+- **`torch.export` & `--async-compile` compatibility:**
+  - `can_launch()` opts out under `torch.compiler.is_exporting()` so exported `.pt2` graphs remain portable across processes (in-process AOTI users can invoke `quack_c::run_tvm_ffi*` directly).
+  - Under `pytest --async-compile`:
+    - **Trace-time C++ planning** (`_resolve_generic_plan` / `_build_gemm_cpp_plan_cached`) runs in Python under Dynamo, so cold `.o` misses raise `CompilePending(BaseException)` and defer normally through QuACK's pytest plugin (which resets Dynamo's frame cache and retries once the `.o` lands).
+    - **Runtime fallback Python custom ops** (`@cute_op`'s `_op_fn` and `quack::gemm_epi`'s `_gemm_epi_impl`) run inside `quack.cache.async_compile.wait_pool()`, which still ships cold misses to the async pool (preserving `--async-compile-strict` and worker-failure handling) and waits at the `jit_cache` key level so C++ dispatch shims like `cpp_wrapper`'s `aoti_torch_call_dispatcher` never convert `CompilePending` into `RuntimeError`. (`pool_scope()` temporarily clears `wait_pool` so `Autotuner` keeps parallel candidate compile overlap.)
 
 ---
 

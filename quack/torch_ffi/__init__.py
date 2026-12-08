@@ -5,17 +5,10 @@ Framework-agnostic: contains zero kernel-specific code. Ops opt in by attaching
 a lightweight metadata-only ``cpp=plan_fn`` returning :class:`Kernel` to
 ``@cute_op(...)``, or calling :func:`try_launch` directly.
 
-Public launch surface:
-  * :class:`Kernel` — ``(compile_fn, key, args, div=1)``
-  * :func:`arg` — per-tensor element divisibility override (e.g. ``arg(rstd, div=1)``)
-  * :func:`is_static` — Dynamo-safe concrete-value check before ``math.gcd`` / keys
-  * :func:`try_launch` — ``try_launch(compile_fn, key, args, *, outs, div=1) -> bool``
-
 Controlled via ``QUACK_TORCH_FFI``:
-  * ``"auto"`` (default): lazily compile/load once; fall back cleanly if no C++
-    toolchain is present.
-  * ``"1"``: require the C++ bridge (raise on every call if loading failed).
-  * ``"0"``: disable and stay on the Python ``@cute_op`` path.
+  * ``"auto"`` (default): lazily compile/load once; warn & fall back cleanly on error.
+  * ``"1"``: require the C++ bridge (raise on load or plan-resolution errors).
+  * ``"0"``: disable and stay on the Python ``@cute_op`` / ``quack::gemm_epi`` path.
 """
 
 from __future__ import annotations
@@ -31,8 +24,9 @@ import warnings
 
 import torch
 import tvm_ffi
-from torch.fx.experimental.symbolic_shapes import has_static_value as _has_static_value
 from torch.utils._python_dispatch import _disable_current_modes
+
+from quack.dsl.cpp_spec import Kernel, _ArgOverride, arg, is_static
 
 # ArgKind constants mirroring _torch_ffi.cpp
 ARG_NONE = 0
@@ -42,30 +36,19 @@ ARG_FLOAT_SCALAR = 3
 ARG_INT_SCALAR = 4
 ARG_CONST_FLOAT = 5
 ARG_CONST_INT = 6
-ARG_STATIC_TUPLE = 7
-
-# DtypeOverride constants mirroring _torch_ffi.cpp
-DTYPE_OVERRIDE_NONE = 0
-DTYPE_OVERRIDE_E8M0 = 1
-DTYPE_OVERRIDE_FP4X2 = 2
-
-# ConstElemKind constants mirroring _torch_ffi.cpp
-ELEM_NONE = 0
-ELEM_INT = 1
-ELEM_FLOAT = 2
-ELEM_BOOL = 3
+ARG_CONST_BOOL = 7
+ARG_TUPLE = 8
 
 _LOCK = threading.Lock()
 _EXT: Any = None
 _LOAD_ATTEMPTED: bool = False
 _LOAD_ERROR: Optional[Exception] = None
-_FAKES_REGISTERED: bool = False
 _PLAN_CACHE: dict[Any, tuple[int, int]] = {}
 # Guard against mixed-architecture GPUs in one process (quack.cache.jit keys by fn args).
 _FIRST_DEVICE_CAP: Optional[tuple[int, int]] = None
-# Keep Python refs to CuTe-DSL compiled functions alive while C++ holds TVMFFIObjectHandle.
+# Keep Python refs to CuTe-DSL compiled functions alive while C++ holds a Function ref.
 _KEEPALIVE: list[Any] = []
-_TMP_COUNTER: int = 0
+_WARNED_PLAN_ERRORS: set[str] = set()
 
 _VALID_ALIGNMENTS = (0, 1, 2, 4, 8, 16, 32, 64, 128)
 
@@ -74,27 +57,19 @@ def _float_to_i64_bits(val: float) -> int:
     return struct.unpack("<q", struct.pack("<d", float(val)))[0]
 
 
-def _encode_const_elem(val: Any) -> tuple[int, int]:
+def _const_elem_to_spec(val: Any) -> "ArgSpec":
     if val is None:
-        return ELEM_NONE, 0
+        return ArgSpec.none()
     if isinstance(val, bool):
-        return ELEM_BOOL, 1 if val else 0
+        return ArgSpec.const_bool(val)
     if isinstance(val, int):
-        return ELEM_INT, int(val)
+        return ArgSpec.const_int(val)
     if isinstance(val, float):
-        return ELEM_FLOAT, _float_to_i64_bits(val)
+        return ArgSpec.const_float(val)
     inner = getattr(val, "value", None)
     if inner is not None and inner is not val:
-        return _encode_const_elem(inner)
-    raise TypeError(f"Unsupported static tuple element for quack C++ bridge: {val!r} ({type(val)})")
-
-
-def _pack_tensor_aux(dtype_override: int, req_align: int) -> int:
-    if req_align not in _VALID_ALIGNMENTS:
-        raise ValueError(f"Unsupported req_align={req_align}; expected one of {_VALID_ALIGNMENTS}")
-    if dtype_override not in (DTYPE_OVERRIDE_NONE, DTYPE_OVERRIDE_E8M0, DTYPE_OVERRIDE_FP4X2):
-        raise ValueError(f"Unknown dtype_override={dtype_override}")
-    return (dtype_override & 0xFF) | ((req_align & 0xFF) << 8)
+        return _const_elem_to_spec(inner)
+    raise TypeError(f"Unsupported constant tuple element for quack C++ bridge: {val!r}")
 
 
 class ArgSpec(NamedTuple):
@@ -102,23 +77,23 @@ class ArgSpec(NamedTuple):
     idx: int = 0
     aux: int = 0
     const_bits: int = 0
-    static_tuple: Optional[tuple[tuple[int, int], ...]] = None
+    children: Optional[tuple["ArgSpec", ...]] = None
 
     @staticmethod
     def none() -> "ArgSpec":
         return ArgSpec(ARG_NONE)
 
     @staticmethod
-    def tensor_in(
-        idx: int, dtype_override: int = DTYPE_OVERRIDE_NONE, req_align: int = 0
-    ) -> "ArgSpec":
-        return ArgSpec(ARG_TENSOR_IN, idx=idx, aux=_pack_tensor_aux(dtype_override, req_align))
+    def tensor_in(idx: int, req_align: int = 0) -> "ArgSpec":
+        if req_align not in _VALID_ALIGNMENTS:
+            raise ValueError(f"Unsupported req_align={req_align}; expected {_VALID_ALIGNMENTS}")
+        return ArgSpec(ARG_TENSOR_IN, idx=idx, aux=req_align)
 
     @staticmethod
-    def tensor_out(
-        idx: int, dtype_override: int = DTYPE_OVERRIDE_NONE, req_align: int = 0
-    ) -> "ArgSpec":
-        return ArgSpec(ARG_TENSOR_OUT, idx=idx, aux=_pack_tensor_aux(dtype_override, req_align))
+    def tensor_out(idx: int, req_align: int = 0) -> "ArgSpec":
+        if req_align not in _VALID_ALIGNMENTS:
+            raise ValueError(f"Unsupported req_align={req_align}; expected {_VALID_ALIGNMENTS}")
+        return ArgSpec(ARG_TENSOR_OUT, idx=idx, aux=req_align)
 
     @staticmethod
     def float_scalar(idx: int) -> "ArgSpec":
@@ -137,39 +112,16 @@ class ArgSpec(NamedTuple):
         return ArgSpec(ARG_CONST_INT, const_bits=int(val))
 
     @staticmethod
+    def const_bool(val: bool) -> "ArgSpec":
+        return ArgSpec(ARG_CONST_BOOL, const_bits=1 if val else 0)
+
+    @staticmethod
+    def tuple(children: Sequence["ArgSpec"]) -> "ArgSpec":
+        return ArgSpec(ARG_TUPLE, children=tuple(children))
+
+    @staticmethod
     def tuple_const(elems: Sequence[Any]) -> "ArgSpec":
-        return ArgSpec(ARG_STATIC_TUPLE, static_tuple=tuple(_encode_const_elem(e) for e in elems))
-
-
-class Kernel(NamedTuple):
-    """Metadata-only C++ lowering plan returned by a ``@cute_op(..., cpp=...)`` callback.
-
-    ``div`` is the default vectorization divisibility (in elements, matching
-    ``make_fake_tensor(dtype, shape, div)``) derived from static shape/dtype metadata
-    without runtime ``data_ptr()``:
-      * **Trace time:** ``try_launch`` enforces ``stride(-1) == 1`` and all outer
-        strides ``% div == 0`` on FakeTensors (non-conforming strides fall back to
-        the Python ``@cute_op``, which narrows ``vecsize`` at runtime).
-      * **C++ runtime:** PyTorch CUDA allocations are 256B-aligned (zero-copy fast
-        path); rare misaligned read slices (e.g. ``buf[1:].view(M, N)``) are copied
-        to a fresh 256B-aligned buffer preserving strides instead of compiling a
-        ``vecsize=1`` kernel, while misaligned writable outputs raise.
-    """
-
-    compile_fn: Callable[..., Any]
-    key: tuple[Any, ...]
-    args: tuple[Any, ...]
-    div: int = 1
-
-
-class _ArgOverride(NamedTuple):
-    tensor: torch.Tensor
-    div: int
-
-
-def arg(t: Optional[torch.Tensor], div: int = 1) -> Any:
-    """Per-tensor element divisibility override for :attr:`Kernel.args`."""
-    return None if t is None else _ArgOverride(t, int(div))
+        return ArgSpec.tuple(tuple(_const_elem_to_spec(e) for e in elems))
 
 
 def _typed_cache_key(val: Any) -> Any:
@@ -185,42 +137,30 @@ def _typed_cache_key(val: Any) -> Any:
     return (type(val), val)
 
 
-def is_static(*vals: Any) -> bool:
-    """Dynamo-safe check that every value is a concrete (non-symbolic) constant."""
-    for v in vals:
-        if isinstance(v, (torch.SymInt, torch.SymFloat, torch.SymBool)):
-            return False
-        if isinstance(v, (bool, int, float)):
-            if not _has_static_value(v):
-                return False
-        elif isinstance(v, tuple):
-            if not is_static(*v):
-                return False
-    return True
-
-
-def _register_fakes() -> None:
-    global _FAKES_REGISTERED
-    if _FAKES_REGISTERED:
-        return
-
-    @torch.library.register_fake("quack_c::run_tvm_ffi_flat")
-    def _fake_run_tvm_ffi_flat(plan_id, nonce, i0, i1, i2, i3, o0, o1, o2, o3, f0, f1, s0, s1):
-        return None
-
-    @torch.library.register_fake("quack_c::run_tvm_ffi")
-    def _fake_run_tvm_ffi(plan_id, nonce, ins, outs, f_scalars, i_scalars):
-        return None
-
-    _FAKES_REGISTERED = True
-
-
 def _env_mode() -> str:
     return os.environ.get("QUACK_TORCH_FFI", "auto").strip().lower()
 
 
+def is_strict() -> bool:
+    return _env_mode() in ("1", "true", "yes", "on")
+
+
 def is_enabled() -> bool:
     return _env_mode() not in ("0", "false", "no", "off")
+
+
+def warn_plan_fallback(tag: str, exc: Exception) -> None:
+    """Consistent error policy: raise in strict mode (QUACK_TORCH_FFI=1), warn once in auto."""
+    if is_strict():
+        raise exc
+    key = f"{tag}:{type(exc).__name__}:{exc}"
+    if key not in _WARNED_PLAN_ERRORS:
+        _WARNED_PLAN_ERRORS.add(key)
+        warnings.warn(
+            f"quack: C++ bridge plan resolution declined ({tag}: {exc}); falling back to Python op",
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
 
 def _cleanup_bridge() -> None:
@@ -233,6 +173,16 @@ def _cleanup_bridge() -> None:
     _KEEPALIVE.clear()
 
 
+def _register_fakes() -> None:
+    @torch.library.register_fake("quack_c::run_tvm_ffi_flat")
+    def _fake_run_tvm_ffi_flat(plan_id, nonce, i0, i1, i2, i3, o0, o1, o2, o3, f0, f1, s0, s1):
+        return None
+
+    @torch.library.register_fake("quack_c::run_tvm_ffi")
+    def _fake_run_tvm_ffi(plan_id, nonce, ins, outs, f_scalars, i_scalars):
+        return None
+
+
 def load_bridge() -> Any:
     """Lazily compile/load the C++ TVM-FFI bridge extension."""
     global _EXT, _LOAD_ATTEMPTED, _LOAD_ERROR
@@ -240,7 +190,7 @@ def load_bridge() -> Any:
         return None
     if _EXT is not None:
         return _EXT
-    strict = _env_mode() in ("1", "true", "yes", "on")
+    strict = is_strict()
     with _LOCK:
         if _EXT is not None:
             return _EXT
@@ -287,12 +237,12 @@ def load_bridge() -> Any:
 
 @torch._dynamo.assume_constant_result
 def is_available() -> bool:
-    # Opt out while pytest --async-compile pool is active (avoids CompilePending in Dynamo).
-    from quack.cache.async_compile import get_active_pool
-
-    if get_active_pool() is not None:
-        return False
     return load_bridge() is not None
+
+
+def can_launch() -> bool:
+    """Single trace-time gate for C++ bridge dispatch."""
+    return torch.compiler.is_compiling() and not torch.compiler.is_exporting() and is_available()
 
 
 def get_process_nonce() -> int:
@@ -324,48 +274,21 @@ def register_plan(
                 f"raw={type(raw_fn).__name__})"
             )
 
-        kinds: list[int] = []
-        idxs: list[int] = []
-        auxs: list[int] = []
-        const_bits: list[int] = []
-        tuple_elem_kinds: list[list[int]] = []
-        tuple_elem_bits: list[list[int]] = []
-
+        nodes: list[tuple[int, int, int, int]] = []
+        children: list[tuple[int, int, int, int]] = []
         for spec in recipe:
-            if spec.kind == ARG_STATIC_TUPLE:
-                assert spec.static_tuple is not None
-                t_idx = len(tuple_elem_kinds)
-                tuple_elem_kinds.append([k for k, _ in spec.static_tuple])
-                tuple_elem_bits.append([b for _, b in spec.static_tuple])
-                kinds.append(ARG_STATIC_TUPLE)
-                idxs.append(t_idx)
-                auxs.append(0)
-                const_bits.append(0)
+            if spec.kind == ARG_TUPLE:
+                assert spec.children is not None
+                c_start = len(children)
+                for cs in spec.children:
+                    if cs.kind == ARG_TUPLE:
+                        raise ValueError("Nested tuples are not supported in C++ bridge recipes")
+                    children.append((cs.kind, cs.idx, cs.aux, cs.const_bits))
+                nodes.append((ARG_TUPLE, c_start, len(spec.children), 0))
             else:
-                kinds.append(spec.kind)
-                idxs.append(spec.idx)
-                auxs.append(spec.aux)
-                const_bits.append(spec.const_bits)
+                nodes.append((spec.kind, spec.idx, spec.aux, spec.const_bits))
 
-        global _TMP_COUNTER
-        _TMP_COUNTER += 1
-        tmp_name = f"quack._torch_ffi_tmp_{os.getpid()}_{_TMP_COUNTER}"
-        tvm_ffi.register_global_func(tmp_name, raw_fn, override=True)
-        try:
-            plan_id = int(
-                ext.register_plan_from_global(
-                    tmp_name,
-                    kinds,
-                    idxs,
-                    auxs,
-                    const_bits,
-                    tuple_elem_kinds,
-                    tuple_elem_bits,
-                )
-            )
-        finally:
-            tvm_ffi.remove_global_func(tmp_name)
-
+        plan_id = int(ext.register_plan_from_handle(int(raw_fn.__chandle__()), nodes, children))
         _KEEPALIVE.append(compiled_fn)
         res = (plan_id, int(ext.get_process_nonce()))
         if cache_key is not None:
@@ -373,17 +296,27 @@ def register_plan(
         return res
 
 
-def _tensor_div_ok(t: torch.Tensor, div: int) -> bool:
-    """Enforce the ``make_fake_tensor(dtype, shape, div)`` layout contract:
-    CUDA device, concrete last stride == 1, and every outer stride positive
-    (declines stride-0 broadcast views cleanly) and divisible by ``div``."""
+def _tensor_div_ok(t: torch.Tensor, div: int, leading_dim: Optional[int] = -1) -> bool:
+    """Enforce the ``make_fake_tensor(dtype, shape, div, leading_dim)`` layout contract:
+    CUDA device, concrete stride == 1 on ``leading_dim``, and every non-leading
+    non-singleton stride positive (declines stride-0 broadcast views) and divisible
+    by ``div``. Pass ``leading_dim=None`` for custom packed layouts."""
     if t.device.type != "cuda":
         return False
-    if t.ndim >= 1:
-        s_last = t.stride(-1)
-        if not is_static(s_last) or s_last != 1:
-            return False
-    for dim in range(t.ndim - 1):
+    if leading_dim is None or t.ndim == 0:
+        return True
+    ld = leading_dim + t.ndim if leading_dim < 0 else leading_dim
+    if ld < 0 or ld >= t.ndim:
+        return False
+    s_ld = t.stride(ld)
+    if not is_static(s_ld) or s_ld != 1:
+        return False
+    for dim in range(t.ndim):
+        if dim == ld:
+            continue
+        sz = t.size(dim)
+        if is_static(sz) and sz <= 1:
+            continue
         s = t.stride(dim)
         if not is_static(s) or s <= 0 or (div > 1 and s % div != 0):
             return False
@@ -406,54 +339,52 @@ def _resolve_generic_plan(
         _FIRST_DEVICE_CAP = cap
     elif _FIRST_DEVICE_CAP != cap:
         return (-1, 0)
-    cache_key = (compile_fn, _typed_cache_key(key), int(dev_idx), cap, recipe)
+    cache_key = (compile_fn, _typed_cache_key(key), int(dev_idx), recipe)
     if cache_key in _PLAN_CACHE:
         return _PLAN_CACHE[cache_key]
-    with _disable_current_modes(), torch.cuda.device(dev):
-        compiled = compile_fn(*key)
-    return register_plan(compiled, recipe, cache_key=cache_key)
+    try:
+        with _disable_current_modes(), torch.cuda.device(dev):
+            compiled = compile_fn(*key)
+        return register_plan(compiled, recipe, cache_key=cache_key)
+    except Exception as exc:
+        warn_plan_fallback(getattr(compile_fn, "__qualname__", str(compile_fn)), exc)
+        return (-1, 0)
 
 
 def try_launch(
-    compile_fn: Callable[..., Any],
-    key: tuple[Any, ...],
-    args: tuple[Any, ...],
+    compile_fn: Callable[..., Any] | Kernel,
+    key: Optional[tuple[Any, ...]] = None,
+    args: Optional[tuple[Any, ...]] = None,
     *,
     outs: Sequence[Optional[torch.Tensor]],
     div: int = 1,
 ) -> bool:
     """Compile & emit a C++ ``quack_c`` TVM-FFI op if all contracts are satisfied.
 
+    Accepts either ``try_launch(kernel, outs=...)`` or
+    ``try_launch(compile_fn, key, args, outs=..., div=1)``.
     Returns ``False`` (with nothing emitted) if not under ``torch.compile``, under
-    ``torch.export``, bridge unavailable / async-compile active, any ``key`` entry
-    is symbolic, or any tensor violates its ``div`` layout contract.
-
-    ``outs`` lists the mutated tensor objects (matched by ``is`` against ``args``).
-    Exact input/output aliases are deduplicated into one mutable slot. Raises
-    ``ValueError`` if a declared non-None output is missing from ``args``.
+    ``torch.export``, bridge unavailable, any ``key`` entry is symbolic, or any
+    tensor violates its ``div`` layout contract.
     """
-    if not torch.compiler.is_compiling() or torch.compiler.is_exporting() or not is_available():
+    if isinstance(compile_fn, Kernel):
+        compile_fn, key, args, div = (
+            compile_fn.compile_fn,
+            compile_fn.key,
+            compile_fn.args,
+            compile_fn.div,
+        )
+    assert key is not None and args is not None
+    if not can_launch():
         return False
     if not is_static(*key) or not is_static(div) or div < 1:
         return False
 
     # Collect unique non-None declared mutated outputs by object identity (`is` is Dynamo-safe)
     raw_outs: list[torch.Tensor] = []
-    out_tensors: list[torch.Tensor] = []
-    out_dt_ov: list[int] = []
     for o in outs:
-        if o is None:
-            continue
-        if any(o is existing for existing in raw_outs):
-            continue
-        dt_ov = DTYPE_OVERRIDE_NONE
-        t_pass = o
-        if o.dtype == torch.float8_e8m0fnu:
-            t_pass = o.view(torch.uint8)
-            dt_ov = DTYPE_OVERRIDE_E8M0
-        raw_outs.append(o)
-        out_tensors.append(t_pass)
-        out_dt_ov.append(dt_ov)
+        if o is not None and not any(o is existing for existing in raw_outs):
+            raw_outs.append(o)
 
     seen_out = [False] * len(raw_outs)
     ins: list[torch.Tensor] = []
@@ -462,68 +393,69 @@ def try_launch(
     recipe: list[ArgSpec] = []
     dev_idx: Optional[int] = None
 
-    for item in args:
+    def _encode_item(item: Any, allow_tuple: bool) -> Optional[ArgSpec]:
+        nonlocal dev_idx
         if item is None:
-            recipe.append(ArgSpec.none())
-            continue
+            return ArgSpec.none()
         t_div = div
+        t_ld: Optional[int] = -1
         val = item
         if isinstance(item, _ArgOverride):
-            val, t_div = item.tensor, item.div
+            val, t_div, t_ld = item.tensor, item.div, item.leading_dim
             if not is_static(t_div) or t_div < 1:
-                return False
+                return None
 
         if isinstance(val, torch.Tensor):
-            if not _tensor_div_ok(val, t_div):
-                return False
+            if not _tensor_div_ok(val, t_div, t_ld):
+                return None
             align_bytes = t_div * val.element_size() if t_div > 1 else 0
             if align_bytes not in _VALID_ALIGNMENTS:
-                return False
+                return None
             cur_dev = val.device.index or 0
             if dev_idx is None:
                 dev_idx = cur_dev
             elif dev_idx != cur_dev:
-                return False
-
-            out_idx = None
+                return None
             for j, ro in enumerate(raw_outs):
                 if val is ro:
-                    out_idx = j
-                    break
-
-            if out_idx is not None:
-                seen_out[out_idx] = True
-                recipe.append(
-                    ArgSpec.tensor_out(
-                        out_idx, dtype_override=out_dt_ov[out_idx], req_align=align_bytes
-                    )
-                )
-            else:
-                dt_ov = DTYPE_OVERRIDE_NONE
-                t_pass = val
-                if val.dtype == torch.float8_e8m0fnu:
-                    t_pass = val.view(torch.uint8)
-                    dt_ov = DTYPE_OVERRIDE_E8M0
-                recipe.append(
-                    ArgSpec.tensor_in(len(ins), dtype_override=dt_ov, req_align=align_bytes)
-                )
-                ins.append(t_pass)
-        elif isinstance(val, bool):
+                    seen_out[j] = True
+                    return ArgSpec.tensor_out(j, req_align=align_bytes)
+            in_idx = len(ins)
+            ins.append(val)
+            return ArgSpec.tensor_in(in_idx, req_align=align_bytes)
+        if isinstance(val, (bool, torch.SymBool)):
             if not is_static(val):
-                return False
-            recipe.append(ArgSpec.const_int(1 if val else 0))
-        elif isinstance(val, int):
-            recipe.append(ArgSpec.int_scalar(len(i_scalars)))
+                return None
+            return ArgSpec.const_bool(bool(val))
+        if isinstance(val, (int, torch.SymInt)):
+            if not allow_tuple and is_static(val):
+                return ArgSpec.const_int(int(val))
+            i_idx = len(i_scalars)
             i_scalars.append(val)
-        elif isinstance(val, float):
-            recipe.append(ArgSpec.float_scalar(len(f_scalars)))
+            return ArgSpec.int_scalar(i_idx)
+        if isinstance(val, (float, torch.SymFloat)):
+            if not allow_tuple and is_static(val):
+                return ArgSpec.const_float(float(val))
+            f_idx = len(f_scalars)
             f_scalars.append(val)
-        elif isinstance(val, tuple):
-            if not is_static(*val):
-                return False
-            recipe.append(ArgSpec.tuple_const(val))
-        else:
-            raise TypeError(f"Unsupported argument type for try_launch: {type(val).__name__}")
+            return ArgSpec.float_scalar(f_idx)
+        if isinstance(val, tuple):
+            if not allow_tuple:
+                return None
+            children: list[ArgSpec] = []
+            for elem in val:
+                cs = _encode_item(elem, allow_tuple=False)
+                if cs is None:
+                    return None
+                children.append(cs)
+            return ArgSpec.tuple(children)
+        raise TypeError(f"Unsupported argument type for try_launch: {type(val).__name__}")
+
+    for item in args:
+        spec = _encode_item(item, allow_tuple=True)
+        if spec is None:
+            return False
+        recipe.append(spec)
 
     if not all(seen_out):
         raise ValueError("try_launch: declared mutated output tensor missing from Kernel.args")
@@ -534,14 +466,14 @@ def try_launch(
     if plan_id < 0:
         return False
 
-    if len(ins) <= 4 and len(out_tensors) <= 4 and len(f_scalars) <= 2 and len(i_scalars) <= 2:
+    if len(ins) <= 4 and len(raw_outs) <= 4 and len(f_scalars) <= 2 and len(i_scalars) <= 2:
         ins_pad = (*ins, *(None,) * (4 - len(ins)))
-        outs_pad = (*out_tensors, *(None,) * (4 - len(out_tensors)))
+        outs_pad = (*raw_outs, *(None,) * (4 - len(raw_outs)))
         f_pad = (*f_scalars, *(0.0,) * (2 - len(f_scalars)))
         i_pad = (*i_scalars, *(0,) * (2 - len(i_scalars)))
         torch.ops.quack_c.run_tvm_ffi_flat(plan_id, nonce, *ins_pad, *outs_pad, *f_pad, *i_pad)
     else:
-        torch.ops.quack_c.run_tvm_ffi(plan_id, nonce, ins, out_tensors, f_scalars, i_scalars)
+        torch.ops.quack_c.run_tvm_ffi(plan_id, nonce, ins, raw_outs, f_scalars, i_scalars)
     return True
 
 
@@ -552,12 +484,12 @@ __all__ = [
     "try_launch",
     # Low-level primitives for custom integrations / tests
     "ArgSpec",
-    "DTYPE_OVERRIDE_NONE",
-    "DTYPE_OVERRIDE_E8M0",
-    "DTYPE_OVERRIDE_FP4X2",
+    "can_launch",
     "get_process_nonce",
     "is_available",
     "is_enabled",
+    "is_strict",
     "load_bridge",
     "register_plan",
+    "warn_plan_fallback",
 ]

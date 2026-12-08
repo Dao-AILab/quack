@@ -47,15 +47,36 @@ def cute_op(
     mut_names = (mutates_args,) if isinstance(mutates_args, str) else tuple(mutates_args)
 
     def dec(fn: Callable) -> Any:
-        kwargs: dict[str, Any] = {"mutates_args": mutates_args}
-        if schema is not None:
-            kwargs["schema"] = schema
+        # Infer schema against fn (not _op_fn) so postponed annotations under
+        # `from __future__ import annotations` resolve in fn.__globals__.
+        eff_schema = (
+            schema if schema is not None else torch.library.infer_schema(fn, mutates_args=mut_names)
+        )
+        kwargs: dict[str, Any] = {"mutates_args": mutates_args, "schema": eff_schema}
         if device_types is not None:
             kwargs["device_types"] = device_types
-        op = torch.library.custom_op(name, fn, **kwargs)
+
+        @functools.wraps(fn)
+        def _op_fn(*args, **kw):
+            # Submit-and-wait inside opaque custom_op bodies so C++ dispatch shims
+            # (e.g. cpp_wrapper's aoti_torch_call_dispatcher) never turn
+            # CompilePending(BaseException) into RuntimeError. Eager calls bypass
+            # _op_fn via _EagerBypassOp and keep normal CompilePending deferrals.
+            from quack.cache.async_compile import wait_pool
+
+            with wait_pool():
+                return fn(*args, **kw)
+
+        op = torch.library.custom_op(name, _op_fn, **kwargs)
 
         @op.register_fake
         def _fake(*args, **kw):
+            # Pure no-op: our ops only mutate their input tensors, so under
+            # torch.compile / AOT autograd tracing there is no fake output to
+            # produce, and running the body would pay compile latency at
+            # dynamo trace time (or crash for shape/dtype combos the kernel
+            # intentionally rejects). Kernel compilation is handled by
+            # jit_cache + the async compile pool at real execution time.
             return
 
         mut_specs: tuple[tuple[int, str, Any], ...] = ()
@@ -86,10 +107,20 @@ def cute_op(
 class _EagerBypassOp:
     """Callable returned by :func:`cute_op`.
 
-    Eager fast path skips ``torch.library`` boxing overhead (~60 us/call).
-    Under ``torch.compile`` (non-export), if ``cpp`` is provided and returns a
-    :class:`~quack.torch_ffi.Kernel`, routes through ``quack_c`` (zero Python /
-    zero GIL); otherwise emits ``self._custom_op``.
+    Eager fast path: the torch.library dispatch + functionalization boundary
+    costs ~60us/call (measured on rmsnorm_fwd, H100) — for these small
+    memory-bound kernels that is often larger than the kernel itself (e.g.
+    rmsnorm 1024x4096: ~10us kernel vs ~125us through the boundary). In eager we
+    call the raw body directly to skip it; under ``torch.compile`` we route to
+    ``quack_c`` (zero Python / zero GIL) when ``cpp`` returns a :class:`Kernel`,
+    or otherwise emit ``self._custom_op`` (with the no-op fake).
+    ``torch.compiler.is_compiling()`` is constant-folded to True by Dynamo at
+    trace time (torch/_dynamo/variables/torch.py), so the gate is correct under
+    both compile and export. Same trick as ``_launch()`` in gemm_interface.py.
+
+    Attribute access falls through to the underlying ``CustomOpDef`` so
+    post-registration hooks keep working (e.g. ``register_effect``,
+    ``register_autograd``, ``_opoverload``).
     """
 
     def __init__(
@@ -109,10 +140,10 @@ class _EagerBypassOp:
     def __call__(self, *args, **kwargs):
         if not torch.compiler.is_compiling():
             return self._init_fn(*args, **kwargs)
-        if self._cpp is not None and not torch.compiler.is_exporting():
-            from quack.torch_ffi import is_available, try_launch
+        if self._cpp is not None:
+            from quack.torch_ffi import can_launch, try_launch
 
-            if is_available():
+            if can_launch():
                 plan = self._cpp(*args, **kwargs)
                 if plan is not None:
                     outs = []
@@ -125,7 +156,7 @@ class _EagerBypassOp:
                             val = default
                         if val is not None:
                             outs.append(val)
-                    if try_launch(plan.compile_fn, plan.key, plan.args, outs=outs, div=plan.div):
+                    if try_launch(plan, outs=outs):
                         return None
         return self._custom_op(*args, **kwargs)
 

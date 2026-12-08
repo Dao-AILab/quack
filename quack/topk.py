@@ -14,7 +14,7 @@ from cutlass import Int32, Float32, const_expr
 
 import quack.utils as utils
 import quack.copy_utils as copy_utils
-from quack.compile_utils import make_fake_tensor as fake_tensor
+from quack.compile_utils import default_vecsize, make_fake_tensor as fake_tensor
 from quack.reduction_base import ReductionBase
 from quack.reduce import row_reduce
 from quack.cache import jit_cache
@@ -217,7 +217,7 @@ class TopK:
     @jit_cache
     def compile(dtype, N, k, softmax):
         batch_sym = cute.sym_int()
-        div = math.gcd(128 // dtype.width, N)
+        div = default_vecsize(N, dtype)
         x_cute = fake_tensor(dtype, (batch_sym, N), div)
         values_cute = fake_tensor(dtype, (batch_sym, k), div)
         indices_cute = fake_tensor(Int32, (batch_sym, k), div)
@@ -231,11 +231,13 @@ class TopK:
         )
 
 
+_TOPK_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
 def _topk_fwd_cpp(
     x: torch.Tensor, k: int, softmax: bool, values: torch.Tensor, indices: torch.Tensor
 ):
-    supported = (torch.float16, torch.bfloat16, torch.float32)
-    if x.dim() != 2 or x.dtype not in supported:
+    if x.dim() != 2 or x.dtype not in _TOPK_DTYPES:
         return None
     N = x.size(1)
     if not is_static(N, k) or not (0 < k <= N <= 4096 and k <= 128):
@@ -243,7 +245,7 @@ def _topk_fwd_cpp(
     if (N & (N - 1)) != 0 or (k & (k - 1)) != 0:
         return None
     dt = torch2cute_dtype_map[x.dtype]
-    div = math.gcd(128 // dt.width, N)
+    div = default_vecsize(N, dt)
     if k % div != 0:
         return None
     return Kernel(TopK.compile, (dt, N, k, softmax), (x, values, indices), div=div)
@@ -460,7 +462,7 @@ class TopKBackward(ReductionBase):
     @jit_cache
     def compile(dtype, val_dtype, dx_dtype, N, k, softmax):
         batch_sym = cute.sym_int()
-        div = math.gcd(128 // dtype.width, N)
+        div = default_vecsize(N, dtype)
         dvalues_cute = fake_tensor(dtype, (batch_sym, k), div)
         values_cute = fake_tensor(val_dtype, (batch_sym, k), div) if val_dtype is not None else None
         indices_cute = fake_tensor(Int32, (batch_sym, k), div)
@@ -484,12 +486,11 @@ def _topk_bwd_cpp(
     softmax: bool,
     dx: torch.Tensor,
 ):
-    supported = (torch.float16, torch.bfloat16, torch.float32)
     if dvalues.dim() != 2 or indices.dim() != 2 or dx.dim() != 2:
         return None
-    if dvalues.dtype not in supported or dx.dtype not in supported:
+    if dvalues.dtype not in _TOPK_DTYPES or dx.dtype not in _TOPK_DTYPES:
         return None
-    if values is not None and (values.dim() != 2 or values.dtype not in supported):
+    if values is not None and (values.dim() != 2 or values.dtype not in _TOPK_DTYPES):
         return None
     N = dx.size(1)
     if not is_static(N, k) or N <= 0 or k <= 0:
@@ -497,7 +498,7 @@ def _topk_bwd_cpp(
     dt = torch2cute_dtype_map[dvalues.dtype]
     vdt = torch2cute_dtype_map[values.dtype] if values is not None else None
     dxdt = torch2cute_dtype_map[dx.dtype]
-    div = math.gcd(128 // dt.width, N)
+    div = default_vecsize(N, dt)
     if k % div != 0:
         return None
     return Kernel(

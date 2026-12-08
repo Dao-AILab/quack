@@ -1474,3 +1474,153 @@ def test_deferred_retry_resets_dynamo_frame_cache(tmp_path):
     assert rc == 0, out
     assert "8 passed" in out, out
     assert "4 test deferrals" in out, out
+
+
+def test_wait_pool_waits_without_raising_and_pool_scope_clears(monkeypatch, tmp_path):
+    """Inside wait_pool(), jit_cache submits cold misses to the active pool and waits
+    for the .o instead of raising CompilePending across C++ custom_op shims; pool_scope()
+    temporarily clears wait_pool() so Autotuner keeps parallel candidate deferral."""
+    import quack.cache as qcache
+    from quack.cache.async_compile import CompilePending, pool_scope, should_wait_pool, wait_pool
+
+    class _FakePool:
+        def __init__(self):
+            self.submitted = []
+            self.polls = 0
+            self.noticed = set()
+            self.refused = {}
+
+        def poll(self, sha):
+            if sha not in self.submitted:
+                return "new", None
+            self.polls += 1
+            return ("done", None) if self.polls >= 2 else ("pending", None)
+
+        def submit(self, sha, fn, args, kwargs, o_path):
+            self.submitted.append(sha)
+            o_path.write_bytes(b"fake-o")
+            return True
+
+        def stats(self):
+            return {"submitted": len(self.submitted), "done": int(self.polls >= 2), "failed": 0}
+
+        def wait(self, sha, timeout=180.0):
+            return CompilePool.wait(self, sha, timeout=timeout)
+
+    fake_pool = _FakePool()
+    monkeypatch.setattr(qcache, "CACHE_ENABLED", True)
+    monkeypatch.setattr(qcache, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr("quack.cache.async_compile._active_pool", fake_pool)
+    monkeypatch.setattr("quack.cache.async_compile._suppress_depth", 0)
+    monkeypatch.setattr(
+        "quack.cache.jit.cute.runtime.load_module",
+        lambda p, enable_tvm_ffi=True: {qcache.jit.EXPORT_FUNC_NAME: ("loaded", str(p))},
+    )
+
+    @qcache.jit_cache
+    def _dummy_compile(x):
+        raise AssertionError("should not compile in-process when pool succeeds")
+
+    # Outside wait_pool(): normal CompilePending deferral
+    with pytest.raises(CompilePending):
+        _dummy_compile(1)
+    assert len(fake_pool.submitted) == 1
+
+    # Inside wait_pool(): submits and waits for the .o, then loads without raising
+    assert not should_wait_pool()
+    with wait_pool():
+        assert should_wait_pool()
+        with pool_scope():
+            # Autotuner's pool_scope() clears wait_pool() so candidates still overlap
+            assert not should_wait_pool()
+        assert should_wait_pool()
+        loaded = _dummy_compile(2)
+        assert loaded[0] == "loaded"
+    assert not should_wait_pool()
+    assert len(fake_pool.submitted) == 2
+
+
+def test_wait_pool_foreign_flock_release_resubmits_locally(monkeypatch, tmp_path):
+    """If a foreign xdist compiler releases its flock without writing .o, wait()
+    returns 'new' and jit_cache must loop back to submit locally rather than
+    falling through to an untracked in-process compile."""
+    import quack.cache as qcache
+    from quack.cache.async_compile import wait_pool
+
+    class _ForeignThenLocalPool:
+        def __init__(self):
+            self.external_marked = []
+            self.submitted = []
+            self.polls = 0
+            self.noticed = set()
+            self.refused = {}
+
+        def mark_external(self, sha, o_path, lock_path):
+            self.external_marked.append(sha)
+
+        def poll(self, sha):
+            if sha in self.submitted:
+                return "done", None
+            if sha in self.external_marked:
+                self.polls += 1
+                # First poll sees foreign pending; second sees foreign released without .o -> "new"
+                if self.polls == 1:
+                    return "pending", None
+                self.external_marked.remove(sha)
+                return "new", None
+            return "new", None
+
+        def submit(self, sha, fn, args, kwargs, o_path):
+            self.submitted.append(sha)
+            o_path.write_bytes(b"fake-o")
+            return True
+
+        def wait(self, sha, timeout=180.0):
+            return CompilePool.wait(self, sha, timeout=timeout)
+
+    pool = _ForeignThenLocalPool()
+    flock_checks = iter([True, False])
+    monkeypatch.setattr(qcache, "CACHE_ENABLED", True)
+    monkeypatch.setattr(qcache, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr("quack.cache.async_compile._active_pool", pool)
+    monkeypatch.setattr("quack.cache.async_compile._suppress_depth", 0)
+    monkeypatch.setattr(
+        "quack.cache.async_compile._flock_held_exclusively", lambda _p: next(flock_checks)
+    )
+    monkeypatch.setattr(
+        "quack.cache.jit.cute.runtime.load_module",
+        lambda p, enable_tvm_ffi=True: {qcache.jit.EXPORT_FUNC_NAME: ("loaded-local", str(p))},
+    )
+
+    @qcache.jit_cache
+    def _dummy_foreign(x):
+        raise AssertionError("must resubmit to local pool, not compile in-process")
+
+    with wait_pool():
+        res = _dummy_foreign(42)
+    assert res[0] == "loaded-local"
+    assert len(pool.submitted) == 1
+
+
+def test_cute_op_postponed_annotations_external_alias(tmp_path, monkeypatch):
+    """@cute_op must infer schema against fn.__globals__ (not _op_fn.__globals__)
+    so modules using `from __future__ import annotations` and `from torch import Tensor`
+    register cleanly."""
+    import importlib
+
+    mod_file = tmp_path / "_test_postponed_cute_op.py"
+    mod_file.write_text(
+        "from __future__ import annotations\n"
+        "from torch import Tensor\n"
+        "from quack.dsl import cute_op\n\n"
+        "@cute_op('quack::_test_postponed_ann', mutates_args={'x'})\n"
+        "def _op(x: Tensor) -> None:\n"
+        "    x.add_(1)\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    mod = importlib.import_module("_test_postponed_cute_op")
+    import torch
+
+    t = torch.zeros(4)
+    mod._op(t)
+    assert torch.equal(t, torch.ones(4))
