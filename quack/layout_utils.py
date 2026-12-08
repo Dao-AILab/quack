@@ -289,39 +289,25 @@ def reshape_acc_to_frgA(acc: cute.Tensor) -> cute.Tensor:
 
 def convert_layout_zero_stride(
     input: cute.Tensor | cute.Layout, ref_layout: cute.Layout
-) -> cute.Layout:
+) -> cute.Tensor | cute.Layout:
+    # Group the modes with non-zero stride in ref_layout into mode 0,
+    # and the zero-stride modes into mode 1 (in flat-index space).
     layout = input.layout if const_expr(isinstance(input, cute.Tensor)) else input
-    # Group the modes with non-zero stride in the ref_layout together,
-    # and the modes with zero stride together
-    layout_flat = cute.flatten(layout)
-    ref_layout_flat = cute.flatten(ref_layout)
-    if const_expr(layout_flat.shape != ref_layout_flat.shape):
-        # input matches ref by flat index only, not mode by mode: e.g. the fn
-        # frontend's sink fragments take tRS_rD's shape ((8,4),1,1), while the
-        # 16dp TMEM-load reduce state of a 64-row CTA tile is (((2,2,8),1),1,1).
-        # Group ref's own index space, then compose the input layout onto it.
-        assert cute.size(layout) == cute.size(ref_layout)
-        idx = convert_layout_zero_stride(cute.make_layout(ref_layout.shape), ref_layout)
-        out_layout = cute.composition(layout, idx)
-        if const_expr(isinstance(input, cute.Tensor)):
-            return cute.make_tensor(input.iterator, out_layout)
-        return out_layout
-    nonzero_modes = [i for i in range(cute.rank(layout_flat)) if ref_layout_flat[i].stride != 0]
-    zero_modes = [i for i in range(cute.rank(layout_flat)) if ref_layout_flat[i].stride == 0]
-    # There's an edge case when all modes are zero stride
-    new_shape = (
-        tuple(layout_flat[i].shape for i in nonzero_modes) if len(nonzero_modes) > 0 else (1,),
-        tuple(layout_flat[i].shape for i in zero_modes),
+    ref_flat = cute.flatten(ref_layout)
+    assert cute.size(layout) == cute.size(ref_layout)
+    assert const_expr(
+        cute.flatten(layout).shape == ref_flat.shape or cute.rank(cute.coalesce(layout)) == 1
+    ), "mismatched shapes require a 1D-coalesceable (compact) input layout"
+    id_flat = cute.flatten(cute.make_layout(ref_layout.shape))
+    nonzero = [
+        i for i in range(cute.rank(ref_flat)) if ref_flat[i].stride != 0 and ref_flat[i].shape != 1
+    ]
+    nz_idx = (
+        cute.select(id_flat, nonzero)
+        if const_expr(len(nonzero) > 0)
+        else cute.make_layout(1, stride=0)
     )
-    new_stride = (
-        tuple(layout_flat[i].stride for i in nonzero_modes) if len(nonzero_modes) > 0 else (0,),
-        tuple(layout_flat[i].stride for i in zero_modes),
-    )
-    out_layout = cute.make_layout(new_shape, stride=new_stride)
-    if const_expr(isinstance(input, cute.Tensor)):
-        return cute.make_tensor(input.iterator, out_layout)
-    else:
-        return out_layout
+    return cute.logical_divide(input, nz_idx)
 
 
 def mma_partition_C_vec(
