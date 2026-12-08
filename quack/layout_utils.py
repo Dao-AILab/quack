@@ -295,6 +295,17 @@ def convert_layout_zero_stride(
     # and the modes with zero stride together
     layout_flat = cute.flatten(layout)
     ref_layout_flat = cute.flatten(ref_layout)
+    if const_expr(layout_flat.shape != ref_layout_flat.shape):
+        # input matches ref by flat index only, not mode by mode: e.g. the fn
+        # frontend's sink fragments take tRS_rD's shape ((8,4),1,1), while the
+        # 16dp TMEM-load reduce state of a 64-row CTA tile is (((2,2,8),1),1,1).
+        # Group ref's own index space, then compose the input layout onto it.
+        assert cute.size(layout) == cute.size(ref_layout)
+        idx = convert_layout_zero_stride(cute.make_layout(ref_layout.shape), ref_layout)
+        out_layout = cute.composition(layout, idx)
+        if const_expr(isinstance(input, cute.Tensor)):
+            return cute.make_tensor(input.iterator, out_layout)
+        return out_layout
     nonzero_modes = [i for i in range(cute.rank(layout_flat)) if ref_layout_flat[i].stride != 0]
     zero_modes = [i for i in range(cute.rank(layout_flat)) if ref_layout_flat[i].stride == 0]
     # There's an edge case when all modes are zero stride

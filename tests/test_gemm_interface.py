@@ -1057,6 +1057,43 @@ def test_epi_tuned_and_compiled_reduce_sinks():
     torch.testing.assert_close(comp_sq, eager_sq, rtol=1e-5, atol=1e-5)
 
 
+@gemm_epilogue(
+    reduces={
+        "rowsum": ColVecReduce("rowsum"),
+        "amax": ColVecReduce("amax", combine="max", transform="abs"),
+    }
+)
+def _rowsum_amax(acc):
+    return {"D": acc, "rowsum": acc, "amax": acc}
+
+
+@pytest.mark.parametrize("tile_n", [16, 128])
+def test_epi_colvec_reduce_cta_m64(tile_n):
+    """ColVecReduce on 1-CTA 64-row tiles. SM100 loads that accumulator with
+    16dp TMEM loads, so the reduce state groups its fragment modes differently
+    from the fn's (tRS_rD-shaped) sink values; they only agree by flat index."""
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap not in (10, 11):
+        pytest.skip("SM100/SM110 TMEM epilogue")
+    torch.manual_seed(0)
+    A, B = _iface_inputs(m=256, n=512, k=256)
+    ref_d = A.float() @ B.float()
+    cfg = GemmConfig(
+        tile_m=64,
+        tile_n=tile_n,
+        pingpong=False,
+        is_dynamic_persistent=False,
+        cluster_m=1,
+        cluster_n=1,
+        device_capacity=cap,
+    )
+    res = _sq_reduce(A, B, config=cfg)
+    torch.testing.assert_close(res["sq"], ref_d.square().sum(-1), rtol=1e-3, atol=1e-2)
+    res = _rowsum_amax(A, B, config=cfg)
+    torch.testing.assert_close(res["rowsum"], ref_d.sum(-1), rtol=1e-3, atol=1e-2)
+    torch.testing.assert_close(res["amax"], ref_d.abs().amax(-1), rtol=1e-3, atol=1e-2)
+
+
 def test_epilogue_from_class_static():
     import quack.gemm as gemm_mod
 
