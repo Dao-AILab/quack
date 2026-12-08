@@ -14,6 +14,9 @@ from quack.rmsnorm import (
     _compile_rmsnorm_fwd_kernel,
     layernorm_bwd,
     layernorm_fwd,
+    layernorm_mean_ref,
+    layernorm_ref,
+    layernorm_rstd_ref,
     rmsnorm,
     rmsnorm_bwd,
     rmsnorm_bwd_ref,
@@ -450,6 +453,320 @@ def test_rmsnorm_compile_cache():
     weight4 = torch.randn(N, device=device, dtype=torch.float32)
     out4 = rmsnorm_fwd(x4, weight4, eps=eps)
     assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 3
+
+
+@pytest.mark.parametrize("is_layernorm", [False, True])
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32])
+def test_rmsnorm_fwd_compile_cache_shares_N(input_dtype, is_layernorm):
+    """Row widths covered by the same tiles share one compiled kernel, in either call order."""
+    device = "cuda"
+    M, eps = 37, 1e-6
+    # With tpr=128 and 16-byte fp32 weight loads (vecsize=4, quantum=512), these share a
+    # 2560-wide tile; 2560 fills it exactly (static_N=True) and gets its own kernel.
+    Ns = [2056, 2176, 2304, 2556, 2560]
+    for order in (Ns, Ns[::-1]):
+        _compile_rmsnorm_fwd_kernel.cache_clear()
+        for N in order:
+            torch.random.manual_seed(N)
+            x = torch.randn(M, N, device=device, dtype=input_dtype)
+            weight = torch.randn(N, device=device, dtype=torch.float32)
+            if is_layernorm:
+                out, rstd, mean = layernorm_fwd(
+                    x, weight, eps=eps, return_rstd=True, return_mean=True
+                )
+                torch.testing.assert_close(
+                    out, layernorm_ref(x, weight, eps=eps), atol=TOLERANCES[input_dtype], rtol=1e-3
+                )
+                torch.testing.assert_close(
+                    rstd, layernorm_rstd_ref(x, eps=eps), atol=1e-4, rtol=1e-3
+                )
+                torch.testing.assert_close(mean, layernorm_mean_ref(x), atol=1e-4, rtol=1e-3)
+            else:
+                out, _, rstd = rmsnorm_fwd(x, weight, eps=eps, store_rstd=True)
+                torch.testing.assert_close(
+                    out, rmsnorm_ref(x, weight, eps=eps), atol=TOLERANCES[input_dtype], rtol=1e-3
+                )
+                rstd_ref = torch.rsqrt(x.float().square().mean(-1) + eps)
+                torch.testing.assert_close(rstd, rstd_ref, atol=1e-4, rtol=1e-3)
+        assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 2
+
+
+def test_rmsnorm_fwd_compile_cache_shares_N_layernorm_tpr32():
+    """LayerNorm keeps tpr=32 up to N=1536 and shares tiles cleanly across the boundary."""
+    device = "cuda"
+    M, eps = 37, 1e-6
+    _compile_rmsnorm_fwd_kernel.cache_clear()
+    # bf16/fp32 (vecsize=4): tpr=32 has quantum=128 so [1416, 1472, 1528] share tile_N=1536
+    # (1 compile), 1536 fills it (2nd compile), and 1544 switches to tpr=64 (3rd compile).
+    for N in [1416, 1472, 1528, 1536, 1544]:
+        torch.random.manual_seed(N)
+        x = torch.randn(M, N, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(N, device=device, dtype=torch.float32)
+        out, rstd, mean = layernorm_fwd(x, weight, eps=eps, return_rstd=True, return_mean=True)
+        torch.testing.assert_close(
+            out, layernorm_ref(x, weight, eps=eps), atol=TOLERANCES[torch.bfloat16], rtol=1e-3
+        )
+        torch.testing.assert_close(rstd, layernorm_rstd_ref(x, eps=eps), atol=1e-4, rtol=1e-3)
+        torch.testing.assert_close(mean, layernorm_mean_ref(x), atol=1e-4, rtol=1e-3)
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 3
+
+
+def test_rmsnorm_fwd_compile_cache_alignment():
+    """Rows with the same tile width but different alignment get separate kernels."""
+    device = "cuda"
+    M, eps = 37, 1e-6
+    _compile_rmsnorm_fwd_kernel.cache_clear()
+    # All cover a 2560-wide tile in fp32 (tpr=128), with vector sizes 4, 2 and 1.
+    for N in [2556, 2558, 2559, 2556, 2558, 2559]:
+        torch.random.manual_seed(N)
+        x = torch.randn(M, N, device=device, dtype=torch.float32)
+        weight = torch.randn(N, device=device, dtype=torch.float32)
+        out, _, _ = rmsnorm_fwd(x, weight, eps=eps)
+        torch.testing.assert_close(out, rmsnorm_ref(x, weight, eps=eps), atol=1e-4, rtol=1e-3)
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 3
+
+
+def test_rmsnorm_fwd_compile_cache_strided_and_shifted():
+    """TVM-FFI fast path must reject misaligned/strided views on warm shared kernels and fall
+    back to the actual vecsize, while non-contiguous outputs still raise ValueError."""
+    from quack.rmsnorm import _rmsnorm_fwd
+
+    device = "cuda"
+    M, eps = 19, 1e-6
+    dtype = torch.bfloat16
+    _compile_rmsnorm_fwd_kernel.cache_clear()
+
+    # Warm dynamic-N vecsize=8 kernel (tpr=128, quantum=1024, tile_N=3072).
+    torch.random.manual_seed(0)
+    x0 = torch.randn(M, 2056, device=device, dtype=dtype)
+    w0 = torch.randn(2056, device=device, dtype=dtype)
+    out0, _, _ = rmsnorm_fwd(x0, w0, eps=eps)
+    torch.testing.assert_close(
+        out0, rmsnorm_ref(x0, w0, eps=eps), atol=TOLERANCES[dtype], rtol=1e-3
+    )
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 1
+
+    # Another aligned width in the same bucket reuses the warm fast-path entry.
+    x1 = torch.randn(M, 2176, device=device, dtype=dtype)
+    w1 = torch.randn(2176, device=device, dtype=dtype)
+    out1, _, _ = rmsnorm_fwd(x1, w1, eps=eps)
+    torch.testing.assert_close(
+        out1, rmsnorm_ref(x1, w1, eps=eps), atol=TOLERANCES[dtype], rtol=1e-3
+    )
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 1
+
+    # Pointer-shifted N=2056 view: fast path TVM-FFI rejects ptr alignment -> falls back to
+    # vecsize=1 (tile_N=2176, static_N=False).
+    x_shifted = torch.randn(M, 2064, device=device, dtype=dtype)[:, 1:2057]
+    assert x_shifted.data_ptr() % 16 != 0
+    out_s, _, _ = rmsnorm_fwd(x_shifted, w0, eps=eps)
+    torch.testing.assert_close(
+        out_s, rmsnorm_ref(x_shifted, w0, eps=eps), atol=TOLERANCES[dtype], rtol=1e-3
+    )
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 2
+
+    # Odd row-strided N=2056 and shifted N=2100 both share that vecsize=1 tile_N=2176 kernel.
+    x_strided = torch.randn(M, 2057, device=device, dtype=dtype)[:, :2056]
+    assert x_strided.stride() == (2057, 1)
+    out_st, _, _ = rmsnorm_fwd(x_strided, w0, eps=eps)
+    torch.testing.assert_close(
+        out_st, rmsnorm_ref(x_strided, w0, eps=eps), atol=TOLERANCES[dtype], rtol=1e-3
+    )
+    x_sh2 = torch.randn(M, 2108, device=device, dtype=dtype)[:, 1:2101]
+    w2 = torch.randn(2100, device=device, dtype=dtype)
+    out_s2, _, _ = rmsnorm_fwd(x_sh2, w2, eps=eps)
+    torch.testing.assert_close(
+        out_s2, rmsnorm_ref(x_sh2, w2, eps=eps), atol=TOLERANCES[dtype], rtol=1e-3
+    )
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 2
+
+    # Non-unit last-dim output on a warm shared kernel still raises ValueError.
+    bad_out = torch.empty(2056, M, device=device, dtype=dtype).t()
+    with pytest.raises(ValueError, match="contiguous"):
+        _rmsnorm_fwd(x0, w0, bad_out, eps=eps)
+
+
+def test_rmsnorm_fwd_compile_cache_shares_N_residual():
+    """Rows that share a multi-CTA tile, with residual, residual_out and rstd."""
+    device = "cuda"
+    M, eps = 37, 1e-6
+    _compile_rmsnorm_fwd_kernel.cache_clear()
+    # Both cover a 20480-wide tile (cluster_n > 1 on SM90+).
+    for N in [20000, 20032]:
+        torch.random.manual_seed(N)
+        x = torch.randn(M, N, device=device, dtype=torch.bfloat16)
+        residual = torch.randn(M, N, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(N, device=device, dtype=torch.float32)
+        out, residual_out, rstd = rmsnorm_fwd(
+            x, weight, residual=residual, residual_dtype=torch.float32, store_rstd=True, eps=eps
+        )
+        out_ref, residual_out_ref = rmsnorm_ref(x, weight, residual=residual.float(), eps=eps)
+        torch.testing.assert_close(out, out_ref, atol=TOLERANCES[torch.bfloat16], rtol=1e-3)
+        torch.testing.assert_close(residual_out, residual_out_ref, atol=1e-5, rtol=1e-5)
+        rstd_ref = torch.rsqrt(residual_out_ref.square().mean(-1) + eps)
+        torch.testing.assert_close(rstd, rstd_ref, atol=1e-4, rtol=1e-3)
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 1
+
+
+def test_rmsnorm_fwd_compile_cache_shares_N_config():
+    """Rows that share a tile under an explicit config with a capped cluster and gmem reload."""
+    from quack.cute_dsl_utils import torch2cute_dtype_map
+
+    device = "cuda"
+    M, eps = 37, 1e-6
+    config = RmsNormFwdConfig(
+        num_threads=128, threads_per_row=128, cluster_n=4, reload_from="gmem", delay_w_load=True
+    )
+    _compile_rmsnorm_fwd_kernel.cache_clear()
+    # cluster_n is capped to 2 on SM90+ (tile_N=4096) or 1 on SM8x (tile_N=3072) for both.
+    for N in [2056, 3000]:
+        torch.random.manual_seed(N)
+        x = torch.randn(M, N, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(N, device=device, dtype=torch.bfloat16)
+        out = torch.empty_like(x)
+        rmsnorm_fwd_tuned.fn(x, weight, out, eps=eps, config=config)
+        torch.testing.assert_close(
+            out, rmsnorm_ref(x, weight, eps=eps), atol=TOLERANCES[torch.bfloat16], rtol=1e-3
+        )
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 1
+
+    # Direct compilation with an uncapped cluster_n must be rejected.
+    bf16 = torch2cute_dtype_map[torch.bfloat16]
+    with pytest.raises(ValueError, match="cluster_n must be capped"):
+        _compile_rmsnorm_fwd_kernel.__wrapped__(
+            bf16,
+            bf16,
+            None,
+            bf16,
+            None,
+            None,
+            False,
+            False,
+            False,
+            False,
+            0.0,
+            4096,
+            False,
+            8,
+            config,
+        )
+
+
+def test_rmsnorm_fwd_compile_cache_shares_N_layernorm_empty_peer_cta():
+    """Shared clustered LayerNorm with an all-OOB peer CTA must mask OOB variance lanes."""
+    major = _device_capacity_or_skip()
+    if major < 9:
+        pytest.skip("cluster_n > 1 requires SM90+")
+    device = "cuda"
+    M, eps = 19, 1e-6
+    config = RmsNormFwdConfig(
+        num_threads=128, threads_per_row=128, cluster_n=4, reload_from=None, delay_w_load=False
+    )
+    _compile_rmsnorm_fwd_kernel.cache_clear()
+    # fp32 vecsize=4, row_quantum=512, cluster_n=4 -> tile_N=4096, tiler_mn[1]=1024.
+    # Peer CTA 3 starts at col 3072 > N and owns zero in-bounds columns.
+    for N in [2052, 2060]:
+        torch.random.manual_seed(N)
+        # Large mean offset + modest variance amplifies any unmasked OOB variance error.
+        x = 10.0 + 0.5 * torch.randn(M, N, device=device, dtype=torch.float32)
+        weight = torch.randn(N, device=device, dtype=torch.float32)
+        bias = torch.randn(N, device=device, dtype=torch.float32)
+        out = torch.empty_like(x)
+        rstd = torch.empty(M, device=device, dtype=torch.float32)
+        mean = torch.empty(M, device=device, dtype=torch.float32)
+        rmsnorm_fwd_tuned.fn(
+            x,
+            weight,
+            out,
+            bias=bias,
+            rstd=rstd,
+            mean=mean,
+            eps=eps,
+            is_layernorm=True,
+            config=config,
+        )
+        out_ref = torch.nn.functional.layer_norm(x, (N,), weight, bias, eps=eps)
+        torch.testing.assert_close(out, out_ref, atol=1e-4, rtol=1e-3)
+        torch.testing.assert_close(rstd, layernorm_rstd_ref(x, eps=eps), atol=1e-4, rtol=1e-3)
+        torch.testing.assert_close(mean, layernorm_mean_ref(x), atol=1e-4, rtol=1e-3)
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 1
+
+
+def test_rmsnorm_fwd_compile_cache_shares_N_per_head_and_weight_offset():
+    """Ragged per-head 3D inputs with weight_offset share a single dynamic-N kernel."""
+    device = "cuda"
+    M, H, eps = 13, 4, 1e-6
+    _compile_rmsnorm_fwd_kernel.cache_clear()
+    # bf16/bf16 (vecsize=8), tpr=32 -> quantum=256; 320 and 448 both share tile_N=512.
+    for N in [320, 448]:
+        torch.random.manual_seed(N)
+        x = torch.randn(M, H, N, device=device, dtype=torch.bfloat16)
+        weight = torch.randn(H, N, device=device, dtype=torch.bfloat16)
+        out, _, rstd = rmsnorm_fwd(x, weight, eps=eps, store_rstd=True, weight_offset=1.0)
+        out_ref = rmsnorm_ref(x, weight, eps=eps, weight_offset=1.0)
+        rstd_ref = torch.rsqrt(x.float().square().mean(-1) + eps)
+        torch.testing.assert_close(out, out_ref, atol=TOLERANCES[torch.bfloat16], rtol=1e-3)
+        torch.testing.assert_close(rstd, rstd_ref, atol=1e-4, rtol=1e-3)
+    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 1
+
+
+def test_rmsnorm_fwd_discordant_dispatch_and_compile_arch(monkeypatch):
+    """Padded tile_N must not fail smem validation under discordant QUACK_ARCH vs CUTE_DSL_ARCH."""
+    import cutlass.cute as cute
+    from quack.cute_dsl_utils import (
+        _get_device_capacity_cached,
+        get_compile_target_capacity,
+        torch2cute_dtype_map,
+    )
+    from quack.rmsnorm import _resolve_fwd_launch
+
+    bf16 = torch2cute_dtype_map[torch.bfloat16]
+    # Under QUACK_ARCH=120 (99 KB smem, max c8) and compile target sm_90 (max c16):
+    # N=100352 fits SM120 at c8 (100488 <= 101376 B), while sm_90 buckets to c16/tile_N=102400.
+    # Re-validating tile_N=102400 against SM120 would falsely overflow (102536 > 101376 B).
+    cfg = RmsNormFwdConfig(
+        num_threads=128, threads_per_row=32, cluster_n=16, reload_from=None, delay_w_load=False
+    )
+    captured = {}
+
+    def _fake_compile(op, *args, **kwargs):
+        captured["op"] = op
+        return op
+
+    monkeypatch.setenv("QUACK_ARCH", "120")
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_90")
+    monkeypatch.setattr(cute, "compile", _fake_compile)
+    _get_device_capacity_cached.cache_clear()
+    get_compile_target_capacity.cache_clear()
+    _resolve_fwd_launch.cache_clear()
+    try:
+        tile_N, static_N, vecsize, resolved = _resolve_fwd_launch(
+            bf16, bf16, None, bf16, None, None, 100352, False, cfg, 8
+        )
+        assert (tile_N, static_N, vecsize, resolved.cluster_n) == (102400, False, 8, 16)
+        _compile_rmsnorm_fwd_kernel.__wrapped__(
+            bf16,
+            bf16,
+            None,
+            bf16,
+            None,
+            None,
+            False,
+            False,
+            False,
+            False,
+            0.0,
+            tile_N,
+            static_N,
+            vecsize,
+            resolved,
+        )
+        assert captured["op"].N == 102400 and captured["op"]._cluster_n_val == 16
+    finally:
+        monkeypatch.undo()
+        _get_device_capacity_cached.cache_clear()
+        get_compile_target_capacity.cache_clear()
+        _resolve_fwd_launch.cache_clear()
 
 
 @pytest.mark.parametrize("use_compile", [False, True])

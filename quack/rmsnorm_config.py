@@ -13,7 +13,7 @@ module docstring).
 import itertools
 import math
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import torch
 
@@ -31,6 +31,14 @@ class RmsNormFwdConfig:
     # Defer the weight/bias load until after the row reduction.
     delay_w_load: bool = False
 
+    def tile_layout(self, N: int, vecsize: int, arch_major: int) -> Tuple[int, int]:
+        """Return capped ``(cluster_n, tile_N)`` matching :class:`ReductionBase`."""
+        row_quantum = self.threads_per_row * vecsize
+        cluster_n = min(self.cluster_n, max_cluster_size(arch_major), max(1, N // row_quantum))
+        quantum = row_quantum * cluster_n
+        tile_N = (N + quantum - 1) // quantum * quantum
+        return cluster_n, tile_N
+
     def smem_bytes(
         self,
         N: int,
@@ -42,10 +50,8 @@ class RmsNormFwdConfig:
         is_layernorm: bool = False,
     ) -> int:
         """Dynamic bytes per CTA, in RMSNorm.kernel's allocation order."""
-        row_quantum = self.threads_per_row * vecsize
-        cluster_n = min(self.cluster_n, max_cluster_size(arch_major), max(1, N // row_quantum))
-        quantum = row_quantum * cluster_n
-        tile_n = (N + quantum - 1) // quantum * row_quantum
+        cluster_n, tile_N = self.tile_layout(N, vecsize, arch_major)
+        tile_n = tile_N // cluster_n
         tile_elems = self.num_threads // self.threads_per_row * tile_n
         size = tile_elems * dtype_width // 8
         if res_width > 0:
