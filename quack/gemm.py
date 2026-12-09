@@ -120,6 +120,9 @@ def gemm(
     # flags/epoch drive the load-warp arrival gate and its shard geometry the shard-major schedule.
     dist_op=None,
     dist_op_args=None,
+    # varlen_n (the AB-swapped grouped GEMM): A is per-batch (l, m, k), B the flattened
+    # (total_n, k) and D (m, total_n) m-major; (l+1,) cumulative n.
+    cu_seqlens_n: Optional[Tensor] = None,
     *,
     # Swap-at-trace (dense SM90+ non-concat non-blockscaled split_k=1): A-slot
     # receives caller B (k, n) and transposes via a_transposed; D/C cross
@@ -154,6 +157,7 @@ def gemm(
         tensor_key(colvec_bias),
         tensor_key(cu_seqlens_m),
         tensor_key(cu_seqlens_k),
+        tensor_key(cu_seqlens_n),
         A_idx is not None,
         tensor_key(batch_idx_permute),
         tile_count_semaphore is not None,
@@ -230,6 +234,7 @@ def gemm(
             bs_format_a=bs_format_a,
             bs_format_b=bs_format_b,
             dist_op=dist_op,
+            cu_seqlens_n=cu_seqlens_n,
             SFD=SFD,
             sfd_norm_const=sfd_norm_const,
             SFDCol=SFDCol,
@@ -264,6 +269,7 @@ def gemm(
         SFA=SFA,
         SFB=SFB,
         dist_op_args=dist_op_args,
+        cu_seqlens_n=cu_seqlens_n,
     )
     return plan
 
@@ -309,6 +315,7 @@ def _build_gemm_plan(
     bs_format_a=None,
     bs_format_b=None,
     dist_op=None,
+    cu_seqlens_n=None,
     SFD=None,
     sfd_norm_const=None,
     SFDCol=None,
@@ -317,15 +324,26 @@ def _build_gemm_plan(
     rounding_mode = RoundingMode(rounding_mode)
     varlen_m = cu_seqlens_m is not None
     varlen_k = cu_seqlens_k is not None
-    varlen = varlen_m or varlen_k
+    varlen_n = cu_seqlens_n is not None
+    varlen = varlen_m or varlen_k or varlen_n
     gather_A = A_idx is not None
     blockscaled = SFA is not None
-    assert not (varlen_m and varlen_k), "Only one of cu_seqlens_m and cu_seqlens_k"
+    assert varlen_m + varlen_k + varlen_n <= 1, "Only one of cu_seqlens_m / _k / _n"
+    if varlen_n:
+        assert A.ndim == 3 and A.stride(-1) == 1, "varlen_n requires A (l, m, k) k-major"
+        assert B.ndim == 2 and B.stride(-1) == 1, "varlen_n requires B (total_n, k) k-major"
+        assert D.ndim == 2 and D.stride(0) == 1, "varlen_n requires D (m, total_n) m-major"
+        assert C is None, "varlen_n does not support C yet"
+        assert not (gather_A or add_to_output or concat_layout or b_kn or swap_ab), (
+            "varlen_n supports the plain GEMM only"
+        )
+        assert rowvec_bias is None and colvec_bias is None, "varlen_n: no bias yet"
+        assert SFD is None and SFDCol is None and split_k == 1
     if gather_A:
         assert varlen, "gather_A requires varlen"
         assert cluster_N == 1, "gather_A requires cluster_N=1"
     if dist_op is not None:
-        ragged = "m" if varlen_m else None
+        ragged = "m" if varlen_m else "n" if varlen_n else None
         assert ragged == dist_op.ragged_dim and not varlen_k, (
             f"dist_op runs on ragged dim {dist_op.ragged_dim!r}, the call is {ragged!r}"
         )
@@ -377,6 +395,8 @@ def _build_gemm_plan(
     if dist_op is not None:
         # SM8x has no specialized load warp (cp.async kernel) for the operator's hooks
         assert device_capacity[0] >= 9, "dist_op requires SM90+"
+    if varlen_n:  # swap-AB grouping exists for the runtime-N MMA; wgmma has none
+        assert device_capacity[0] >= 10, "cu_seqlens_n is SM100+; use cu_seqlens_m on SM90"
     sf_dtype, sf_vec_size = None, None
     a_mma_dtype, b_mma_dtype = None, None
     if blockscaled:
@@ -405,6 +425,8 @@ def _build_gemm_plan(
             b_kn=b_kn,
             fmt_a=fmt_a,
             fmt_b=fmt_b,
+            varlen_n_tile_n=tile_N if varlen_n else None,
+            total_n=B.shape[0] if varlen_n else None,
         )
     if split_k > 1 and device_capacity[0] not in [9, 10, 11, 12]:
         raise ValueError("split_k > 1 requires SM90, SM100, SM110, or SM120")
@@ -581,4 +603,5 @@ def _build_gemm_plan(
         split_k_mode=split_k_mode,
         use_d_as_c=use_d_as_c,
         dist_op=dist_op,
+        varlen_n=varlen_n,
     )
