@@ -300,6 +300,7 @@ class GemmBase:
         tile_scheduler,
         tidx: Int32,
         is_tma_warp: cutlass.Boolean,
+        epi_kernel_state=None,
     ) -> Tuple[cutlass.pipeline.PipelineState, cutlass.pipeline.PipelineState]:
         from cutlass.cute.experimental import iket
 
@@ -353,6 +354,7 @@ class GemmBase:
             epilogue_barrier,
             tidx,
             tRS_rD.layout,
+            kernel_state=epi_kernel_state,
         )
 
         if const_expr(self.epi_needs_acc_prepass):
@@ -953,8 +955,14 @@ class GemmBase:
         epilogue_barrier: cutlass.pipeline.NamedBarrier,
         tidx: Int32,
         tRS_rD_layout=None,
+        kernel_state=None,
     ) -> Tuple[cute.Tensor, ...]:
         return ()
+
+    def epi_begin_kernel(self, params: EpilogueParams):
+        """Per-kernel epilogue state, built once by the epilogue warps before the tile loop and
+        handed to every epi_begin (``kernel_state``). Default: none."""
+        return None
 
     def epi_begin_loop(
         self, params: EpilogueParams, epi_tensors: Tuple[cute.Tensor, ...], epi_coord: cute.Coord
