@@ -25,15 +25,29 @@ def _cluster_m(device):
     return 1 if get_device_capacity(device)[0] == 12 else 2
 
 
-def _ag_gemm(runner, a_shard, b, d=None):
-    """Plain AG+GEMM (D = A_full @ B^T) through the gather() context."""
+def _ag_gemm(runner, a_shard, b, d=None, dynamic_persistent=False):
+    """Plain AG+GEMM (D = A_full @ B^T) through the prepare() context."""
+    from quack.distributed import AllGather
     from quack.gemm import gemm as quack_gemm
 
     if d is None:
         d = torch.empty(runner.m_total, b.shape[0], dtype=runner.dtype, device=runner.device)
-    with runner.gather(a_shard) as (a_full, ag_args):
+    with runner.prepare(a_shard) as (a_full, ag_args):
+        # world_size == 1 yields no flags: a plain GEMM
+        dist_op = AllGather() if ag_args is not None else None
         quack_gemm(
-            a_full, b, d, None, None, 128, 256, _cluster_m(runner.device), 1, ag_args=ag_args
+            a_full,
+            b,
+            d,
+            None,
+            None,
+            128,
+            256,
+            _cluster_m(runner.device),
+            1,
+            is_dynamic_persistent=dynamic_persistent,
+            dist_op=dist_op,
+            dist_op_args=ag_args,
         )
     return d
 
@@ -41,7 +55,7 @@ def _ag_gemm(runner, a_shard, b, d=None):
 def _run_rank():
     import torch.distributed as dist
 
-    from quack.distributed import AllGatherRunner
+    from quack.distributed import AllGather, AllGatherRunner
 
     rank = int(os.environ["RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
@@ -63,12 +77,14 @@ def _run_rank():
         if err > 2 * tol or gathered_err != 0:
             failures.append(f"rank{rank} {label}: err={err} tol={tol} gathered_err={gathered_err}")
 
-    for dtype, shard_m, n, k, delay_comm, chunks in [
-        (torch.bfloat16, 1024, 2048, 4096, False, 1),
-        (torch.bfloat16, 512, 1024, 8192, True, 1),  # late sends: gate must hold
-        (torch.bfloat16, 1024, 2048, 4096, False, 4),  # chunked sends
-        (torch.bfloat16, 2048, 1024, 4096, True, 8),  # chunked + late sends
-        (torch.float16, 2048, 3072, 2048, False, 2),
+    for dtype, shard_m, n, k, delay_comm, chunks, dynamic_persistent in [
+        (torch.bfloat16, 1024, 2048, 4096, False, 1, False),
+        (torch.bfloat16, 512, 1024, 8192, True, 1, False),  # late sends: gate must hold
+        (torch.bfloat16, 1024, 2048, 4096, False, 4, False),  # chunked sends
+        (torch.bfloat16, 2048, 1024, 4096, True, 8, False),  # chunked + late sends
+        (torch.float16, 2048, 3072, 2048, False, 2, False),
+        (torch.bfloat16, 1024, 2048, 4096, False, 1, True),  # dynamic persistent scheduler
+        (torch.bfloat16, 512, 1024, 8192, True, 1, True),  # dynamic persistent + late sends
     ]:
         torch.manual_seed(1234)  # same B on all ranks
         b = (torch.randn(n, k, dtype=dtype, device=device) / 8).contiguous()
@@ -92,7 +108,7 @@ def _run_rank():
                 with torch.cuda.stream(ag.push_stream):
                     torch.cuda._sleep(int(50e6))  # ~25 ms at 2 GHz
 
-            d = _ag_gemm(ag, a_shard, b)
+            d = _ag_gemm(ag, a_shard, b, dynamic_persistent=dynamic_persistent)
             torch.cuda.synchronize(device)
 
             err = (d.float() - ref).abs().max().item()
@@ -101,13 +117,13 @@ def _run_rank():
             if err > 2 * tol or gathered_err != 0:
                 failures.append(
                     f"rank{rank} dtype={dtype} shard_m={shard_m} n={n} k={k} chunks={chunks} "
-                    f"delay={delay_comm} iter={it}: err={err} tol={tol} "
+                    f"delay={delay_comm} dynamic={dynamic_persistent} iter={it}: err={err} tol={tol} "
                     f"gathered_err={gathered_err}"
                 )
     # --- Abstraction check: AllGather + GEMM+SiLU epilogue via the
-    # runner.gather() CONTEXT — proves any epilogue-mod GEMM overlaps by
-    # calling it inline in the with-body with ONE ag_args kwarg (same route
-    # serves rope etc.).
+    # runner.prepare() CONTEXT — proves any epilogue-mod GEMM overlaps by
+    # calling it inline in the with-body with the AllGather operator (same
+    # route serves rope etc.).
     from quack.epilogue.library import linear_act_mod
 
     dtype, shard_m, n, k = torch.bfloat16, 1024, 2048, 4096
@@ -125,7 +141,7 @@ def _run_rank():
         acc = a_full_ref.float() @ b.float().T
         ref = torch.nn.functional.silu(acc)
         baseline = torch.nn.functional.silu(acc.to(dtype).float())
-        with runner.gather(a_shard) as (a_full, ag_args):
+        with runner.prepare(a_shard) as (a_full, ag_args):
             linear_act_mod(
                 "silu", gated=False, has_c=False, has_rowvec=False, has_colvec=False
             ).gemm(
@@ -138,13 +154,187 @@ def _run_rank():
                 tile_N=256,
                 cluster_M=_cluster_m(device),
                 cluster_N=1,
-                ag_args=ag_args,
+                dist_op=AllGather(),
+                dist_op_args=ag_args,
             )
         torch.cuda.synchronize(device)
         err = (postact.float() - ref).abs().max().item()
         tol = (baseline - ref).abs().max().item() + 1e-4
         if err > 2 * tol:
             failures.append(f"rank{rank} AG+gemm_act(silu) iter={it}: err={err} tol={tol}")
+
+    # --- The same route, the TP block's epilogues: gated SwiGLU (gate/up interleaved along N), RoPE on
+    # the QKV output (an interleaved cos/sin tile operand), a quantized D (mxfp8 + SFD, SM100) ---
+    from quack.cute_dsl_utils import get_device_capacity
+    from quack.epilogue.library import rope_epi
+    from quack.gemm import gemm as quack_gemm
+
+    F = torch.nn.functional
+    sm100 = get_device_capacity(device)[0] in (10, 11)
+    torch.manual_seed(4322)
+    b = (torch.randn(n, k, dtype=dtype, device=device) / 8).contiguous()
+    table = torch.randn(m_total, n, dtype=dtype, device=device)
+    postact = torch.empty(m_total, n // 2, dtype=dtype, device=device)
+    d = torch.empty(m_total, n, dtype=dtype, device=device)
+    if sm100:
+        d_q = torch.empty(m_total, n, dtype=torch.float8_e4m3fn, device=device)
+        sfd = torch.empty(
+            1, m_total // 128, n // 128, 32, 4, 4, dtype=torch.float8_e8m0fnu, device=device
+        )
+    swiglu = linear_act_mod("swiglu", gated=True, has_c=False, has_rowvec=False, has_colvec=False)
+    kw = dict(tile_M=128, tile_N=256, cluster_M=2, cluster_N=1, dist_op=AllGather())
+
+    def check(label, got, ref, base):
+        err = (got.float() - ref).abs().max().item()
+        tol = (base - ref).abs().max().item() + 1e-4
+        if err > 2 * tol:
+            failures.append(f"rank{rank} {label}: err={err} tol={tol}")
+
+    for it in range(3):
+        torch.manual_seed(78 * it + rank)
+        a_shard = (torch.randn(shard_m, k, dtype=dtype, device=device) / 8).contiguous()
+        a_full_ref = torch.empty(m_total, k, dtype=dtype, device=device)
+        dist.all_gather_into_tensor(a_full_ref, a_shard)
+        acc = a_full_ref.float() @ b.float().T
+        accq = acc.to(dtype).float()  # the baseline's one rounding
+        with runner.prepare(a_shard) as (a_full, ag_args):
+            swiglu.gemm(
+                a_full, b, None, None, epi_args=dict(mAuxOut=postact), dist_op_args=ag_args, **kw
+            )
+        torch.cuda.synchronize(device)
+        ref = F.silu(acc[:, 0::2]) * acc[:, 1::2]
+        check(f"AG+swiglu iter={it}", postact, ref, F.silu(accq[:, 0::2]) * accq[:, 1::2])
+        with runner.prepare(a_shard) as (a_full, ag_args):
+            rope_epi.gemm(
+                a_full, b, d, None, epi_args=dict(table=table), dist_op_args=ag_args, **kw
+            )
+        torch.cuda.synchronize(device)
+        cos, sin = table.float()[:, 0::2], table.float()[:, 1::2]
+
+        def rope(x):
+            x1, x2 = x[:, 0::2], x[:, 1::2]
+            return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], -1).reshape(m_total, n)
+
+        check(f"AG+rope iter={it}", d, rope(acc), rope(accq))
+        if sm100:
+            from quack.blockscaled.quantize import unpack_scale_blocked_to_2d
+
+            with runner.prepare(a_shard) as (a_full, ag_args):
+                # the 2-CTA tile is 256 rows: a 64-row CTA half would split SF vectors across threads
+                quack_gemm(
+                    a_full,
+                    b,
+                    d_q,
+                    None,
+                    None,
+                    256,
+                    256,
+                    2,
+                    1,
+                    dist_op=AllGather(),
+                    dist_op_args=ag_args,
+                    SFD=sfd,
+                )
+            torch.cuda.synchronize(device)
+            scale = unpack_scale_blocked_to_2d(sfd, m_total, n // 32)[0].float()
+            scale = scale.repeat_interleave(32, -1)
+            err = (d_q.float() * scale - acc).abs()
+            # half the widest e4m3 bin (16 units of the scale) plus the baseline's rounding
+            bound = scale * 16 * 1.05 + (accq - acc).abs().max()
+            if not (err <= bound).all() or torch.isnan(scale).any():
+                failures.append(f"rank{rank} AG+mxfp8-D iter={it}: err={err.max().item()}")
+
+    # --- The TP block's remaining forward and backward epilogues on the gathered operand: the deferred-rstd
+    # gate/up (per-row scale r, paired bias, SwiGLU; D = the affine preact), the dSwiGLU dgrad (acc = dout,
+    # C = the saved packed preact, D = packed (dx, dy)), and the RMSNorm-backward partial around a dgrad
+    # (a tile load y, the colvec rstd, the rowvec w, D = rstd * acc * w and the per-tile correction dots) ---
+    from quack.epilogue.library import dswiglu_mod, norm_swiglu_mod, rms_bwd_partial_epi
+
+    n = 1024  # != m_total: an unpinned (l, dim) vector is told apart from the other dim by its length
+    torch.manual_seed(4323)
+    b = (torch.randn(n, k, dtype=dtype, device=device) / 8).contiguous()
+    r = (
+        torch.rand(1, m_total, dtype=torch.float32, device=device) + 0.5
+    )  # dense calls pass vectors (l, dim)
+    bias = torch.randn(1, n, dtype=torch.float32, device=device)
+    w = torch.randn(1, n, dtype=torch.float32, device=device)
+    y_saved = torch.randn(m_total, n, dtype=dtype, device=device)
+    preact = torch.randn(m_total, 2 * n, dtype=dtype, device=device)  # packed (x, y) pairs
+    postact = torch.empty(m_total, n // 2, dtype=dtype, device=device)
+    d_pre = torch.empty(m_total, n, dtype=dtype, device=device)
+    post_bwd = torch.empty(
+        m_total, n, dtype=dtype, device=device
+    )  # dSwiGLU's recomputed postact, GEMM-N wide
+    d_bwd = torch.empty(m_total, 2 * n, dtype=dtype, device=device)
+    d_rms = torch.empty(m_total, n, dtype=dtype, device=device)
+    dots = torch.zeros(m_total, n // 256, dtype=torch.float32, device=device)
+    for it in range(2):
+        torch.manual_seed(79 * it + rank)
+        a_shard = (torch.randn(shard_m, k, dtype=dtype, device=device) / 8).contiguous()
+        a_full_ref = torch.empty(m_total, k, dtype=dtype, device=device)
+        dist.all_gather_into_tensor(a_full_ref, a_shard)
+        acc = a_full_ref.float() @ b.float().T
+        accq = acc.to(dtype).float()
+        # r-scale + paired bias + SwiGLU (CODA's gate/up kernel with the rstd deferred into this GEMM)
+        with runner.prepare(a_shard) as (a_full, ag_args):
+            norm_swiglu_mod.gemm(
+                a_full,
+                b,
+                d_pre,
+                None,
+                epi_args=dict(rstd=r, bias=bias, postact=postact),
+                dist_op_args=ag_args,
+                **kw,
+            )
+        torch.cuda.synchronize(device)
+        v, vq = acc * r.T + bias, accq * r.T + bias
+        check(f"AG+rscale+swiglu D iter={it}", d_pre, v, vq)
+        check(
+            f"AG+rscale+swiglu iter={it}",
+            postact,
+            F.silu(v[:, 0::2]) * v[:, 1::2],
+            F.silu(vq[:, 0::2]) * vq[:, 1::2],
+        )
+        # dSwiGLU: the dgrad GEMM's output is dout per pair; C = the saved packed preact
+        with runner.prepare(a_shard) as (a_full, ag_args):
+            dswiglu_mod.gemm(
+                a_full,
+                b,
+                d_bwd,
+                preact,
+                epi_args=dict(postact=post_bwd),
+                dist_op_args=ag_args,
+                **kw,
+            )
+        torch.cuda.synchronize(device)
+        x, yy = preact.float()[:, 0::2], preact.float()[:, 1::2]
+        sig = torch.sigmoid(x)
+
+        def dswiglu_ref(dout):
+            dx, dy = dout * yy * sig * (1 + x * (1 - sig)), dout * x * sig
+            return torch.stack([dx, dy], -1).reshape(m_total, 2 * n), x * sig * yy
+
+        d_ref, out_ref = dswiglu_ref(acc)
+        d_base, _ = dswiglu_ref(accq)
+        check(f"AG+dswiglu D iter={it}", d_bwd, d_ref, d_base)
+        check(f"AG+dswiglu postact iter={it}", post_bwd, out_ref, out_ref.to(dtype).float())
+        # RMSNorm backward partial: D = rstd * (acc * w), dots = per-tile sum over N of (acc * w) * (y * rstd)
+        with runner.prepare(a_shard) as (a_full, ag_args):
+            rms_bwd_partial_epi.gemm(
+                a_full,
+                b,
+                d_rms,
+                None,
+                epi_args=dict(y=y_saved, rstd=r, w=w, dots=dots),
+                dist_op_args=ag_args,
+                **kw,
+            )
+        torch.cuda.synchronize(device)
+        t, tq = acc * w, accq * w
+        xhat = y_saved.float() * r.T
+        check(f"AG+rms_bwd D iter={it}", d_rms, t * r.T, tq * r.T)
+        tile_dots = lambda tt: (tt * xhat).view(m_total, n // 256, 256).sum(-1)
+        check(f"AG+rms_bwd dots iter={it}", dots, tile_dots(t), tile_dots(tq))
 
     # --- Outer-capture smoke: the epoch is device-resident, so a caller may
     # capture any number of whole calls and replay.
@@ -252,9 +442,10 @@ def _run_rank():
     # final physical buffer. Neither arithmetic call-count parity nor global
     # device-epoch parity may be used to select gathered_a(). Distinct eager
     # and replay inputs make a wrong physical-buffer choice observable.
-    # capture_lockstep=True also covers the paced captured schedule
-    # (per-call join edges left in the graph) end to end.
-    parity_ag = AllGatherRunner(shard_m, k, dtype, device=device, capture_lockstep=True)
+    # capture_lockstep=False also covers the dep-restore captured schedule
+    # (side-branch tails left as graph leaves) end to end; the default
+    # (lockstep) is what every other captured case here runs.
+    parity_ag = AllGatherRunner(shard_m, k, dtype, device=device, capture_lockstep=False)
     parity_eager = torch.zeros(shard_m, k, dtype=dtype, device=device)
     parity_in = torch.zeros_like(parity_eager)
     parity_d = torch.empty(m_total, n, dtype=dtype, device=device)

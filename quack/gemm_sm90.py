@@ -25,10 +25,10 @@ from cutlass.tensor_utils import LayoutEnum
 from quack import layout_utils
 from quack import pipeline_checks
 from quack.cute_dsl_utils import per_cta_smem_capacity
-from quack.gemm_base import GemmTmaBase, NamedBarrierGemm, reinterpret_packed_fp6
+from quack.gemm_base import DistOp, DistOpCtx, GemmTmaBase, NamedBarrierGemm, reinterpret_packed_fp6
 from quack.gemm_config import SplitKMode
 from quack.operand_transform.transform import TransformAOperand
-from quack.tile_scheduler import TileSchedulerOptions, ag_wait_m_tile
+from quack.tile_scheduler import TileSchedulerOptions
 from quack.varlen_utils import VarlenArguments, VarlenManager
 
 from quack.pipeline import PipelineAsync as QuackPipelineAsync
@@ -140,6 +140,7 @@ class GemmSm90(GemmTmaBase):
     """
 
     arch = 90
+    max_comm_warps = 2  # a distributed operator's comm warps: the producer warp group's spare warps
     # Base (pre-refinement) C-load stage depth in _compute_stages: SM90's TMA
     # epilogue dispatch policy StagesC = min(EpiTiles, 4). SM120 overrides to
     # 2 (its CUTLASS builder uses StagesC = StagesD = min(EpiTiles, 2) — the
@@ -167,6 +168,7 @@ class GemmSm90(GemmTmaBase):
         split_k_mode: int = SplitKMode.SERIAL,
         mma_is_rs: bool = False,
         transform_a: Optional[Callable] = None,
+        dist_op: Optional[DistOp] = None,
     ):
         """
         Initializes the configuration for a Hopper dense GEMM kernel.
@@ -294,6 +296,19 @@ class GemmSm90(GemmTmaBase):
         )
         self.num_ab_load_warps = 1 if not self.gather_A else 4
         self.ab_load_warp_id = self.mma_warp_groups * 4
+        # comm warps ride the producer warp group's spare warps (SM90 has no room for a 4th group):
+        # up to max_comm_warps after the AB load warp
+        num_comm_warps = (
+            dist_op.pick_num_comm_warps(self.cta_tile_shape_mnk, self.max_comm_warps)
+            if dist_op is not None
+            else 0
+        )
+        first_comm = self.ab_load_warp_id + 1
+        self.dist_op_setup(dist_op, range(first_comm, first_comm + num_comm_warps))
+        if num_comm_warps:
+            assert not self.gather_A and not self.pingpong, (
+                "comm warps need the cooperative schedule's spare producer warps"
+            )
 
         regs_per_thread = math.prod(self.cta_tile_shape_mnk[:2]) // (
             math.prod(self.atom_layout_mnk) * self.num_threads_per_warp_group
@@ -324,6 +339,11 @@ class GemmSm90(GemmTmaBase):
                 self.num_regs_load, self.num_regs_mma = 56, 152
             else:
                 self.num_regs_load, self.num_regs_mma = (56, 224)
+        if self.num_comm_warps:
+            # the producer group holds the comm warps: 152 / 176 measured (depth-8 poll + heavy epilogue)
+            self.num_regs_load = 152
+            if self.mma_warp_groups == 2:
+                self.num_regs_mma = 176
 
         # TransformA: created after the default register budgets above so it
         # can override them (and occupancy) per its config. The transform may
@@ -357,7 +377,7 @@ class GemmSm90(GemmTmaBase):
         self.shared_storage = None
         self.buffer_align_bytes = 1024
 
-    def epi_smem_warp_shape_mnk(self):
+    def epi_warp_shape_mnk(self):
         atom_m, atom_n, atom_k = self.atom_layout_mnk
         return (atom_m * 4, atom_n, atom_k)
 
@@ -446,7 +466,7 @@ class GemmSm90(GemmTmaBase):
         self.epi_tile = self._compute_tile_shape_or_override(
             self.cta_tile_shape_mnk,
             self.atom_layout_mnk,
-            self.d_dtype,
+            self.d_stage_dtype,
         )
         self.epi_tile_shape = cute.ceil_div(self.cta_tile_shape_mnk[:2], self.epi_tile)
 
@@ -459,12 +479,14 @@ class GemmSm90(GemmTmaBase):
             self.epi_tile,
             self.a_smem_dtype,
             self.b_smem_dtype,
-            self.d_dtype,
+            self.d_stage_dtype,
             self.c_dtype,
             epilogue_args,
-            cutlass.memory.get_smem_capacity_in_bytes(f"sm_{self.arch}"),  # smem_capacity
+            cutlass.memory.get_smem_capacity_in_bytes(f"sm_{self.arch}")
+            - self.dist_op.smem_bytes(self),  # smem_capacity
             self.occupancy,
             self.epi_smem_warp_shape_mnk(),
+            epi_smem_tile=self.epi_smem_tile(),
             # layout-owning transform_a: A's smem bytes come from the
             # transform, not the (tile_M, tile_K) shape
             a_bytes_per_stage_override=(
@@ -494,7 +516,7 @@ class GemmSm90(GemmTmaBase):
             self.b_smem_dtype,
             self.b_layout,
             self.ab_stage,
-            self.d_dtype,
+            self.d_stage_dtype,
             self.d_layout,
             self.epi_stage,
             self.c_dtype,
@@ -528,6 +550,7 @@ class GemmSm90(GemmTmaBase):
         # launch_gemm). Real scale factors are SM120-blockscaled only.
         mSFA: Optional[cute.Tensor] = None,
         mSFB: Optional[cute.Tensor] = None,
+        dist_op_args=None,  # the operator's bundle, opaque to the GEMM: handed to its hooks as is
     ):
         """Execute the GEMM operation in steps:
         - Setup static attributes
@@ -572,6 +595,12 @@ class GemmSm90(GemmTmaBase):
             assert mAuxA is not None, "the transform's aux operand needs mA.sf"
         elif const_expr(self.transform_a is not None and self.transform_a.aux_raw):
             assert mAuxA is not None, "the transform's raw aux operand (e.g. seed) needs mA.sf"
+        # the comm warps run the epilogue and read C themselves (per subtile, from gmem): the GEMM stages no C
+        mC_comm, mD_comm = None, None
+        if const_expr(self.dist_op.runs_evt):
+            # ... and commit D themselves; the GEMM stages the operator's partial in D's place
+            mC_comm, mC = mC, None
+            mD_comm, mD = mD, self.dist_op.partial_tensor(dist_op_args)
         if const_expr(not a_owned):
             # Tensors arrive batch-first: rotate (l, x, y) -> (x, y, l) at trace time.
             # Dense rank-2 operands get a trivial batch mode appended instead.
@@ -599,7 +628,12 @@ class GemmSm90(GemmTmaBase):
         # setup static attributes before smem/grid/tma computation
         self.a_dtype = cutlass.Uint8 if const_expr(a_owned) else mA.element_type
         self.b_dtype = mB.element_type
-        self.d_dtype = mD.element_type if mD is not None else None
+        self.d_stage_dtype = (
+            mD.element_type if mD is not None else None
+        )  # what the epilogue warps stage
+        self.d_dtype = (
+            mD_comm.element_type if mD_comm is not None else self.d_stage_dtype
+        )  # the output
         self.c_dtype = mC.element_type if mC is not None else None
         self.sf_dtype = mSFA.element_type if const_expr(mSFA is not None) else None
         # smem storage / TMA-internal dtypes default to the element dtypes; the
@@ -752,6 +786,10 @@ class GemmSm90(GemmTmaBase):
             tma_atom_c,
             tma_tensor_c,
         ) = self.make_tma_epilogue_atoms_and_tensors(mD, mC, epilogue_args, varlen_m)
+        if const_expr(self.dist_op.runs_evt):
+            assert not any(op.is_tile_load() for op in getattr(self, "_epi_ops", ())), (
+                "runs_evt: TileLoad epilogue inputs are not staged for the comm warps"
+            )
 
         epilogue_params = self.epi_to_underlying_arguments(epilogue_args)
         varlen_params = VarlenManager.to_underlying_arguments(varlen_args)
@@ -759,7 +797,7 @@ class GemmSm90(GemmTmaBase):
         self.epi_load_bytes_per_stage = self.epi_smem_bytes(
             epilogue_args,
             self.cta_tile_shape_mnk,
-            self.epi_tile,
+            self.epi_smem_tile(),
             self.epi_smem_warp_shape_mnk(),
         ).c_stage
         if const_expr(mC is not None):
@@ -792,7 +830,7 @@ class GemmSm90(GemmTmaBase):
         class SharedStorage:
             sD: cute.struct.Align[
                 cute.struct.MemRange[
-                    self.d_dtype if self.d_dtype is not None else Int32, epi_smem_size
+                    self.d_stage_dtype if self.d_stage_dtype is not None else Int32, epi_smem_size
                 ],
                 self.buffer_align_bytes,
             ]
@@ -803,6 +841,7 @@ class GemmSm90(GemmTmaBase):
                 self.buffer_align_bytes,
             ]
             epi: self.epi_get_smem_struct(epilogue_params)
+            dist_op: self.dist_op.smem_struct(self)
             sA: cute.struct.Align[
                 cute.struct.MemRange[self.a_smem_dtype, cute.cosize(self.a_smem_layout_staged)],
                 self.buffer_align_bytes,
@@ -857,6 +896,9 @@ class GemmSm90(GemmTmaBase):
             self.aux_a_smem_layout_staged,
             tile_sched_params,
             TileSchedulerCls,
+            dist_op_args,
+            mC_comm,
+            mD_comm,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -908,6 +950,9 @@ class GemmSm90(GemmTmaBase):
         aux_a_smem_layout: Optional[cute.Layout],
         tile_sched_params,
         TileSchedulerCls: cutlass.Constexpr[Callable],
+        dist_op_args,
+        mC_comm: Optional[cute.Tensor],
+        mD_comm: Optional[cute.Tensor],
     ):
         """
         GPU device kernel performing the batched GEMM computation.
@@ -1031,6 +1076,19 @@ class GemmSm90(GemmTmaBase):
             TileSchedulerCls.create, tile_sched_params, sched_data, sched_pipeline
         )
 
+        # what the operator's hooks see of this kernel, the same object at every call point
+        ctx = DistOpCtx(
+            dist_op_args,
+            storage.dist_op,
+            tile_sched_params,
+            TileSchedulerCls,
+            epilogue_params,
+            epi_smem_tensors,
+            varlen_manager,
+            mC_comm,
+            mD_comm,
+        )
+
         # Cluster wait for barrier init
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mnk[:-1])
 
@@ -1066,7 +1124,8 @@ class GemmSm90(GemmTmaBase):
                     is_scheduler_warp = is_scheduler_warp and cute.arch.block_idx_in_cluster() == 0
                 tile_scheduler = TileSchedulerCls()
                 work_tile = tile_scheduler.initial_work_tile_info()
-                ag_last_gate = Int32(-1)  # 1-entry satisfied-gate cache (see ag_wait_m_tile)
+                # the operator's wait_tile state (AllGather: its satisfied-gate cache)
+                gate = Int32(-1)
                 ab_producer_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Producer, self.ab_stage
                 )
@@ -1074,22 +1133,9 @@ class GemmSm90(GemmTmaBase):
                     # (pid_m, pid_n, split_idx | None, batch_idx), decoded by the scheduler
                     tile_coord_mnkl = work_tile.tile_idx
                     batch_idx, split_idx = tile_coord_mnkl[3], tile_coord_mnkl[2]
-                    # AllGather+GEMM: block until this tile's M-shard of A has
-                    # been pushed into local HBM by the owner rank. Only the
-                    # load warp gates — the MMA/epilogue warps are downstream
-                    # of the AB pipeline. With the ring-rotated shard-major
-                    # schedule the flag is normally already set and this is a
-                    # single L2 load. getattr: the varlen scheduler Params
-                    # classes have no ag_* fields at all.
-                    if const_expr(getattr(tile_sched_params, "ag", None) is not None):
-                        iket.range_push("ag_wait")
-                        ag_last_gate = ag_wait_m_tile(
-                            tile_sched_params,
-                            tile_coord_mnkl[0],
-                            self.cluster_shape_mnk[0],
-                            ag_last_gate,
-                        )
-                        iket.range_pop()
+                    # the operator's gate before the tile's first TMA: only the load warp gates, the
+                    # MMA/epilogue warps are downstream of the AB pipeline
+                    gate = self.dist_op.wait_tile(self, ctx, tile_coord_mnkl, gate)
                     iket.range_push("tma_load")
                     # Local_tile partition global tensors
                     copy_A, prefetch_A = None, None
@@ -1193,6 +1239,15 @@ class GemmSm90(GemmTmaBase):
                     ab_pipeline.producer_tail(ab_producer_state)
                 if is_scheduler_warp:
                     tile_scheduler.producer_tail()
+
+            # comm warps: their own iteration (schedule or otherwise), no GEMM pipeline, exit from the hook
+            if const_expr(self.num_comm_warps > 0):
+                if warp_idx >= self.comm_warp_ids[0] and warp_idx <= self.comm_warp_ids[-1]:
+                    # PDL: the prior launch's flags stay live until it completes
+                    if const_expr(self.use_pdl):
+                        prims.griddepcontrol(prims.GridDepAction.WAIT)
+                    comm_tidx, _, _ = cute.arch.thread_idx()
+                    self.dist_op.comm_warps(self, ctx, warp_idx, comm_tidx)
 
         if warp_idx < self.ab_load_warp_id:
             cute.arch.setmaxregister_increase(self.num_regs_mma)
@@ -1370,8 +1425,12 @@ class GemmSm90(GemmTmaBase):
                     self.pingpong_barrier_sync(warp_group_idx, "epi")
                 iket.range_push("epilogue")
 
-                copy_D = None
-                if const_expr(has_D):
+                # the tile's store: the TMA store at a D tile coordinate, or the operator's own copy
+                coord_D, copy_D = self.dist_op.store_tile(
+                    self, ctx, sD, self.epi_tile, tidx, tile_coord_mnkl, batch_idx, varlen_manager
+                )
+                store_pipeline = epi_store_pipeline if const_expr(copy_D is None) else None
+                if const_expr(has_D and copy_D is None):
                     # Staged split-K: D is the f32 partials workspace, whose batch mode is the
                     # combined (l * split_k + split) index from the scheduler.
                     d_batch_idx = batch_idx
@@ -1383,7 +1442,7 @@ class GemmSm90(GemmTmaBase):
                         self.cta_tile_shape_mnk[:2],
                         self.epi_tile,
                         sD,
-                        tile_coord_mnkl,
+                        coord_D,
                     )
 
                 copy_C = None
@@ -1407,7 +1466,9 @@ class GemmSm90(GemmTmaBase):
                     )
                     copy_C = copy_utils.chain_tma_producer_copy_fns((copy_C, *tile_load_copy_fns))
 
-                d_dtype_for_layout = self.d_dtype if self.d_dtype is not None else cutlass.BFloat16
+                d_dtype_for_layout = (
+                    self.d_stage_dtype if self.d_stage_dtype is not None else cutlass.BFloat16
+                )
                 tiled_copy_r2s, tRS_rD, tRS_sD = self.epilog_smem_store_and_partition(
                     tiled_mma, self.d_layout, d_dtype_for_layout, sD, tidx
                 )
@@ -1432,7 +1493,7 @@ class GemmSm90(GemmTmaBase):
                     epilogue_params,
                     epi_smem_tensors,
                     epi_pipeline,
-                    epi_store_pipeline,
+                    store_pipeline,
                     epi_read_state,
                     epi_producer_state,
                     self.epi_tile,
@@ -1462,12 +1523,16 @@ class GemmSm90(GemmTmaBase):
                     self.epi_tile,
                     epi_read_state,
                     epi_producer_state,
-                    epi_store_pipeline,
+                    store_pipeline,
                     tile_coord_mnkl,
                     self.epilogue_barrier,
                     tidx,
                     is_tma_warp,
                     varlen_manager=varlen_manager,
+                )
+                # the tile's epilogue is issued: the operator publishes it
+                self.dist_op.signal_tile(
+                    self, ctx, tile_coord_mnkl, store_pipeline, is_tma_warp, tidx
                 )
 
                 if const_expr(self.pingpong):
@@ -1886,8 +1951,8 @@ class GemmSm90(GemmTmaBase):
         # setmaxnreg cap and the split's few extra registers spill to local
         # (measured ~150MB STL, a net loss; same for a mirrored LDS split).
         return (
-            self.d_dtype is not None
-            and self.d_dtype.width == 32
+            self.d_stage_dtype is not None
+            and self.d_stage_dtype.width == 32
             and (self.d_layout is None or self.d_layout.is_n_major_c())
             and self.epi_tile[1] % 16 == 0
             and self.c_dtype is None
@@ -2013,6 +2078,7 @@ class GemmSm90(GemmTmaBase):
         smem_capacity: int,
         occupancy: int,
         warp_shape_mnk: Tuple[int, int, int] | None = None,
+        epi_smem_tile=None,  # the aux outputs' subtile when not epi_tile (an operator's comm warps)
         a_bytes_per_stage_override: Optional[int] = None,
         ab_extra_bytes_per_stage: int = 0,
     ) -> Tuple[int, int]:
@@ -2048,7 +2114,10 @@ class GemmSm90(GemmTmaBase):
         )
         epi_stage = min(epi_tiles, 4 if epi_tile[1] <= 16 else 2)
         epi_smem_bytes = cls.epi_smem_bytes(
-            epilogue_args, cta_tile_shape_mnk, epi_tile, warp_shape_mnk
+            epilogue_args,
+            cta_tile_shape_mnk,
+            epi_smem_tile if epi_smem_tile is not None else epi_tile,
+            warp_shape_mnk,
         )
         has_tile_load = epi_smem_bytes.c_stage > 0
         epi_tile_elems = cute.size(cute.shape(epi_tile))
