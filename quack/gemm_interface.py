@@ -413,7 +413,7 @@ def nvmmh_config(A, B, device_capacity):
 
 def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
     kwargs = named_args | kwargs
-    cap = get_device_capacity(kwargs["A"].device)[0]
+    cap, device_minor = get_device_capacity(kwargs["A"].device)
     gather_A = kwargs.get("A_idx") is not None
     varlen_m = kwargs.get("cu_seqlens_m") is not None
     varlen_k = kwargs.get("cu_seqlens_k") is not None
@@ -427,6 +427,7 @@ def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
         if config_valid(
             conf.kwargs["config"],
             device_capacity=cap,
+            device_minor=device_minor,
             match_device_capacity=True,
             gather_A=gather_A,
             varlen_m=varlen_m,
@@ -499,7 +500,7 @@ def gemm_tuned(
     sfd_norm_const: Optional[float | Tensor] = None,
     SFDCol: Optional[Tensor] = None,
 ) -> Tuple[GemmConfig, int, bool, object]:  # (config, split_k, dynamic_scheduler, dispatch plan)
-    cap = get_device_capacity(A.device)[0]
+    cap, device_minor = get_device_capacity(A.device)
     blockscaled = SFA is not None
     quant_out = SFD is not None or SFDCol is not None
     varlen_m = cu_seqlens_m is not None
@@ -542,6 +543,7 @@ def gemm_tuned(
     assert config_valid(
         config,
         device_capacity=cap,
+        device_minor=device_minor,
         gather_A=gather_A,
         varlen_m=varlen_m,
         varlen_k=varlen_k,
@@ -2569,13 +2571,17 @@ def _symmetric_gemm_config(sm: int) -> tuple[int, int, int, bool]:
     return configs[sm]
 
 
-def _validate_symmetric_config(config: GemmConfig, capacity: int, blockscaled: bool) -> None:
+def _validate_symmetric_config(
+    config: GemmConfig, capacity: int, blockscaled: bool, device_minor: int = 0
+) -> None:
     desc = (config.tile_m, config.tile_n, config.cluster_m, config.cluster_n)
     if config.swap_ab or config.split_k not in (None, 1) or config.cluster_k != 1:
         raise ValueError(
             f"gemm_symmetric does not support swap_ab, split_k > 1, or cluster_k > 1: {desc}"
         )
-    if not symmetric_config_valid(config, device_capacity=capacity, blockscaled=blockscaled):
+    if not symmetric_config_valid(
+        config, device_capacity=capacity, device_minor=device_minor, blockscaled=blockscaled
+    ):
         raise ValueError(
             f"gemm_symmetric requires a valid SM{capacity}0 config with a square cluster footprint "
             f"(cta_tile_m * cluster_m == tile_n * cluster_n): {desc}"
@@ -2599,7 +2605,7 @@ def _gemm_symmetric_execute(
     bs_format_b: Optional[str] = None,
 ):
     varlen_k = cu_seqlens_k is not None
-    capacity = get_device_capacity(A.device)[0]
+    capacity, device_minor = get_device_capacity(A.device)
     sm90_plus = capacity >= 9
     b_kn = sm90_plus
     if not b_kn:
@@ -2626,7 +2632,7 @@ def _gemm_symmetric_execute(
         if SFB is not None and SFB.ndim == 5 and not varlen_k:
             SFB = SFB.unsqueeze(0)
     if config is not None:
-        _validate_symmetric_config(config, capacity, SFA is not None)
+        _validate_symmetric_config(config, capacity, SFA is not None, device_minor=device_minor)
         tile_m, tile_n = config.tile_m, config.tile_n
         cluster_m, cluster_n = config.cluster_m, config.cluster_n
         pingpong = config.pingpong
@@ -2860,7 +2866,10 @@ class _SymmetricGemmMod(GemmMod):
             if config is not None:
                 from quack.gemm_runtime.torch_op import get_device_capacity as _cap_const
 
-                _validate_symmetric_config(config, _cap_const(A.device)[0], SFA is not None)
+                cap, device_minor = _cap_const(A.device)
+                _validate_symmetric_config(
+                    config, cap, SFA is not None, device_minor=device_minor
+                )
             return compile_call(
                 self,
                 A,

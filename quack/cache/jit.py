@@ -71,6 +71,40 @@ def _compute_source_fingerprint() -> str:
     h.update(f"py{sys.version_info.major}.{sys.version_info.minor}".encode())
     h.update(f"cutlass={cutlass.__version__}".encode())
     h.update(f"tvm_ffi={tvm_ffi.__version__}".encode())
+    # Partition by compile target + dispatch arch: the same compile key
+    # produces different cubins for sm_100a vs sm_103a vs sm_107a (minor-arch
+    # capacities, wide-K MMA), and a shared cache dir must never serve one
+    # arch's .o to another. GEMM keys already carry the (major, minor)
+    # tuple; this covers every other jit_cache'd kernel too. Hash the
+    # effective arch, not the env spelling: async workers pin CUTE_DSL_ARCH
+    # and QUACK_ARCH for a parent that left both unset.
+    from quack.cute_dsl_utils import pin_cpu_only_dsl_arch
+
+    pin_cpu_only_dsl_arch(clear_fp_cache=False)
+    try:
+        target = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+    except Exception:
+        target = None
+    if target is None:
+        arch = f"unknown/{os.environ.get('CUTE_DSL_ARCH', '')}/{os.environ.get('QUACK_ARCH', '')}"
+    elif quack_arch := os.environ.get("QUACK_ARCH"):
+        from quack.cute_dsl_utils import _parse_arch_str
+
+        arch = f"{target}/{_parse_arch_str(quack_arch)}"
+    else:
+        dispatch = (target.major, target.minor)
+        if os.environ.get("CUTE_DSL_ARCH"):
+            # CUTE_DSL_ARCH pins only the ptxas target; without QUACK_ARCH,
+            # get_device_capacity() still dispatches on the physical GPU.
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    dispatch = torch.cuda.get_device_capability()
+            except Exception:
+                pass
+        arch = f"{target}/{dispatch}"
+    h.update(f"arch={arch}".encode())
     # Hash the entire `quack` package, not just `quack/cache/`. Resolving via
     # the top-level package import keeps the fingerprint stable regardless of
     # where inside the package this file lives.

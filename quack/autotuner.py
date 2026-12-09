@@ -19,7 +19,7 @@ from quack.bench.bench_utils import (
     gpu_thermal_warmup,
     pick_l2_rotate_count,
 )
-from quack.cute_dsl_utils import get_device_capacity
+from quack.cute_dsl_utils import autotune_arch_key
 
 import torch
 from torch import Tensor
@@ -332,7 +332,7 @@ class Autotuner:
             for idx, arg in enumerate(args):
                 if isinstance(arg, Tensor):
                     if not dev_added and arg.is_cuda:
-                        key.append(get_device_capacity(arg.device))
+                        key.append(autotune_arch_key(arg.device))
                         dev_added = True
                     key.append(arg_names[idx] if idx < len(arg_names) else idx)
                     # tuple(arg.shape), not arg.shape: torch.Size would change the
@@ -344,7 +344,7 @@ class Autotuner:
             for name, arg in kwargs.items():
                 if isinstance(arg, Tensor) and name in arg_name_set:
                     if not dev_added and arg.is_cuda:
-                        key.append(get_device_capacity(arg.device))
+                        key.append(autotune_arch_key(arg.device))
                         dev_added = True
                     key.append(name)
                     key.append(tuple(arg.shape))

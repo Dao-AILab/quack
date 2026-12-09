@@ -52,7 +52,7 @@ from typing import NamedTuple, Optional
 import torch
 
 from quack.autotuner import AutotuneConfig, Autotuner
-from quack.cute_dsl_utils import get_device_capacity
+from quack.cute_dsl_utils import autotune_arch_key, get_device_capacity
 from quack.gemm_config import (
     GemmConfig,
     blockscaled_config_ok,
@@ -205,15 +205,19 @@ def sfd_config_valid(
 
 
 def symmetric_config_valid(
-    c: GemmConfig, *, device_capacity: Optional[int] = None, blockscaled: bool = False
+    c: GemmConfig,
+    *,
+    device_capacity: Optional[int] = None,
+    device_minor: int = 0,
+    blockscaled: bool = False,
 ) -> bool:
     """Can ``c`` run ``GemmSymmetricMixin`` (square cluster footprint, no swap/split-K)?"""
     if c.swap_ab or c.split_k not in (None, 1) or c.cluster_k != 1:
         return False
     cap = c.device_capacity if device_capacity is None else device_capacity
-    if not config_supports(c, device_capacity=cap):
+    if not config_supports(c, device_capacity=cap, device_minor=device_minor):
         return False
-    if blockscaled and not blockscaled_config_ok(c, device_capacity=cap):
+    if blockscaled and not blockscaled_config_ok(c, device_capacity=cap, device_minor=device_minor):
         return False
     cta_tm = cta_tile_shape_m(c.tile_m, c.cluster_m, cap, blockscaled)
     return cta_tm * c.cluster_m == c.tile_n * c.cluster_n
@@ -223,6 +227,7 @@ def config_valid(
     c: GemmConfig,
     *,
     device_capacity: int,
+    device_minor: int = 0,
     match_device_capacity: bool = False,
     mod=None,
     transform_a=None,
@@ -248,7 +253,9 @@ def config_valid(
 ) -> bool:
     """Single source of truth for ``GemmConfig`` validity across autotune
     pruning, ``EpiMod`` fallback selection, ``torch.compile`` fallback selection,
-    and explicit ``config=`` validation."""
+    and explicit ``config=`` validation. ``device_capacity`` is the major arch;
+    callers that know the device also pass ``device_minor`` (7 = Rubin), or
+    minor-only configs validate as the major's minor 0 and are rejected."""
     if match_device_capacity and config_capacity(c.device_capacity) != config_capacity(
         device_capacity
     ):
@@ -258,12 +265,15 @@ def config_valid(
         gather_A=gather_A,
         varlen_m=varlen_m,
         device_capacity=device_capacity,
+        device_minor=device_minor,
     ):
         return False
     if c.use_tma_gather and not (allow_tma_gather and gather_A and device_capacity in (10, 11)):
         return False
     if blockscaled:
-        if gather_A or not blockscaled_config_ok(c, device_capacity=device_capacity):
+        if gather_A or not blockscaled_config_ok(
+            c, device_capacity=device_capacity, device_minor=device_minor
+        ):
             return False
     if (sfd or sfd_col) and not sfd_config_valid(
         c,
@@ -274,7 +284,7 @@ def config_valid(
     ):
         return False
     if symmetric and not symmetric_config_valid(
-        c, device_capacity=device_capacity, blockscaled=blockscaled
+        c, device_capacity=device_capacity, device_minor=device_minor, blockscaled=blockscaled
     ):
         return False
     if transform_a is not None:
@@ -471,7 +481,7 @@ def select_valid_config(
 ) -> GemmConfig:
     """Pick the default ``GemmConfig`` for ``(mod, dev, dims)``, falling back to
     the first candidate in ``_config_space`` that satisfies ``config_valid``."""
-    cap = _get_device_capacity_const(dev)[0]
+    cap, device_minor = _get_device_capacity_const(dev)
     if blockscaled:
         m_b = bucket_dim(m_chk, m_bins) if isinstance(m_chk, torch.SymInt) or m_bins else m_chk
         n_b = bucket_dim(n_chk, _NK_BINS) if isinstance(n_chk, torch.SymInt) or m_bins else n_chk
@@ -494,6 +504,7 @@ def select_valid_config(
         return config_valid(
             c,
             device_capacity=cap,
+            device_minor=device_minor,
             mod=mod,
             transform_a=transform_a,
             n_full=n_full,
@@ -616,7 +627,7 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
     kwargs = named_args | kwargs
     A, B = kwargs["A"], kwargs["B"]
     n_full = transform_a.padded_n(B) if transform_a is not None else None
-    cap = get_device_capacity(A.device)[0]
+    cap, device_minor = get_device_capacity(A.device)
     A_idx = kwargs.get("A_idx")
     cu_seqlens_m = kwargs.get("cu_seqlens_m")
     cu_seqlens_k = kwargs.get("cu_seqlens_k")
@@ -642,6 +653,7 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
         if config_valid(
             conf.kwargs["config"],
             device_capacity=cap,
+            device_minor=device_minor,
             match_device_capacity=True,
             mod=mod,
             transform_a=transform_a,
@@ -814,7 +826,10 @@ def _get_tuner(mod, epi_names, has_c, device, transform_a=None, ta_names=(), non
         mod.semantic_digest,
         epi_names,
         has_c,
-        get_device_capacity(device)[0],
+        # Full (major, minor) dispatch + compile-target when overridden:
+        # Rubin (10, 7) tunes a different config space / smem budget than
+        # B200 (10, 0) despite sharing the SM100 kernel.
+        autotune_arch_key(device),
         getattr(transform_a, "semantic_digest", None),
         ta_names,
         non_tensor_epi_key,
