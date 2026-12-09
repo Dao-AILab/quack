@@ -103,12 +103,20 @@ def gemm(
     rounding_mode: int = RoundingMode.RN,
     sr_seed: int | Tensor = 0,
     use_tma_gather: bool = False,
+    breuse: bool = False,  # Rubin B-collector keep/reuse (sm_107-only)
     concat_layout: dict | None = None,
     num_warps: Optional[int] = None,
     # SFA/SFB: (l, rm/rn, rk, 32, 4, 4) blocked scale factors. For varlen_m, SFA is
     # M-padded (1, total_padded_rm, rk, 32, 4, 4) while SFB stays per-batch. For
     # varlen_k, BOTH are K-padded (1, rm/rn, total_padded_rk, 32, 4, 4); pad bytes
-    # may be arbitrary (the kernel skips the MMA instructions covering them).
+    # may be arbitrary for mxfp8 (any group K) and fp4 (every group K % 64 == 0),
+    # as the kernel skips all-pad narrow instructions (fp4 groups with K % 64 != 0
+    # end mid-instruction and need finite pad scales).
+    # For dense ragged K: non-breuse mxfp8 (any K) and mxfp4/nvfp4 (K % 64 == 0)
+    # skip all-pad instructions (falling back to narrow-K on Rubin when ragged),
+    # so arbitrary pad bytes are safe; callers whose K ends mid-instruction
+    # (fp4 K % 64 != 0, or explicit Rubin breuse with K % wide_inst_k != 0) must
+    # provide finite pad scales (BlockScaledOperand.quantize zero-pads them).
     # See AI/varlen_blockscaled_sf_layout.md.
     SFA: Optional[Tensor] = None,
     SFB: Optional[Tensor] = None,
@@ -191,6 +199,7 @@ def gemm(
         add_to_output,
         rounding_mode,
         use_tma_gather,
+        breuse,
         num_warps,
         concat_key,
         alpha_mode,
@@ -237,6 +246,7 @@ def gemm(
             add_to_output=add_to_output,
             rounding_mode=rounding_mode,
             use_tma_gather=use_tma_gather,
+            breuse=breuse,
             concat_layout=concat_key,
             num_warps=num_warps,
             SFA=SFA,
@@ -315,7 +325,8 @@ def _build_gemm_plan(
     add_to_output,
     rounding_mode,
     use_tma_gather,
-    concat_layout,  # already normalized to a sorted tuple
+    breuse=False,
+    concat_layout=(),  # already normalized to a sorted tuple
     num_warps,
     SFA,
     SFB,
@@ -577,6 +588,7 @@ def _build_gemm_plan(
         b_kn=b_kn,
         swap_ab=swap_ab,
         use_tma_gather=use_tma_gather,
+        breuse=breuse,
         concat_layout=concat_layout,
         sf_dtype=sf_dtype,
         sf_vec_size=sf_vec_size,

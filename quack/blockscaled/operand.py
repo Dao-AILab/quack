@@ -559,7 +559,11 @@ class BlockScaledOperand:
     Construction validates mode-independent invariants only. The qdata-shape <->
     scale-shape relation is intentionally NOT checked here: varlen operands use
     padded scale buffers whose shape depends on cu_seqlens; the coupling is
-    validated at GEMM dispatch time (``validate_blockscaled_sf``).
+    validated at GEMM dispatch time (``validate_blockscaled_sf``). External
+    callers passing pre-allocated scale buffers for dense ragged K ending
+    mid-MMA-instruction (fp4 K % 64 != 0, or explicit Rubin breuse with
+    K % wide_inst_k != 0) must fill unused K-pad scale slots with finite bytes
+    (``BlockScaledOperand.quantize`` zero-pads them).
     """
 
     qdata: torch.Tensor

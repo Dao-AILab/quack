@@ -760,6 +760,7 @@ class EpiMod(GemmMod):
         epi_key_overrides=None,  # {op_name: key} when the caller owns the key rule (scalar modes)
         b_kn: bool = False,  # B passed (k, n) / (l, k, n), relabeled at trace time (dense SM90+)
         use_tma_gather: bool = False,
+        breuse: bool = False,
         concat_layout=None,
         SFA=None,  # blockscaled scale factors, see quack.gemm
         SFB=None,
@@ -899,6 +900,7 @@ class EpiMod(GemmMod):
             rounding_mode,
             b_kn,
             use_tma_gather,
+            breuse,
             concat_key,
             tuple(post_init_attrs),
             tensor_key(SFA),
@@ -1175,7 +1177,7 @@ class EpiMod(GemmMod):
         # 2-CTA MMA (even cluster_M) each CTA of the pair owns half the M tile,
         # so M-tile-unit buffers count in cta_tile_M, not tile_M.
         cta_tile_M = cta_tile_shape_m(
-            tile_M, cluster_M, get_device_capacity(A.device)[0], blockscaled
+            tile_M, cluster_M, get_device_capacity(A.device)[0], blockscaled, breuse
         )
         active_sinks = []
         for sink_name in self.sinks:
@@ -1357,6 +1359,7 @@ class EpiMod(GemmMod):
             swap_ab=swap_ab,
             transform_a=transform_a,
             use_tma_gather=use_tma_gather,
+            breuse=breuse,
             concat_layout=slot_concat,
             sf_dtype=sf_dtype,
             sf_vec_size=sf_vec_size,
@@ -1576,7 +1579,9 @@ class EpiMod(GemmMod):
             op = self.sinks[name]
             if epi_args.get(name) is not None:
                 continue
-            cta_tile_m = cta_tile_shape_m(config.tile_m, config.cluster_m, cap_major, blockscaled)
+            cta_tile_m = cta_tile_shape_m(
+                config.tile_m, config.cluster_m, cap_major, blockscaled, config.breuse
+            )
             shape = op.sink_alloc_shape(
                 lead,
                 n,
@@ -1599,7 +1604,11 @@ class EpiMod(GemmMod):
             finalize_varlen = getattr(op, "host_finalize_varlen", None)
             if finalize_varlen is not None:
                 tile_m = cta_tile_shape_m(
-                    plan.tile_M, plan.cluster_M, plan.device_capacity_major, plan.blockscaled
+                    plan.tile_M,
+                    plan.cluster_M,
+                    plan.device_capacity_major,
+                    plan.blockscaled,
+                    plan.breuse,
                 )
                 return finalize_varlen(buf, cu_seqlens_m, tile_m)
         finalize = getattr(op, "host_finalize", None)
@@ -1674,6 +1683,7 @@ class EpiMod(GemmMod):
             split_k=eff_sk,
             split_k_mode=ctx.get("split_k_mode", SplitKMode.SERIAL),
             use_tma_gather=config.use_tma_gather,
+            breuse=config.breuse,
             concat_layout=ctx.get("concat_layout"),
             transform_a=ctx.get("transform_a"),
             transform_sf=ctx.get("transform_sf"),
@@ -2147,6 +2157,7 @@ class EpiMod(GemmMod):
                 self._validate_explicit_config(
                     config,
                     A=A,
+                    B=B,
                     transform_a=transform_a,
                     n_full=n_override,
                     m=lead[-1],
@@ -2157,6 +2168,7 @@ class EpiMod(GemmMod):
                     A_idx=A_idx,
                     SFA=SFA,
                     b_kn=b_kn,
+                    concat_layout=concat_layout,
                     sfd=sfd_active,
                     sfd_col=sfd_col_active,
                     sfd_min_tile_n=sfd_min_tile_n,
@@ -2225,6 +2237,7 @@ class EpiMod(GemmMod):
         config,
         *,
         A,
+        B=None,
         transform_a,
         n_full,
         m,
@@ -2234,6 +2247,7 @@ class EpiMod(GemmMod):
         A_idx,
         SFA,
         b_kn,
+        concat_layout=None,
         sfd,
         sfd_col,
         sfd_min_tile_n=32,
@@ -2245,21 +2259,31 @@ class EpiMod(GemmMod):
     ):
         from quack.gemm_runtime.autotune import config_valid
 
-        cap = get_device_capacity(A.device)[0]
+        cap, device_minor = get_device_capacity(A.device)
+        k_logical = (
+            A.shape[-1] * (2 if A.dtype == torch.float4_e2m1fn_x2 else 1)
+            if cu_seqlens_k is None
+            else None
+        )
         if config_valid(
             config,
             device_capacity=cap,
+            device_minor=device_minor,
             mod=self,
             transform_a=transform_a,
             n_full=n_full,
             m=m,
             n=n,
+            k=k_logical,
             lead=lead,
             num_seqs=None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1,
             gather_A=A_idx is not None,
             varlen_m=cu_seqlens_m is not None,
             varlen_k=cu_seqlens_k is not None,
             blockscaled=SFA is not None,
+            a_dtype=A.dtype,
+            b_dtype=None if B is None else B.dtype,
+            concat_layout=bool(concat_layout),
             b_kn=b_kn,
             sfd=sfd,
             sfd_col=sfd_col,
@@ -2368,6 +2392,7 @@ class EpiMod(GemmMod):
             self._validate_explicit_config(
                 config,
                 A=A,
+                B=B,
                 transform_a=transform_a,
                 n_full=n_full_plan,
                 m=lead_plan[-1],
@@ -2378,6 +2403,7 @@ class EpiMod(GemmMod):
                 A_idx=A_idx,
                 SFA=SFA,
                 b_kn=b_kn,
+                concat_layout=concat_layout,
                 sfd=sfd_plan,
                 sfd_col=sfd_col_plan,
                 sfd_min_tile_n=sfd_min_tile_n_plan,
@@ -2701,6 +2727,8 @@ class StaticEpi:
         epi_key_overrides=None,
     ):
         cfg = config if config is not None else default_config(A.device)
+        if cfg.swap_ab:
+            raise ValueError("StaticEpi does not support swap_ab (B arrives dispatch-shaped)")
         dyn = dynamic_scheduler or cfg.is_dynamic_persistent
         gemm_plan = build_gemm_epi_plan(
             self.GemmCls,
@@ -2717,6 +2745,7 @@ class StaticEpi:
             num_warps=cfg.num_warps,
             cluster_M=cfg.cluster_m,
             cluster_N=cfg.cluster_n,
+            cluster_K=cfg.cluster_k,
             pingpong=cfg.pingpong,
             persistent=True,
             is_dynamic_persistent=dyn,
@@ -2725,6 +2754,9 @@ class StaticEpi:
             varlen_k=varlen_k,
             gather_A=gather_A,
             b_kn=b_kn,
+            use_tma_gather=cfg.use_tma_gather,
+            split_k=cfg.split_k,
+            breuse=cfg.breuse,
         )
         return EpiPlan(
             gemm_plan=gemm_plan,

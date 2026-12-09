@@ -255,15 +255,15 @@ class TmemStruct:
         for name, num_cols in field_cols.items():
             self._offsets[name] = offset
             offset += num_cols
-        num_cols = 32
-        while num_cols < offset:
-            num_cols *= 2
-        max_cols = cute.arch.get_max_tmem_alloc_cols("sm_100")
-        assert num_cols <= max_cols, (
-            f"TMEM plan needs {offset} cols ({field_cols}); "
-            f"power-of-2 allocation {num_cols} exceeds the {max_cols}-col capacity"
-        )
-        self.num_cols = num_cols
+        # Compile-target capacity (Rubin 576, else SM10x 512); a non-SM10x
+        # proxy target clamps to the family baseline. Above 512 cols (Rubin),
+        # tcgen05.alloc.exclusive allows 32-col multiples (544, 576).
+        from quack.cute_dsl_utils import pin_cpu_only_dsl_arch, round_tmem_alloc_cols
+
+        pin_cpu_only_dsl_arch()
+        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+        cap = (arch.major, arch.minor) if arch.major in (10, 11) else (10, 0)
+        self.num_cols = round_tmem_alloc_cols(offset, cap)
 
     def col_offset(self, name: str) -> int:
         return self._offsets[name]
