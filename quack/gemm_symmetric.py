@@ -59,7 +59,7 @@ class GemmSymmetricMixin(GemmDefaultEpiMixin):
         beta: Optional[Float32 | cute.Tensor] = None
         sr_seed: Optional[Int32 | cute.Tensor] = None
 
-    def get_scheduler_class(self, varlen_m: bool = False):
+    def get_scheduler_class(self, varlen_m: bool = False, varlen_n: bool = False):
         return TriangularTileScheduler
 
     def rotate_batch_last(self, mA, mB, mD, mC, epilogue_args, append_batch_if_2d=False):

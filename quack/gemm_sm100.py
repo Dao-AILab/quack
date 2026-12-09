@@ -11,6 +11,15 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
+from quack.umma_dynamic import (
+    instr_desc_f16,
+    instr_desc_mxf4nvf4,
+    instr_desc_mxf8f6f4,
+    tcgen05_fence_after_thread_sync,
+    umma_f16_2sm,
+    umma_mxf4nvf4_2sm,
+    umma_mxf8f6f4_2sm,
+)
 import cutlass.pipeline as pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 import cutlass.utils.blackwell_helpers as sm100_utils
@@ -442,6 +451,8 @@ class GemmSm100(GemmTmaBase):
             and kind in (MmaKind.F8F6F4, MmaKind.MXF8F6F4, MmaKind.MXF4NVF4)
             # varlen_k groups may end mid wide instruction, whose pad scale is arbitrary.
             and not (kind is MmaKind.MXF8F6F4 and self.varlen_k)
+            # varlen_n's runtime-N instructions (umma_dynamic) are the 256-bit forms.
+            and not self.varlen_n
             # TMA-unpacked fp4/fp6 operands give wrong results with the 512-bit forms.
             and not (self.a_unpack or self.b_unpack)
             and self.mma_tiler[0] == (256 if self.use_2cta_instrs else 128)
@@ -483,6 +494,47 @@ class GemmSm100(GemmTmaBase):
             mma_inst_shape_n,
             self.mma_inst_bits_k // self.mma_kind.k_element_bits,
         )
+        # varlen_n: each tile's MMAs carry a runtime instruction descriptor with N = its block's
+        # rows rounded to 16 (quack.umma_dynamic); the compiled tiled_mma only sizes smem / tmem.
+        self.varlen_n_granule = 16
+        if const_expr(varlen_args.mCuSeqlensN is not None):
+            assert self.mma_tiler[1] <= 256 and self.cluster_shape_mnk[1] == 1, (
+                "varlen_n needs tile_n <= 256 (one MMA instruction) and cluster_n == 1"
+            )
+            if self.blockscaled:
+                # B's scale factors live in per-block atoms (VarlenManager.offset_block_SFB): every
+                # tile's SF window starts at an atom boundary, so no misaligned-start correction.
+                self.sfb_n_atom_misaligned = False
+            mxfp8 = (
+                self.blockscaled
+                and self.a_dtype == self.b_dtype == cutlass.Float8E4M3FN
+                and self.sf_dtype == cutlass.Float8E8M0FNU
+                and self.sf_vec_size == 32
+            )
+            nvfp4 = (
+                self.blockscaled
+                and self.a_dtype is cutlass.Float4E2M1FN
+                and self.b_dtype is cutlass.Float4E2M1FN
+                and self.sf_dtype == cutlass.Float8E4M3FN
+                and self.sf_vec_size == 16
+            )
+            assert (
+                (
+                    mxfp8
+                    or nvfp4
+                    or (
+                        self.a_dtype in (cutlass.BFloat16, cutlass.Float16)
+                        and self.b_dtype in (cutlass.BFloat16, cutlass.Float16)
+                    )
+                )
+                and self.acc_dtype == cutlass.Float32
+                and self.use_2cta_instrs
+                and self.a_major_mode == cute.nvgpu.OperandMajorMode.K
+                and self.b_major_mode == cute.nvgpu.OperandMajorMode.K
+            ), (
+                "varlen_n: bf16/f16, mxfp8 (e4m3, ue8m0 per 32) or nvfp4 (e2m1, ue4m3 per 16) "
+                "K-major operands, f32 accumulator, 2-CTA MMA"
+            )
         if const_expr(self.blockscaled):
             # Per-architecture support gate: each GemmSmXXX owns the asserts for
             # the (A, B, SF, D) dtype combinations it implements.
@@ -560,13 +612,18 @@ class GemmSm100(GemmTmaBase):
             # 2-TMEM-col (64-N) aligned (odd col offsets +1/+3 trap with
             # CUDA_ERROR_MISALIGNED_ADDRESS), so odd multiples of 32 (32 for N>32,
             # 96, 160, 224) are hardware-blocked without repacking SFB in SMEM.
+            # varlen_n: every block's SFB window starts on an atom and the MMA N is dynamic
+            # (16-granular), so the tile only bounds the window: any multiple of 16.
+            n_granule = 16 if varlen_args.mCuSeqlensN is not None else 64
             assert (
-                self.cta_tile_shape_mnk[1] % 64 == 0 and 64 <= self.cta_tile_shape_mnk[1] <= 256
+                self.cta_tile_shape_mnk[1] % n_granule == 0
+                and 64 <= self.cta_tile_shape_mnk[1] <= 256
             ), (
-                f"blockscaled tile_n must be a multiple of 64 in [64, 256], "
+                f"blockscaled tile_n must be a multiple of {n_granule} in [64, 256], "
                 f"got {self.cta_tile_shape_mnk[1]}"
             )
-            self.sfb_n_atom_misaligned = (self.cta_tile_shape_mnk[1] // 64) % 2 == 1
+            if const_expr(varlen_args.mCuSeqlensN is None):
+                self.sfb_n_atom_misaligned = (self.cta_tile_shape_mnk[1] // 64) % 2 == 1
 
         # Compute cluster layout
         self.cluster_layout_vmnk = cute.tiled_divide(
@@ -1046,10 +1103,32 @@ class GemmSm100(GemmTmaBase):
         assert (varlen_args.mAIdx is not None) == self.gather_A
         varlen_m = varlen_args.mCuSeqlensM is not None
         varlen_k = varlen_args.mCuSeqlensK is not None
+        varlen_n = varlen_args.mCuSeqlensN is not None
         # Stash for epilogue ops (epi_to_underlying_arguments runs later and
         # SFD needs the varlen mode to shape its logical scale layout).
         self.varlen_m = varlen_m
         self.varlen_k = varlen_k
+        self.varlen_n = varlen_n
+        if const_expr(varlen_n):
+            assert not self.gather_A, "varlen_n does not support gather_A"
+            assert not any(
+                getattr(epilogue_args, op.name, None) is not None
+                and not op.is_tile_store()
+                and getattr(op, "fn_port", None)
+                != "scalar"  # a scalar reads no row / block coordinate
+                and getattr(op, "quant_output", "D")
+                == "D"  # an aux's quantize codec offsets by block itself
+                # row vectors and row-vector sinks fold the block's column origin themselves
+                and not (
+                    getattr(op, "dim", None) == 1
+                    and getattr(op, "fn_port", None) in ("row", "sink")
+                )
+                # column vectors index M (the weight's rows, per sequence), which is not ragged
+                and not (getattr(op, "dim", None) == 0 and getattr(op, "fn_port", None) == "col")
+                for op in getattr(type(self), "_epi_ops", ())
+            ), (
+                "varlen_n supports tile-store ops, scalars, their quantize codecs, row and column vectors"
+            )
 
         # Setup attributes that dependent on gemm inputs
         self._setup_attributes(epilogue_args, varlen_args)
@@ -1071,6 +1150,8 @@ class GemmSm100(GemmTmaBase):
             mSFA = cute.make_tensor(mSFA.iterator, sfa_layout)
             if const_expr(cute.rank(mB) == 3):
                 sfb_shape = mB.shape
+            elif const_expr(varlen_n):  # mB is (total_n, k); SFB is the per-block atoms
+                sfb_shape = (mSFB.shape[1] * 128, mB.shape[1])
             else:  # varlen_k: mB is (n, total_k)
                 sfb_shape = (mB.shape[0], mSFB.shape[2] * (self.sf_vec_size * 4))
             sfb_layout = tile_atom_to_shape_SF_strided(sfb_shape, self.sf_vec_size, mSFB.stride)
@@ -1130,7 +1211,7 @@ class GemmSm100(GemmTmaBase):
             tma_tensor_d,
             tma_atom_c,
             tma_tensor_c,
-        ) = self.make_tma_epilogue_atoms_and_tensors(mD, mC, epilogue_args, varlen_m)
+        ) = self.make_tma_epilogue_atoms_and_tensors(mD, mC, epilogue_args, varlen_m, varlen_n)
 
         epilogue_params = self.epi_to_underlying_arguments(epilogue_args)
         varlen_params = VarlenManager.to_underlying_arguments(varlen_args)
@@ -1145,7 +1226,7 @@ class GemmSm100(GemmTmaBase):
             c_smem_layout = cute.slice_(self.epi_c_smem_layout_staged, (None, None, 0))
             self.epi_load_bytes_per_stage += cute.size_in_bytes(self.c_dtype, c_smem_layout)
 
-        TileSchedulerCls = self.get_scheduler_class(varlen_m=varlen_m)
+        TileSchedulerCls = self.get_scheduler_class(varlen_m=varlen_m, varlen_n=varlen_n)
         tile_sched_args = self.get_scheduler_arguments(
             mA, mB, mD, scheduler_args, varlen_args, epilogue_args
         )
@@ -1345,6 +1426,7 @@ class GemmSm100(GemmTmaBase):
         varlen_m = const_expr(varlen_params.cu_seqlens_m is not None)
         varlen_k = const_expr(varlen_params.cu_seqlens_k is not None)
         assert not (varlen_m and varlen_k)
+        assert not (varlen_params.cu_seqlens_n is not None and (varlen_m or varlen_k))
         if const_expr(self.gather_A):
             assert varlen_m or varlen_k
         has_D = const_expr(mD_mnl is not None)
@@ -1812,13 +1894,26 @@ class GemmSm100(GemmTmaBase):
                     batch_idx, split_idx = tile_coord_mnkl[3], tile_coord_mnkl[2]
                     copy_C = None
                     if const_expr(has_C):
+                        if const_expr(varlen_manager.varlen_n):
+                            # C ragged to the block's columns (as the D store); the n coordinate is folded in
+                            mC_blk = varlen_manager.offset_block_epi(
+                                mC_mnl,
+                                batch_idx,
+                                tile_coord_mnkl[1],
+                                self.cta_tile_shape_mnk[1],
+                                self.varlen_n_granule,
+                            )
+                            coord_C = (tile_coord_mnkl[0], Int32(0), *tile_coord_mnkl[2:])
+                        else:
+                            mC_blk = varlen_manager.offset_batch_epi(mC_mnl, batch_idx)
+                            coord_C = tile_coord_mnkl
                         copy_C_fn, _, _ = self.epilog_gmem_copy_and_partition(
                             tma_atom_c,
-                            varlen_manager.offset_batch_epi(mC_mnl, batch_idx),
+                            mC_blk,
                             self.cta_tile_shape_mnk[:2],
                             epi_tile,
                             sC,
-                            tile_coord_mnkl,
+                            coord_C,
                         )
                         copy_C = copy_utils.tma_producer_copy_fn(copy_C_fn, epi_pipeline)
                     tile_load_copy_fns = self.epi_tile_load_g2s_copy_fns(
@@ -1990,6 +2085,16 @@ class GemmSm100(GemmTmaBase):
                     if k_tile_start + k_tile_cnt != k_tile_total:
                         sf_valid_insts = Int32(0)
                 iket.range_push("mma")
+                n_inst = None
+                if const_expr(varlen_manager.varlen_n):
+                    # varlen_n: the tile's MMAs at the block's rows rounded to 16, a runtime N
+                    n_valid = varlen_manager.block_n_valid(
+                        batch_idx,
+                        tile_coord_mnkl[1],
+                        self.cta_tile_shape_mnk[1],
+                        self.varlen_n_granule,
+                    )
+                    n_inst = self.varlen_n_inst(n_valid)
                 ab_consumer_state, acc_producer_state, tiled_mma = self.mma(
                     ab_pipeline,
                     acc_pipeline,
@@ -2007,6 +2112,7 @@ class GemmSm100(GemmTmaBase):
                     copy_s2t_sfa,
                     copy_s2t_sfb,
                     sf_valid_insts,
+                    n_inst,
                 )
                 iket.range_pop()
                 # Advance to next tile
@@ -2099,13 +2205,26 @@ class GemmSm100(GemmTmaBase):
                     d_batch_idx = batch_idx
                     if const_expr(self.split_k > 1 and self.split_k_mode == SplitKMode.SEPARATE):
                         d_batch_idx = tile_scheduler.get_combined_batch_idx(batch_idx, split_idx)
+                    if const_expr(varlen_manager.varlen_n):
+                        # D ragged to the block's columns; the n coordinate is folded in
+                        mD_blk = varlen_manager.offset_block_epi(
+                            mD_mnl,
+                            d_batch_idx,
+                            tile_coord_mnkl[1],
+                            self.cta_tile_shape_mnk[1],
+                            self.varlen_n_granule,
+                        )
+                        coord_D = (tile_coord_mnkl[0], Int32(0), *tile_coord_mnkl[2:])
+                    else:
+                        mD_blk = varlen_manager.offset_batch_epi(mD_mnl, d_batch_idx)
+                        coord_D = tile_coord_mnkl
                     copy_D, _, _ = self.epilog_gmem_copy_and_partition(
                         tma_atom_d,
-                        varlen_manager.offset_batch_epi(mD_mnl, d_batch_idx),
+                        mD_blk,
                         self.cta_tile_shape_mnk[:2],
                         epi_tile,
                         sD,
-                        tile_coord_mnkl,
+                        coord_D,
                     )
 
                 copy_C = None  # We're using a separate warp to load C
@@ -2282,11 +2401,42 @@ class GemmSm100(GemmTmaBase):
             )
         if const_expr(tma_atom_b is not None):
             # (bN, bK, RestK)
-            gB_nk = cute.local_tile(
-                varlen_manager.offset_batch_B(mB_nkl, batch_idx),
-                cute.select(self.mma_tiler, [1, 2]),
-                (mma_tile_coord_mnl[1], None),
-            )
+            if const_expr(varlen_manager.varlen_n):
+                # Even split: the tile starts at its block's first row (see VarlenManager).
+                # A 2-CTA MMA of N rows takes B rows [0, N/2) from CTA 0 and [N/2, N) from
+                # CTA 1, but partition_B slices the pair at tile_n/2: shift CTA 1's origin
+                # back so the MMA's second half is the block's rows [N/2, N).
+                n_valid = varlen_manager.block_n_valid(
+                    batch_idx,
+                    mma_tile_coord_mnl[1],
+                    self.cta_tile_shape_mnk[1],
+                    self.varlen_n_granule,
+                )
+                row_shift = Int32(0)
+                if const_expr(self.use_2cta_instrs):
+                    row_shift = (
+                        geo.coord_vmnk[0]
+                        * (self.varlen_n_inst(n_valid) - self.cta_tile_shape_mnk[1])
+                        // 2
+                    )
+                gB_nk = cute.local_tile(
+                    varlen_manager.offset_block_B(
+                        mB_nkl,
+                        batch_idx,
+                        mma_tile_coord_mnl[1],
+                        self.cta_tile_shape_mnk[1],
+                        self.varlen_n_granule,
+                        row_shift,
+                    ),
+                    cute.select(self.mma_tiler, [1, 2]),
+                    (0, None),
+                )
+            else:
+                gB_nk = cute.local_tile(
+                    varlen_manager.offset_batch_B(mB_nkl, batch_idx),
+                    cute.select(self.mma_tiler, [1, 2]),
+                    (mma_tile_coord_mnl[1], None),
+                )
             # (MMA, MMA_N, MMA_K, RestK)
             copy_B, _, _ = copy_utils.tma_get_copy_fn(
                 tma_atom_b,
@@ -2319,15 +2469,19 @@ class GemmSm100(GemmTmaBase):
             # Trick 1 (TMA whole-atom offset): shift mSFB's outer 128-N
             # atom mode to pid_n*tile_n//128, then tile a round_up(tile_n, 128)
             # window at coord 0 (handles tile_n=64/128/192/256 uniformly).
-            sfb_first_atom = (mma_tile_coord_mnl[1] * (self.cta_tile_shape_mnk[1] // 64)) >> 1
-            gSFB_nk = cute.local_tile(
-                cute.domain_offset(
+            sfb_window_n = cute.round_up(self.mma_tiler[1], 128)
+            if const_expr(varlen_manager.varlen_n):
+                # Per-block SF atoms: the block's window starts at its own atoms.
+                gSFB_atoms = varlen_manager.offset_block_SFB(
+                    mSFB_nkl, batch_idx, mma_tile_coord_mnl[1], self.cta_tile_shape_mnk[1]
+                )
+            else:
+                sfb_first_atom = (mma_tile_coord_mnl[1] * (self.cta_tile_shape_mnk[1] // 64)) >> 1
+                gSFB_atoms = cute.domain_offset(
                     ((None, sfb_first_atom), None),
                     varlen_manager.offset_batch_SFB(mSFB_nkl, batch_idx),
-                ),
-                (cute.round_up(self.mma_tiler[1], 128), self.mma_tiler[2]),
-                (0, None),
-            )
+                )
+            gSFB_nk = cute.local_tile(gSFB_atoms, (sfb_window_n, self.mma_tiler[2]), (0, None))
             copy_SFB, _, _ = copy_utils.tma_get_copy_fn(
                 tma_atom_sfb,
                 cta_coord=geo.sfb_coord_vmnk[1],
@@ -2514,6 +2668,53 @@ class GemmSm100(GemmTmaBase):
         return ab_producer_state, a_prefetch_consumer_state
 
     @cute.jit
+    def varlen_n_inst(self, n_valid: Int32) -> Int32:
+        """varlen_n: the MMA-N a block of n_valid rows runs at, the rows rounded to 16. The B
+        load's CTA split and the MMA both use it."""
+        return cutlass.max(cute.ceil_div(n_valid, 16) * 16, Int32(16))
+
+    @cute.jit
+    def umma_dynamic_n(
+        self,
+        acc: cute.Tensor,
+        tCrA: cute.Tensor,
+        tCrB: cute.Tensor,
+        n_inst: Int32,
+        accumulate: Int32,
+        tCtSFA: Optional[cute.Tensor] = None,
+        tCtSFB: Optional[cute.Tensor] = None,
+    ):
+        """cute.gemm(tiled_mma, acc, tCrA, tCrB, acc) at a runtime N: the same operands (the
+        k-block's smem descriptors, the accumulator, its SF tmem when blockscaled), issued as
+        tcgen05.mma.cta_group::2 with an instruction descriptor of N = n_inst (the pair's MMA
+        reads each CTA's first n_inst / 2 B rows)."""
+        tmem_addr = acc.iterator.toint()
+        a_desc = tcgen05.smem_descriptor_to_int(tCrA.iterator)
+        b_desc = tcgen05.smem_descriptor_to_int(tCrB.iterator)
+        with cute.arch.elect_one():
+            if const_expr(self.blockscaled):
+                sfa_addr = tCtSFA.iterator.toint()
+                sfb_addr = tCtSFB.iterator.toint()
+                if const_expr(self.a_dtype is cutlass.Float4E2M1FN):
+                    idesc = instr_desc_mxf4nvf4(n_inst, self.mma_tiler[0])
+                    umma_mxf4nvf4_2sm(
+                        tmem_addr, a_desc, b_desc, idesc, sfa_addr, sfb_addr, accumulate
+                    )
+                else:
+                    idesc = instr_desc_mxf8f6f4(n_inst, self.mma_tiler[0])
+                    umma_mxf8f6f4_2sm(
+                        tmem_addr, a_desc, b_desc, idesc, sfa_addr, sfb_addr, accumulate
+                    )
+            else:
+                idesc = instr_desc_f16(
+                    n_inst,
+                    self.mma_tiler[0],
+                    self.a_dtype == cutlass.BFloat16,
+                    self.b_dtype == cutlass.BFloat16,
+                )
+                umma_f16_2sm(tmem_addr, a_desc, b_desc, idesc, accumulate)
+
+    @cute.jit
     def mma(
         self,
         ab_pipeline: cutlass.pipeline.PipelineAsync,
@@ -2532,8 +2733,11 @@ class GemmSm100(GemmTmaBase):
         copy_s2t_sfa: Optional[Callable] = None,
         copy_s2t_sfb: Optional[Callable] = None,
         sf_valid_insts_last_tile: Optional[Int32] = None,
+        # varlen_n: the tile's MMA N (varlen_n_inst); None = the compiled tiled_mma's N.
+        n_inst: Optional[Int32] = None,
     ) -> Tuple[cutlass.pipeline.PipelineState, cutlass.pipeline.PipelineState, cute.TiledMma]:
         blockscaled = const_expr(copy_s2t_sfa is not None)
+        dynamic_n = const_expr(n_inst is not None)
         if const_expr(blockscaled):
             assert all(x is not None for x in (tCtSFA, tCtSFB))
             assert copy_s2t_sfb is not None
@@ -2580,6 +2784,8 @@ class GemmSm100(GemmTmaBase):
                         ab_pipeline.sync_object_full.get_barrier(ab_consumer_state.index),
                         ab_consumer_state.phase,
                     )
+                if const_expr(dynamic_n):
+                    tcgen05_fence_after_thread_sync()
                 #  Copy SFA/SFB from smem to tmem
                 if const_expr(blockscaled):
                     copy_s2t_sfa(ab_consumer_state.index)
@@ -2605,7 +2811,26 @@ class GemmSm100(GemmTmaBase):
                         num_mma_insts = sf_valid_insts_last_tile
                 for k_blk_idx in cutlass.range(num_k_blocks, unroll_full=True):
                     k_blk_coord = (None, None, k_blk_idx, ab_consumer_state.index)
-                    if const_expr(blockscaled):
+                    if const_expr(dynamic_n):
+                        # varlen_n: the same MMA at a runtime N; the tile's first one overwrites
+                        issue = Boolean(True)
+                        if const_expr(skip_sf_pad_insts):
+                            issue = k_blk_idx < num_mma_insts
+                        if issue:
+                            sfa, sfb = None, None
+                            if const_expr(blockscaled):
+                                sfa = tCtSFA[(None, None, k_blk_idx)]
+                                sfb = tCtSFB[(None, None, k_blk_idx)]
+                            self.umma_dynamic_n(
+                                acc,
+                                tCrA[k_blk_coord],
+                                tCrB[k_blk_coord],
+                                n_inst,
+                                cutlass.min(k_tile + k_blk_idx, Int32(1)),
+                                sfa,
+                                sfb,
+                            )
+                    elif const_expr(blockscaled):
                         # Set SFA/SFB tensor to tiled_mma
                         sf_kblock_coord = (None, None, k_blk_idx)
                         if const_expr(skip_sf_pad_insts):

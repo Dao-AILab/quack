@@ -308,6 +308,7 @@ def _compile_gemm_epi(
     sfa_batched=None,
     sfb_batched=None,
     num_warps=None,
+    varlen_n=False,
 ):
     """Compile one epilogue-GEMM variant against fake symbolic tensors.
 
@@ -354,6 +355,7 @@ def _compile_gemm_epi(
             packed_cd=packed_cd,
             a_mma_dtype=a_mma_dtype,
             b_mma_dtype=b_mma_dtype,
+            varlen_n=varlen_n,
         )
         if split_k > 1 and split_k_mode == SplitKMode.SEPARATE:
             # D is the f32 partials workspace; its batch extent is l * split_k,
@@ -394,14 +396,17 @@ def _compile_gemm_epi(
         has_ag=has_ag,
     )
     aidx_len = m if varlen_m else (k if varlen_k else None)
-    varlen_args = make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len)
+    varlen_args = make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len, varlen_n=varlen_n)
     if sf_dtype is not None:
         sfa_b = sf_batched if sfa_batched is None else sfa_batched
         sfb_b = sf_batched if sfb_batched is None else sfb_batched
         mSFA = make_fake_sf_tensor(
             sf_dtype, 1 if (varlen_m or varlen_k) else (l if sfa_b else None)
         )
-        mSFB = make_fake_sf_tensor(sf_dtype, 1 if varlen_k else (l if sfb_b else None))
+        # varlen_n: SFB is the per-block atoms, batch 1
+        mSFB = make_fake_sf_tensor(
+            sf_dtype, 1 if (varlen_k or varlen_n) else (l if sfb_b else None)
+        )
     else:
         mSFA, mSFB = None, None
     post_init = None
@@ -687,6 +692,7 @@ def build_gemm_epi_plan(
     split_k_mode=SplitKMode.SERIAL,
     transform_a=None,
     use_d_as_c=False,
+    varlen_n=False,  # the swap-AB grouped GEMM: A (l, m, k), B (total_n, k), D (m, total_n)
 ) -> GemmEpiPlan:
     """Derive majors/dtypes/epi keys from tensor metadata and compile (or hit
     the jit cache). Variant wrappers call this after their validation asserts."""
@@ -869,6 +875,7 @@ def build_gemm_epi_plan(
         sfa_batched=sfa_batched,
         sfb_batched=sfb_batched,
         num_warps=num_warps,
+        varlen_n=varlen_n,
     )
 
     cluster_size = cluster_M * cluster_N * cluster_K
@@ -957,6 +964,7 @@ def run_gemm_epi_plan(
     SFA=None,
     SFB=None,
     split_k_buffers=None,
+    cu_seqlens_n=None,
 ) -> None:
     """Launch a resolved plan: only per-call pointers and scalar values here.
 
@@ -1081,7 +1089,7 @@ def run_gemm_epi_plan(
             plan, tile_count_semaphore, batch_idx_permute=batch_idx_permute, ag_args=ag_args, A=A
         )
     )
-    varlen_args = make_varlen_args(cu_seqlens_m, cu_seqlens_k, A_idx)
+    varlen_args = make_varlen_args(cu_seqlens_m, cu_seqlens_k, A_idx, cu_seqlens_n=cu_seqlens_n)
     launch_gemm(plan, A, B, D_gemm, C_gemm, epi_args, scheduler_args, varlen_args, SFA, SFB)
 
     if staged_ws is not None:
