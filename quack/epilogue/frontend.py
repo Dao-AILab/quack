@@ -69,7 +69,11 @@ guesses about vectorization.
   statistics must see is explicit duplicate math in fn2 — by design.
 * VARLEN: pass ``cu_seqlens_m`` (and ``A_idx`` for gather); operands/outputs
   are (total_m, ...) shaped, colvecs rank-1. No prepass or TileLoad under
-  varlen yet.
+  varlen yet. ``cu_seqlens_n`` is the swap-AB grouped GEMM:
+  A (num_seqs, m, k) per-sequence weights, B (total_n, k) the flattened rows,
+  D / tile outputs (m, total_n) m-major, a gated mod pairs over M rows; scalar
+  operands only (SM100). Blockscaled: SFA per sequence, SFB in per-block atoms
+  (``validate_blockscaled_sf``).
 
 Value ports (how new ops join the fn dataflow)
 ----------------------------------------------
@@ -268,7 +272,7 @@ _KIND_TO_OP = {
 }
 
 
-def _infer_kind(name, value, m, n, varlen_m=False):
+def _infer_kind(name, value, m, n, varlen_m=False, varlen_n=False):
     if not isinstance(value, torch.Tensor):  # python number or SymInt/SymFloat
         return "scalar"
     if value.ndim == 0 or value.numel() == 1:
@@ -278,14 +282,16 @@ def _infer_kind(name, value, m, n, varlen_m=False):
     inner = value.shape[-1]
     if value.ndim <= 2 and inner in (m, n):
         if value.ndim == 1:
-            # Rank-1 vectors are the varlen colvec form: (total_m,), offset per
-            # segment via cu_seqlens on the device side.
-            if not (varlen_m and inner == m):
-                raise ValueError(
-                    f"operand '{name}': rank-1 vectors are varlen colvecs (total_m,); "
-                    f"dense calls pass (l, dim)"
-                )
-            return "col"
+            # Rank-1 vectors are the varlen forms: (total_m,) colvecs under varlen_m, (total_n,)
+            # rowvecs under varlen_n, offset per segment / block on the device side.
+            if varlen_m and inner == m:
+                return "col"
+            if varlen_n and inner == n:
+                return "row"
+            raise ValueError(
+                f"operand '{name}': rank-1 vectors are varlen vectors ((total_m,) colvecs, "
+                f"(total_n,) rowvecs); dense calls pass (l, dim)"
+            )
         if m == n:
             raise ValueError(
                 f"operand '{name}': m == n makes row/col inference ambiguous; "
@@ -545,6 +551,7 @@ class EpiMod(GemmMod):
         rounding,
         arg_forms,
         add_to_output,
+        pair_dim="n",  # before the optional actives: mint keys are positional
         active_outputs=None,
         active_sinks=None,
     ):
@@ -574,6 +581,9 @@ class EpiMod(GemmMod):
                 eff_outputs,
                 eff_sinks,
             )
+        # pair_dim "m": acc pairs over M rows (swap-AB gated, see TileStore pair_dim)
+        if pair_dim != "n":
+            key += (pair_dim,)
         cls = self._minted.get(key)
         if cls is not None:
             return cls
@@ -595,7 +605,7 @@ class EpiMod(GemmMod):
         for out_name in eff_outputs:
             op = self.output_ops.get(out_name)
             if op is None:
-                op = TileStore(out_name, gated=paired_acc)
+                op = TileStore(out_name, gated=paired_acc, pair_dim=pair_dim)
             elif paired_acc and not op.gated:
                 raise ValueError(f"output op {out_name!r} must be gated in acc_pair mode")
             epi_ops.append(op)
@@ -657,6 +667,7 @@ class EpiMod(GemmMod):
                 "_epi_mod_outputs": eff_outputs,
                 "_epi_mod_sinks": eff_sinks,
                 "_epi_mod_group_n": 2 if paired_acc else 1,
+                "_epi_mod_pair_dim": pair_dim,
                 "_epi_mod_packed_cd": packed_c,
                 "_epi_mod_prepass_fn": staticmethod(self.prepass) if self.prepass else None,
                 "_epi_mod_prepass_operands": prepass_sig,
@@ -711,6 +722,7 @@ class EpiMod(GemmMod):
         cu_seqlens_m=None,
         cu_seqlens_k=None,
         A_idx=None,
+        cu_seqlens_n=None,  # the swap-AB grouped GEMM (see VARLEN in the module docstring)
         rounding_mode: int = RoundingMode.RN,
         epi_key_overrides=None,  # {op_name: key} when the caller owns the key rule (scalar modes)
         b_kn: bool = False,  # B passed (k, n) / (l, k, n), relabeled at trace time (dense SM90+)
@@ -756,6 +768,7 @@ class EpiMod(GemmMod):
         if varlen_m and varlen_k:
             raise ValueError("Only one of cu_seqlens_m and cu_seqlens_k may be specified")
         gather_A = A_idx is not None
+        varlen_n = cu_seqlens_n is not None
         blockscaled = SFA is not None
         concat_key = tuple(sorted(concat_layout)) if concat_layout else ()
         owned_fmt = None
@@ -771,7 +784,7 @@ class EpiMod(GemmMod):
             transform_a = as_transform_mod(transform_a)
             owned_fmt = transform_a.owned_fmt
             transform_key = transform_a.plan_key()
-            if varlen or gather_A or blockscaled or concat_key or dist_op is not None:
+            if varlen or varlen_n or gather_A or blockscaled or concat_key or dist_op is not None:
                 raise ValueError("transform_a: plain dense GEMM only")
             if swap_ab:
                 raise ValueError("transform_a + swap_ab: not supported")
@@ -810,8 +823,8 @@ class EpiMod(GemmMod):
                     "epilogue-mod GEMM does not support SplitKMode.SEPARATE (the separate "
                     "reduction kernel cannot run epi mods); use SERIAL or PARALLEL"
                 )
-            if gather_A or swap_ab:
-                raise ValueError("split_k does not support gather_A/swap_ab")
+            if gather_A or swap_ab or varlen_n:
+                raise ValueError("split_k does not support gather_A/swap_ab/varlen_n")
             if rounding_mode != RoundingMode.RN:
                 raise ValueError("split_k does not support stochastic rounding")
             if D is None:
@@ -840,7 +853,7 @@ class EpiMod(GemmMod):
                 raise ValueError("dist_op: persistent scheduler only")
             if dist_op.num_warps and is_dynamic_persistent:
                 raise ValueError("comm warps mirror the static schedule: no CLC")
-            ragged = "m" if varlen_m else None
+            ragged = "m" if varlen_m else "n" if varlen_n else None
             if ragged != dist_op.ragged_dim:
                 raise ValueError(
                     f"dist_op runs on ragged dim {dist_op.ragged_dim!r}, the call is {ragged!r}"
@@ -880,6 +893,7 @@ class EpiMod(GemmMod):
             tensor_key(cu_seqlens_m),
             tensor_key(cu_seqlens_k),
             gather_A,
+            tensor_key(cu_seqlens_n),
             rounding_mode,
             b_kn,
             use_tma_gather,
@@ -931,11 +945,41 @@ class EpiMod(GemmMod):
                     cu_seqlens_m=cu_seqlens_m,
                     cu_seqlens_k=cu_seqlens_k,
                     A_idx=A_idx,
+                    cu_seqlens_n=cu_seqlens_n,
                     SFA=SFA,
                     SFB=SFB,
                     split_k_buffers=split_k_buffers,
                 )
             return plan
+        if varlen_n:
+            num_seqs = cu_seqlens_n.shape[0] - 1
+            if varlen_m or gather_A or concat_key or swap_ab or b_kn or split_k > 1:
+                raise ValueError(
+                    "varlen_n: the plain or gated swap-AB GEMM only (no varlen_m / gather_A / "
+                    "concat_layout / swap_ab / b_kn / split_k through this path)"
+                )
+            if not persistent:
+                raise ValueError("varlen_n requires persistent=True")
+            if A.ndim != 3 or A.shape[0] != num_seqs or A.stride(-1) != 1:
+                raise ValueError(f"varlen_n: A is (num_seqs={num_seqs}, m, k), k-major")
+            if B.ndim != 2 or B.stride(-1) != 1:
+                raise ValueError("varlen_n: B is (total_n, k), k-major")
+            if D is not None and (D.ndim != 2 or D.stride(0) != 1):
+                raise ValueError("varlen_n: D is (m, total_n), m-major")
+            if (C is not None and self.mode != "packed_cd_b16x2") or add_to_output or self.prepass:
+                raise ValueError(
+                    "varlen_n: no C (except the packed pair mode's), add_to_output or prepass"
+                )
+            if any(getattr(op, "dim", 1) != 1 for op in self.sinks.values()):
+                raise ValueError("varlen_n: row-vector (per token column) sinks only")
+            if any(
+                not isinstance(self.ops.get(name), (Scalar, RowVecLoad, ColVecLoad)) and name != "c"
+                for name in self.operand_names
+            ):
+                raise ValueError(
+                    "varlen_n: scalar, row-vector (per token column) and column-vector (per weight "
+                    "row, one per sequence) operands only"
+                )
         if blockscaled:
             if gather_A:
                 raise ValueError("blockscaled GEMM does not support gather_A yet")
@@ -974,7 +1018,10 @@ class EpiMod(GemmMod):
         # kernel coords.
         paired_acc = self.mode == "acc_pair"
         packed_c = self.mode == "packed_cd_b16x2"
-        if paired_acc and (n_gemm % 2 or tile_N % 2):
+        pair_dim = (
+            "m" if varlen_n else "n"
+        )  # swap-AB gated: the acc pairs over M rows, outputs m-major
+        if paired_acc and pair_dim == "n" and (n_gemm % 2 or tile_N % 2):
             raise ValueError("acc_pair mode requires even GEMM N and tile_N")
         post_init_attrs = tuple(post_init_attrs)
         packed_form = None
@@ -1010,6 +1057,8 @@ class EpiMod(GemmMod):
             m = ref_t.shape[0]
         else:
             m = A.shape[-2]
+        if paired_acc and pair_dim == "m" and (m % 2 or tile_M % 2):
+            raise ValueError("acc_pair over M requires even GEMM M and tile_M")
         # Inference/vec-check dims in kernel coords; base_shape (D/C/outputs)
         # stays caller-oriented (swap-at-trace transposes those at trace).
         m_i, n_i = (n_gemm, m) if (swap_ab or owned_fmt is not None) else (m, n_gemm)
@@ -1067,9 +1116,15 @@ class EpiMod(GemmMod):
             out_m = m if dist_op is None else dist_op.d_shape((m, n_gemm))[0]
             out_n = n_gemm
             if paired_acc:
-                out_n //= 2
-            if aux.dtype == torch.float4_e2m1fn_x2:
-                out_n //= 2  # fp4 values are stored packed, two per byte
+                if pair_dim == "m":
+                    out_m //= 2
+                else:
+                    out_n //= 2
+            if aux.dtype == torch.float4_e2m1fn_x2:  # fp4 values are stored packed, two per byte
+                if pair_dim == "m":  # along the contiguous dim: M for the M-paired (m-major) aux
+                    out_m //= 2
+                else:
+                    out_n //= 2
             _require_shape(out_name, aux, _tile_shape(batch, out_m, out_n, varlen_m))
             if paired_acc:
                 if aux.element_size() != 2 and aux.dtype not in (
@@ -1078,8 +1133,11 @@ class EpiMod(GemmMod):
                     torch.float4_e2m1fn_x2,
                 ):
                     raise TypeError("acc_pair auxiliary output must be 16-bit (or fp8/fp4)")
-                if aux.stride(-1) != 1 or (D is not None and D.stride(-1) != 1):
-                    raise ValueError("acc_pair auxiliary output and D must be N-major")
+                lead = 0 if pair_dim == "m" else -1
+                if aux.stride(lead) != 1 or (D is not None and D.stride(lead) != 1):
+                    raise ValueError(
+                        f"acc_pair auxiliary output and D must be {pair_dim.upper()}-major"
+                    )
         active_outputs = tuple(active_outputs)
         # Swap-at-trace relabels pinned vec pins into KERNEL coordinates: a
         # caller colvec is the swapped kernel's rowvec (and vice versa), so the
@@ -1124,7 +1182,7 @@ class EpiMod(GemmMod):
                 # Infer tile/vec kinds against caller (m, n_gemm) first — TileLoad
                 # tensors cross caller-oriented and are transposed at trace time —
                 # then flip inferred row/col vector kinds into kernel coordinates.
-                kind = _infer_kind(name, val, m, n_gemm, varlen_m)
+                kind = _infer_kind(name, val, m, n_gemm, varlen_m, varlen_n)
                 if flipped and kind in ("row", "col"):
                     kind = "col" if kind == "row" else "row"
             visit_kind = _pinned_visit_kind(pins[name]) if kind == "pinned" else kind
@@ -1135,7 +1193,8 @@ class EpiMod(GemmMod):
                         f"got shape {tuple(val.shape)} stride {tuple(val.stride())}"
                     )
             batch_l = batch if batch is not None else 1
-            # a vector along M follows D's rows (an operator's D: d_shape, e.g. RS's slab)
+            # a vector along M follows D's rows (an operator's D: d_shape, e.g. RS's slab); under
+            # varlen_n M is the weight's rows, one vector per sequence (expert)
             m_d = m_i if dist_op is None else dist_op.d_shape((m_i, n_i))[0]
             if kind == "pinned":
                 validate = getattr(pins[name], "host_validate", None)
@@ -1146,7 +1205,7 @@ class EpiMod(GemmMod):
                         n=n_i,
                         tile_M=tile_M,
                         tile_N=tile_N,
-                        batch=batch,
+                        batch=cu_seqlens_n.shape[0] - 1 if varlen_n else batch,
                         varlen_m=varlen_m,
                         epi_args=epi_args,
                     )
@@ -1155,7 +1214,12 @@ class EpiMod(GemmMod):
             elif visit_kind == "row":
                 _require_shape(name, val, (batch_l, n_i))
             elif visit_kind == "col":
-                expected = (m_d,) if varlen_m else (batch_l, m_d)
+                if varlen_m:
+                    expected = (m_d,)
+                elif varlen_n:
+                    expected = (cu_seqlens_n.shape[0] - 1, m_d)
+                else:
+                    expected = (batch_l, m_d)
                 _require_shape(name, val, expected)
             elif visit_kind == "tile":
                 _require_shape(name, val, base_shape)
@@ -1274,6 +1338,8 @@ class EpiMod(GemmMod):
                 b_kn=b_kn,
                 fmt_a=fmt_a,
                 fmt_b=fmt_b,
+                varlen_n_tile_n=tile_N if varlen_n else None,
+                total_n=n_gemm if varlen_n else None,
             )
         visit_sig = tuple(
             (name, _pinned_visit_kind(pins[name]) if name in pins else kind)
@@ -1314,6 +1380,7 @@ class EpiMod(GemmMod):
             rounding_mode,
             arg_forms,
             add_to_output,
+            pair_dim,
         )
         if active_outputs == self.outputs and active_sinks == tuple(self.sinks):
             mint_key = base_mint_key
@@ -1349,6 +1416,7 @@ class EpiMod(GemmMod):
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             gather_A=gather_A,
+            varlen_n=varlen_n,
             # slot-A relabels via a_transposed (swap_ab); owned transforms
             # pass B (= caller A activations) natively (n, k)
             b_kn=b_kn and not swap_ab and owned_fmt is None,
@@ -1384,6 +1452,7 @@ class EpiMod(GemmMod):
                 cu_seqlens_m=cu_seqlens_m,
                 cu_seqlens_k=cu_seqlens_k,
                 A_idx=A_idx,
+                cu_seqlens_n=cu_seqlens_n,
                 SFA=SFA,
                 SFB=SFB,
                 split_k_buffers=split_k_buffers,

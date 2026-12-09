@@ -85,6 +85,13 @@ class DistOpCtx:
         self.mC, self.mD = mC, mD
 
 
+def grouped_ragged_dim(sm: int) -> str:
+    """The grouped GEMM the MoE operators (dispatch, combine) run on, per arch: "n" (swap-AB, cu_seqlens_n)
+    on SM100+, whose runtime-N MMA sizes each block's MMA; "m" (cu_seqlens_m) on SM90, which has no runtime N
+    and where on our EP shapes neither full tiles nor compiled N variants beat grouped M (H100, 2026-11)."""
+    return "n" if sm >= 10 else "m"
+
+
 class DistOp:
     """A distributed operator fused into the GEMM (GemmSmXX(..., dist_op=DistOp subclass)). It owns the
     per-tile gate (wait_tile) and publish (signal_tile), its comm warps (num_warps, regs = (epilogue,
@@ -100,8 +107,8 @@ class DistOp:
     runs_evt = False
     # the tile raster the operator needs (RasterOrderOption); None: the caller's
     raster_order = None
-    # the ragged GEMM dim the operator runs on: None dense, "m" (cu_seqlens_m: rows are tokens);
-    # the host admits only a call of that shape
+    # the ragged GEMM dim the operator runs on: None dense, "m" (cu_seqlens_m: rows are tokens), "n"
+    # (cu_seqlens_n: the swap-AB grouped GEMM); the host admits only a call of that shape
     ragged_dim = None
 
     def pick_num_comm_warps(self, cta_tile_shape_mnk, max_warps: int) -> int:

@@ -86,6 +86,7 @@ class FakeArgCtx(NamedTuple):
     batched: bool
     varlen_m: bool
     swapped: bool = False
+    varlen_n: bool = False  # the swap-AB grouped GEMM: n is total_n, outputs 2-D (m, n)
 
 
 def _ops_by_name(GemmCls):
@@ -374,7 +375,7 @@ def _compile_gemm_epi(
             # reduce, at the result's coordinates) and shares D's M
             m = cute.sym_int()
             m_d = cute.sym_int()
-            l_d = l if batched and not varlen_m else None
+            l_d = l if batched and not (varlen_m or varlen_n) else None
             # the N extents stay the fakes' own (a packed C / D is 2 x GEMM-N; fp4 D is packed)
             mD = fake_batched(
                 d_dtype, m_d, mD.shape[-1], l_d, 1 if d_major == "n" else 0, div_for_dtype(d_dtype)
@@ -395,7 +396,7 @@ def _compile_gemm_epi(
             mA = transform_mod.fake_bundle(
                 mA, a_dtype, tile_shape_mn[0], tile_shape_mn[2] if len(tile_shape_mn) == 3 else None
             )
-    fctx = FakeArgCtx(m, n, k, l, batched, varlen_m, swap_ab or owned_fmt is not None)
+    fctx = FakeArgCtx(m, n, k, l, batched, varlen_m, swap_ab or owned_fmt is not None, varlen_n)
     ops = _ops_by_name(GemmCls)
     fields = {}
     for name, key in epi_keys:

@@ -395,7 +395,8 @@ def _build_gemm_plan(
     if dist_op is not None:
         # SM8x has no specialized load warp (cp.async kernel) for the operator's hooks
         assert device_capacity[0] >= 9, "dist_op requires SM90+"
-    if varlen_n:  # swap-AB grouping exists for the runtime-N MMA; wgmma has none
+    if varlen_n:  # swap-AB grouping exists for the runtime-N MMA; wgmma has none, and on our EP
+        # shapes neither full tiles nor compiled N variants beat cu_seqlens_m (H100, 2026-11)
         assert device_capacity[0] >= 10, "cu_seqlens_n is SM100+; use cu_seqlens_m on SM90"
     sf_dtype, sf_vec_size = None, None
     a_mma_dtype, b_mma_dtype = None, None
