@@ -266,3 +266,70 @@ def test_bench_capture_tolerates_cuda_calls_from_another_thread():
     assert captured, "bench_cuda_graph_l2_rotate never entered CUDA graph capture"
     assert not errors, f"the side thread failed during graph capture: {errors[0]}"
     assert ms > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_autotune_sweep_enters_the_inputs_device(monkeypatch):
+    """The sweep (warm-up, L2 sizing, capture, timing) runs under torch.cuda.device()
+    of the inputs, the device the cache key was stamped from."""
+    import quack.autotuner as at
+    from quack.autotuner import Autotuner, AutotuneConfig
+
+    monkeypatch.setattr(at, "_gpu_warmup", lambda *a, **k: None)
+    real_device, entered, inside = torch.cuda.device, [], []
+
+    class _Spy:
+        def __init__(self, device):
+            entered.append(device)
+            self._cm = real_device(device)
+
+        def __enter__(self):
+            inside.append(True)
+            return self._cm.__enter__()
+
+        def __exit__(self, *exc):
+            inside.append(False)
+            return self._cm.__exit__(*exc)
+
+    monkeypatch.setattr(torch.cuda, "device", _Spy)
+
+    def kernel(x, block: int = 0):
+        pass
+
+    def bench(fn, quantiles=None, **kw):
+        fn()
+        benched.append(bool(inside) and inside[-1])
+        return [1.0, 1.0, 1.0]
+
+    benched = []
+    x = torch.empty(4, device="cuda")
+    tuner = Autotuner(
+        kernel, key=[], configs=[AutotuneConfig(block=b) for b in (0, 1)], do_bench=bench
+    )
+    tuner(x)
+    assert entered == [x.device] and benched == [True, True]
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two visible GPUs")
+def test_autotune_sweep_runs_on_the_inputs_device(monkeypatch):
+    """With inputs on cuda:1 and cuda:0 current, the sweep timed nothing (on B300 every
+    candidate of a 29 us GEMM read about 0.05 us) and kept an arbitrary pick."""
+    import quack.autotuner as at
+    from quack.autotuner import Autotuner, AutotuneConfig
+
+    seen = []
+    monkeypatch.setattr(at, "_gpu_warmup", lambda *a, **k: seen.append(torch.cuda.current_device()))
+
+    def kernel(x, block: int = 0):
+        seen.append(torch.cuda.current_device())
+
+    tuner = Autotuner(
+        kernel,
+        key=[],
+        configs=[AutotuneConfig(block=b) for b in (0, 1)],
+        do_bench=lambda fn, quantiles=None, **kw: (fn(), [1.0, 1.0, 1.0])[1],
+    )
+    with torch.cuda.device(0):
+        tuner(torch.empty(4, device="cuda:1"))
+        assert torch.cuda.current_device() == 0  # restored after the sweep
+    assert seen[:-1] == [1, 1, 1]  # warm-up and both benches on cuda:1 (last: the real call)
