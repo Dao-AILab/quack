@@ -14,6 +14,7 @@ from cutlass.experimental import primitives as prims
 import quack.utils as utils
 from quack.fast_math import FastDivmod
 from quack.cute_dsl_utils import mlir_namedtuple
+from quack.sync import mbarrier_arrive_and_expect_tx_cluster
 
 
 class RasterOrderOption(IntEnum):
@@ -700,10 +701,8 @@ class TileScheduler:
             pid_m, pid_n, batch_idx, is_valid_i32 = [
                 self._sched_smem[i, self._pipeline_state.index] for i in range(4)
             ]
-            # Need this fence since the STAS from the producer is using the async proxy.
-            # Without this, we get race condition / deadlock.
-            if const_expr(cute.size(params.cluster_shape_mnk) > 1):
-                cute.arch.fence_view_async_shared()
+            # For cluster_size > 1, _scheduler_pipeline (PipelineClusterAsync, proxy="generic")
+            # emits the cluster-scope shared release fence inside consumer_release before signaling CTA 0.
             self._scheduler_pipeline.consumer_release(self._pipeline_state)
             self._pipeline_state.advance()
             is_valid = Boolean(is_valid_i32)
@@ -730,10 +729,13 @@ class TileScheduler:
         iket.range_push("fetch_decode")
         clc_response_ptr = self._sched_smem[None, self._pipeline_state.index].iterator
         bidx, bidy, bidz, valid = cute.arch.clc_response(clc_response_ptr, loc=loc, ip=ip)
-        # The CLC response is written by the async proxy; fence so our generic-proxy
-        # read is ordered before the release below lets the producer's next CLC
-        # query overwrite the slot.
-        cute.arch.fence_view_async_shared()
+        # The CLC response is written by the async proxy; order our generic-proxy read
+        # before the producer's next CLC query overwrites the slot. For cluster_size > 1,
+        # _scheduler_pipeline (PipelineClusterAsync, proxy="async") emits the directed
+        # async::generic proxy release/acquire pair on the empty barrier; for 1-CTA clusters,
+        # keep the CTA-local bidirectional async-shared fence here.
+        if const_expr(cute.size(self.params.cluster_shape_mnk) == 1):
+            cute.arch.fence_view_async_shared()
         self._scheduler_pipeline.consumer_release(self._pipeline_state)
         self._pipeline_state.advance()
         # Deliberately decode/swizzle AFTER the release: only the b128 response load
@@ -801,7 +803,10 @@ class TileScheduler:
         if lane_idx < num_cluster_ctas:
             # Arm each CTA's full barrier: fused arrive (count 1, matching the
             # producer group) + expect_tx(16) for the multicast response.
-            cute.arch.mbarrier_arrive_and_expect_tx(mbar_ptr, SCHED_SLOT_BYTES, lane_idx)
+            if const_expr(cute.size(params.cluster_shape_mnk) == 1):
+                cute.arch.mbarrier_arrive_and_expect_tx(mbar_ptr, SCHED_SLOT_BYTES)
+            else:
+                mbarrier_arrive_and_expect_tx_cluster(mbar_ptr, SCHED_SLOT_BYTES, lane_idx)
         clc_response_ptr = self._sched_smem[None, self._pipeline_state.index].iterator
         with cute.arch.elect_one():
             cute.arch.issue_clc_query(mbar_ptr, clc_response_ptr, multicast=True, loc=loc, ip=ip)
@@ -1007,7 +1012,7 @@ class TileScheduler:
                         peer_cta_rank_in_cluster // params.cluster_shape_mnk[0]
                     ) % params.cluster_shape_mnk[1]
                     mbar_ptr = self._scheduler_pipeline.producer_get_barrier(self._pipeline_state)
-                    cute.arch.mbarrier_arrive_and_expect_tx(
+                    mbarrier_arrive_and_expect_tx_cluster(
                         mbar_ptr, SCHED_SLOT_BYTES, peer_cta_rank_in_cluster
                     )
                     utils.store_shared_remote(

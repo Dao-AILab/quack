@@ -29,13 +29,13 @@ from cutlass.cute.experimental import iket, is_preferred_cluster
 
 from quack.pipeline import (
     PipelineAsync as QuackPipelineAsync,
+    PipelineClusterAsync,
     PipelineCpAsync,
     PipelineTmaUmma,
     PipelineTmaCpAsyncUmma,
     PipelineUmmaAsync,
-    mbarrier_arrive_release_cluster,
-    mbarrier_acquire_cluster,
 )
+from quack.sync import mbarrier_arrive_release_cluster, mbarrier_wait_cluster
 from quack.dsl.smem_struct import Reserved, partitioned_struct
 from quack.tile_scheduler import (
     TileSchedulerOptions,
@@ -2564,24 +2564,26 @@ class GemmSm100(GemmTmaBase):
                     ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
                     with cute.arch.elect_one():
                         # The odd CTA signals the even CTA. The arrive must release this
-                        # CTA's cp.async smem writes at cluster scope so that the leader's
-                        # 2-CTA MMA, which reads our smem over DSMEM, is guaranteed to
-                        # observe them; a plain mbarrier.arrive is only release.cta
-                        # (https://github.com/Dao-AILab/quack/issues/63).
+                        # CTA's cp.async smem writes (generic proxy) at cluster scope for
+                        # the leader's 2-CTA tcgen05.mma (async proxy) reading our smem
+                        # over DSMEM (https://github.com/Dao-AILab/quack/issues/63).
                         mbarrier_arrive_release_cluster(
                             ab_pipeline.sync_object_full.get_barrier(ab_consumer_state.index),
                             cta_rank_in_cluster & 0xFE,
+                            proxy="async",
                         )
             if is_leader_cta:
-                # Conditionally wait for AB buffer full
+                # Conditionally wait for AB buffer full (preserves CTA-scope acquire
+                # semantics for the leader's own cp.async.mbarrier.arrive per PTX §9.7.15.16.19).
                 ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
                 if const_expr(need_nonleader_cta):
                     # consumer_wait acquires at cta scope only; pair the non-leader's
-                    # cluster-scope release with a cluster-scope acquire of the (already
-                    # completed) phase before the MMA reads the peer CTA's smem.
-                    mbarrier_acquire_cluster(
+                    # cluster-scope proxy release with a cluster-scope proxy acquire of
+                    # the (already completed) phase before the 2-CTA MMA reads peer smem.
+                    mbarrier_wait_cluster(
                         ab_pipeline.sync_object_full.get_barrier(ab_consumer_state.index),
                         ab_consumer_state.phase,
+                        proxy="async",
                     )
                 #  Copy SFA/SFB from smem to tmem
                 if const_expr(blockscaled):
@@ -2982,16 +2984,26 @@ class GemmSm100(GemmTmaBase):
         # only the consumer protocol (wait full, elect-one arrive at CTA 0's empty
         # barrier) is shared across modes. A CLC-specific pipeline would hardwire the
         # producer and still need this one for STATIC/DYNAMIC.
-        return QuackPipelineAsync.create(
+        if const_expr(cluster_size == 1):
+            return QuackPipelineAsync.create(
+                num_stages=self.sched_stage,
+                producer_group=sched_pipeline_producer_group,
+                consumer_group=sched_pipeline_consumer_group,
+                consumer_mask=None,
+                defer_sync=True,
+                # One arrive per consumer warp (consumer_arrive_cnt counts warps): syncwarp
+                # so every lane's slot read is complete, then one elected lane signals.
+                elect_one_release=elect_one_release,
+            )
+        return PipelineClusterAsync.create(
             num_stages=self.sched_stage,
             producer_group=sched_pipeline_producer_group,
             consumer_group=sched_pipeline_consumer_group,
-            # If there's cluster, the consumers must arrive at the mbar of CTA 0 in the cluster.
-            consumer_mask=None if const_expr(cluster_size == 1) else 0,
+            # Consumers across the cluster arrive at CTA 0's empty barrier.
+            consumer_mask=0,
             defer_sync=True,
-            # One arrive per consumer warp (consumer_arrive_cnt counts warps): syncwarp
-            # so every lane's slot read is complete, then one elected lane signals.
             elect_one_release=elect_one_release,
+            proxy="async" if const_expr(self.use_clc_persistence) else "generic",
         )
 
     def _sched_consumer_arrive_cnt(
