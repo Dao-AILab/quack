@@ -20,12 +20,13 @@ import quack.copy_utils as copy_utils
 import quack.layout_utils as layout_utils
 from quack.compile_utils import (
     common_vecsize,
+    default_vecsize,
     ensure_last_dim_contiguous,
     make_fake_tensor as fake_tensor,
     tensor_align_elems,
     validate_writable_output,
 )
-from quack.dsl import cute_op
+from quack.dsl import Kernel, arg, cute_op, is_static
 
 from quack.pipeline import PipelineStasAsync
 from quack.reduce import row_reduce
@@ -410,6 +411,28 @@ class RMSNorm(ReductionBase):
             copy(tXrO, tXgO)
 
 
+_RMSNORM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def _rmsnorm_fwd_base_key(
+    x, weight, out, bias, rstd, mean, residual, residual_out, is_layernorm, per_head, weight_offset
+):
+    return (
+        torch2cute_dtype_map[x.dtype],
+        torch2cute_dtype_map[out.dtype],
+        torch2cute_dtype_map[residual.dtype] if residual is not None else None,
+        torch2cute_dtype_map[weight.dtype] if weight is not None else None,
+        torch2cute_dtype_map[bias.dtype] if bias is not None else None,
+        torch2cute_dtype_map[residual_out.dtype] if residual_out is not None else None,
+        x.size(-1),
+        rstd is not None,
+        mean is not None,
+        bool(is_layernorm),
+        bool(per_head),
+        float(weight_offset),
+    )
+
+
 def _launch_rmsnorm_fwd(
     x: Tensor,
     weight: Optional[Tensor],
@@ -431,31 +454,24 @@ def _launch_rmsnorm_fwd(
         if x.size(-1) == 0:
             raise ValueError("RMSNorm/LayerNorm requires N > 0 for non-empty batches")
     N = x.size(-1)
-    dtype = torch2cute_dtype_map[x.dtype]
-    out_dtype = torch2cute_dtype_map[out.dtype]
-    weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
-    bias_dtype = torch2cute_dtype_map[bias.dtype] if bias is not None else None
-    res_dtype = torch2cute_dtype_map[residual.dtype] if residual is not None else None
-    res_out_dtype = torch2cute_dtype_map[residual_out.dtype] if residual_out is not None else None
-    has_rstd, has_mean = rstd is not None, mean is not None
-    # Fast path: let TVM-FFI validate strides and pointer alignment in C++ on cache hit.
-    # Speculative resolution with the default vecsize may raise a smem ValueError on an
-    # explicit/tight config that still fits under the actual tensor's smaller vecsize, so
-    # keep it inside the try block and let the general path below be authoritative.
-    base_key = (
-        dtype,
-        out_dtype,
-        res_dtype,
-        weight_dtype,
-        bias_dtype,
-        res_out_dtype,
-        N,
-        has_rstd,
-        has_mean,
+    base_key = _rmsnorm_fwd_base_key(
+        x,
+        weight,
+        out,
+        bias,
+        rstd,
+        mean,
+        residual,
+        residual_out,
         is_layernorm,
         per_head,
         weight_offset,
     )
+    dtype, out_dtype, res_dtype, weight_dtype, bias_dtype, res_out_dtype = base_key[:6]
+    # Fast path: let TVM-FFI validate strides and pointer alignment in C++ on cache hit.
+    # Speculative resolution with the default vecsize may raise a smem ValueError on an
+    # explicit/tight config that still fits under the actual tensor's smaller vecsize, so
+    # keep it inside the try block and let the general path below be authoritative.
     try:
         default_vec, default_cfg = _resolve_fwd_launch(
             dtype,
@@ -465,7 +481,7 @@ def _launch_rmsnorm_fwd(
             bias_dtype,
             res_out_dtype,
             N,
-            is_layernorm,
+            base_key[9],
             config,
             None,
         )
@@ -493,12 +509,55 @@ def _launch_rmsnorm_fwd(
     )
 
 
+def _rmsnorm_fwd_cpp(
+    x: Tensor,
+    weight: Optional[Tensor],
+    out: Tensor,
+    bias: Optional[Tensor] = None,
+    rstd: Optional[Tensor] = None,
+    mean: Optional[Tensor] = None,
+    residual: Optional[Tensor] = None,
+    residual_out: Optional[Tensor] = None,
+    eps: float = 1e-6,
+    is_layernorm: bool = False,
+    weight_offset: float = 0.0,
+):
+    data_tensors = [t for t in (x, weight, bias, residual, out, residual_out) if t is not None]
+    if x.ndim < 2 or any(t.dtype not in _RMSNORM_DTYPES for t in data_tensors):
+        return None
+    N = x.size(-1)
+    if not is_static(N, weight_offset) or N <= 0:
+        return None
+    per_head = (weight is not None and weight.dim() == 2) or (bias is not None and bias.dim() == 2)
+    key = _rmsnorm_fwd_base_key(
+        x,
+        weight,
+        out,
+        bias,
+        rstd,
+        mean,
+        residual,
+        residual_out,
+        is_layernorm,
+        per_head,
+        weight_offset,
+    )
+    div = default_vecsize(N, *key[:6])
+    return Kernel(
+        _compile_rmsnorm_fwd,
+        key,
+        (x, weight, bias, residual, out, residual_out, arg(rstd, 1), arg(mean, 1), float(eps)),
+        div=div,
+    )
+
+
 @cute_op(
     "quack::_rmsnorm_fwd",
     mutates_args=("out", "rstd", "mean", "residual_out"),
     device_types="cuda",
     # We need to specify the schema manually since we're mutating an optional tensor
     schema="(Tensor x, Tensor? weight, Tensor(a2!) out, Tensor? bias, Tensor(a4!)? rstd, Tensor(a5!)? mean, Tensor? residual, Tensor(a7!)? residual_out, float eps=1e-6, bool is_layernorm=False, float weight_offset=0.) -> ()",
+    cpp=_rmsnorm_fwd_cpp,
 )
 def _rmsnorm_fwd(
     x: Tensor,
@@ -561,7 +620,7 @@ def _resolve_fwd_launch(
 ):
     dtypes = (dtype, out_dtype, res_dtype, weight_dtype, bias_dtype, res_out_dtype)
     if vecsize is None:
-        vecsize = math.gcd(N, 128 // max(dt.width for dt in dtypes if dt is not None))
+        vecsize = default_vecsize(N, *dtypes)
     res_width = res_dtype.width if res_dtype is not None else 0
     config = resolve_rmsnorm_fwd_config(
         N,
@@ -1913,22 +1972,25 @@ def _rmsnorm_bwd_f(
     real fake. Returns (dx, dw_partial); when dresidual_out (same dtype as x)
     is given, the kernel folds the grad-accumulate add into dx (the
     has_residual path). Compiler-facing; eager code uses rmsnorm_bwd()."""
+    from quack.cache.async_compile import wait_pool
+
     dx = torch.empty_like(x, memory_format=torch.contiguous_format)
     dw_partial = torch.empty((sm_count, x.size(-1)), device=x.device, dtype=torch.float32)
-    _rmsnorm_bwd(
-        x,
-        weight,
-        dout,
-        rstd,
-        dx,
-        dw_partial,
-        None,
-        dresidual_out,
-        None,
-        sm_count,
-        is_layernorm=is_layernorm,
-        weight_offset=weight_offset,
-    )
+    with wait_pool():
+        _rmsnorm_bwd(
+            x,
+            weight,
+            dout,
+            rstd,
+            dx,
+            dw_partial,
+            None,
+            dresidual_out,
+            None,
+            sm_count,
+            is_layernorm=is_layernorm,
+            weight_offset=weight_offset,
+        )
     return dx, dw_partial
 
 
@@ -1956,6 +2018,8 @@ def _rmsnorm_bwd_f_dual(
     dresidual_out written twice by one kernel — dx in dx_dtype (a gemm-ready
     operand) and dresidual in dresidual_out's dtype (the stream continuation).
     Returns (dx, dw_partial, dresidual)."""
+    from quack.cache.async_compile import wait_pool
+
     dx = torch.empty_like(
         x,
         dtype=dx_dtype if dx_dtype is not None else x.dtype,
@@ -1965,20 +2029,21 @@ def _rmsnorm_bwd_f_dual(
         x, dtype=dresidual_out.dtype, memory_format=torch.contiguous_format
     )
     dw_partial = torch.empty((sm_count, x.size(-1)), device=x.device, dtype=torch.float32)
-    _rmsnorm_bwd(
-        x,
-        weight,
-        dout,
-        rstd,
-        dx,
-        dw_partial,
-        None,
-        dresidual_out,
-        dresidual,
-        sm_count,
-        is_layernorm=is_layernorm,
-        weight_offset=weight_offset,
-    )
+    with wait_pool():
+        _rmsnorm_bwd(
+            x,
+            weight,
+            dout,
+            rstd,
+            dx,
+            dw_partial,
+            None,
+            dresidual_out,
+            dresidual,
+            sm_count,
+            is_layernorm=is_layernorm,
+            weight_offset=weight_offset,
+        )
     return dx, dw_partial, dresidual
 
 

@@ -272,21 +272,37 @@ def jit_cache(fn):
             fallback = (bypass, "")
         pool = _async.get_active_pool()
         if pool is not None:
+            wait_mode = _async.should_wait_pool()
             state, err = pool.poll(sha)
-            if state == "new":
-                # If another process (e.g. a different xdist worker's pool)
-                # holds the exclusive per-key flock, it is compiling this key
-                # right now: defer on it instead of submitting a duplicate.
-                if _async._flock_held_exclusively(str(lock_path)):
-                    pool.mark_external(sha, str(o_path), str(lock_path))
-                    raise _async.CompilePending(sha, fn.__qualname__)
-                if pool.submit(sha, fn, args, kwargs, o_path):
-                    raise _async.CompilePending(sha, fn.__qualname__)
-                # unpicklable key / <locals> qualname: compile in-process
-                fallback = ("unshippable", pool.refused.get(sha, ""))
-            elif state == "pending":
-                raise _async.CompilePending(sha, fn.__qualname__)
-            elif state == "done":
+            for _ in range(2):
+                if state == "new":
+                    # If another process (e.g. a different xdist worker's pool)
+                    # holds the exclusive per-key flock, it is compiling this key
+                    # right now: defer (or wait in wait_pool) instead of submitting a duplicate.
+                    if _async._flock_held_exclusively(str(lock_path)):
+                        pool.mark_external(sha, str(o_path), str(lock_path))
+                        if not wait_mode:
+                            raise _async.CompilePending(sha, fn.__qualname__)
+                        state, err = pool.wait(sha)
+                        # If the foreign holder released without publishing .o, poll()
+                        # returned "new" — loop once more to submit locally.
+                        if state == "new":
+                            continue
+                    elif pool.submit(sha, fn, args, kwargs, o_path):
+                        if not wait_mode:
+                            raise _async.CompilePending(sha, fn.__qualname__)
+                        state, err = pool.wait(sha)
+                    else:
+                        # unpicklable key / <locals> qualname: compile in-process
+                        fallback = ("unshippable", pool.refused.get(sha, ""))
+                elif state == "pending":
+                    if not wait_mode:
+                        raise _async.CompilePending(sha, fn.__qualname__)
+                    state, err = pool.wait(sha)
+                    if state == "new":
+                        continue
+                break
+            if state == "done":
                 try:
                     with FileLock(lock_path, exclusive=False, timeout=LOCK_TIMEOUT):
                         if o_path.exists():
@@ -301,9 +317,14 @@ def jit_cache(fn):
                 except RuntimeError:
                     pass  # lock timeout; fall through to slow path
                 fallback = ("missing_object", f"worker reported success but {o_path} did not load")
-            else:  # "failed"
+            elif state == "failed":
                 pool.noticed.add(sha)
                 fallback = ("worker_failed", str(err))
+            elif state == "new" and fallback is None:
+                fallback = (
+                    "missing_object",
+                    f"foreign compiler released {lock_path} without {o_path}",
+                )
 
         def compile_in_process():
             """``fn(*args, **kwargs)``, reporting a kernel the active pool should

@@ -38,7 +38,7 @@ import cutlass.pipeline as pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.cute.nvgpu.warp import mma as _warp_mma
-from cutlass import Int32, Float32, Boolean, const_expr
+from cutlass import Arch, Int32, Float32, Boolean, const_expr
 from cutlass.experimental import primitives as prims
 from cutlass.memory import SmemPartition
 
@@ -209,21 +209,32 @@ def _sf_group_vmk(t, k_atoms):
     return cute.group_modes(t, 1, i)
 
 
+def _nmajor_fp8_ldmatrix_atom(dtype: Type[cutlass.Numeric]):
+    """Byte-granularity transposing ldmatrix (m16n16.x2.trans.b8, sm_100a/120a+)
+    used by MN-major fp8 A and B loads."""
+    mma_arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+    assert mma_arch >= Arch.sm_100, (
+        "SM120 MN-major fp8 operands require an sm_100+/sm_120+ compile target "
+        "(ldmatrix.m16n16.trans.b8 has no Hopper equivalent)"
+    )
+    return cute.make_copy_atom(warp.LdMatrix16x16x8bOp(transpose=True, num_matrices=2), dtype)
+
+
 class GemmSm120(GemmSm90):
     """SM120-style GEMM using warp-level MMA instead of WGMMA.
 
     Key differences from SM90:
-    - Uses warp-level MMA (MmaF16BF16Op m16n8k16, or MmaFP8Op m16n8k32 for
-      8-bit operands) instead of WGMMA (warp-group, 128 threads)
+    - Uses warp-level MMA (MmaF16BF16Op m16n8k16, or MmaMXF8Op / MmaFP8Op
+      m16n8k32 for 8-bit operands) instead of WGMMA (warp-group, 128 threads)
     - Requires explicit SMEM→RMEM copy via ldmatrix before MMA
     - Thread config: num_mma_warps regular warps + 1 DMA warp
     - Pingpong: 2 warp groups of (2,2,1), each processing alternating tiles
-    - fp8 (e4m3/e5m2): k-major A and B only (ldmatrix has no 8-bit
-      transpose that matches the fp8 fragment). No slow-accum path: unlike
-      Hopper's ~fp13 QGMMA accumulator, SM120's fp8 mma.sync f32 accumulate
-      keeps ~21-22 mantissa bits (measured on RTX 5090: +1 onto 2^n survives
-      through n=20, one bit short of the bf16 datapath; truncating add), so
-      the per-k-tile promotion buys nothing.
+    - fp8 (e4m3/e5m2): supports both K-major (via 16-bit ldmatrix) and MN-major
+      (via transposing m16n16.trans.b8 ldmatrix on sm_100+/sm_120+). No
+      slow-accum path: unlike Hopper's ~fp13 QGMMA accumulator, SM120's fp8
+      mma.sync f32 accumulate keeps ~21-22 mantissa bits (measured on RTX 5090:
+      +1 onto 2^n survives through n=20, one bit short of the bf16 datapath;
+      truncating add), so the per-k-tile promotion buys nothing.
 
     A-operand transforms (quack/operand_transform/) are supported through the
     same ``copy_block(stage_idx, b, k_tile)`` produce seam as GemmSm90's RS
@@ -723,10 +734,9 @@ class GemmSm120(GemmSm90):
         ldmatrix seam as SM90 RS (identical fragment atoms), with the smem
         major passed explicitly — the warp MMA ops carry no major mode
         (operand layout is fixed K-major; the smem major only picks LDSM vs
-        LDSM.T). fp8 A rides the same 16-bit LDSM atom typed at the fp8
-        element (a k-major byte pair is one 16-bit unit; the m16n8k32 fp8
-        fragment is the m16n8k16 16-bit fragment at twice the k density), so
-        it is k-major only — enforced by the inherited __call__ checks."""
+        LDSM.T). K-major fp8 A rides the 16-bit LDSM atom typed at fp8 (a
+        k-major byte pair is one 16-bit unit); M-major fp8 A uses the
+        transposing m16n16.trans.b8 atom (sm_100+/sm_120+)."""
         atom = None
         position_independent = True
         if const_expr(self.use_mxf8f6f4_op and self.mma_a_dtype.width < 8):
@@ -738,11 +748,7 @@ class GemmSm120(GemmSm90):
             atom = _subbyte_ldmatrix_atom(self.mma_a_dtype)
             position_independent = False
         elif const_expr(self.mma_a_dtype.width == 8 and self.a_layout.is_m_major_a()):
-            # M-major fp8: the byte-granularity transposing ldmatrix
-            # (m16n16.trans.b8, sm_100a/sm_120a)
-            atom = cute.make_copy_atom(
-                warp.LdMatrix16x16x8bOp(transpose=True, num_matrices=2), self.mma_a_dtype
-            )
+            atom = _nmajor_fp8_ldmatrix_atom(self.mma_a_dtype)
             position_independent = False
         elif const_expr(self.mma_a_dtype.width < 16):
             # K-major fp8, and the packed same-dtype fp4 kinds (a k-major
@@ -1148,12 +1154,11 @@ class GemmSm120(GemmSm90):
 
             # ldmatrix copy atom for SMEM → RMEM (B side; A goes through the
             # copy_block seam below)
-            if const_expr(
-                self.blockscaled and self.b_dtype.width == 8 and self.b_layout.is_n_major_b()
-            ):
-                # n-major fp8 B: transposing b8 ldmatrix with a hand-built TV
-                # layout (make_tiled_copy_B hits an np/h mode-order mismatch
-                # against m16n8k32's B layout — see _nmajor_b_tiled_copy)
+            if const_expr(self._use_nmajor_fp8_b()):
+                # n-major fp8 B (dense or blockscaled): transposing b8 ldmatrix
+                # with a hand-built TV layout (make_tiled_copy_B hits an np/h
+                # mode-order mismatch against m16n8k32's B layout — see
+                # _nmajor_b_tiled_copy)
                 smem_tiled_copy_B = self._nmajor_b_tiled_copy()
             else:
                 if const_expr(self.use_mxf8f6f4_op and self.b_dtype.width < 8):
@@ -1237,13 +1242,13 @@ class GemmSm120(GemmSm90):
                 sfa_layout = blockscaled_layout.sm120_make_smem_layout_sfa(
                     tiled_mma, self.cta_tile_shape_mnk, 32, 1
                 )
-                # the SF blob is 128-N granular (SFB layouts assert it); for
-                # tile_N < 128 CUTLASS bumps the SFB tile and broadcast-
-                # slices — with unit scales any N-slice is valid, so bump
-                # here and restrict the fragment's N mode to MMA_N below
+                # the SF blob is 128-N granular (SFB layouts assert it); with
+                # constant unit scales any N-slice is identical, so build a
+                # single 128-N SFB fragment and broadcast mode-1 to MMA_N below
+                # whenever tile_N != 128 (covering 64, 160, 192, 256, ...).
                 sfb_tile = (
                     self.cta_tile_shape_mnk[0],
-                    max(self.cta_tile_shape_mnk[1], 128),
+                    128,
                     self.cta_tile_shape_mnk[2],
                 )
                 sfb_layout = blockscaled_layout.sm120_make_smem_layout_sfb(
@@ -1267,16 +1272,16 @@ class GemmSm120(GemmSm90):
                 # to NaN scales). Walk K off the right by size instead.
                 tCrSFA = _sf_group_vmk(tCrSFA, self.cta_tile_shape_mnk[2] // 32)
                 tCrSFB = _sf_group_vmk(tCrSFB, self.cta_tile_shape_mnk[2] // 32)
-                if const_expr(cute.size(tCrSFB, mode=[1]) != cute.size(tCrB, mode=[1])):
-                    # tile_N < 128: the bumped SFB fragment has more N atoms
-                    # than the tile; restrict to MMA_N (any slice is valid —
-                    # every SF byte is the same unit scale)
-                    tCrSFB = cute.composition(
-                        tCrSFB,
-                        (None, cute.make_layout(cute.size(tCrB, mode=[1])), None),
-                    )
                 cute.recast_tensor(tCrSFA, cutlass.Int8).fill(127)
                 cute.recast_tensor(tCrSFB, cutlass.Int8).fill(127)
+                if const_expr(cute.size(tCrSFB, mode=[1]) != cute.size(tCrB, mode=[1])):
+                    # Every byte of tCrSFB is the same unit scale (0x7F), so a
+                    # stride-0 broadcast over mode-1 matches any MMA_N (even
+                    # non-divisors of 128 like tile_N=160 or 192).
+                    tCrSFB = cute.composition(
+                        tCrSFB,
+                        (None, cute.make_layout(cute.size(tCrB, mode=[1]), stride=0), None),
+                    )
 
             # A produce seam: the canonical ldmatrix s2r load, or a
             # transform's own produce (e.g. blob LDS + dequant) — same
@@ -1593,6 +1598,11 @@ class GemmSm120(GemmSm90):
                 if is_tma_warp:
                     epi_store_pipeline.producer_tail()
 
+    def _use_nmajor_fp8_b(self) -> bool:
+        """Whether B uses the hand-built transposing b8 ldmatrix path (both
+        dense and blockscaled n-major fp8 B share m16n8k32's B fragment)."""
+        return self.b_dtype.width == 8 and self.b_layout.is_n_major_b()
+
     def _nmajor_b_tiled_copy(self):
         """Tiled copy for n-major fp8 B: ldmatrix.m16n16.x2.trans.b8 with a
         hand-built TV layout, so partition_S / cute.copy work exactly like
@@ -1617,9 +1627,7 @@ class GemmSm120(GemmSm90):
         apart. Tested bit-exact against k-major B by
         ``test_blockscaled_gemm_b_n_major_bitwise``,
         ``test_sm120_b_n_major_tiles``, and ``test_quant_out_b_n_major``."""
-        atom = cute.make_copy_atom(
-            warp.LdMatrix16x16x8bOp(transpose=True, num_matrices=2), self.b_dtype
-        )
+        atom = _nmajor_fp8_ldmatrix_atom(self.b_dtype)
         atom_m, atom_n, _ = self.atom_layout_mnk
         n_run = self.mma_n_warp_run  # consecutive N per warp (16, or 32 for SFD)
         n_span = n_run * atom_n  # the tiled-mma N span
@@ -1644,12 +1652,12 @@ class GemmSm120(GemmSm90):
         (zero-cost register renaming). Strides come from the fragment layout
         itself, so the ``tile_n=256`` N-rest split around K carries through
         untouched."""
-        if const_expr(
-            not (self.blockscaled and self.b_dtype.width == 8 and self.b_layout.is_n_major_b())
-        ):
+        if const_expr(not self._use_nmajor_fp8_b()):
             return smem_tiled_copy_B.retile(tCrB)
         (kb_s, h_s), n_shp, k_shp = tCrB.layout.shape
         (kb_d, h_d), n_std, k_std = tCrB.layout.stride
+        if isinstance(n_shp, int):
+            n_shp, n_std = (n_shp,), (n_std,)
         np_size, np_d = n_shp[0], n_std[0]
         assert np_size == self.mma_n_warp_run // 8, (
             f"n-major fp8 B fragment np mode ({np_size}) != warp run {self.mma_n_warp_run} / 8"

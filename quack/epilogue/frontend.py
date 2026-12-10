@@ -678,13 +678,61 @@ class EpiMod(GemmMod):
         self._minted[key] = cls
         return cls
 
+    def _unpack_blockscaled_pair(self, A, B, operands, *, caller: str, copy_operands: bool = False):
+        """Unpack a ``BlockScaledOperand`` pair into ``(A, B, SFA, SFB, fmt_a, fmt_b, operands)``.
+
+        Validates ``quant_dim`` and folds any NVFP4 ``per_tensor_scale`` into
+        ``operands["alpha"]`` (non-mutating when ``copy_operands=True``).
+        """
+        if not (isinstance(A, BlockScaledOperand) and isinstance(B, BlockScaledOperand)):
+            raise TypeError("BlockScaledOperand must be passed for both A and B")
+        if A.quant_dim != -1:
+            raise ValueError("BlockScaledOperand A must have quant_dim=-1")
+        if B.quant_dim != -2:
+            raise ValueError("BlockScaledOperand B must have quant_dim=-2")
+        if A.per_tensor_scale is not None or B.per_tensor_scale is not None:
+            if "alpha" not in self.valid_kwargs:
+                raise ValueError(
+                    f"{caller} cannot fold BlockScaledOperand per_tensor_scale "
+                    "without an 'alpha' parameter"
+                )
+            pts = A.per_tensor_scale
+            if B.per_tensor_scale is not None:
+                pts = B.per_tensor_scale if pts is None else pts * B.per_tensor_scale
+            pts = pts.reshape(1)
+            if copy_operands:
+                operands = dict(operands)
+            existing_alpha = operands.get("alpha")
+            operands["alpha"] = pts if existing_alpha is None else existing_alpha * pts
+        return A.qdata, B.qdata, A.scale, B.scale, A.format.name, B.format.name, operands
+
     def gemm_tuned(self, A, B, D, C=None, *, epi_args: dict, b_kn: bool = False):
         """Autotuned gemm(): config-space sweep via quack.gemm_runtime.autotune (lazy
         import — this module sits below gemm_config in the import graph).
+        Unpacks :class:`BlockScaledOperand` pairs directly (with ``b_kn=True``).
         Returns TunedModGemm(plan, config, sinks); see tuned_mod_gemm."""
         from quack.gemm_runtime.autotune import tuned_mod_gemm
 
-        return tuned_mod_gemm(self, A, B, D, C, epi_args=epi_args, b_kn=b_kn)
+        sfa = sfb = bs_format_a = bs_format_b = None
+        if isinstance(A, BlockScaledOperand) or isinstance(B, BlockScaledOperand):
+            A, B, sfa, sfb, bs_format_a, bs_format_b, epi_args = self._unpack_blockscaled_pair(
+                A, B, epi_args, caller=f"{self.fn.__name__}.gemm_tuned()", copy_operands=True
+            )
+            b_kn = True
+
+        return tuned_mod_gemm(
+            self,
+            A,
+            B,
+            D,
+            C,
+            epi_args=epi_args,
+            b_kn=b_kn,
+            SFA=sfa,
+            SFB=sfb,
+            bs_format_a=bs_format_a,
+            bs_format_b=bs_format_b,
+        )
 
     def gemm(
         self,
@@ -1446,6 +1494,66 @@ class EpiMod(GemmMod):
         )
         return res.config, 1
 
+    def _build_cpp_plan(
+        self,
+        A_syn,
+        B_syn,
+        D_syn,
+        C_syn,
+        *,
+        cfg,
+        epi_args,
+        cu_seqlens_m=None,
+        dynamic_scheduler: bool = False,
+    ):
+        varlen_m = cu_seqlens_m is not None
+        active_sinks = tuple(s for s in self.sinks if epi_args.get(s) is not None)
+        lead = self._lead_shape(A_syn, cu_seqlens_m, None)
+        self._validate_explicit_config(
+            cfg,
+            A=A_syn,
+            transform_a=None,
+            n_full=B_syn.shape[-1],
+            m=lead[-1],
+            n=B_syn.shape[-1],
+            lead=lead,
+            cu_seqlens_m=cu_seqlens_m,
+            A_idx=None,
+            SFA=None,
+            b_kn=True,
+            sfd=False,
+            sfd_col=False,
+            active_sinks=active_sinks,
+            caller_sinks={},
+            operands=epi_args,
+            caller="torch_ffi",
+        )
+        dyn = bool(dynamic_scheduler or cfg.is_dynamic_persistent)
+        plan = self.gemm(
+            A_syn,
+            B_syn,
+            D_syn,
+            C_syn,
+            epi_args=epi_args,
+            tile_M=cfg.tile_m,
+            tile_N=cfg.tile_n,
+            tile_K=cfg.tile_k,
+            num_warps=cfg.num_warps,
+            cluster_M=cfg.cluster_m,
+            cluster_N=cfg.cluster_n,
+            pingpong=cfg.pingpong,
+            persistent=True,
+            is_dynamic_persistent=dyn,
+            max_swizzle_size=cfg.max_swizzle_size,
+            cu_seqlens_m=cu_seqlens_m,
+            b_kn=True,
+            swap_ab=cfg.swap_ab,
+            split_k=1,
+            use_tma_gather=cfg.use_tma_gather,
+            _launch=False,
+        )
+        return plan, {}
+
     def _alloc_sinks(
         self,
         epi_args,
@@ -1662,27 +1770,9 @@ class EpiMod(GemmMod):
             B = B.blob
 
         if isinstance(A, BlockScaledOperand) or isinstance(B, BlockScaledOperand):
-            if not (isinstance(A, BlockScaledOperand) and isinstance(B, BlockScaledOperand)):
-                raise TypeError("BlockScaledOperand must be passed for both A and B")
-            if A.quant_dim != -1:
-                raise ValueError("BlockScaledOperand A must have quant_dim=-1")
-            if B.quant_dim != -2:
-                raise ValueError("BlockScaledOperand B must have quant_dim=-2")
-            SFA, bs_format_a = A.scale, A.format.name
-            SFB, bs_format_b = B.scale, B.format.name
-            if A.per_tensor_scale is not None or B.per_tensor_scale is not None:
-                if "alpha" not in self.valid_kwargs:
-                    raise ValueError(
-                        f"{self.fn.__name__}() cannot fold BlockScaledOperand per_tensor_scale "
-                        "without an 'alpha' parameter"
-                    )
-                pts = A.per_tensor_scale
-                if B.per_tensor_scale is not None:
-                    pts = B.per_tensor_scale if pts is None else pts * B.per_tensor_scale
-                pts = pts.reshape(1)
-                existing_alpha = operands.get("alpha")
-                operands["alpha"] = pts if existing_alpha is None else existing_alpha * pts
-            A, B = A.qdata, B.qdata
+            A, B, SFA, SFB, bs_format_a, bs_format_b, operands = self._unpack_blockscaled_pair(
+                A, B, operands, caller=f"{self.fn.__name__}()"
+            )
             if out_dtype is None:
                 out_dtype = C.dtype if C is not None else torch.bfloat16
 
@@ -2240,25 +2330,9 @@ class EpiMod(GemmMod):
             transform_sf = B.sf
             B = B.blob
         if isinstance(A, BlockScaledOperand) or isinstance(B, BlockScaledOperand):
-            if not (isinstance(A, BlockScaledOperand) and isinstance(B, BlockScaledOperand)):
-                raise TypeError("BlockScaledOperand must be passed for both A and B")
-            if A.quant_dim != -1 or B.quant_dim != -2:
-                raise ValueError("BlockScaledOperand requires A.quant_dim=-1 and B.quant_dim=-2")
-            SFA, bs_format_a = A.scale, A.format.name
-            SFB, bs_format_b = B.scale, B.format.name
-            if A.per_tensor_scale is not None or B.per_tensor_scale is not None:
-                if "alpha" not in self.valid_kwargs:
-                    raise ValueError(
-                        f"{self.fn.__name__}.plan() cannot fold BlockScaledOperand "
-                        "per_tensor_scale without an 'alpha' parameter"
-                    )
-                pts = A.per_tensor_scale
-                if B.per_tensor_scale is not None:
-                    pts = B.per_tensor_scale if pts is None else pts * B.per_tensor_scale
-                pts = pts.reshape(1)
-                existing_alpha = operands.get("alpha")
-                operands["alpha"] = pts if existing_alpha is None else existing_alpha * pts
-            A, B = A.qdata, B.qdata
+            A, B, SFA, SFB, bs_format_a, bs_format_b, operands = self._unpack_blockscaled_pair(
+                A, B, operands, caller=f"{self.fn.__name__}.plan()"
+            )
         varlen_m = cu_seqlens_m is not None
         varlen_k = cu_seqlens_k is not None
         b_kn = get_device_capacity(A.device)[0] >= 9

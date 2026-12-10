@@ -389,6 +389,16 @@ def _sf_batch_canonicalize(SFA: Tensor, SFB: Tensor, batched: bool) -> Tuple[Ten
     return SFA, SFB
 
 
+@torch._dynamo.assume_constant_result
+def _nvmmh_query_const(m: int, n: int, k: int, dt_s: str, device_capacity: int):
+    try:
+        from quack.nvmmh_heuristic import _nvmmh_query_config
+
+        return _nvmmh_query_config(m, n, k, getattr(torch, dt_s), device_capacity)
+    except Exception:
+        return None
+
+
 def nvmmh_config(A, B, device_capacity):
     """Use nvMatmulHeuristics to pick a config for pure GEMM (no varlen/gather/epilogue).
 
@@ -991,6 +1001,92 @@ class _DefaultGemmMod(GemmMod):
             split_k_mode=split_k_mode,
         )
         return cfg, sk
+
+    def _default_cpp_config(self, A, B, C, operands, varlen_m: bool, cap: int):
+        from quack.dsl.cpp_spec import is_static
+
+        cfg = None
+        if (
+            not varlen_m
+            and C is None
+            and operands.get("bias") is None
+            and is_static(A.shape[-2], B.shape[-1], A.shape[-1])
+        ):
+            cfg = _nvmmh_query_const(
+                int(A.shape[-2]),
+                int(B.shape[-1]),
+                int(A.shape[-1]),
+                str(A.dtype).split(".")[-1],
+                int(cap),
+            )
+        if cfg is None:
+            cfg = select_valid_config(
+                None,
+                A.device,
+                A.shape[-2],
+                B.shape[-1],
+                varlen_m=varlen_m,
+            )
+        return cfg
+
+    def _build_cpp_plan(
+        self,
+        A_syn,
+        B_syn,
+        D_syn,
+        C_syn,
+        *,
+        cfg,
+        epi_args,
+        cu_seqlens_m=None,
+        dynamic_scheduler: bool = False,
+    ):
+        from quack.gemm import _build_gemm_plan
+
+        cap = get_device_capacity(A_syn.device)[0]
+        varlen_m = cu_seqlens_m is not None
+        if not config_valid(cfg, device_capacity=cap, varlen_m=varlen_m):
+            raise ValueError(f"Invalid GemmConfig for plain GEMM call: {cfg}")
+        swap = bool(cfg.swap_ab)
+        dyn = bool(dynamic_scheduler or cfg.is_dynamic_persistent)
+        plan = _build_gemm_plan(
+            B_syn if swap else A_syn,
+            A_syn if swap else B_syn,
+            D_syn,
+            C_syn,
+            tile_count_semaphore=None,
+            tile_M=cfg.tile_m,
+            tile_N=cfg.tile_n,
+            cluster_M=cfg.cluster_m,
+            cluster_N=cfg.cluster_n,
+            cluster_K=cfg.cluster_k,
+            tile_K=cfg.tile_k,
+            pingpong=cfg.pingpong,
+            persistent=True,
+            is_dynamic_persistent=dyn,
+            max_swizzle_size=cfg.max_swizzle_size,
+            rowvec_bias=None if swap else epi_args.get("bias"),
+            colvec_bias=epi_args.get("bias") if swap else None,
+            alpha=epi_args.get("alpha", 1.0),
+            beta=epi_args.get("beta", 1.0),
+            sr_seed=None,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=None,
+            A_idx=None,
+            batch_idx_permute=None,
+            add_to_output=False,
+            rounding_mode=RoundingMode.RN,
+            use_tma_gather=cfg.use_tma_gather,
+            concat_layout=(),
+            num_warps=cfg.num_warps,
+            SFA=None,
+            SFB=None,
+            split_k=1,
+            split_k_mode=SplitKMode.SERIAL,
+            b_kn=not swap,
+            swap_ab=swap,
+        )
+        return plan, {"mRowVecBroadcast": "bias", "mColVecBroadcast": "bias"}
 
     @torch.compiler.disable
     def _run_eager(
@@ -1966,21 +2062,24 @@ def _gemm_add_functional(
     tuned: bool = True,
 ) -> Tensor:
     """Functional D = alpha * A @ B + beta * C [+ bias]."""
+    from quack.cache.async_compile import wait_pool
+
     if A.stride(-1) != 1:
         A = A.contiguous()
     if C.stride(-1) != 1:
         C = C.contiguous()
-    return gemm_add(
-        A,
-        B,
-        C,
-        bias=bias,
-        alpha=_merge_tensor(alpha, alpha_tensor),
-        beta=_merge_tensor(beta, beta_tensor),
-        out_dtype=out_dtype,
-        dynamic_scheduler=dynamic_scheduler,
-        tuned=tuned,
-    )
+    with wait_pool():
+        return gemm_add(
+            A,
+            B,
+            C,
+            bias=bias,
+            alpha=_merge_tensor(alpha, alpha_tensor),
+            beta=_merge_tensor(beta, beta_tensor),
+            out_dtype=out_dtype,
+            dynamic_scheduler=dynamic_scheduler,
+            tuned=tuned,
+        )
 
 
 @_gemm_add_functional.register_fake
@@ -2013,17 +2112,20 @@ def _gemm_functional(
     tuned: bool = True,
 ) -> Tensor:
     """Functional D = alpha * A @ B [+ bias]."""
+    from quack.cache.async_compile import wait_pool
+
     if A.stride(-1) != 1:
         A = A.contiguous()
-    return gemm(
-        A,
-        B,
-        bias=bias,
-        alpha=_merge_tensor(alpha, alpha_tensor),
-        out_dtype=out_dtype,
-        dynamic_scheduler=dynamic_scheduler,
-        tuned=tuned,
-    )
+    with wait_pool():
+        return gemm(
+            A,
+            B,
+            bias=bias,
+            alpha=_merge_tensor(alpha, alpha_tensor),
+            out_dtype=out_dtype,
+            dynamic_scheduler=dynamic_scheduler,
+            tuned=tuned,
+        )
 
 
 @_gemm_functional.register_fake
