@@ -240,9 +240,50 @@ def is_available() -> bool:
     return load_bridge() is not None
 
 
+@torch._dynamo.assume_constant_result
+def _in_strict_bwd_ctx() -> bool:
+    """Detect upstream PyTorch Dynamo bug in ``AutogradFunctionApplyVariable.trace_backward_graph``.
+
+    During the first speculative backward trace, Dynamo enables ``strict_translation_mode``
+    where inspecting ``.stride()`` on a backward tensor raises
+    ``UnknownPropertiesDuringBackwardTrace``. Catching that exception retries backward
+    with ``autograd_function_backward_rewritten`` WITHOUT unwinding still-armed
+    ``ContextWrappingVariable`` cleanup hooks (e.g. ``torch.amp.autocast``) registered on
+    ``tx.output.cleanup_hooks`` during the aborted attempt, flipping global autocast state
+    at graph-compile time and tripping ``GlobalStateGuard``. Declining the C++ bridge only
+    during the restricted first backward attempt when a context cleanup hook is still armed
+    avoids triggering the retry while keeping full C++ dispatch after exited contexts and
+    on context-free backwards.
+    """
+    try:
+        from torch._dynamo import config as dynamo_config
+        from torch._dynamo.symbolic_convert import InstructionTranslator
+
+        if "stride" not in dynamo_config._autograd_backward_strict_mode_conditional_banned_ops:
+            return False
+        root_tx = InstructionTranslator.current_tx()
+        if root_tx is None:
+            return False
+        output = getattr(root_tx, "output", None)
+        tx = getattr(output, "current_tx", root_tx)
+        if getattr(tx, "strict_checks_fn", None) is None:
+            return False
+        hooks = getattr(output, "cleanup_hooks", None) or ()
+        return any(
+            getattr(getattr(h, "__self__", None), "cleanup_fn", None) is not None for h in hooks
+        )
+    except Exception:
+        return False
+
+
 def can_launch() -> bool:
     """Single trace-time gate for C++ bridge dispatch."""
-    return torch.compiler.is_compiling() and not torch.compiler.is_exporting() and is_available()
+    return (
+        torch.compiler.is_compiling()
+        and not torch.compiler.is_exporting()
+        and is_available()
+        and not _in_strict_bwd_ctx()
+    )
 
 
 def get_process_nonce() -> int:

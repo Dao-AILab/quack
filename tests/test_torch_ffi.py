@@ -919,3 +919,149 @@ def test_gemm_compile_call_cpp_dispatch_variants(monkeypatch):
     B_bad = torch.randn(1, K, N, device="cuda", dtype=torch.bfloat16) * 0.05
     with pytest.raises((RuntimeError, ValueError)):
         c_vl_dyn(A, B_bad, cu_dyn)
+
+
+def _capture_nested_op_names(fn, *args):
+    """Trace fn with fullgraph=True and return {subgraph_name: [op_targets]} for top-level
+    and nested GraphModules (e.g. AutogradFunctionApply fwd_body_* / bwd_body_*)."""
+    by_mod: dict[str, list[str]] = {}
+
+    def spy_backend(gm, example_inputs):
+        by_mod["root"] = [str(n.target) for n in gm.graph.nodes if n.op == "call_function"]
+        for name, sub in gm.named_modules():
+            if name and isinstance(sub, torch.fx.GraphModule):
+                by_mod[name] = [str(n.target) for n in sub.graph.nodes if n.op == "call_function"]
+        return gm
+
+    torch.compile(fn, fullgraph=True, backend=spy_backend)(*args)
+    return by_mod
+
+
+def test_autocast_autograd_backward_no_dynamo_state_leak():
+    """Regression test:
+    1. Calling C++-bridged ops inside autograd.Function.backward with autocast under
+       an outer autocast must not trigger Dynamo's UnknownPropertiesDuringBackwardTrace
+       cleanup-hook leak, while forward still dispatches through ``quack_c``.
+    2. An already-exited autocast block earlier in the graph must NOT cause a later
+       context-free autograd.Function.backward to lose ``quack_c`` dispatch.
+    3. Non-AMP ``linear_func`` still dispatches forward via ``quack_c`` (and backward
+       via ``quack_c`` on SM100+ where dynamic_scheduler is semaphore-free).
+    """
+    from quack.cute_dsl_utils import get_device_capacity
+    from quack.linear import linear_func
+    from quack.softmax import softmax_bwd, softmax_fwd
+
+    torch.manual_seed(77)
+
+    class _AutocastSoftmax(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            with torch.amp.autocast("cuda", enabled=False):
+                y = softmax_fwd(x.to(torch.bfloat16))
+                ctx.save_for_backward(y)
+                return y
+
+        @staticmethod
+        def backward(ctx, dy):
+            with torch.amp.autocast("cuda", enabled=False):
+                (y,) = ctx.saved_tensors
+                return softmax_bwd(dy.contiguous(), y)
+
+    class _PlainSoftmax(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            y = softmax_fwd(x)
+            ctx.save_for_backward(y)
+            return y
+
+        @staticmethod
+        def backward(ctx, dy):
+            (y,) = ctx.saved_tensors
+            return softmax_bwd(dy.contiguous(), y)
+
+    # 1a. Active outer + inner autocast around softmax: no leak, fwd uses quack_c, bwd falls back
+    x_sm = torch.randn(32, 256, device="cuda", dtype=torch.float32, requires_grad=True)
+
+    def sm_body(t):
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            return _AutocastSoftmax.apply(t)
+
+    sm_ops = _capture_nested_op_names(sm_body, x_sm)
+    fwd_ops = [op for k, ops in sm_ops.items() if k.startswith("fwd_body") for op in ops]
+    bwd_ops = [op for k, ops in sm_ops.items() if k.startswith("bwd_body") for op in ops]
+    assert any("quack_c.run_tvm_ffi" in s for s in fwd_ops), f"fwd lost quack_c: {sm_ops}"
+    assert any("quack._softmax_backward" in s for s in bwd_ops), f"expected bwd fallback: {sm_ops}"
+
+    c_sm = torch.compile(sm_body, fullgraph=True)
+    y_sm = c_sm(x_sm)
+    dy_sm = torch.randn_like(y_sm)
+    y_sm.backward(dy_sm)
+    assert not torch.is_autocast_enabled("cuda")
+    x_sm_ref = x_sm.detach().clone().requires_grad_(True)
+    y_sm_ref = sm_body(x_sm_ref)
+    y_sm_ref.backward(dy_sm)
+    assert torch.equal(y_sm, y_sm_ref)
+    assert torch.equal(x_sm.grad, x_sm_ref.grad)
+
+    # 1b. linear_func under outer autocast: fwd uses quack_c, bwd falls back cleanly without leak
+    x_lin = torch.randn(256, 512, device="cuda", dtype=torch.float32, requires_grad=True)
+    w_lin = (torch.randn(512, 512, device="cuda", dtype=torch.float32) / 512**0.5).requires_grad_(
+        True
+    )
+
+    def lin_body(a, b):
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            return linear_func(a, b, tuned=False)
+
+    lin_ops = _capture_nested_op_names(lin_body, x_lin, w_lin)
+    lin_fwd = [op for k, ops in lin_ops.items() if k.startswith("fwd_body") for op in ops]
+    lin_bwd = [op for k, ops in lin_ops.items() if k.startswith("bwd_body") for op in ops]
+    assert any("quack_c.run_tvm_ffi" in s for s in lin_fwd), f"linear fwd lost quack_c: {lin_ops}"
+    assert any("quack.gemm_epi" in s for s in lin_bwd), f"expected linear bwd fallback: {lin_ops}"
+
+    c_lin = torch.compile(lin_body, fullgraph=True)
+    y_lin = c_lin(x_lin, w_lin)
+    dy_lin = torch.randn_like(y_lin)
+    y_lin.backward(dy_lin)
+    assert not torch.is_autocast_enabled("cuda")
+    x_lin_ref = x_lin.detach().clone().requires_grad_(True)
+    w_lin_ref = w_lin.detach().clone().requires_grad_(True)
+    y_lin_ref = lin_body(x_lin_ref, w_lin_ref)
+    y_lin_ref.backward(dy_lin)
+    torch.testing.assert_close(y_lin, y_lin_ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(x_lin.grad, x_lin_ref.grad, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(w_lin.grad, w_lin_ref.grad, atol=2e-2, rtol=2e-2)
+
+    # 2. Already-exited autocast earlier in graph must NOT disable quack_c in a later plain bwd
+    x_plain = torch.randn(32, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+    def after_exited_ac(t):
+        with torch.amp.autocast("cuda", enabled=False):
+            t = t * 1.0
+        return _PlainSoftmax.apply(t)
+
+    plain_ops = _capture_nested_op_names(after_exited_ac, x_plain)
+    plain_fwd = [op for k, ops in plain_ops.items() if k.startswith("fwd_body") for op in ops]
+    plain_bwd = [op for k, ops in plain_ops.items() if k.startswith("bwd_body") for op in ops]
+    assert any("quack_c.run_tvm_ffi" in s for s in plain_fwd), (
+        f"plain fwd lost quack_c: {plain_ops}"
+    )
+    assert any("quack_c.run_tvm_ffi" in s for s in plain_bwd), (
+        f"plain bwd lost quack_c: {plain_ops}"
+    )
+
+    # 3. Non-AMP linear_func keeps quack_c in forward (and backward on SM100+ CLC scheduler)
+    x_bf = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w_bf = (torch.randn(512, 512, device="cuda", dtype=torch.bfloat16) / 512**0.5).requires_grad_(
+        True
+    )
+    noac_ops = _capture_nested_op_names(lambda a, b: linear_func(a, b, tuned=False), x_bf, w_bf)
+    noac_fwd = [op for k, ops in noac_ops.items() if k.startswith("fwd_body") for op in ops]
+    noac_bwd = [op for k, ops in noac_ops.items() if k.startswith("bwd_body") for op in ops]
+    assert any("quack_c.run_tvm_ffi" in s for s in noac_fwd), (
+        f"non-AMP fwd lost quack_c: {noac_ops}"
+    )
+    if get_device_capacity(x_bf.device)[0] >= 10:
+        assert any("quack_c.run_tvm_ffi" in s for s in noac_bwd), (
+            f"SM100+ non-AMP linear bwd lost quack_c: {noac_ops}"
+        )

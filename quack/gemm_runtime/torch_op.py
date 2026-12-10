@@ -1263,6 +1263,10 @@ def resolve_bucketed_config(
 
     if SFA is not None or not tuned:
         return _fallback()
+    from quack.torch_ffi import _in_strict_bwd_ctx
+
+    if _in_strict_bwd_ctx():
+        return _fallback()
 
     is_fn_mod = getattr(mod, "swap_at_trace", True)
     pure_values = (
