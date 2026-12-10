@@ -92,7 +92,7 @@ jobs:
         run: |
           python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.10"
           python -m pip install (Get-Item dist\*.whl).FullName pytest-xdist
-          python -m pytest tests/test_cache.py tests/test_async_compile.py -n 2 --dist worksteal -rs
+          python -m pytest tests/test_cache.py tests/test_autotuner.py tests/test_async_compile.py -n 2 --dist worksteal -rs
 
   changes:
     # Fork pull_request runs only the hosted checks; its target run handles GPU CI.
