@@ -2073,3 +2073,29 @@ def test_rmsnorm_alignment_tuning_key_empty_and_overlap_edges(monkeypatch):
     assert out1.shape == (7, 1) and out1.stride() == (1, 7)
     _rmsnorm_fwd(x1, None, out1, eps=1e-6)
     torch.testing.assert_close(out1, rmsnorm_ref(x1, eps=1e-6), atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("shape,bias_shape", [((32, 256), (256,)), ((0, 256), (256,)), ((4, 8, 4, 128), (4, 128))])
+@pytest.mark.parametrize("bias_dtype", [torch.float32, torch.bfloat16])
+def test_rmsnorm_bias_without_weight_backward(shape, bias_shape, bias_dtype):
+    device = "cuda"
+    torch.manual_seed(0)
+    x = torch.randn(shape, device=device, dtype=torch.bfloat16, requires_grad=True)
+    bias = torch.randn(bias_shape, device=device, dtype=bias_dtype, requires_grad=True)
+    dout = torch.randn(shape, device=device, dtype=torch.bfloat16)
+
+    out = rmsnorm(x, None, bias=bias)
+    out.backward(dout)
+
+    x_ref = x.detach().clone().requires_grad_(True)
+    bias_ref = bias.detach().clone().requires_grad_(True)
+    rstd = torch.rsqrt(x_ref.float().pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+    out_ref = (x_ref.float() * rstd + bias_ref.float()).to(torch.bfloat16)
+    out_ref.backward(dout)
+
+    assert bias.grad.dtype == bias_dtype
+    assert bias.grad.shape == bias_shape
+    torch.testing.assert_close(out, out_ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(x.grad, x_ref.grad, atol=5e-2, rtol=1e-2)
+    torch.testing.assert_close(bias.grad, bias_ref.grad, atol=5e-2, rtol=1e-2)
+
