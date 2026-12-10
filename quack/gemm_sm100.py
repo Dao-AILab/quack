@@ -2576,6 +2576,10 @@ class GemmSm100(GemmTmaBase):
                 # Conditionally wait for AB buffer full (preserves CTA-scope acquire
                 # semantics for the leader's own cp.async.mbarrier.arrive per PTX §9.7.15.16.19).
                 ab_pipeline.consumer_wait(ab_consumer_state, peek_ab_full_status)
+                if const_expr(self.gather_A and not self.use_tma_gather):
+                    # Bridge the leader's own cp.async (generic proxy) writes to
+                    # tcgen05.mma (async proxy) per PTX memory model (NVIDIA/cutlass#3799/#3948).
+                    cute.arch.fence_view_async_shared()
                 if const_expr(need_nonleader_cta):
                     # consumer_wait acquires at cta scope only; pair the non-leader's
                     # cluster-scope proxy release with a cluster-scope proxy acquire of

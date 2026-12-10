@@ -102,12 +102,18 @@ By the Causality axiom, `R_mma` cannot observe stale bytes from CTA1's smem.
 
 ### Remaining caveats (shared with existing `cp.async` / UMMA pipelines, plus reused `B0`)
 
-1. **Intra-CTA `cp.async` -> UMMA proxy gap:** `F1` and `F2` explicitly bridge
-   generic -> async proxy for the *peer* CTA's `cp.async` writes, but the leader's own
-   intra-CTA `cp.async` data (like single-CTA `gather_A` and NVIDIA's stock
-   `cp.async` -> UMMA pipelines) still relies on the CTA-local mbarrier contract without
-   an extra `fence.proxy.async.shared::cta`. In hardware, `cp.async` deposits straight
-   into the SMEM array (see View 2); the proxy-fence hazard belongs to `st.shared` writes.
+1. **Intra-CTA `cp.async` -> UMMA proxy bridge (forward path fenced; reverse WAR separate):**
+   `F1` and `F2` bridge generic -> async proxy for the *peer* CTA's `cp.async` writes,
+   and the leader's own intra-CTA `cp.async` writes (both 1-CTA and 2-CTA `gather_A`,
+   as well as SM90 SS `wgmma`) now issue `cute.arch.fence_view_async_shared()`
+   (`fence.proxy.async.shared::cta`) immediately after `ab_pipeline.consumer_wait`
+   (`NVIDIA/cutlass#3799`/`#3948`). Note two nuances: (a) consumer-side placement relies
+   on §9.7.15.16.19 + Lustig et al. ISCA '22 §5.4 (upstream `#3799` flags observer-side
+   placement as not explicit in PTX prose, and `#3948` is verifier evidence for 1SM),
+   and (b) on SM100 the *reverse* reuse edge (`tcgen05.mma` async read -> next generic
+   `cp.async` overwrite) is separate and unaddressed (unlike `wgmma`, `tcgen05` has no
+   explicit implicit-completion proxy-fence statement in PTX; see `#3799`, `triton#12339`).
+   This local fence also adds nothing for the peer CTA (Caveats 2 and 4 remain).
 2. **`tcgen05.fence::after_thread_sync`:** the tcgen05 chapter's canonical consumer
    pattern places `tcgen05.fence::after_thread_sync` between the mbarrier wait and
    `tcgen05.mma`. Neither stock CUTLASS DSL pipelines nor `quack` emit it in the

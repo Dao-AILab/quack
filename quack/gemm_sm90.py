@@ -1664,6 +1664,10 @@ class GemmSm90(GemmTmaBase):
         for k_tile in cutlass.range(num_prologue_mma):
             # Wait for A/B buffer to be ready
             ab_pipeline.consumer_wait(ab_read_state, peek_ab_full_status)
+            if const_expr(self.gather_A):
+                # Bridge cp.async (generic proxy) writes to SS wgmma (async proxy)
+                # per PTX memory model (NVIDIA/cutlass#3799/#3948).
+                cute.arch.fence_view_async_shared()
             mma_fn(A_idx=ab_read_state.index, B_idx=ab_read_state.index, zero_init=zero_init)
             zero_init = Boolean(False)
             ab_read_state.advance()
@@ -1680,6 +1684,8 @@ class GemmSm90(GemmTmaBase):
         for k_tile in cutlass.range(num_prologue_mma, k_tile_cnt, unroll=1):
             # Wait for TMA copies to complete
             ab_pipeline.consumer_wait(ab_read_state, peek_ab_full_status)
+            if const_expr(self.gather_A):
+                cute.arch.fence_view_async_shared()
             if const_expr(self.fp8_slow_accum):
                 zero_init = Boolean(True)
             mma_fn(A_idx=ab_read_state.index, B_idx=ab_read_state.index, zero_init=zero_init)
