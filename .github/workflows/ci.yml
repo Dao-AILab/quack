@@ -47,6 +47,53 @@ jobs:
           python3 -m pip install "gpubox==$GPUBOX_VERSION" cryptography pytest pyyaml
           python3 -m pytest -q .github/vast
 
+  build:
+    name: Wheel & Windows / ${{ matrix.os }}
+    if: github.event_name != 'pull_request_target'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, architecture: x64}
+          - {os: windows-latest, architecture: x64}
+          - {os: windows-11-arm, architecture: arm64}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          # 3.13.17 is the last 3.13 binary installer (3.13.18+ are source-only)
+          # and matches cp313 wheels for torch, nvidia-cutlass-dsl, and apache-tvm-ffi.
+          python-version: '3.13.17'
+          architecture: ${{ matrix.architecture }}
+      - name: Verify native Python architecture
+        shell: python
+        env:
+          EXPECTED_ARCH: ${{ matrix.architecture }}
+        run: |
+          import os
+          import sysconfig
+          expected = ("arm64",) if os.environ["EXPECTED_ARCH"] == "arm64" else ("amd64", "x86_64")
+          platform = sysconfig.get_platform()
+          assert platform.endswith(expected), platform
+      - name: Build and validate wheel
+        run: |
+          python -m pip install build pytest twine
+          python -m build
+          python -m twine check dist/*
+          python -m pytest --confcutdir=tests/packaging tests/packaging -q
+      - name: Run Windows cache and async-compile tests (CPU)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.10"
+          python -m pip install (Get-Item dist\*.whl).FullName pytest-xdist
+          python -m pytest tests/test_cache.py tests/test_autotuner.py tests/test_async_compile.py -n 2 --dist worksteal -rs
+
   changes:
     # Fork pull_request runs only the hosted checks; its target run handles GPU CI.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -77,6 +124,7 @@ jobs:
   test:
     needs: changes
     if: >
+      github.repository == 'Dao-AILab/quack' &&
       needs.changes.outputs.code == 'true' &&
       (github.event_name == 'push' ||
        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||

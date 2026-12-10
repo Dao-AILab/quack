@@ -36,6 +36,11 @@ def _run(cmd, **kwargs):
     the sidecar, still alive, writes at."""
 
     def snapshot(f):
+        if sys.platform == "win32":
+            # Preserve delete sharing while the child still holds the temporary file open.
+            fd = os.open(f.name, os.O_RDONLY | os.O_BINARY | os.O_TEMPORARY)
+            with os.fdopen(fd, "rb") as reader:
+                return reader.read(os.fstat(f.fileno()).st_size).decode(errors="replace")
         return os.pread(f.fileno(), os.fstat(f.fileno()).st_size, 0).decode(errors="replace")
 
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
@@ -76,12 +81,33 @@ def test_run_returns_when_its_process_does(tmp_path):
     try:
         result = _run([sys.executable, "-c", code], timeout=20)
         assert result.returncode == 0 and "exiting" in result.stdout, result.stderr
-        os.kill(int(pid_file.read_text()), 0)  # still running, still holding the output
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            # SYNCHRONIZE permits checking liveness without requesting write access.
+            handle = kernel32.OpenProcess(0x00100000, False, int(pid_file.read_text()))
+            assert handle
+            try:
+                assert kernel32.WaitForSingleObject(handle, 0) == 258  # WAIT_TIMEOUT: alive
+            finally:
+                kernel32.CloseHandle(handle)
+        else:
+            os.kill(int(pid_file.read_text()), 0)  # still running, still holding the output
     finally:
         if pid_file.exists():
             try:
-                os.kill(int(pid_file.read_text()), signal.SIGKILL)
-            except ProcessLookupError:
+                os.kill(
+                    int(pid_file.read_text()),
+                    signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL,
+                )
+            except OSError:
                 pass
 
 
@@ -124,7 +150,7 @@ def test_flock_probe_detects_exclusive_holder(tmp_path):
     pool is already compiling, instead of burning a pool slot on a duplicate
     compile that would just block on the same flock.
     """
-    import fcntl
+    from quack.cache.async_compile import fcntl
 
     lock_path = tmp_path / "key.lock"
     assert not _flock_held_exclusively(str(lock_path))  # nonexistent -> free
@@ -147,7 +173,7 @@ def test_pool_poll_external_lifecycle(tmp_path):
     compiler would leave every waiter deferring forever (until the wedge
     deadline force-synced them one by one).
     """
-    import fcntl
+    from quack.cache.async_compile import fcntl
 
     pool = CompilePool.__new__(CompilePool)  # skip executor spawn: bookkeeping only
     pool._futures = {}
@@ -706,6 +732,10 @@ def test_prewarm_starts_the_sidecar_without_waiting_for_its_preload(tmp_path):
     preload must start without any submit, and a worker forked afterwards
     must come from it. Ordering only, no timing thresholds; the preload gives
     up after 30 s, so a prewarm() that waits for it fails instead of hanging."""
+    from multiprocessing import get_all_start_methods
+
+    if "forkserver" not in get_all_start_methods():
+        pytest.skip("This regression specifically exercises the forkserver preload")
     (tmp_path / "slow_preload.py").write_text(_PREWARM_PRELOAD_SRC)
     env = dict(os.environ, PREWARM_PROBE_DIR=str(tmp_path))
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(tmp_path), env.get("PYTHONPATH")]))

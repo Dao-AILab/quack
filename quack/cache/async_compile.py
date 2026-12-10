@@ -40,15 +40,20 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import fcntl
 import importlib
 import os
 import pickle
+import sys
 import threading
 import time
 from concurrent.futures import Future, ProcessPoolExecutor
-from multiprocessing import forkserver, get_context
+from multiprocessing import get_context
 from typing import NamedTuple, Optional
+
+if sys.platform == "win32":
+    import quack.cache._filelock as fcntl
+else:
+    import fcntl
 
 import cloudpickle
 
@@ -263,7 +268,8 @@ def _pool_worker(mod_name: str, qualname: str, key_b64: str, o_path: str) -> Opt
 
 
 def _start_method() -> str:
-    return os.environ.get("QUACK_ASYNC_COMPILE_START", "forkserver")
+    default_start = "spawn" if sys.platform == "win32" else "forkserver"
+    return os.environ.get("QUACK_ASYNC_COMPILE_START", default_start)
 
 
 def _make_executor(jobs: int, start_method: Optional[str] = None) -> ProcessPoolExecutor:
@@ -394,6 +400,8 @@ class CompilePool:
         """
         with _neutral_main():
             if self._start_method == "forkserver":
+                from multiprocessing import forkserver
+
                 forkserver.ensure_running()
             else:
                 self._executor.submit(os.getpid)

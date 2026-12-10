@@ -10,6 +10,7 @@ import inspect
 import base64
 import hashlib
 import json
+import uuid
 from pathlib import Path
 from functools import cached_property, partial
 from typing import Dict, Tuple, List, Optional, Any
@@ -24,8 +25,6 @@ from quack.cute_dsl_utils import get_device_capacity
 import torch
 from torch import Tensor
 from torch.utils._python_dispatch import _disable_current_modes
-
-import triton
 
 from . import __version__
 
@@ -55,9 +54,9 @@ def autotune_cache_dir():
     return default_cache_dir()
 
 
-class FileCacheManager(triton.runtime.cache.FileCacheManager):
+class FileCacheManager:
     def __init__(self, key):
-        super().__init__(key)
+        self.key = key
         self.cache_dir = autotune_cache_dir()
         if self.cache_dir:
             self.cache_dir = os.path.join(self.cache_dir, self.key)
@@ -65,6 +64,33 @@ class FileCacheManager(triton.runtime.cache.FileCacheManager):
             os.makedirs(self.cache_dir, exist_ok=True)
         else:
             raise RuntimeError("Could not create or locate cache dir")
+
+    def _make_path(self, filename) -> str:
+        return os.path.join(self.cache_dir, filename)
+
+    def has_file(self, filename) -> bool:
+        if not self.cache_dir:
+            raise RuntimeError("Could not create or locate cache dir")
+        return os.path.exists(self._make_path(filename))
+
+    def get_file(self, filename) -> Optional[str]:
+        if self.has_file(filename):
+            return self._make_path(filename)
+        return None
+
+    def put(self, data, filename, binary=True) -> str:
+        if not self.cache_dir:
+            raise RuntimeError("Could not create or locate cache dir")
+        binary = isinstance(data, bytes)
+        if not binary:
+            data = str(data)
+        filepath = self._make_path(filename)
+        temp_path = f"{filepath}.tmp.pid_{os.getpid()}_{uuid.uuid4()}"
+        mode = "wb" if binary else "w"
+        with open(temp_path, mode) as f:
+            f.write(data)
+        os.replace(temp_path, filepath)
+        return filepath
 
 
 def _base32(key):
@@ -179,6 +205,8 @@ class Autotuner:
     @cached_property
     def do_bench(self):
         if self._do_bench is None:
+            import triton
+
             return partial(triton.testing.do_bench, warmup=5, rep=25)
         return self._do_bench
 
