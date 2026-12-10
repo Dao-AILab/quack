@@ -89,7 +89,10 @@ def gpu_thermal_warmup(duration_s: float = 0.5) -> None:
         return
     # Keep operand fixed & scaled so repeated GEMMs stay finite (avoids inf/NaN
     # power collapse from `a = a @ a`).
-    a = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16) / 64.0
+    device = torch.device("cuda", torch.cuda.current_device())
+    # A private generator keeps the application's random sequence intact.
+    generator = torch.Generator(device=device).manual_seed(0)
+    a = torch.randn(4096, 4096, device=device, dtype=torch.bfloat16, generator=generator) / 64.0
     b = torch.empty_like(a)
     torch.cuda.synchronize()
     t0 = time.perf_counter()
