@@ -41,19 +41,25 @@ _kernel32.UnlockFileEx.argtypes = [
 _kernel32.UnlockFileEx.restype = wintypes.BOOL
 
 
-def flock(fd: int, operation: int) -> None:
+def flock(fd, operation: int) -> None:
     """Lock byte zero, including on empty files; locks die with the handle."""
+    if hasattr(fd, "fileno"):
+        fd = fd.fileno()
+    mode = operation & ~LOCK_NB
+    if mode not in (LOCK_SH, LOCK_EX, LOCK_UN):
+        raise ValueError("Specify exactly one of LOCK_SH, LOCK_EX, or LOCK_UN")
     handle = msvcrt.get_osfhandle(fd)
     overlapped = _OVERLAPPED()
-    if operation == LOCK_UN:
+    if mode == LOCK_UN:
         ok = _kernel32.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(overlapped))
-    else:
-        if operation & ~(LOCK_SH | LOCK_EX | LOCK_NB) or bool(operation & LOCK_SH) == bool(
-            operation & LOCK_EX
-        ):
-            raise ValueError("Specify exactly one of LOCK_SH or LOCK_EX")
-        flags = (1 if operation & LOCK_NB else 0) | (2 if operation & LOCK_EX else 0)
-        ok = _kernel32.LockFileEx(handle, flags, 0, 1, 0, ctypes.byref(overlapped))
+        if not ok:
+            error = ctypes.get_last_error()
+            if error == 158:  # ERROR_NOT_LOCKED: POSIX flock(LOCK_UN) is a no-op.
+                return
+            raise ctypes.WinError(error)
+        return
+    flags = (1 if operation & LOCK_NB else 0) | (2 if mode == LOCK_EX else 0)
+    ok = _kernel32.LockFileEx(handle, flags, 0, 1, 0, ctypes.byref(overlapped))
     if not ok:
         error = ctypes.get_last_error()
         if error == 33:  # ERROR_LOCK_VIOLATION: another handle owns the byte range.

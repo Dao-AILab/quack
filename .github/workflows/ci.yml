@@ -48,10 +48,10 @@ jobs:
           python3 -m pytest -q .github/vast
 
   build:
-    name: Wheel / ${{ matrix.os }}
+    name: Wheel & Windows / ${{ matrix.os }}
     if: github.event_name != 'pull_request_target'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -66,6 +66,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v7.1.0
         with:
+          # 3.13.17 is the last 3.13 binary installer (3.13.18+ are source-only)
+          # and matches cp313 wheels for torch, nvidia-cutlass-dsl, and apache-tvm-ffi.
           python-version: '3.13.17'
           architecture: ${{ matrix.architecture }}
       - name: Verify native Python architecture
@@ -84,11 +86,13 @@ jobs:
           python -m build
           python -m twine check dist/*
           python -m pytest --confcutdir=tests/packaging tests/packaging -q
-      - uses: actions/upload-artifact@v4
-        with:
-          name: quack-package-${{ matrix.os }}
-          path: dist/*
-          if-no-files-found: error
+      - name: Run Windows cache and async-compile tests (CPU)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.10"
+          python -m pip install (Get-Item dist\*.whl).FullName pytest-xdist
+          python -m pytest tests/test_cache.py tests/test_async_compile.py -n 2 --dist worksteal -rs
 
   changes:
     # Fork pull_request runs only the hosted checks; its target run handles GPU CI.
@@ -120,7 +124,7 @@ jobs:
   test:
     needs: changes
     if: >
-      vars.QUACK_GPU_CI != 'false' &&
+      github.repository == 'Dao-AILab/quack' &&
       needs.changes.outputs.code == 'true' &&
       (github.event_name == 'push' ||
        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||

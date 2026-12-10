@@ -4,69 +4,30 @@ on:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build:
-    name: Wheel / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-24.04, architecture: x64}
-          - {os: windows-latest, architecture: x64}
-          - {os: windows-11-arm, architecture: arm64}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v7.1.0
-        with:
-          python-version: '3.13.17'
-          architecture: ${{ matrix.architecture }}
-      - name: Verify native Python architecture
-        shell: python
-        env:
-          EXPECTED_ARCH: ${{ matrix.architecture }}
-        run: |
-          import os
-          import sysconfig
-          expected = ("arm64",) if os.environ["EXPECTED_ARCH"] == "arm64" else ("amd64", "x86_64")
-          platform = sysconfig.get_platform()
-          assert platform.endswith(expected), platform
-      - name: Build and validate wheel
-        run: |
-          python -m pip install build pytest twine
-          python -m build
-          python -m twine check dist/*
-          python -m pytest --confcutdir=tests/packaging tests/packaging -q
-      - uses: actions/upload-artifact@v4
-        with:
-          name: quack-package-${{ matrix.os }}
-          path: dist/*
-          if-no-files-found: error
-
   build-and-publish:
-    needs: build
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/setup-python@v7.1.0
+    - uses: actions/checkout@v7
       with:
-        python-version: '3.13.17'
+        persist-credentials: false
 
-    - uses: actions/download-artifact@v5
+    - name: Set up Python
+      uses: actions/setup-python@v7.1.0
       with:
-        name: quack-package-ubuntu-24.04
-        path: dist
+        python-version: '3.11'
 
-    - name: Install publishing dependencies
-      run: python -m pip install twine
+    - name: Install build dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install build twine
+
+    - name: Build package
+      run: python -m build
 
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v3

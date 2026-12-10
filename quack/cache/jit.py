@@ -29,7 +29,7 @@ from getpass import getuser
 from pathlib import Path
 
 if sys.platform == "win32":
-    from quack import _filelock as fcntl
+    import quack.cache._filelock as fcntl
 else:
     import fcntl
 

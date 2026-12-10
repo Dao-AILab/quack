@@ -47,11 +47,11 @@ import sys
 import threading
 import time
 from concurrent.futures import Future, ProcessPoolExecutor
-from multiprocessing import forkserver, get_context
+from multiprocessing import get_context
 from typing import NamedTuple, Optional
 
 if sys.platform == "win32":
-    from quack import _filelock as fcntl
+    import quack.cache._filelock as fcntl
 else:
     import fcntl
 
@@ -400,6 +400,8 @@ class CompilePool:
         """
         with _neutral_main():
             if self._start_method == "forkserver":
+                from multiprocessing import forkserver
+
                 forkserver.ensure_running()
             else:
                 self._executor.submit(os.getpid)

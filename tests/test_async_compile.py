@@ -89,6 +89,7 @@ def test_run_returns_when_its_process_does(tmp_path):
             kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
             kernel32.OpenProcess.restype = wintypes.HANDLE
             kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
             # SYNCHRONIZE permits checking liveness without requesting write access.
             handle = kernel32.OpenProcess(0x00100000, False, int(pid_file.read_text()))
@@ -106,7 +107,7 @@ def test_run_returns_when_its_process_does(tmp_path):
                     int(pid_file.read_text()),
                     signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL,
                 )
-            except ProcessLookupError:
+            except OSError:
                 pass
 
 
