@@ -946,16 +946,98 @@ def test_blockscaled_swap_ab_torch_compile_and_edge_cases():
 
 @pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4", "mxfp6_e2m3_packed"])
 @pytest.mark.parametrize(
-    "m,n,k", [(1, 4096, 512), (16, 1024, 1024), (48, 448, 384), (64, 2048, 512)]
+    "m,n,k", [(1, 4096, 512), (16, 1024, 1024), (48, 448, 384), (64, 2048, 512), (128, 2048, 512)]
 )
 def test_blockscaled_gemm_small_m_default(fmt, m, n, k):
-    """tuned=False at decode-size M takes the swap_ab default, with and without a bias."""
+    """tuned=False at decode-size M takes the swap_ab default (cold + warm), with and without bias."""
+    from quack.gemm_interface import _DEFAULT_GEMM_MOD
+
     _skip_if_not_sm100()
     A, B = _quantized_operands(fmt, m, n, k, batched=False)
     ref = gemm_blockscaled_ref(A, B, out_dtype=torch.float32)
+    _DEFAULT_GEMM_MOD._call_cache.clear()
+    out = gemm(A, B, tuned=False)
+    assert _rel_err(out, ref) < 5e-3
+    # Verify the selector actually chose swap_ab=True and warm _call_cache replays it.
+    assert len(_DEFAULT_GEMM_MOD._call_cache) == 1
+    assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is True
     assert _rel_err(gemm(A, B, tuned=False), ref) < 5e-3
     bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
     assert _rel_err(gemm(A, B, bias=bias, tuned=False), ref + bias.float()) < 5e-3
+
+
+def test_blockscaled_small_m_default_mixed_epimod_and_compile(monkeypatch):
+    """Small-M swap default spans mixed formats, ragged N, EpiMod, m_bins, and torch.compile."""
+    from quack.epilogue.library import linear_act_mod
+    import quack.gemm_interface as gi
+    from quack.gemm_interface import _DEFAULT_GEMM_MOD
+
+    _skip_if_not_sm100()
+    torch.manual_seed(0)
+    # 1. Mixed formats + small/ragged N (N=64, N=320)
+    for m, n, k in [(16, 64, 512), (32, 320, 512)]:
+        a_hp = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        b_hp = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / math.sqrt(k)
+        A = BlockScaledOperand.quantize(a_hp, "mxfp8_e4m3")
+        B = BlockScaledOperand.quantize(b_hp, "mxfp4").mT
+        ref = gemm_blockscaled_ref(A, B, out_dtype=torch.float32)
+        _DEFAULT_GEMM_MOD._call_cache.clear()
+        out = gemm(A, B, tuned=False)
+        assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is True
+        assert _rel_err(out, ref) < 5e-3
+
+    # 2. EpiMod (gemm_act + EpiMod.plan) takes swap_ab=True at small M
+    a_hp = torch.randn(16, 512, device="cuda", dtype=torch.bfloat16)
+    b_hp = torch.randn(320, 512, device="cuda", dtype=torch.bfloat16) / math.sqrt(512)
+    A = BlockScaledOperand.quantize(a_hp, "mxfp8_e4m3")
+    B = BlockScaledOperand.quantize(b_hp, "mxfp4").mT
+    ref = gemm_blockscaled_ref(A, B, out_dtype=torch.float32)
+    mod = linear_act_mod("silu", gated=False)
+    mod._call_cache.clear()
+    pre, post = gemm_act(A, B, activation="silu", tuned=False)
+    assert next(iter(mod._call_cache.values()))[4] is True
+    assert _rel_err(pre, ref) < 5e-3
+    assert _rel_err(post, torch.nn.functional.silu(ref)) < 1e-2
+
+    out_d = torch.empty(16, 320, device="cuda", dtype=torch.bfloat16)
+    out_aux = torch.empty(16, 320, device="cuda", dtype=torch.bfloat16)
+    plan = mod.plan(A, B, out={"D": out_d, "mAuxOut": out_aux})
+    assert plan.swapped and plan.config.swap_ab
+    plan.run(A, B, out={"D": out_d, "mAuxOut": out_aux})
+    assert _rel_err(out_d, ref) < 5e-3
+
+    # 3. Bucketed fallback (tuned=True, m_bins=...) and torch.compile(fullgraph=True) take swap_ab=True
+    seen_cfgs = []
+    orig_exec = gi._gemm_execute
+
+    def spy_exec(*args, **kwargs):
+        seen_cfgs.append(kwargs["config"])
+        return orig_exec(*args, **kwargs)
+
+    monkeypatch.setattr(gi, "_gemm_execute", spy_exec)
+    out_bins = gemm(A, B, tuned=True, m_bins=(32, 128))
+    assert len(seen_cfgs) == 1 and seen_cfgs[0].swap_ab is True
+    assert _rel_err(out_bins, ref) < 5e-3
+    monkeypatch.undo()
+
+    @torch.compile(fullgraph=True)
+    def compiled_bs(a_q, a_sf, b_q, b_sf):
+        Ao = BlockScaledOperand.from_parts(a_q, a_sf, "mxfp8_e4m3")
+        Bo = BlockScaledOperand.from_parts(b_q, b_sf, "mxfp4").mT
+        return gemm(Ao, Bo, tuned=False)
+
+    _DEFAULT_GEMM_MOD._call_cache.clear()
+    out_c = compiled_bs(A.qdata, A.scale, B.qdata.mT, B.scale)
+    assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is True
+    assert _rel_err(out_c, ref) < 5e-3
+
+    # 4. Negative control: quantized SFD output stays unswapped.
+    A8, B8 = _quantized_operands("mxfp8_e4m3", 16, 512, 512, batched=False)
+    _DEFAULT_GEMM_MOD._call_cache.clear()
+    out_q = gemm(A8, B8, out_dtype="mxfp8_e4m3", tuned=False)
+    assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is False
+    ref_f32 = gemm_blockscaled_ref(A8, B8, out_dtype=torch.float32)
+    assert _rel_err(out_q.dequantize(), ref_f32) < 0.1
 
 
 @pytest.mark.long_running

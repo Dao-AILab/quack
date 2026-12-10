@@ -27,14 +27,12 @@ from quack.blockscaled.operand import (
 from quack.gemm_config import (
     GemmConfig,
     SplitKMode as SplitKMode,
-    blockscaled_default_config,
     default_config as default_config,
     get_all_configs,
-    small_m_swap_config,
 )
 
 from quack.autotuner import autotune, AutotuneConfig
-from quack.cute_dsl_utils import get_device_capacity, get_device_multiprocessor_count
+from quack.cute_dsl_utils import get_device_capacity
 from quack.epilogue.ops import RowVecLoad, Scalar
 from quack.epilogue.quantize_out import BlockScaleFactorStore
 from quack.gemm import gemm as gemm_dispatch
@@ -413,27 +411,6 @@ def nvmmh_config(A, B, device_capacity):
         return None
 
 
-def _small_m_swap_default(
-    A, B, *, cap: int, blockscaled: bool = False, split_k: int = 1
-) -> Optional[GemmConfig]:
-    if not blockscaled and A.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
-        return None
-    sm_count = (
-        get_device_multiprocessor_count(A.device)
-        if A.device.type == "cuda" and torch.cuda.is_available()
-        else None
-    )
-    return small_m_swap_config(
-        int(A.shape[-2]),
-        int(B.shape[-1]),
-        sm_count,
-        cap,
-        blockscaled=blockscaled,
-        l=int(A.shape[0]) if A.ndim == 3 else 1,
-        split_k=split_k,
-    )
-
-
 def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
     kwargs = named_args | kwargs
     cap = get_device_capacity(kwargs["A"].device)[0]
@@ -531,16 +508,8 @@ def gemm_tuned(
     varlen_m = cu_seqlens_m is not None
     varlen_k = cu_seqlens_k is not None
     gather_A = A_idx is not None
-    if (
-        config is None
-        and not (varlen_m or varlen_k or gather_A or concat_layout or quant_out or packed_out)
-        and (not blockscaled or bs_format_a == bs_format_b)
-    ):
-        config = _small_m_swap_default(A, B, cap=cap, blockscaled=blockscaled, split_k=split_k or 1)
     if config is None:
-        if blockscaled:
-            config = blockscaled_default_config(A.shape[-2], B.shape[-1], device_capacity=cap)
-        else:
+        if not blockscaled:
             # Use nvMMH heuristic for pure GEMM (no varlen, no gather, no epilogue).
             # Quantized / packed-FP4 output bypasses it: nvMMH may pick swap_ab /
             # tile_n / 2-CTA shapes the SFD or packed-output path cannot run.
@@ -556,18 +525,25 @@ def gemm_tuned(
             )
             if is_pure_gemm:
                 config = nvmmh_config(A, B, cap)
-            if config is None:
-                config = select_valid_config(
-                    None,
-                    A.device,
-                    A.shape[-2],
-                    B.shape[-1],
-                    gather_A=gather_A,
-                    varlen_m=varlen_m,
-                    varlen_k=varlen_k,
-                    sfd=SFD is not None,
-                    sfd_col=SFDCol is not None,
-                )
+        if config is None:
+            config = select_valid_config(
+                None,
+                A.device,
+                A.shape[-2],
+                B.shape[-1],
+                A=A,
+                B=B,
+                blockscaled=blockscaled,
+                gather_A=gather_A,
+                varlen_m=varlen_m,
+                varlen_k=varlen_k,
+                packed_out=packed_out,
+                sfd=SFD is not None,
+                sfd_col=SFDCol is not None,
+                split_k=split_k or 1,
+                allow_small_m_swap=not concat_layout,
+                device_capacity=cap,
+            )
     if split_k is None:
         split_k = config.split_k
     if gather_A:
@@ -1067,13 +1043,6 @@ class _DefaultGemmMod(GemmMod):
         cfg = None
         if (
             not varlen_m
-            and is_static(A.shape[-2], B.shape[-1])
-            and (A.ndim == 2 or is_static(A.shape[0]))
-        ):
-            cfg = _small_m_swap_default(A, B, cap=cap)
-        if (
-            cfg is None
-            and not varlen_m
             and C is None
             and operands.get("bias") is None
             and is_static(A.shape[-2], B.shape[-1], A.shape[-1])
@@ -1087,11 +1056,15 @@ class _DefaultGemmMod(GemmMod):
             )
         if cfg is None:
             cfg = select_valid_config(
-                None,
+                self,
                 A.device,
                 A.shape[-2],
                 B.shape[-1],
+                A=A,
+                B=B,
                 varlen_m=varlen_m,
+                operands=operands,
+                device_capacity=cap,
             )
         return cfg
 

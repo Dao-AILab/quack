@@ -1098,28 +1098,45 @@ def test_config_valid_blockscaled_swap_ab(monkeypatch):
 @pytest.mark.parametrize(
     "m,n,l,blockscaled,expected",
     [
-        # The narrowest token tile covering M; 64 uses the 2-CTA MMA.
+        # Narrowest token tile covering M; tiles >= 64 use 2-CTA MMA.
         (1, 28672, 1, False, (128, 16, 1)),
         (16, 28672, 1, False, (128, 16, 1)),
         (32, 8192, 1, False, (128, 32, 1)),
         (64, 8192, 1, False, (256, 64, 2)),
         (64, 14336, 1, False, (256, 64, 2)),
-        # Few weight tiles (at most a quarter of 148 SMs): split tokens up to one wave.
-        (32, 4096, 1, False, (128, 16, 1)),
-        (32, 4096, 2, False, (128, 32, 1)),  # batch=2 pushes weight tiles past 148/4: no split
-        (64, 4096, 1, False, (128, 16, 1)),
-        (64, 6144, 1, False, (256, 64, 2)),  # 48 weight tiles > 148 / 4: no split
-        # Blockscaled token tiles are 64-N granular.
+        (96, 10240, 1, False, (256, 128, 2)),
+        (128, 28672, 1, False, (256, 128, 2)),
+        # Split tokens into narrower tile_n when total CTAs fit within 3/4 of 148 SMs (<= 111).
+        (32, 4096, 1, False, (128, 16, 1)),  # 32 * 2 = 64 <= 111
+        (32, 6144, 1, False, (128, 16, 1)),  # 48 * 2 = 96 <= 111
+        (32, 4096, 2, False, (128, 32, 1)),  # 64 * 2 = 128 > 111: no split
+        (64, 1024, 1, False, (128, 16, 1)),  # 8 * 4 = 32 <= 111
+        (64, 4096, 1, False, (128, 32, 1)),  # 32 * 4 = 128 > 111, 32 * 2 = 64 <= 111
+        (64, 6144, 1, False, (128, 32, 1)),  # 48 * 4 = 192 > 111, 48 * 2 = 96 <= 111
+        (48, 4096, 1, False, (128, 16, 1)),  # 32 * 3 = 96 <= 111
+        (48, 6144, 1, False, (128, 32, 1)),  # 48 * 3 = 144 > 111, 48 * 2 = 96 <= 111
+        (96, 4096, 1, False, (128, 32, 1)),  # 32 * 3 = 96 <= 111
+        (128, 1024, 1, False, (128, 16, 1)),  # 8 * 8 = 64 <= 111
+        (128, 4096, 1, False, (256, 64, 2)),  # 32 * 4 = 128 > 111, 32 * 2 = 64 <= 111
+        (128, 6144, 1, False, (256, 64, 2)),  # 48 * 2 = 96 <= 111
+        (128, 8192, 1, False, (256, 128, 2)),  # 64 * 2 = 128 > 111: no split
+        # Blockscaled token tiles are 64-N granular: (64, 128).
         (1, 4096, 1, True, (256, 64, 2)),
         (64, 28672, 1, True, (256, 64, 2)),
-        # M > 64 keeps the un-swapped defaults.
-        (65, 4096, 1, False, None),
-        (128, 4096, 1, True, None),
+        (96, 4096, 1, True, (256, 64, 2)),  # 32 * 2 = 64 <= 111: split to 64
+        (128, 6144, 1, True, (256, 64, 2)),  # 48 * 2 = 96 <= 111: split to 64
+        (128, 10240, 1, True, (256, 128, 2)),  # 80 * 2 = 160 > 111: no split
+        # Empty / M > 128 keeps the un-swapped defaults.
+        (0, 4096, 1, False, None),
+        (16, 0, 1, False, None),
+        (129, 4096, 1, False, None),
+        (256, 4096, 1, True, None),
     ],
 )
 def test_small_m_swap_selection(m, n, l, blockscaled, expected):
     """Host-only decode-M swap selector check (also runs on H100 CI)."""
     from quack.gemm_config import blockscaled_config_ok, small_m_swap_config
+    from quack.gemm_sm100 import GemmSm100
 
     c = small_m_swap_config(m, n, 148, 10, blockscaled=blockscaled, l=l)
     if expected is None:
@@ -1127,29 +1144,287 @@ def test_small_m_swap_selection(m, n, l, blockscaled, expected):
         return
     assert c.swap_ab and (c.tile_m, c.tile_n, c.cluster_m) == expected
     assert small_m_swap_config(m, n, 148, 11, blockscaled=blockscaled, l=l) == c
+    # Public SM100 validity probe agrees with every selected swap config and rejects 2-CTA tile_n=16.
+    assert GemmSm100.is_valid_mma_tiler_and_cluster_shape(
+        (c.tile_m, c.tile_n, 128), (c.cluster_m, c.cluster_n), blockscaled=blockscaled
+    )
+    assert not GemmSm100.is_valid_mma_tiler_and_cluster_shape(
+        (128, 16, 128), (2, 1), blockscaled=False
+    )
+    assert not GemmSm100.is_valid_mma_tiler_and_cluster_shape(
+        (256, 16, 128), (2, 1), blockscaled=False
+    )
     if blockscaled:
         assert blockscaled_config_ok(c)
     for other_cap in (8, 9, 12):
         assert small_m_swap_config(m, n, 148, other_cap, blockscaled=blockscaled, l=l) is None
-    # Explicit split_k counts toward one-wave occupancy (32 weight tiles * 2 splits > 148/4).
+    # Explicit split_k counts toward occupancy (32 * 2 * 2 = 128 > 111: no split).
     if (m, n, l, blockscaled) == (64, 4096, 1, False):
         c_sk = small_m_swap_config(m, n, 148, 10, blockscaled=False, l=1, split_k=2)
         assert c_sk.swap_ab and (c_sk.tile_m, c_sk.tile_n, c_sk.cluster_m) == (256, 64, 2)
 
 
-def test_default_cpp_config_small_m_fp8_swap(monkeypatch):
-    """Compiled C++ fallback uses the SM100 small-M fp8 swap default (incl. bias, batch, meta)."""
+def test_get_device_multiprocessor_count_resolves_current_device(monkeypatch):
+    """_cuda_device_query keys on resolved device index, not unresolved None / torch.device('cuda')."""
+    from types import SimpleNamespace
+    import quack.cute_dsl_utils as cdu
+
+    cdu.get_device_multiprocessor_count.cache_clear()
+    cdu._get_cuda_device_capacity.cache_clear()
+    monkeypatch.delenv("QUACK_ARCH", raising=False)
+    cur = {"idx": 0}
+    counts = {0: 132, 1: 148}
+    caps = {0: (9, 0), 1: (10, 0)}
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: cur["idx"])
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx: SimpleNamespace(multi_processor_count=counts[idx]),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda idx: caps[idx])
+    try:
+        assert cdu.get_device_multiprocessor_count(None) == 132
+        assert cdu.get_device_multiprocessor_count("cuda") == 132
+        assert cdu.get_device_multiprocessor_count(torch.device("cuda")) == 132
+        assert cdu.get_device_capacity(None) == (9, 0)
+        assert cdu.get_device_capacity("cuda") == (9, 0)
+        assert cdu.get_device_capacity(torch.device("cuda")) == (9, 0)
+        cur["idx"] = 1
+        assert cdu.get_device_multiprocessor_count(None) == 148
+        assert cdu.get_device_multiprocessor_count("cuda") == 148
+        assert cdu.get_device_multiprocessor_count(torch.device("cuda")) == 148
+        assert cdu.get_device_multiprocessor_count("cuda:0") == 132
+        assert cdu.get_device_multiprocessor_count(torch.device("cuda:0")) == 132
+        assert cdu.get_device_capacity(None) == (10, 0)
+        assert cdu.get_device_capacity("cuda") == (10, 0)
+        assert cdu.get_device_capacity(torch.device("cuda")) == (10, 0)
+        assert cdu.get_device_capacity("cuda:0") == (9, 0)
+        assert cdu.get_device_capacity(torch.device("cuda:0")) == (9, 0)
+    finally:
+        cdu.get_device_multiprocessor_count.cache_clear()
+        cdu._get_cuda_device_capacity.cache_clear()
+
+
+def test_epi_op_swap_ab_properties():
+    """EpiOp swap_ab properties fail closed by default and expose duals cleanly."""
+    from quack.epilogue.ops import ColVecLoad, RowVecLoad, Scalar, TileLoad, TileStore
+    from quack.epilogue.quantize_out import BlockScaleFactorStore
+    from quack.epilogue.rotary import rotary_cos_sin_load
+
+    sc = Scalar("alpha")
+    assert sc.supports_swap_ab and sc.swap_ab_invariant and sc.swapped_op() is sc
+    rv = RowVecLoad("bias")
+    cv = ColVecLoad("scale")
+    assert rv.supports_swap_ab and not rv.swap_ab_invariant
+    assert type(rv.swapped_op()) is ColVecLoad and rv.swapped_op().name == "bias"
+    assert cv.supports_swap_ab and not cv.swap_ab_invariant
+    assert type(cv.swapped_op()) is RowVecLoad and cv.swapped_op().name == "scale"
+    tl = TileLoad("t")
+    ts = TileStore("aux")
+    assert tl.supports_swap_ab and not tl.swap_ab_invariant and tl.swapped_op() is tl
+    assert ts.supports_swap_ab and not ts.swap_ab_invariant and ts.swapped_op() is ts
+    # Subclasses and reshaped/gated/predicated/quantized ops fail closed.
+    for bad in (
+        TileLoad("t", epi_tile_fn=lambda _g, t: t),
+        TileStore("aux", epi_tile_fn=lambda _g, t: t),
+        TileStore("aux", gated=True),
+        TileStore("aux", store_pred_fn=lambda _g, _c: True),
+        rotary_cos_sin_load("cs", tma=False),
+        rotary_cos_sin_load("cs", tma=True),
+        BlockScaleFactorStore("mSFD"),
+    ):
+        assert not bad.supports_swap_ab and not bad.swap_ab_invariant and bad.swapped_op() is None
+
+
+def test_select_valid_config_small_m_swap(monkeypatch):
+    """Unified select_valid_config handles lazy SM query, EpiMods, buckets, SymInts, and vetoes."""
     from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+    from quack.epilogue.frontend import gemm_epilogue
+    from quack.epilogue.library import head_rmsnorm_epi, linear_act_mod
+    from quack.epilogue.ops import ColVecLoad, TileStore
+    from quack.epilogue.rotary import rotary_cos_sin_load
     import quack.gemm_interface as gi
+    import quack.gemm_runtime.autotune as rt_autotune
+
+    sm_calls = []
+
+    def fake_sm_count(dev):
+        sm_calls.append(dev)
+        return 148
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(gi, "get_device_multiprocessor_count", lambda _dev: 148)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(rt_autotune, "get_device_multiprocessor_count", fake_sm_count)
+    act_mod = linear_act_mod("silu", gated=False)
+    gated_mod = linear_act_mod("swiglu", gated=True)
+    reshaped_out_mod = gemm_epilogue(
+        outputs=(TileStore("aux", epi_tile_fn=lambda _gemm, tile: tile),)
+    )(lambda acc: {"D": acc, "aux": acc})
+    rope_elem_mod = gemm_epilogue(ops={"cs": rotary_cos_sin_load("cs", tma=False)})(
+        lambda acc, cs: {"D": acc + cs}
+    )
+    extra_colvec_mod = gemm_epilogue(extra_ops=(ColVecLoad("v"),))(lambda acc: {"D": acc})
+
+    with FakeTensorMode():
+        a_fp8 = torch.empty((64, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
+        b_fp8 = torch.empty((1024, 6144), device="cuda:0", dtype=torch.float8_e4m3fn)
+        a_bf16 = torch.empty((32, 1024), device="cuda:0", dtype=torch.bfloat16)
+        b_bf16 = torch.empty((1024, 6144), device="cuda:0", dtype=torch.bfloat16)
+        a_fp32 = torch.empty((16, 1024), device="cuda:0", dtype=torch.float32)
+        b_fp32 = torch.empty((1024, 4096), device="cuda:0", dtype=torch.float32)
+
+        # 1. Lazy SM-count guard: SM90/120, M>128, dense M<=16, blockscaled M<=64, float32, OOB ordinal skip query.
+        sm_calls.clear()
+        c_sm90 = rt_autotune.select_valid_config(
+            None, a_fp8.device, 64, 6144, A=a_fp8, B=b_fp8, device_capacity=9
+        )
+        assert not c_sm90.swap_ab
+        c_large_m = rt_autotune.select_valid_config(
+            None, a_fp8.device, 192, 6144, A=a_fp8, B=b_fp8, device_capacity=10
+        )
+        assert not c_large_m.swap_ab
+        c_m16 = rt_autotune.select_valid_config(
+            None, a_fp8.device, 16, 6144, A=a_fp8, B=b_fp8, device_capacity=10
+        )
+        assert c_m16.swap_ab and (c_m16.tile_m, c_m16.tile_n, c_m16.cluster_m) == (128, 16, 1)
+        c_bs = rt_autotune.select_valid_config(
+            None, a_fp8.device, 64, 6144, A=a_fp8, B=b_fp8, blockscaled=True, device_capacity=10
+        )
+        assert c_bs.swap_ab and (c_bs.tile_m, c_bs.tile_n, c_bs.cluster_m) == (256, 64, 2)
+        c_fp32 = rt_autotune.select_valid_config(
+            None, a_fp32.device, 16, 4096, A=a_fp32, B=b_fp32, device_capacity=10
+        )
+        assert not c_fp32.swap_ab
+        a_oob = torch.empty((64, 1024), device="cuda:7", dtype=torch.float8_e4m3fn)
+        c_oob = rt_autotune.select_valid_config(
+            None, a_oob.device, 64, 6144, A=a_oob, B=b_fp8, device_capacity=10
+        )
+        assert c_oob.swap_ab and (c_oob.tile_m, c_oob.tile_n, c_oob.cluster_m) == (256, 64, 2)
+        assert sm_calls == [], f"unexpected SM count queries: {sm_calls}"
+
+        # 2. Dense FP8/BF16 (M>16) and blockscaled (M>64) query SM count lazily and take the 3/4-wave split tile.
+        c_fp8 = rt_autotune.select_valid_config(
+            None, a_fp8.device, 64, 6144, A=a_fp8, B=b_fp8, device_capacity=10
+        )
+        assert c_fp8.swap_ab and (c_fp8.tile_m, c_fp8.tile_n, c_fp8.cluster_m) == (128, 32, 1)
+        c_bf16 = rt_autotune.select_valid_config(
+            None, a_bf16.device, 32, 6144, A=a_bf16, B=b_bf16, device_capacity=10
+        )
+        assert c_bf16.swap_ab and (c_bf16.tile_m, c_bf16.tile_n, c_bf16.cluster_m) == (128, 16, 1)
+        c_bs128 = rt_autotune.select_valid_config(
+            None, a_fp8.device, 128, 6144, A=a_fp8, B=b_fp8, blockscaled=True, device_capacity=10
+        )
+        assert c_bs128.swap_ab and (c_bs128.tile_m, c_bs128.tile_n, c_bs128.cluster_m) == (
+            256,
+            64,
+            2,
+        )
+        c_bs128_wide = rt_autotune.select_valid_config(
+            None, a_fp8.device, 128, 10240, A=a_fp8, B=b_fp8, blockscaled=True, device_capacity=10
+        )
+        assert c_bs128_wide.swap_ab and (
+            c_bs128_wide.tile_m,
+            c_bs128_wide.tile_n,
+            c_bs128_wide.cluster_m,
+        ) == (256, 128, 2)
+        assert len(sm_calls) == 4
+
+        # 3. Element-mode sink-less prepass-less EpiMod gets swap; gated/prepass/sinks/flags stay unswapped.
+        c_act = rt_autotune.select_valid_config(
+            act_mod, a_fp8.device, 64, 6144, A=a_fp8, B=b_fp8, device_capacity=10
+        )
+        assert c_act.swap_ab and (c_act.tile_m, c_act.tile_n, c_act.cluster_m) == (128, 32, 1)
+        c_act_bs = rt_autotune.select_valid_config(
+            act_mod, a_fp8.device, 16, 6144, A=a_fp8, B=b_fp8, blockscaled=True, device_capacity=10
+        )
+        assert c_act_bs.swap_ab and (c_act_bs.tile_m, c_act_bs.tile_n, c_act_bs.cluster_m) == (
+            256,
+            64,
+            2,
+        )
+        for bad_kwargs in (
+            dict(mod=gated_mod),
+            dict(mod=head_rmsnorm_epi),
+            dict(mod=reshaped_out_mod),
+            dict(mod=rope_elem_mod),
+            dict(mod=extra_colvec_mod),
+            dict(mod=act_mod, b_kn=False),
+            dict(mod=act_mod, split_k=2),
+            dict(mod=act_mod, packed_out=True),
+            dict(mod=None, sfd=True),
+            dict(mod=None, varlen_m=True),
+            dict(mod=None, gather_A=True),
+            dict(mod=None, allow_small_m_swap=False),
+        ):
+            mod_arg = bad_kwargs.pop("mod")
+            c_bad = rt_autotune.select_valid_config(
+                mod_arg, a_fp8.device, 16, 4096, A=a_fp8, B=b_fp8, device_capacity=10, **bad_kwargs
+            )
+            assert not c_bad.swap_ab, f"expected unswapped for {bad_kwargs}, got {c_bad}"
+
+        # _DEFAULT_GEMM_MOD allows split_k > 1 with swap_ab (host-swap).
+        c_def_sk = rt_autotune.select_valid_config(
+            gi._DEFAULT_GEMM_MOD,
+            a_fp8.device,
+            64,
+            4096,
+            A=a_fp8,
+            B=b_fp8,
+            split_k=2,
+            device_capacity=10,
+        )
+        assert c_def_sk.swap_ab and (c_def_sk.tile_m, c_def_sk.tile_n, c_def_sk.cluster_m) == (
+            256,
+            64,
+            2,
+        )
+
+        # Bucketed blockscaled fallback (m_bins) also takes small-M swap when bucket <= 64.
+        c_buck = rt_autotune.select_valid_config(
+            gi._DEFAULT_GEMM_MOD,
+            a_fp8.device,
+            16,
+            4096,
+            A=a_fp8,
+            B=b_fp8,
+            m_bins=(32, 128),
+            blockscaled=True,
+            device_capacity=10,
+        )
+        assert c_buck.swap_ab and (c_buck.tile_m, c_buck.tile_n, c_buck.cluster_m) == (256, 64, 2)
+
+    # 4. Dynamic SymInt shapes without m_bins skip swap cleanly without specializing.
+    from torch._dynamo.source import ConstantSource
+
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env):
+        sym_m = shape_env.create_symintnode(
+            shape_env.create_symbol(16, source=ConstantSource("m")), hint=16
+        )
+        a_sym = torch.empty((sym_m, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
+        b_sym = torch.empty((1024, 4096), device="cuda:0", dtype=torch.float8_e4m3fn)
+        c_sym = rt_autotune.select_valid_config(
+            gi._DEFAULT_GEMM_MOD, a_sym.device, sym_m, 4096, A=a_sym, B=b_sym, device_capacity=10
+        )
+        assert not c_sym.swap_ab
+
+
+def test_default_cpp_config_small_m_fp8_swap(monkeypatch):
+    """Compiled C++ fallback uses the SM100 small-M swap default (incl. bias, batch, meta)."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    import quack.gemm_interface as gi
+    import quack.gemm_runtime.autotune as rt_autotune
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(rt_autotune, "get_device_multiprocessor_count", lambda _dev: 148)
     with FakeTensorMode():
         A = torch.empty((64, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
         B = torch.empty((1024, 4096), device="cuda:0", dtype=torch.float8_e4m3fn)
         bias = torch.empty((4096,), device="cuda:0", dtype=torch.bfloat16)
         cfg = gi._DEFAULT_GEMM_MOD._default_cpp_config(A, B, None, {"bias": bias}, False, 10)
-        assert cfg.swap_ab and (cfg.tile_m, cfg.tile_n, cfg.cluster_m) == (128, 16, 1)
+        assert cfg.swap_ab and (cfg.tile_m, cfg.tile_n, cfg.cluster_m) == (128, 32, 1)
         A3 = torch.empty((2, 64, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
         B3 = torch.empty((2, 1024, 4096), device="cuda:0", dtype=torch.float8_e4m3fn)
         cfg3 = gi._DEFAULT_GEMM_MOD._default_cpp_config(A3, B3, None, {}, False, 10)

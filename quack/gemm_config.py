@@ -1,6 +1,5 @@
 # Copyright (C) 2025, Tri Dao.
 import itertools
-import math
 import operator
 import os
 from enum import IntEnum
@@ -411,16 +410,16 @@ def blockscaled_default_config(m: int, n: int, device_capacity: int = 10) -> Gem
 
 _SM100_SWAP_CONFIGS = {
     tile_n: GemmConfig(
-        tile_m=256 if tile_n == 64 else 128,
+        tile_m=256 if tile_n >= 64 else 128,
         tile_n=tile_n,
-        cluster_m=2 if tile_n == 64 else 1,
+        cluster_m=2 if tile_n >= 64 else 1,
         cluster_n=1,
         pingpong=False,
         is_dynamic_persistent=True,
         swap_ab=True,
         device_capacity=10,
     )
-    for tile_n in (16, 32, 64)
+    for tile_n in (16, 32, 64, 128)
 }
 
 
@@ -435,22 +434,28 @@ def small_m_swap_config(
 ) -> Optional[GemmConfig]:
     """Per-arch swap-AB default for decode-size M, or None.
 
-    On SM100/SM110 (M <= 64, half a 128-row tcgen05 tile), swaps weights onto M
-    and tokens onto the narrowest covering tile_n (64 for blockscaled due to
-    64-N SF tmem granularity; splits to 16 only when 4x weight tiles fit in one
-    SM wave). Measured 1.2-1.7x geomean on sm_107 Llama-3 8B/70B (M=16..64).
+    On SM100/SM110 (0 < M <= 128), swaps weights onto kernel M and tokens onto
+    the narrowest legal token tile ((64, 128) for blockscaled, since the SF
+    TMEM datapath is 64-N granular; (16, 32, 64, 128) for dense; tiles >= 64
+    use 2-CTA MMA). Splits into a smaller tile when total CTAs fit within 3/4
+    of an SM wave, avoiding extra weight reads once weight tiles already fill
+    over half the GPU.
     """
     if device_capacity in (10, 11):
-        if m > 64:
+        if m <= 0 or m > 128 or n <= 0:
             return None
-        if blockscaled:
-            return _SM100_SWAP_CONFIGS[64]
-        token_tiles = (16, 32, 64)
-        weight_tiles = math.ceil(n / 128) * l * split_k
-        if sm_count is not None and 4 * weight_tiles <= sm_count:
-            tile_n = token_tiles[0]
-        else:
-            tile_n = next((t for t in token_tiles if t >= m), token_tiles[-1])
+        token_tiles = (64, 128) if blockscaled else (16, 32, 64, 128)
+        weight_tiles = ((n + 127) // 128) * l * split_k
+        wave_budget = (3 * sm_count) // 4 if sm_count is not None else 0
+        tile_n = next(
+            (
+                t
+                for t in token_tiles
+                if t >= m
+                or (sm_count is not None and weight_tiles * ((m + t - 1) // t) <= wave_budget)
+            ),
+            token_tiles[-1],
+        )
         return _SM100_SWAP_CONFIGS[tile_n]
     return None
 

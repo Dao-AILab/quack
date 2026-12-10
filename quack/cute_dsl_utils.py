@@ -1,7 +1,7 @@
 # Copyright (c) 2025, Tri Dao.
 
 from typing import Tuple, get_origin
-from functools import lru_cache
+from functools import lru_cache, wraps
 from dataclasses import dataclass, fields
 
 import os
@@ -71,21 +71,49 @@ torch2cute_dtype_map = {
 }
 
 
-def _get_device_multiprocessor_count(device: int | torch.device | None) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
+def _resolve_cuda_device_index(device: int | str | torch.device | torch.Tensor | None) -> int:
+    if isinstance(device, torch.Tensor):
+        device = device.device
+    if isinstance(device, str):
+        device = torch.device(device)
+    if device is None:
+        return torch.cuda.current_device()
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            raise ValueError(f"Expected a cuda device, but got: {device}")
+        return torch.cuda.current_device() if device.index is None else device.index
+    return int(device)
 
 
-_get_device_multiprocessor_count_cached = lru_cache(_get_device_multiprocessor_count)
+def _cuda_device_query(fn=None, *, default_device=None):
+    """Cache a per-CUDA-device query keyed by resolved device ordinal.
+
+    Accepts ``int``, ``torch.device``, ``torch.Tensor``, or ``None`` (resolved
+    via ``torch.cuda.current_device()`` before caching so tensors never leak
+    into the cache key and device switches on heterogeneous/MIG hosts do not
+    serve stale entries). Bypasses ``lru_cache`` under ``torch.compile`` so
+    Dynamo does not emit ``lru_cache`` warnings.
+    """
+
+    def decorate(f):
+        cached = lru_cache(maxsize=None)(f)
+
+        @wraps(f)
+        def wrapper(device: int | str | torch.device | torch.Tensor | None = default_device):
+            idx = _resolve_cuda_device_index(device)
+            if torch.compiler.is_compiling():
+                return f(idx)
+            return cached(idx)
+
+        wrapper.cache_clear = cached.cache_clear
+        return wrapper
+
+    return decorate if fn is None else decorate(fn)
 
 
-def get_device_multiprocessor_count(
-    device_id: int | torch.device | torch.Tensor | None = 0,
-) -> int:
-    if isinstance(device_id, torch.Tensor):
-        device_id = device_id.device
-    if torch.compiler.is_compiling():
-        return _get_device_multiprocessor_count(device_id)
-    return _get_device_multiprocessor_count_cached(device_id)
+@_cuda_device_query(default_device=0)
+def get_device_multiprocessor_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 @lru_cache
@@ -147,34 +175,23 @@ def _parse_arch_str(arch_str: str) -> Tuple[int, int]:
     return int(major), int(minor)
 
 
-def _get_device_capacity(device: torch.device | None) -> Tuple[int, int]:
-    arch_override = os.environ.get("QUACK_ARCH")
-    if arch_override is not None:
-        return _parse_arch_str(arch_override)
-    return torch.cuda.get_device_capability(device)
-
-
-_get_device_capacity_cached = lru_cache(_get_device_capacity)
+@_cuda_device_query
+def _get_cuda_device_capacity(device_index: int) -> Tuple[int, int]:
+    return torch.cuda.get_device_capability(device_index)
 
 
 def get_device_capacity(
-    device: torch.device | torch.Tensor | None = None,
+    device: int | str | torch.device | torch.Tensor | None = None,
 ) -> Tuple[int, int]:
     """Return (major, minor) device capability.
 
     Override with QUACK_ARCH (e.g. 'sm_90' or '90') for CPU-only compilation
     without a GPU present.
-
-    Accepts either a ``torch.device`` or a tensor and canonicalizes to the
-    underlying device before consulting the cached helper. This avoids leaking
-    tensors through the LRU cache key.
     """
-    if isinstance(device, torch.Tensor):
-        device = device.device
-    # Dynamo skips lru_cache wrappers and warns; trace the uncached helper directly.
-    if torch.compiler.is_compiling():
-        return _get_device_capacity(device)
-    return _get_device_capacity_cached(device)
+    arch_override = os.environ.get("QUACK_ARCH")
+    if arch_override is not None:
+        return _parse_arch_str(arch_override)
+    return _get_cuda_device_capacity(device)
 
 
 @lru_cache
