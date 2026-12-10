@@ -767,7 +767,7 @@ class EpiMod(GemmMod):
         # are passed) — the descriptors drive validation and the MMA dtypes.
         bs_format_a=None,
         bs_format_b=None,
-        swap_ab=False,  # swap-at-trace: requires b_kn (B given (k, n)); dense element mode
+        swap_ab=False,  # swap-at-trace: requires b_kn (B given (k, n)); element mode, sink-less
         split_k: int = 1,  # K-dim split factor (SERIAL/PARALLEL only; see quack.gemm)
         split_k_mode: int = SplitKMode.SERIAL,
         add_to_output: bool = False,  # D += result via the TMA reduce-add store atom
@@ -834,6 +834,7 @@ class EpiMod(GemmMod):
             raise ValueError("transform_sf without a layout-owning transform_a")
         else:
             A_slot, B_slot = (B, A) if swap_ab else (A, B)
+        SFA_slot, SFB_slot = (SFB, SFA) if swap_ab else (SFA, SFB)
         if tile_count_semaphore is not None and not is_dynamic_persistent:
             raise ValueError("tile_count_semaphore requires is_dynamic_persistent=True")
         if add_to_output:
@@ -860,16 +861,26 @@ class EpiMod(GemmMod):
             if D is None:
                 raise ValueError("split_k requires the D output tensor")
         if swap_ab:
+            from quack.gemm_runtime.autotune import active_sfd_flags, has_packed_fp4_out
+
             if not b_kn:
                 raise ValueError("swap_ab requires b_kn=True (B passed (k, n))")
-            if varlen_m or gather_A or blockscaled:
-                raise ValueError("swap_ab: dense non-blockscaled only")
-            if self.mode != "element" or active_sink_names_pre:
-                raise ValueError("swap_ab supports element-mode sink-less epilogues only")
+            if varlen_m or gather_A:
+                raise ValueError("swap_ab does not support varlen_m or gather_A")
+            if blockscaled and (varlen_k or get_device_capacity(A.device)[0] not in (10, 11)):
+                raise ValueError("blockscaled swap_ab requires non-varlen_k SM100/SM110 GEMM")
+            if self.mode != "element" or active_sink_names_pre or self.prepass is not None:
+                raise ValueError(
+                    "swap_ab supports prepass-less element-mode sink-less epilogues only"
+                )
             if ag_args is not None:
                 # With swapped slots kernel-A is caller's B: the AG gate would
                 # gate the wrong operand (and the wrong M geometry).
                 raise ValueError("swap_ab does not support ag_args (AG shards kernel-A along M)")
+            if any(active_sfd_flags(self, epi_args)[:2]):
+                raise ValueError("swap_ab does not support quantized (SFD/SFDCol) outputs")
+            if has_packed_fp4_out((D, *(epi_args.get(k) for k in self.outputs))):
+                raise ValueError("swap_ab does not support packed float4_e2m1fn_x2 outputs")
         # Warm fast path: probe the plan cache on raw-input metadata before any
         # validation or kind inference — a hit is exactly a replay of a
         # previously validated call (the key subsumes everything validation
@@ -947,8 +958,8 @@ class EpiMod(GemmMod):
                     cu_seqlens_m=cu_seqlens_m,
                     cu_seqlens_k=cu_seqlens_k,
                     A_idx=A_idx,
-                    SFA=SFA,
-                    SFB=SFB,
+                    SFA=SFA_slot,
+                    SFB=SFB_slot,
                     split_k_buffers=split_k_buffers,
                 )
             return plan
@@ -1278,6 +1289,8 @@ class EpiMod(GemmMod):
                 fmt_a=fmt_a,
                 fmt_b=fmt_b,
             )
+            if swap_ab:
+                a_mma_dtype, b_mma_dtype = b_mma_dtype, a_mma_dtype
         visit_sig = tuple(
             (name, _pinned_visit_kind(pins[name]) if name in pins else kind)
             for name, kind in kind_sig
@@ -1360,9 +1373,9 @@ class EpiMod(GemmMod):
             concat_layout=slot_concat,
             sf_dtype=sf_dtype,
             sf_vec_size=sf_vec_size,
-            sf_batched=SFA.ndim == 6 if blockscaled else True,
-            sfa_batched=SFA.ndim == 6 if blockscaled else None,
-            sfb_batched=SFB.ndim == 6 if blockscaled else None,
+            sf_batched=SFA_slot.ndim == 6 if blockscaled else True,
+            sfa_batched=SFA_slot.ndim == 6 if blockscaled else None,
+            sfb_batched=SFB_slot.ndim == 6 if blockscaled else None,
             a_mma_dtype=a_mma_dtype,
             b_mma_dtype=b_mma_dtype,
             post_init_attrs=post_init_attrs,
@@ -1386,8 +1399,8 @@ class EpiMod(GemmMod):
                 cu_seqlens_m=cu_seqlens_m,
                 cu_seqlens_k=cu_seqlens_k,
                 A_idx=A_idx,
-                SFA=SFA,
-                SFB=SFB,
+                SFA=SFA_slot,
+                SFB=SFB_slot,
                 split_k_buffers=split_k_buffers,
             )
         return plan
@@ -2010,8 +2023,8 @@ class EpiMod(GemmMod):
                     cu_seqlens_m=cu_seqlens_m,
                     cu_seqlens_k=cu_seqlens_k,
                     A_idx=A_idx,
-                    SFA=SFA,
-                    SFB=SFB,
+                    SFA=SFB if swapped else SFA,
+                    SFB=SFA if swapped else SFB,
                 )
                 result = dict(outs) if store_d else {kk: v for kk, v in outs.items() if kk != "D"}
                 if n_out_clip is not None and n_out_clip != n_pad_clip:
@@ -2161,7 +2174,7 @@ class EpiMod(GemmMod):
                     sfd=sfd_active,
                     sfd_col=sfd_col_active,
                     sfd_min_tile_n=sfd_min_tile_n,
-                    outputs=out.values(),
+                    outputs=(D, *(out.get(k) for k in active_outputs)),
                     active_sinks=active_sinks,
                     caller_sinks=caller_sinks,
                     operands=operands,
@@ -2275,8 +2288,8 @@ class EpiMod(GemmMod):
             exact_caller_sinks=True,
         ):
             return
-        if config.swap_ab and (self.mode != "element" or active_sinks):
-            raise ValueError("swap_ab supports element-mode sink-less epilogues only")
+        if config.swap_ab and (self.mode != "element" or active_sinks or self.prepass is not None):
+            raise ValueError("swap_ab supports prepass-less element-mode sink-less epilogues only")
         if transform_a is not None and cap not in (9, 12):
             raise ValueError(f"transform_a requires SM90 or SM120 (got SM{cap * 10})")
         raise ValueError(f"Invalid GemmConfig for {caller}: {config}")
@@ -2385,7 +2398,7 @@ class EpiMod(GemmMod):
                 sfd=sfd_plan,
                 sfd_col=sfd_col_plan,
                 sfd_min_tile_n=sfd_min_tile_n_plan,
-                outputs=out.values(),
+                outputs=(D, *(out.get(k) for k in active_outputs)),
                 active_sinks=active_sinks,
                 caller_sinks=caller_sinks_plan,
                 operands=operands,
@@ -2666,8 +2679,8 @@ class EpiPlan:
             cu_seqlens_m=cu_seqlens_m,
             cu_seqlens_k=cu_seqlens_k,
             A_idx=A_idx,
-            SFA=SFA,
-            SFB=SFB,
+            SFA=SFB if self.swapped else SFA,
+            SFB=SFA if self.swapped else SFB,
         )
 
 

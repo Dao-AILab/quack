@@ -240,7 +240,6 @@ def config_valid(
     varlen_m: bool = False,
     varlen_k: bool = False,
     blockscaled: bool = False,
-    same_bs_formats: bool = True,
     packed_out: bool = False,
     b_kn: bool = True,
     sfd: bool = False,
@@ -275,7 +274,7 @@ def config_valid(
     if blockscaled:
         if (
             gather_A
-            or (c.swap_ab and (varlen_k or not same_bs_formats))
+            or (c.swap_ab and varlen_k)
             or not blockscaled_config_ok(c, device_capacity=device_capacity)
         ):
             return False
@@ -304,9 +303,9 @@ def config_valid(
                 not b_kn
                 or varlen_m
                 or gather_A
-                or blockscaled
                 or mod.mode != "element"
                 or bool(active_sinks)
+                or getattr(mod, "prepass", None) is not None
             ):
                 return False
         if mod.mode == "acc_pair":
@@ -414,6 +413,7 @@ def _config_space(mod, device, transform_a=None):
             and c.swap_ab
             and (
                 mod.mode != "element"
+                or getattr(mod, "prepass", None) is not None
                 or any(not getattr(op, "optional", False) for op in mod.sinks.values())
             )
         )

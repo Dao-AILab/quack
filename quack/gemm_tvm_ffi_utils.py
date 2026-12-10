@@ -69,7 +69,18 @@ def _validate_tma_unpack_operands(A, B):
 
 
 def validate_blockscaled_sf(
-    A, B, SFA, SFB, device_capacity, num_batches=None, varlen_k=False, b_kn=False, *, fmt_a, fmt_b
+    A,
+    B,
+    SFA,
+    SFB,
+    device_capacity,
+    num_batches=None,
+    varlen_k=False,
+    b_kn=False,
+    a_kn=False,
+    *,
+    fmt_a,
+    fmt_b,
 ):
     """Validate blockscaled scale factors against kernel-layout operands.
 
@@ -107,6 +118,7 @@ def validate_blockscaled_sf(
     Returns (sf_dtype, sf_vec_size) as (cutlass dtype, int).
     """
     varlen_m = num_batches is not None and not varlen_k
+    assert not (a_kn and varlen_m), "a_kn (swap_ab) is incompatible with varlen_m"
     assert not varlen_k or num_batches is not None, "varlen_k requires num_batches"
     assert SFB is not None, "SFA and SFB must be provided together"
     assert device_capacity[0] in [10, 11, 12], "Blockscaled GEMM requires SM100/SM110/SM120"
@@ -137,12 +149,13 @@ def validate_blockscaled_sf(
     # Operand shapes carry the storage K extent (fp4x2: K/2; packed fp6: 3K/4
     # bytes) while dlpack presents the logical extent to the kernel, so validate
     # rk against logical K, and cross-check that A and B agree on it (their
-    # packings may differ). Under b_kn, B crosses as (k, n[, l]).
+    # packings may differ). Under a_kn / b_kn, the operand crosses as (k, mn[, l]).
+    a_storage_k = A.shape[-2] if a_kn else A.shape[-1]
     b_storage_k = B.shape[-2] if b_kn else B.shape[-1]
-    k_logical = fmt_a.logical_k(A.shape[-1])
+    k_logical = fmt_a.logical_k(a_storage_k)
     k_logical_b = fmt_b.logical_k(b_storage_k)
     assert k_logical == k_logical_b, (
-        f"logical K mismatch: A storage K {A.shape[-1]} ({fmt_a.name}) => {k_logical} "
+        f"logical K mismatch: A storage K {a_storage_k} ({fmt_a.name}) => {k_logical} "
         f"vs B storage K {b_storage_k} ({fmt_b.name}) => {k_logical_b}"
     )
     # Packed fp6 is TMA-unpacked through the 16U6_ALIGN16B tensormap, whose
@@ -177,8 +190,9 @@ def validate_blockscaled_sf(
         # rk here = ceil(total_k/128); K-padded buffers need one extra atom
         # column per additional batch.
         min_rk = rk + (num_batches - 1)
+        a_m = A.shape[-1] if a_kn else A.shape[0]
         b_n = B.shape[-1] if b_kn else B.shape[0]
-        for name, SF, mn in (("SFA", SFA, A.shape[0]), ("SFB", SFB, b_n)):
+        for name, SF, mn in (("SFA", SFA, a_m), ("SFB", SFB, b_n)):
             r_mn = (mn + 127) // 128
             assert SF.shape[0] == 1 and SF.shape[1] == r_mn and tuple(SF.shape[3:]) == (32, 4, 4), (
                 f"{name} shape {tuple(SF.shape)} != (1, {r_mn}, total_padded_rk, 32, 4, 4)"
@@ -205,9 +219,10 @@ def validate_blockscaled_sf(
         # Dense: 2D operands may carry unbatched 5-D SFs (the kernel prepends
         # the trivial batch mode at trace time) or single-batch 6-D ones.
         l = A.shape[0] if A.ndim == 3 else 1
+        a_m = A.shape[-1] if a_kn else A.shape[-2]
         n = B.shape[-1] if b_kn else B.shape[-2]
         shapes = []
-        for name, SF, mn in (("SFA", SFA, A.shape[-2]), ("SFB", SFB, n)):
+        for name, SF, mn in (("SFA", SFA, a_m), ("SFB", SFB, n)):
             core = ((mn + 127) // 128, rk, 32, 4, 4)
             if SF.ndim == 5:
                 assert A.ndim == 2, (
