@@ -3000,16 +3000,33 @@ class GroupedColStatsBase(EpiOp):
         ).shape
         n_e = const_expr(cute.size(epi_shape[0][1]))
         epi_m_cnt = const_expr(cute.size(epi_shape[1][0]))
-        assert max(group_cols, n_e) % min(group_cols, n_e) == 0, (
-            "grouped stats need the epi tile N extent and group width to nest"
+        epi_n_cnt = const_expr(cute.size(epi_shape[1][1]))
+        # Per-thread column step between consecutive N subtiles: equals n_e when
+        # subtiles are contiguous, or n_e // warps_in_N on SM100 2-CTA cta_m=64
+        # where each subtile is split across 2 N-warps.
+        cols = [cute.crd2idx((0, 0, 0, (0, e)), tDcC.layout)[1] for e in range(epi_n_cnt)]
+        step_n = const_expr(cols[1] - cols[0] if epi_n_cnt > 1 else n_e // warps_in_N)
+        assert cols == [cols[0] + e * step_n for e in range(epi_n_cnt)], f"{cols=}"
+        assert max(group_cols, step_n) % min(group_cols, step_n) == 0, (
+            "grouped stats need the per-subtile N step and group width to nest"
         )
         rows_sub = const_expr(
             cute.size(layout_utils.convert_layout_zero_stride(ref_layout, ref_layout), mode=[0])
         )
-        n_ords = const_expr(ctx.tile_N // max(group_cols, n_e))
+        warp_span = const_expr(epi_n_cnt * step_n)
+        # When warp_span and group_cols nest, every warp groups its epi_n
+        # subtiles uniformly by e_per_ord into rStats and stores each
+        # (row, group, warp_n) smem slot once. When a warp boundary bisects a
+        # group (e.g. tile_N=192, warps_in_N=2 -> warp_span=96 with
+        # group_cols=64), warps differ in which epi_n pairs share a group, so
+        # keep one rStats slot per epi_n and combine into smem in fn_prepass_end.
+        warp_nested = const_expr(max(group_cols, warp_span) % min(group_cols, warp_span) == 0)
+        assert warp_nested or warps_in_N > 1, "single N-warp must nest with group_cols"
+        e_per_ord = const_expr(min(epi_n_cnt, max(1, group_cols // step_n)) if warp_nested else 1)
+        n_ords = const_expr(epi_n_cnt // e_per_ord)
         rStats = cute.make_rmem_tensor((rows_sub * epi_m_cnt, n_ords), Float32)
         rStats.fill(self._fold_identity())
-        geom = (rows_sub, n_e, epi_m_cnt, n_ords)
+        geom = (rows_sub, e_per_ord, epi_m_cnt, n_ords, warp_nested)
         return (
             smem_tensor,
             tDcC,
@@ -3025,11 +3042,11 @@ class GroupedColStatsBase(EpiOp):
     @cute.jit
     def stats_slice(self, state, epi_coord):
         smem_tensor, tDcC, ref_layout, group_cols, lane_info, rStats, geom = state[:7]
-        rows_sub, n_e = geom[0], geom[1]
+        rows_sub, e_per_ord = geom[0], geom[1]
         # Static register indices for this subtile: row base from epi_m, and
         # the group's thread-relative visit ordinal from epi_n.
         row_base = const_expr(epi_coord[0] * rows_sub)
-        ord_n = const_expr((epi_coord[1] * n_e) // max(group_cols, n_e))
+        ord_n = const_expr(epi_coord[1] // e_per_ord)
         return (
             smem_tensor,
             tDcC[None, None, None, epi_coord],
@@ -3069,8 +3086,8 @@ class GroupedColStatsBase(EpiOp):
         publishes all raw planes before cross-warp register resolution."""
         smem_tensor, tDcC, ref_layout, group_cols, lane_info, rStats, geom = state[0][:7]
         lanes_in_N, warps_in_N, warp_n_idx, is_lane_n_leader = lane_info
-        rows_sub, n_e, epi_m_cnt, n_ords = geom
-        e_per_ord = const_expr(max(1, group_cols // n_e))
+        rows_sub, e_per_ord, epi_m_cnt, n_ords, warp_nested = geom
+        combine = self._combine_op()
         for em in cutlass.range_constexpr(epi_m_cnt):
             for o in cutlass.range_constexpr(n_ords):
                 c_mn = layout_utils.convert_layout_zero_stride(
@@ -3080,7 +3097,7 @@ class GroupedColStatsBase(EpiOp):
                     partial = rStats[em * rows_sub + r, o]
                     if const_expr(lanes_in_N > 1):
                         partial = cute.arch.warp_reduction(
-                            partial, self._combine_op(), threads_in_group=lanes_in_N
+                            partial, combine, threads_in_group=lanes_in_N
                         )
                     if const_expr(warps_in_N == 1):
                         # The full statistic is in hand. Finalize its replicated
@@ -3091,7 +3108,13 @@ class GroupedColStatsBase(EpiOp):
                         # coord = (tile-M row, first column of the run) —
                         # column // group_cols is the absolute group.
                         coord = c_mn[r, 0]
-                        smem_tensor[coord[0], coord[1] // group_cols, warp_n_idx] = partial
+                        g = coord[1] // group_cols
+                        if const_expr(warp_nested):
+                            smem_tensor[coord[0], g, warp_n_idx] = partial
+                        else:
+                            smem_tensor[coord[0], g, warp_n_idx] = combine(
+                                smem_tensor[coord[0], g, warp_n_idx], partial
+                            )
 
     def prepass_resolve_needed(self, gemm):
         """Cross-warp register resolution is needed exactly when the epilogue
@@ -3108,9 +3131,8 @@ class GroupedColStatsBase(EpiOp):
         stats = state[0]
         smem_tensor, tDcC, ref_layout, group_cols, lane_info, rStats, geom = stats[:7]
         warps_in_N = lane_info[1]
-        rows_sub, n_e, epi_m_cnt, n_ords = geom
+        rows_sub, e_per_ord, epi_m_cnt, n_ords, _ = geom
         combine = self._combine_op()
-        e_per_ord = const_expr(max(1, group_cols // n_e))
         for em in cutlass.range_constexpr(epi_m_cnt):
             for o in cutlass.range_constexpr(n_ords):
                 c_mn = layout_utils.convert_layout_zero_stride(
