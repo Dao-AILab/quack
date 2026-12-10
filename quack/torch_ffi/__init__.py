@@ -26,7 +26,7 @@ import torch
 import tvm_ffi
 from torch.utils._python_dispatch import _disable_current_modes
 
-from quack.dsl.cpp_spec import Kernel, _ArgOverride, arg, is_static
+from quack.dsl.cpp_spec import Kernel, _ArgOverride, arg, is_static, to_static
 
 # ArgKind constants mirroring _torch_ffi.cpp
 ARG_NONE = 0
@@ -349,17 +349,30 @@ def _tensor_div_ok(t: torch.Tensor, div: int, leading_dim: Optional[int] = -1) -
     ld = leading_dim + t.ndim if leading_dim < 0 else leading_dim
     if ld < 0 or ld >= t.ndim:
         return False
+    # For contiguous tensors with leading_dim == -1, every outer stride is a positive
+    # multiple of t.size(-1). Checking t.size(-1) avoids calling t.stride(dim), which hits
+    # an upstream PyTorch Dynamo bug (TensorVariable.extract_props omits the int() cast on
+    # props["stride"] for singleton-refined SymInts, crashing ConstantVariable.create).
+    if ld == t.ndim - 1 and t.is_contiguous():
+        if t.ndim == 1 or div == 1:
+            return True
+        last = t.size(-1)
+        if is_static(last) and to_static(last) > 0 and to_static(last) % div == 0:
+            return True
     s_ld = t.stride(ld)
-    if not is_static(s_ld) or s_ld != 1:
+    if not is_static(s_ld) or to_static(s_ld) != 1:
         return False
     for dim in range(t.ndim):
         if dim == ld:
             continue
         sz = t.size(dim)
-        if is_static(sz) and sz <= 1:
+        if is_static(sz) and to_static(sz) <= 1:
             continue
         s = t.stride(dim)
-        if not is_static(s) or s <= 0 or (div > 1 and s % div != 0):
+        if not is_static(s):
+            return False
+        s_i = to_static(s)
+        if s_i <= 0 or (div > 1 and s_i % div != 0):
             return False
     return True
 
@@ -418,7 +431,11 @@ def try_launch(
     assert key is not None and args is not None
     if not can_launch():
         return False
-    if not is_static(*key) or not is_static(div) or div < 1:
+    if not is_static(*key) or not is_static(div):
+        return False
+    key = to_static(key)
+    div = to_static(div)
+    if div < 1:
         return False
 
     # Collect unique non-None declared mutated outputs by object identity (`is` is Dynamo-safe)
@@ -443,7 +460,12 @@ def try_launch(
         val = item
         if isinstance(item, _ArgOverride):
             val, t_div, t_ld = item.tensor, item.div, item.leading_dim
-            if not is_static(t_div) or t_div < 1:
+            if not is_static(t_div) or (t_ld is not None and not is_static(t_ld)):
+                return None
+            t_div = to_static(t_div)
+            if t_ld is not None:
+                t_ld = to_static(t_ld)
+            if t_div < 1:
                 return None
 
         if isinstance(val, torch.Tensor):
@@ -467,16 +489,16 @@ def try_launch(
         if isinstance(val, (bool, torch.SymBool)):
             if not is_static(val):
                 return None
-            return ArgSpec.const_bool(bool(val))
+            return ArgSpec.const_bool(bool(to_static(val)))
         if isinstance(val, (int, torch.SymInt)):
             if not allow_tuple and is_static(val):
-                return ArgSpec.const_int(int(val))
+                return ArgSpec.const_int(int(to_static(val)))
             i_idx = len(i_scalars)
             i_scalars.append(val)
             return ArgSpec.int_scalar(i_idx)
         if isinstance(val, (float, torch.SymFloat)):
             if not allow_tuple and is_static(val):
-                return ArgSpec.const_float(float(val))
+                return ArgSpec.const_float(float(to_static(val)))
             f_idx = len(f_scalars)
             f_scalars.append(val)
             return ArgSpec.float_scalar(f_idx)
@@ -522,6 +544,7 @@ __all__ = [
     "Kernel",
     "arg",
     "is_static",
+    "to_static",
     "try_launch",
     # Low-level primitives for custom integrations / tests
     "ArgSpec",

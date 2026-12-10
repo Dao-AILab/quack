@@ -412,7 +412,7 @@ def _try_gemm_epi_cpp(
     zero dead allocations into the FX graph. Returns ``(out_dict, partials, cta_tile_m)``
     on success, or ``None`` to fall back to ``quack::gemm_epi`` / ``quack::gemm_epi_f``.
     """
-    from quack.torch_ffi import _tensor_div_ok, arg, can_launch, is_static, try_launch
+    from quack.torch_ffi import _tensor_div_ok, arg, can_launch, is_static, to_static, try_launch
 
     if not can_launch() or getattr(mod, "_build_cpp_plan", None) is None:
         return None
@@ -477,9 +477,12 @@ def _try_gemm_epi_cpp(
             )
 
     eff_sk = cfg.split_k if split_k is None else split_k
-    if not is_static(eff_sk) or eff_sk != 1 or (cfg.swap_ab and varlen_m):
+    if not is_static(eff_sk) or to_static(eff_sk) != 1 or (cfg.swap_ab and varlen_m):
         return None
-    if (dynamic_scheduler or cfg.is_dynamic_persistent) and cap <= 9:
+    if not is_static(dynamic_scheduler):
+        return None
+    dynamic_scheduler_b = bool(to_static(dynamic_scheduler))
+    if (dynamic_scheduler_b or cfg.is_dynamic_persistent) and cap <= 9:
         return None
 
     a_ld = _gemm_tensor_ld(A)
@@ -576,12 +579,13 @@ def _try_gemm_epi_cpp(
         elif isinstance(v, (bool, torch.SymBool)):
             if not is_static(v):
                 return None
-            op_specs.append((k, "const", "", bool(v), 0, -1))
+            op_specs.append((k, "const", "", bool(to_static(v)), 0, -1))
         elif isinstance(v, (int, float, torch.SymInt, torch.SymFloat, numbers.Real)):
             if is_static(v):
-                if op_def is not None and op_def.is_inactive_value(v):
+                v_static = to_static(v)
+                if op_def is not None and op_def.is_inactive_value(v_static):
                     continue
-                if op_def is not None and op_def.host_arg_form(v) == "Const":
+                if op_def is not None and op_def.host_arg_form(v_static) == "Const":
                     return None
             is_int = isinstance(v, (int, torch.SymInt, numbers.Integral)) and (
                 op_def is None or getattr(op_def, "dtype", None) == Int32
@@ -612,8 +616,9 @@ def _try_gemm_epi_cpp(
         all_sinks,
         tuple(op_specs),
         varlen_m,
-        bool(dynamic_scheduler),
+        dynamic_scheduler_b,
     )
+    plan_args = to_static(plan_args)
     plan_desc = _resolve_gemm_cpp_plan(*plan_args)
     if plan_desc is None:
         return None
@@ -671,10 +676,10 @@ def _try_gemm_epi_cpp(
             )
         elif skind == "float":
             sv = epi_lookup.get(slot[1], slot[2])
-            epi_tuple_items.append(sv if not is_static(sv) else float(sv))
+            epi_tuple_items.append(sv if not is_static(sv) else float(to_static(sv)))
         elif skind == "int":
             sv = epi_lookup.get(slot[1], slot[2])
-            epi_tuple_items.append(sv if not is_static(sv) else int(sv))
+            epi_tuple_items.append(sv if not is_static(sv) else int(to_static(sv)))
 
     varlen_arg = (arg(cu_seqlens_m, div=4, leading_dim=0), None, None) if varlen_m else None
     raw_outs = []

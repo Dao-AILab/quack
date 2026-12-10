@@ -753,7 +753,7 @@ class GemmSm100(GemmTmaBase):
             # Early release assumes one full-M subtile sweeping contiguous N columns left-to-right.
             assert cute.size(self.epi_tile[0]) == self.cta_tile_shape_mnk[0]
             assert self.epi_tile[1].stride == 1
-            tmem_null = cute.make_ptr(self.sf_dtype, 0, cute.AddressSpace.tmem)
+            tmem_null = cute.make_ptr(self.sf_dtype, 0, cutlass.AddressSpace.tmem)
             sfa_tmem_layout, sfb_tmem_layout = self._make_sf_tmem_layouts(
                 self.tiled_mma, self.sfa_smem_layout_staged, self.sfb_smem_layout_staged
             )

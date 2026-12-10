@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import glob
 import os
+from pathlib import Path
 import tempfile
+import warnings
 
 import pytest
 import torch
@@ -19,7 +21,7 @@ from quack.torch_ffi import (
     register_plan,
     try_launch,
 )
-from quack.rmsnorm import layernorm_fwd, rmsnorm_fwd, rmsnorm_ref
+from quack.rmsnorm import layernorm_fwd, rmsnorm, rmsnorm_fwd, rmsnorm_ref
 from quack.softmax import Softmax, softmax
 
 pytestmark = [
@@ -590,9 +592,9 @@ def test_variadic_list_codegen_and_validation_guards(monkeypatch):
             y_var, F.softmax(x.float(), dim=-1).to(torch.bfloat16), atol=1e-2, rtol=1e-2
         )
         cpp_files = glob.glob(os.path.join(tmp_cache, "**", "*.main.cpp"), recursive=True)
-        matched = [p for p in cpp_files if "quack_c::run_tvm_ffi" in open(p).read()]
+        matched = [p for p in cpp_files if "quack_c::run_tvm_ffi" in Path(p).read_text()]
         assert matched, f"Expected quack_c::run_tvm_ffi in emitted .main.cpp under {tmp_cache}"
-        src = open(matched[0]).read()
+        src = Path(matched[0]).read_text()
         assert "PyObject_CallObject" not in src
         assert "custom_op_wrapper" not in src
 
@@ -695,9 +697,9 @@ def test_gemm_compile_call_cpp_dispatch_variants(monkeypatch):
             assert (yc - ye).abs().max().item() == 0.0
             torch.testing.assert_close(yc, yref, atol=2e-2, rtol=2e-2)
         cpp_files = glob.glob(os.path.join(tmp_cache, "**", "*.main.cpp"), recursive=True)
-        matched = [p for p in cpp_files if "quack_c::run_tvm_ffi" in open(p).read()]
+        matched = [p for p in cpp_files if "quack_c::run_tvm_ffi" in Path(p).read_text()]
         assert matched, f"Expected quack_c::run_tvm_ffi in emitted .main.cpp under {tmp_cache}"
-        src = open(matched[0]).read()
+        src = Path(matched[0]).read_text()
         assert "PyObject_CallObject" not in src
         assert "custom_op_wrapper" not in src
 
@@ -886,8 +888,16 @@ def test_gemm_compile_call_cpp_dispatch_variants(monkeypatch):
         f"requires_grad gemm leaked into quack_c: {ops_rg}"
     )
     c_rg = torch.compile(fn_rg, fullgraph=True)
-    with pytest.raises(RuntimeError, match="does not support autograd|autograd"):
-        c_rg(a_rg, b_rg, bias).sum().backward()
+    # PyTorch's generated defaultBackward node records forward stack metadata and emits a
+    # UserWarning when this intentional autograd error is raised during backward().
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"Error detected in GeneratedBackwardFor_quack_gemm_epi_f_defaultBackward",
+            category=UserWarning,
+        )
+        with pytest.raises(RuntimeError, match="does not support autograd|autograd"):
+            c_rg(a_rg, b_rg, bias).sum().backward()
 
     # 12. Undersized caller sink with explicit config + default tuned=True declines quack_c & raises
     from quack.epilogue.library import sq_reduce_mod
@@ -1065,3 +1075,70 @@ def test_autocast_autograd_backward_no_dynamo_state_leak():
         assert any("quack_c.run_tvm_ffi" in s for s in noac_bwd), (
             f"SM100+ non-AMP linear bwd lost quack_c: {noac_ops}"
         )
+
+
+def test_rmsnorm_singleton_refined_sym_scalars_cpp_compile():
+    """Regression test: singleton-refined SymFloat/SymInt scalars must materialize before
+    @assume_constant_result and contiguous stride checks must not trip PyTorch's
+    TensorVariable.stride SymInt AssertionError."""
+    # 1. Varying weight_offset across calls marks it dynamic (SymFloat); `if weight_offset != 0.0`
+    # narrows it to singleton 0.0 while leaving it a SymNodeVariable.
+    torch._dynamo.reset()
+    f1 = torch.compile(rmsnorm, fullgraph=True)
+    x0 = torch.randn(1, 1024, device="cuda", dtype=torch.float16, requires_grad=True)
+    w0 = torch.randn(1024, device="cuda", dtype=torch.float32, requires_grad=True)
+    _ = f1(x0, w0, weight_offset=1.0)
+
+    x = torch.randn(32, 1024, device="cuda", dtype=torch.float16, requires_grad=True)
+    w = torch.randn(1024, device="cuda", dtype=torch.float32, requires_grad=True)
+    res = torch.randn(32, 1024, device="cuda", dtype=torch.float16, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_()
+    w_ref = w.detach().clone().requires_grad_()
+    res_ref = res.detach().clone().requires_grad_()
+
+    out, res_out = f1(x, w, residual=res, eps=1e-6, prenorm=True)
+    out_ref, res_out_ref = rmsnorm_ref(x_ref, w_ref, residual=res_ref, eps=1e-6)
+    grad_out = torch.randn_like(out)
+    out.backward(grad_out)
+    out_ref.backward(grad_out)
+    torch.testing.assert_close(out, out_ref, atol=1e-2, rtol=1e-3)
+    torch.testing.assert_close(res_out, res_out_ref, atol=1e-2, rtol=1e-3)
+    torch.testing.assert_close(x.grad, x_ref.grad, atol=1e-2, rtol=1e-3)
+    torch.testing.assert_close(w.grad, w_ref.grad, atol=1e-2, rtol=1e-3)
+    torch.testing.assert_close(res.grad, res_ref.grad, atol=1e-2, rtol=1e-3)
+
+    # Also verify quack_c dispatch is preserved (not fallen back) under singleton-refined SymFloat
+    torch._dynamo.reset()
+    seen_ops: dict[str, list[str]] = {}
+
+    def _spy(gm, example_inputs):
+        seen_ops["root"] = [str(n.target) for n in gm.graph.nodes if n.op == "call_function"]
+        for name, sub in gm.named_modules():
+            if name and hasattr(sub, "graph"):
+                seen_ops[name] = [str(n.target) for n in sub.graph.nodes if n.op == "call_function"]
+        return gm.forward
+
+    f_spy = torch.compile(rmsnorm, fullgraph=True, backend=_spy)
+    _ = f_spy(x0.detach(), w0.detach(), weight_offset=1.0)
+    seen_ops.clear()
+    _ = f_spy(x.detach(), w.detach(), residual=res.detach(), eps=1e-6, prenorm=True)
+    all_ops = [op for ops in seen_ops.values() for op in ops]
+    assert any("quack_c.run_tvm_ffi" in s for s in all_ops), (
+        f"Expected quack_c dispatch for singleton-refined weight_offset, got {seen_ops}"
+    )
+
+    # 2. Varying N across calls marks N dynamic (SymInt); residual.reshape narrows it to
+    # singleton 1024, leaving a SymInt in TensorVariable.stride.
+    torch._dynamo.reset()
+    f2 = torch.compile(rmsnorm, fullgraph=True)
+    _ = f2(
+        torch.randn(32, 512, device="cuda", dtype=torch.float16),
+        torch.randn(512, device="cuda", dtype=torch.float32),
+    )
+    x2 = torch.randn(32, 1024, device="cuda", dtype=torch.float16)
+    w2 = torch.randn(1024, device="cuda", dtype=torch.float32)
+    r2 = torch.randn(32, 1024, device="cuda", dtype=torch.float16)
+    out2, res2 = f2(x2, w2, residual=r2, eps=1e-6, prenorm=True)
+    out2_ref, res2_ref = rmsnorm_ref(x2, w2, residual=r2, eps=1e-6)
+    torch.testing.assert_close(out2, out2_ref, atol=1e-2, rtol=1e-3)
+    torch.testing.assert_close(res2, res2_ref, atol=1e-2, rtol=1e-3)
