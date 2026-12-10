@@ -550,3 +550,219 @@ def test_cross_entropy_wide_nonround_padded_cta(N):
     assert torch.isfinite(loss).all() and torch.isfinite(dx).all()
     torch.testing.assert_close(loss, loss_ref, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(dx, dx_ref.to(dtype), atol=1e-4, rtol=1e-4)
+
+
+def test_cross_entropy_inplace_no_gmem_target_logit_load():
+    """target_logit=None must read x[row, target] from sX, emitting zero ld.global on mX (#289)."""
+    import math
+    import re
+    import cutlass.cute as cute
+    from cutlass import Float32, Int32
+    from quack.compile_utils import make_fake_tensor as fake_tensor
+    from quack.cross_entropy import CrossEntropy
+
+    props = torch.cuda.get_device_properties()
+    N = 152064 if props.major >= 9 else 16384
+    div = math.gcd(128 // Float32.width, N)
+
+    def count_ld_global(with_explicit_tl: bool):
+        batch_sym = cute.sym_int()
+        tl_cute = (
+            fake_tensor(Float32, (batch_sym, cute.sym_int()), divisibility=1, leading_dim=None)
+            if with_explicit_tl
+            else None
+        )
+        compiled = cute.compile(
+            CrossEntropy(Float32, N, online_softmax=False, vecsize=div),
+            fake_tensor(Float32, (batch_sym, N), div),
+            fake_tensor(Int32, (batch_sym,)),
+            tl_cute,
+            fake_tensor(Float32, (batch_sym,)),
+            None,
+            fake_tensor(Float32, (batch_sym, N), div),
+            None,
+            Int32(0),
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--enable-tvm-ffi --keep-ptx",
+        )
+        return re.findall(r"^\s*(?:@\S+\s+)?ld\.global\b.*", compiled.__ptx__, flags=re.M)
+
+    ld_none = count_ld_global(with_explicit_tl=False)
+    ld_explicit = count_ld_global(with_explicit_tl=True)
+    # target_logit=None loads only mTarget[row] via ld.global (mX uses cp.async into sX),
+    # eliminating the extra scalar ld.global emitted for an explicit 2D target_logit.
+    assert len(ld_none) == 1, f"Expected 1 ld.global (mTarget only), got {ld_none}"
+    assert len(ld_explicit) == len(ld_none) + 1, (
+        f"Expected +1 ld.global with explicit target_logit, got {ld_explicit}"
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("N", [5, 6, 64, 1024, 32768, 150000, 152064])
+@pytest.mark.parametrize("ignore_index", [-100, 0])
+def test_cross_entropy_inplace_dx_bitwise_and_ref(dtype, N, ignore_index):
+    """In-place dx=x with target_logit=None must match out-of-place bitwise and PyTorch reference (#289)."""
+    from quack.cross_entropy import cross_entropy_fwd_out
+    from quack.cute_dsl_utils import max_cluster_size
+
+    props = torch.cuda.get_device_properties()
+    row_smem_per_cta = N * dtype.itemsize // max_cluster_size(props.major)
+    if row_smem_per_cta + 4096 > props.shared_memory_per_block_optin:
+        pytest.skip(f"sm_{props.major}x: exceeds SMEM")
+
+    device = "cuda"
+    M = 37
+    g = torch.Generator(device=device).manual_seed(N * 13 + M)
+    x0 = (torch.randn(M, N, device=device, generator=g) * 2.5).to(dtype)
+    target = torch.randint(0, N, (M,), device=device, generator=g)
+    # Deterministically pin boundary targets: col 0, last valid col N-1, second vector iteration,
+    # and CTA tile boundaries (adjacent CTAs when clustered).
+    pinned = [0, N - 1, min(N - 1, 256 * 4 + 3), min(N - 1, N // 2 - 1), min(N - 1, N // 2)]
+    for idx_r, col in enumerate(pinned):
+        if col >= 0:
+            target[idx_r * 2 + 1] = col
+    target[::5] = ignore_index
+    weight = torch.rand(N, device=device, generator=g, dtype=torch.float32) + 0.1
+
+    loss_sep = torch.empty(M, device=device, dtype=torch.float32)
+    lse_sep = torch.empty(M, device=device, dtype=torch.float32)
+    dx_sep = torch.empty_like(x0)
+    cross_entropy_fwd_out(x0, target, None, loss_sep, lse_sep, dx_sep, weight, ignore_index)
+
+    x_inp = x0.clone()
+    loss_inp = torch.empty(M, device=device, dtype=torch.float32)
+    lse_inp = torch.empty(M, device=device, dtype=torch.float32)
+    cross_entropy_fwd_out(x_inp, target, None, loss_inp, lse_inp, x_inp, weight, ignore_index)
+
+    assert torch.equal(loss_inp, loss_sep)
+    assert torch.equal(lse_inp, lse_sep)
+    assert torch.equal(x_inp, dx_sep)
+
+    x_ref = x0.float().requires_grad_(True)
+    lse_ref = torch.logsumexp(x_ref.detach(), dim=-1)
+    loss_ref = F.cross_entropy(
+        x_ref, target, weight=weight, reduction="none", ignore_index=ignore_index
+    )
+    (dx_ref,) = torch.autograd.grad(loss_ref, x_ref, grad_outputs=torch.ones_like(loss_ref))
+    atol, rtol = (1e-4, 1e-4) if dtype == torch.float32 else (2e-2, 2e-2)
+    # LSE must match reference on all rows (including ignored rows, which bwd reads).
+    torch.testing.assert_close(lse_inp, lse_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(loss_inp, loss_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(x_inp, dx_ref.to(dtype), atol=atol, rtol=rtol)
+
+
+@pytest.mark.long_running
+def test_cross_entropy_inplace_fp32_cluster_replay():
+    """Repeated fp32 152k-vocab in-place calls on clustered GPUs (#289)."""
+    from quack.cross_entropy import cross_entropy_fwd_out
+    from quack.cute_dsl_utils import max_cluster_size
+
+    props = torch.cuda.get_device_properties()
+    N, M = 152064, 512
+    if (
+        props.major < 9
+        or (N * 4 // max_cluster_size(props.major) + 4096) > props.shared_memory_per_block_optin
+    ):
+        pytest.skip("Requires SM90+ with enough SMEM for fp32 N=152064")
+
+    device = "cuda"
+    g = torch.Generator(device=device).manual_seed(N * 7 + M)
+    x0 = torch.randn(M, N, device=device, generator=g, dtype=torch.float32) * 3.0
+    target = torch.randint(0, N, (M,), device=device, generator=g)
+
+    loss_ref = F.cross_entropy(x0, target, reduction="none")
+    loss_sep = torch.empty(M, device=device, dtype=torch.float32)
+    dx_sep = torch.empty_like(x0)
+    cross_entropy_fwd_out(x0, target, None, loss_sep, None, dx_sep, None, -100)
+    torch.testing.assert_close(loss_sep, loss_ref, atol=1e-4, rtol=1e-4)
+
+    x = torch.empty_like(x0)
+    loss = torch.empty(M, device=device, dtype=torch.float32)
+    for _ in range(200):
+        x.copy_(x0)
+        cross_entropy_fwd_out(x, target, None, loss, None, x, None, -100)
+        assert torch.equal(loss, loss_sep)
+
+
+def test_cross_entropy_target_logit_aliasing_and_invalid_targets():
+    """Test supported target_logit/dx aliasing cases (target_logit is x, disjoint slices,
+    padded-column holes, cloned 1D gathered) and all-ignored + out-of-range label behavior."""
+    from quack.cross_entropy import cross_entropy_fwd_out
+
+    device = "cuda"
+    M, N = 16, 1024
+    torch.random.manual_seed(0)
+    slab = 0.1 * torch.randn(2, M, N, device=device, dtype=torch.float32)
+    x, tl_disjoint = slab[0], slab[1]
+    target = torch.randint(0, N, (M,), device=device, dtype=torch.int64)
+    loss = torch.empty(M, device=device, dtype=torch.float32)
+
+    # 1. Disjoint slices sharing one UntypedStorage are valid.
+    dx_copy = x.clone()
+    slab_work = slab.clone()
+    cross_entropy_fwd_out(slab_work[0], target, slab_work[1], loss, None, slab_work[0], None, -100)
+    lse_ref = torch.logsumexp(dx_copy, dim=-1)
+    loss_ref = lse_ref - tl_disjoint.gather(1, target[:, None])[:, 0]
+    torch.testing.assert_close(loss, loss_ref, atol=1e-5, rtol=1e-5)
+
+    # 2. Padded-column layouts (disjoint elements in one allocation) are valid.
+    pad_slab = 0.1 * torch.randn(M, N + 1, device=device, dtype=torch.float32)
+    for dx_view, tl_view in [
+        (pad_slab[:, :N], pad_slab[:, N]),
+        (pad_slab[:, :N], pad_slab[0, N].expand(M)),
+        (pad_slab[:, 1:], pad_slab[:, 0]),
+    ]:
+        pad_work = pad_slab.clone()
+        dx_w = pad_work[:, :N] if dx_view.storage_offset() == 0 else pad_work[:, 1:]
+        tl_w = (
+            pad_work[:, N]
+            if tl_view.stride(0) != 0 and dx_view.storage_offset() == 0
+            else (pad_work[0, N].expand(M) if tl_view.stride(0) == 0 else pad_work[:, 0])
+        )
+        x_orig = dx_w.clone()
+        tl_orig = tl_w.clone()
+        cross_entropy_fwd_out(dx_w, target, tl_w, loss, None, dx_w, None, -100)
+        torch.testing.assert_close(
+            loss, torch.logsumexp(x_orig, dim=-1) - tl_orig, atol=1e-5, rtol=1e-5
+        )
+
+    # 3. target_logit is x with dx is x normalizes to the sX path; cloned 1D gathered is disjoint.
+    x_same = dx_copy.clone()
+    cross_entropy_fwd_out(x_same, target, x_same, loss, None, x_same, None, -100)
+    torch.testing.assert_close(
+        loss, lse_ref - dx_copy.gather(1, target[:, None])[:, 0], atol=1e-5, rtol=1e-5
+    )
+    tl_1d_cloned = dx_copy.gather(1, target[:, None]).squeeze(1).clone()
+    x_1d_work = dx_copy.clone()
+    cross_entropy_fwd_out(x_1d_work, target, tl_1d_cloned, loss, None, x_1d_work, None, -100)
+    torch.testing.assert_close(
+        loss, torch.logsumexp(dx_copy, dim=-1) - tl_1d_cloned, atol=1e-5, rtol=1e-5
+    )
+
+    # 4. All-ignored rows with fused in-place dx + LSE: loss == 0, dx == 0, lse == logsumexp(x).
+    x_all_ig = x.clone()
+    lse_all_ig = torch.empty(M, device=device, dtype=torch.float32)
+    t_all_ig = torch.full((M,), -100, device=device, dtype=torch.int64)
+    cross_entropy_fwd_out(x_all_ig, t_all_ig, None, loss, lse_all_ig, x_all_ig, None, -100)
+    assert (loss == 0).all() and (x_all_ig == 0).all()
+    torch.testing.assert_close(lse_all_ig, torch.logsumexp(x, dim=-1), atol=1e-5, rtol=1e-5)
+
+    # 5. Out-of-range non-ignored targets (negative != ignore_index, >= N, padded tile tail, int64 overflow)
+    # must write deterministic NaN loss without faulting on weight or sX.
+    N_unaligned = 1000  # tiler_mn[1] = 1024 -> [1000, 1024) is filled -inf padding in sX
+    x_oob = 0.1 * torch.randn(6, N_unaligned, device=device, dtype=torch.float32)
+    w_oob = torch.ones(N_unaligned, device=device, dtype=torch.float32)
+    t_oob = torch.tensor(
+        [0, -1, N_unaligned, 1010, (1 << 33) + 5, -100], device=device, dtype=torch.int64
+    )
+    loss_oob = torch.full((6,), -42.0, device=device, dtype=torch.float32)
+    x_oob_work = x_oob.clone()
+    cross_entropy_fwd_out(x_oob_work, t_oob, None, loss_oob, None, x_oob_work, w_oob, -100)
+    assert torch.isfinite(loss_oob[0]) and loss_oob[5] == 0.0
+    assert torch.isnan(loss_oob[1:5]).all()
+
+    loss_oob_tl = torch.full((6,), -42.0, device=device, dtype=torch.float32)
+    x_oob_work2 = x_oob.clone()
+    cross_entropy_fwd_out(x_oob_work2, t_oob, x_oob, loss_oob_tl, None, x_oob_work2, w_oob, -100)
+    assert torch.isfinite(loss_oob_tl[0]) and loss_oob_tl[5] == 0.0
+    assert torch.isnan(loss_oob_tl[1:5]).all()
