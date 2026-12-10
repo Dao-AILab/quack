@@ -938,3 +938,158 @@ def test_make_tiled_mma_rejects_mxfp4_vec32_non_e8m0():
             sf_dtype=cutlass.Float8E4M3FN,
             sf_vec_size=32,
         )
+
+
+def test_config_valid_blockscaled_swap_ab(monkeypatch):
+    """Host-only legality gate for blockscaled swap_ab (also runs on H100 CI)."""
+    from types import SimpleNamespace
+    from quack.gemm_config import GemmConfig
+    from quack.gemm_runtime.autotune import config_valid
+
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=64,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        swap_ab=True,
+        device_capacity=10,
+    )
+    assert config_valid(cfg, device_capacity=10, blockscaled=True)
+    assert config_valid(cfg, device_capacity=11, blockscaled=True)
+    # SM120 accepts (128, 128) 1x1 blockscaled without swap_ab, but rejects swap_ab.
+    sm120_base = dict(
+        tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, pingpong=True, device_capacity=12
+    )
+    assert config_valid(
+        GemmConfig(swap_ab=False, **sm120_base), device_capacity=12, blockscaled=True
+    )
+    assert not config_valid(
+        GemmConfig(swap_ab=True, **sm120_base), device_capacity=12, blockscaled=True
+    )
+    # Exclusions: varlen_m/varlen_k, packed FP4 output, SFD, non-element/sink epilogue mods.
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, varlen_m=True)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, varlen_k=True)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, packed_out=True)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=False, packed_out=True)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, sfd=True)
+    elem_mod = SimpleNamespace(swap_at_trace=True, mode="element", prepass=None)
+    assert config_valid(cfg, device_capacity=10, blockscaled=True, mod=elem_mod)
+    assert not config_valid(
+        cfg, device_capacity=10, blockscaled=True, mod=elem_mod, active_sinks=("r",)
+    )
+    prepass_mod = SimpleNamespace(swap_at_trace=True, mode="element", prepass=lambda acc: {})
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, mod=prepass_mod)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=False, mod=prepass_mod)
+    pair_mod = SimpleNamespace(swap_at_trace=True, mode="acc_pair", prepass=None)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, mod=pair_mod)
+    # Real prepass epilogue (head_rmsnorm_epi) must reject swap_ab in both prune and explicit config.
+    from quack.epilogue.library import head_rmsnorm_epi
+
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, mod=head_rmsnorm_epi)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=False, mod=head_rmsnorm_epi)
+    # _prune_for_mod keeps blockscaled swap_ab for element-mode mods, and drops
+    # swap_ab when an aux output (with D=None) is packed FP4 or mod has a prepass.
+    import quack.gemm_runtime.autotune as rt_autotune
+    from quack.autotuner import AutotuneConfig
+
+    monkeypatch.setattr(rt_autotune, "get_device_capacity", lambda _dev: (10, 0))
+    aux_mod = SimpleNamespace(
+        swap_at_trace=True,
+        mode="element",
+        prepass=None,
+        ops={},
+        extra_ops=(),
+        sinks={},
+        outputs={"mAuxOut": None},
+    )
+    a = torch.empty((16, 128), device="meta", dtype=torch.bfloat16)
+    b = torch.empty((128, 128), device="meta", dtype=torch.bfloat16)
+    sf = torch.empty((1, 1, 32, 4, 4), device="meta", dtype=torch.float8_e8m0fnu)
+    aux_bf16 = torch.empty((16, 128), device="meta", dtype=torch.bfloat16)
+    aux_fp4 = torch.empty((16, 64), device="meta", dtype=torch.float4_e2m1fn_x2)
+    cands = [
+        AutotuneConfig(
+            config=GemmConfig(
+                tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, swap_ab=s, device_capacity=10
+            )
+        )
+        for s in (False, True)
+    ]
+    kept_bs = rt_autotune._prune_for_mod(
+        aux_mod,
+        None,
+        cands,
+        {"A": a, "B": b, "D": None, "mAuxOut": aux_bf16, "SFA": sf, "SFB": sf, "b_kn": True},
+    )
+    assert [c.kwargs["config"].swap_ab for c in kept_bs] == [False, True]
+    kept_prepass = rt_autotune._prune_for_mod(
+        head_rmsnorm_epi,
+        None,
+        cands,
+        {"A": a, "B": b, "D": aux_bf16, "qk": torch.empty((128,), device="meta"), "b_kn": True},
+    )
+    assert [c.kwargs["config"].swap_ab for c in kept_prepass] == [False]
+    kept = rt_autotune._prune_for_mod(
+        aux_mod, None, cands, {"A": a, "B": b, "D": None, "mAuxOut": aux_fp4, "b_kn": True}
+    )
+    assert [c.kwargs["config"].swap_ab for c in kept] == [False]
+    # Low-level EpiMod.gemm rejects packed FP4 outputs and prepass mods under swap_ab=True,
+    # and EpiMod._validate_explicit_config ignores an unused packed D when store_d=False.
+    from quack.epilogue.library import linear_act_mod
+
+    act_mod = linear_act_mod("silu", gated=False)
+    with pytest.raises(ValueError, match="float4_e2m1fn_x2"):
+        act_mod.gemm(
+            a,
+            b,
+            None,
+            None,
+            epi_args={"mAuxOut": aux_fp4},
+            tile_M=128,
+            tile_N=128,
+            cluster_M=1,
+            cluster_N=1,
+            b_kn=True,
+            swap_ab=True,
+            _launch=False,
+        )
+    with pytest.raises(ValueError, match="prepass-less"):
+        head_rmsnorm_epi.gemm(
+            a,
+            b,
+            aux_bf16,
+            None,
+            epi_args={"qk": torch.empty((128,), device="meta")},
+            tile_M=128,
+            tile_N=128,
+            cluster_M=1,
+            cluster_N=1,
+            b_kn=True,
+            swap_ab=True,
+            _launch=False,
+        )
+    # Ignored packed D with store_d=False must not block explicit swap_ab config validation.
+    import quack.epilogue.frontend as epi_frontend
+
+    monkeypatch.setattr(epi_frontend, "get_device_capacity", lambda _dev: (10, 0))
+    act_mod._validate_explicit_config(
+        cfg,
+        A=a,
+        transform_a=None,
+        n_full=128,
+        m=16,
+        n=128,
+        lead=(16,),
+        cu_seqlens_m=None,
+        A_idx=None,
+        SFA=sf,
+        b_kn=True,
+        sfd=False,
+        sfd_col=False,
+        outputs=(None, aux_bf16),
+        active_sinks=(),
+        caller_sinks={},
+        operands={},
+        caller="test",
+    )

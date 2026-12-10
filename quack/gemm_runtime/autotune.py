@@ -219,6 +219,11 @@ def symmetric_config_valid(
     return cta_tm * c.cluster_m == c.tile_n * c.cluster_n
 
 
+def has_packed_fp4_out(tensors) -> bool:
+    """True when any non-None output buffer is packed ``float4_e2m1fn_x2``."""
+    return any(isinstance(t, torch.Tensor) and t.dtype == torch.float4_e2m1fn_x2 for t in tensors)
+
+
 def config_valid(
     c: GemmConfig,
     *,
@@ -235,6 +240,7 @@ def config_valid(
     varlen_m: bool = False,
     varlen_k: bool = False,
     blockscaled: bool = False,
+    packed_out: bool = False,
     b_kn: bool = True,
     sfd: bool = False,
     sfd_col: bool = False,
@@ -262,8 +268,15 @@ def config_valid(
         return False
     if c.use_tma_gather and not (allow_tma_gather and gather_A and device_capacity in (10, 11)):
         return False
+    if packed_out and c.swap_ab:
+        # Sub-byte FP4 output is packed along caller N; swap_ab flips that axis to kernel M.
+        return False
     if blockscaled:
-        if gather_A or not blockscaled_config_ok(c, device_capacity=device_capacity):
+        if (
+            gather_A
+            or (c.swap_ab and varlen_k)
+            or not blockscaled_config_ok(c, device_capacity=device_capacity)
+        ):
             return False
     if (sfd or sfd_col) and not sfd_config_valid(
         c,
@@ -286,7 +299,14 @@ def config_valid(
             return False  # blob tiles kernel-M in whole CTA tiles
     if mod is not None:
         if getattr(mod, "swap_at_trace", True) and c.swap_ab:
-            if not b_kn or varlen_m or gather_A or mod.mode != "element" or bool(active_sinks):
+            if (
+                not b_kn
+                or varlen_m
+                or gather_A
+                or mod.mode != "element"
+                or bool(active_sinks)
+                or getattr(mod, "prepass", None) is not None
+            ):
                 return False
         if mod.mode == "acc_pair":
             if c.tile_n % 2 != 0:
@@ -393,6 +413,7 @@ def _config_space(mod, device, transform_a=None):
             and c.swap_ab
             and (
                 mod.mode != "element"
+                or getattr(mod, "prepass", None) is not None
                 or any(not getattr(op, "optional", False) for op in mod.sinks.values())
             )
         )
@@ -653,6 +674,7 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             blockscaled=blockscaled,
+            packed_out=has_packed_fp4_out(kwargs.get(name) for name in ("D", *mod.outputs)),
             b_kn=b_kn_call,
             sfd=sfd,
             sfd_col=sfd_col,
