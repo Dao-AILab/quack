@@ -33,8 +33,7 @@ def _run_rank():
     from quack.blockscaled.operand import BlockScaledOperand
     from quack.blockscaled.quantize import (
         pack_scale_2d_to_blocked_contig,
-        to_mx,
-        to_mxfp4,
+        quantize_tensor,
     )
     from quack.cute_dsl_utils import get_device_capacity
     from quack.distributed import BlockScaledAllGatherRunner
@@ -57,12 +56,7 @@ def _run_rank():
 
     def quantize(fmt, x):
         """(rows, k) bf16 -> (qdata in the format dtype, (rows, sf_k) e8m0)."""
-        if fmt == "mxfp8_e4m3":
-            q, sc = to_mx(x, SF_VEC)
-        elif fmt == "mxfp8_e5m2":
-            q, sc = to_mx(x, SF_VEC, elem_dtype=torch.float8_e5m2)
-        else:  # mxfp4: (uint8 (rows, k/2), e8m0 (rows, k/32))
-            q, sc = to_mxfp4(x, SF_VEC)
+        q, sc = quantize_tensor(x, fmt, block_size=SF_VEC)
         return q.view(a_dtypes[fmt]), sc.contiguous()
 
     def shard_operand(fmt, a_q, a_sc, shard_m, k):

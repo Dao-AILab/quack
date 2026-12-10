@@ -58,7 +58,7 @@ import torch
 import torch.distributed as dist
 
 from quack.blockscaled.operand import BlockScaledOperand
-from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig, to_mx
+from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig, quantize_tensor
 from quack.distributed import AllGatherRunner, BlockScaledAllGatherRunner
 from quack.epilogue.library import linear
 from quack.gemm_config import GemmConfig
@@ -199,9 +199,9 @@ def run_shape(rank, ws, device, M, N, K):
     a_hp_full = torch.empty(M, K, dtype=torch.bfloat16, device=device)
     _ag_into(a_hp_full, a_hp)
 
-    b_q, b_sc = to_mx(b_hp, SF_VEC)
+    b_q, b_sc = quantize_tensor(b_hp, "mxfp8_e4m3", block_size=SF_VEC)
     sfb = pack_scale_2d_to_blocked_contig(b_sc.view(1, N, K // SF_VEC))
-    a_q, a_sc = to_mx(a_hp, SF_VEC)
+    a_q, a_sc = quantize_tensor(a_hp, "mxfp8_e4m3", block_size=SF_VEC)
     a_q_u8 = a_q.view(torch.uint8).contiguous()
     a_sc = a_sc.contiguous()
     a_q_full = torch.empty(M, K, dtype=torch.uint8, device=device)

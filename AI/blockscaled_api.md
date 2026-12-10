@@ -106,7 +106,7 @@ class BlockScaledFormat:
   GEMM can execute a given (A, B, D) dtype combination is asserted per-architecture
   inside the `gemm_smXXX` classes (SM100 accepts any fp8/fp6/fp4 mix under
   kind::mxf8f6f4 - see section 6).
-- E5M2: `quantize` encodes via `to_mx(..., elem_dtype=torch.float8_e5m2)`
+- E5M2: `quantize` encodes via `quantize_tensor(x, "mxfp8_e5m2")`
   (fp8_max 57344, max_pow2 15); `from_parts` also works for pre-quantized data.
 - Raw FP6 codes can be packed with `quack.blockscaled.quantize.pack_uint6` along K.
   Never relabel unpacked bytes: 96 byte codes would be misread as 128 packed values.
@@ -332,8 +332,8 @@ quack runs it at the nvfp4 rate.
   `bs_format_d` (default: vec along N), producing a `BlockScaledOperand` with the
   corresponding `quant_dim`.
 - Kernel: CUTLASS `LinCombBlockScaleFactor` precedent - per-32-block amax over the
-  accumulator subtile, e8m0 scale with the same floor rule as `to_mx` (bit-exact
-  testability against `to_mx(gemm_ref(...))`), divide+convert, write qdata + 512 B SF
+  accumulator subtile, e8m0 scale with the same `rceil` rule as `quantize_tensor`
+  (round `amax / max_val` up to a power of two), divide+convert, write qdata + 512 B SF
   atoms. `tile_n % 64` already enforced. Requires `split_k == 1` (quantization is
   only valid after the full K reduction). Works on hp-input GEMMs too (bf16 x bf16 ->
   mxfp8 is the network's first quantization); `gemm_act`/`gemm_gated` composition
@@ -445,7 +445,7 @@ but that is the D5 trap again and breaks on the first same-rank layout.
   see the commented examples next to `BLOCKSCALED_FORMAT_REGISTRY` and
   `test_future_recipe_examples`.
 - `quantize()` policy: fp8 recipes get a generic `(bm, bk)` amax quantizer
-  (e8m0 keeps the floor rule). bf16 and int-group formats RAISE - floating-
+  (e8m0 defaults to `rceil`). bf16 and int-group formats RAISE - floating-
   point relative precision is scale-invariant and group scales are upstream-
   structural (GPTQ/AWQ groups, folded norms), so `from_parts` is the
   construction path.

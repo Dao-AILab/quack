@@ -5,17 +5,17 @@ Ported from torchao (BSD-3) to avoid the runtime dependency:
   torchao/prototype/custom_fp_utils.py
   torchao/prototype/mx_formats/kernels.py
 
-All quantizers are pure-PyTorch. Use the `to_mx_compiled` / `to_mxfp4_compiled` /
-`to_nvfp4_compiled` module-level handles if you want torch.compile-generated
-Triton kernels (much faster on big tensors; one-time compile overhead).
+All quantizers are pure-PyTorch, exposed through the single format-parameterized
+entry point ``quantize_tensor(x, fmt, ..., compiled=True/False)`` (pass
+``compiled=True`` for torch.compile-generated Triton kernels via per-(format, dim)
+``get_compiled_quantizer``).
 
-Scale modes: `to_mx` (MXFP8) supports "rceil" (default) and "floor". This is a
-deliberate departure from torchao, whose MX default is FLOOR: NVIDIA's MXFP8
-pretraining recipe (arXiv:2506.08027) requires round-up (RCEIL) scales for
-bf16 loss parity — FLOOR clips block maxima in (448, 512)·2^e, which hurts
-especially on gradient tensors. The FP4 quantizers remain FLOOR-only.
+All MX formats default to ``"rceil"``: round amax / max_val up to a power of
+two, matching the GEMM output epilogue and NVIDIA's MXFP8 pretraining recipe
+(arXiv:2506.08027). Use ``"floor"`` for exponent-only scaling, which can clip.
 """
 
+import functools
 import inspect
 
 import torch
@@ -44,122 +44,21 @@ def _n_ones(n: int) -> int:
     return (1 << n) - 1
 
 
-def to_mx(
-    data_hp: torch.Tensor,
-    block_size: int = 32,
-    scaling_mode: str = "rceil",
-    elem_dtype: torch.dtype = torch.float8_e4m3fn,
-):
-    """MXFP8 quantization (e4m3 or e5m2 target).
-
-    Args:
-        data_hp: (..., K) bf16 or fp32 tensor, contiguous, K % block_size == 0.
-        scaling_mode:
-            "rceil" (default): scale = 2^ceil(log2(max_abs / fp8_max)), the OCP
-                MX hardware-conversion rule — the smallest power of two such
-                that the block max never saturates the target fp8 type.
-                NVIDIA's MXFP8 pretraining recipe (arXiv:2506.08027) requires
-                this for bf16 loss parity.
-            "floor": scale = 2^(floor(log2(max_abs)) - max_pow2), torchao's MX
-                default; clips block maxima in (fp8_max, 2^(max_pow2+1))·2^e.
-                Kept for torchao parity.
-        elem_dtype: float8_e4m3fn (default) or float8_e5m2 (fp8_max 448 / 57344).
-    Returns:
-        qdata: (..., K) elem_dtype
-        scale: (..., K // block_size) float8_e8m0fnu
-    """
-    assert data_hp.dtype in (torch.bfloat16, torch.float32)
-    assert data_hp.shape[-1] % block_size == 0
-    assert data_hp.is_contiguous()
+def _e8m0_scale_and_fp32(
+    max_abs: torch.Tensor, max_val: float, max_pow2: int, scaling_mode: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute biased E8M0 scale bytes and their clamped fp32 values."""
     assert scaling_mode in ("rceil", "floor")
-    assert elem_dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
-    fp8_max, fp8_max_pow2 = (
-        (F8E4M3_MAX, F8E4M3_MAX_POW2)
-        if elem_dtype == torch.float8_e4m3fn
-        else (F8E5M2_MAX, F8E5M2_MAX_POW2)
-    )
-
-    orig_shape = data_hp.shape
-    data_hp = data_hp.reshape(*orig_shape[:-1], orig_shape[-1] // block_size, block_size)
-    max_abs = torch.amax(torch.abs(data_hp), -1).unsqueeze(-1)
-
-    data_hp = data_hp.to(torch.float32)
-    max_abs = max_abs.to(torch.float32)
-
     if scaling_mode == "rceil":
-        scale_e8m0_biased = _compute_e8m0_scale_rceil(max_abs, fp8_max)
+        scale_biased = _compute_e8m0_scale_rceil(max_abs, max_val)
     else:
-        scale_e8m0_biased = _compute_e8m0_scale_floor(max_abs, fp8_max_pow2)
-
-    # reconstruct fp32 scale from biased exponent
-    scale_fp32 = (torch.bitwise_left_shift(scale_e8m0_biased.to(torch.int32), MBITS_F32)).view(
+        scale_biased = _compute_e8m0_scale_floor(max_abs, max_pow2)
+    # Reconstruct fp32 scale from biased exponent; clamp above 2^-127 to avoid
+    # flush-to-zero (pytorch #125557).
+    scale_fp32 = (torch.bitwise_left_shift(scale_biased.to(torch.int32), MBITS_F32)).view(
         torch.float32
     )
-    # avoid 2**-127 being flushed to 0 (pytorch #125557)
-    scale_fp32 = torch.clamp(scale_fp32, min=F32_MIN_NORMAL)
-
-    data_lp = data_hp / scale_fp32
-    # eager fp8 cast is unsaturated; clamp explicitly
-    if not torch._dynamo.is_compiling():
-        data_lp = torch.clamp(data_lp, min=-fp8_max, max=fp8_max)
-
-    qdata = data_lp.to(elem_dtype).reshape(orig_shape)
-    scale = scale_e8m0_biased.view(torch.float8_e8m0fnu).squeeze(-1)
-    return qdata, scale
-
-
-def to_mx_e5m2(data_hp: torch.Tensor, block_size: int = 32, scaling_mode: str = "rceil"):
-    """MXFP8-e5m2 quantization: :func:`to_mx` with the e5m2 target (fp8_max
-    57344), positional-signature-compatible with the QUANTIZERS registry."""
-    return to_mx(data_hp, block_size, scaling_mode, elem_dtype=torch.float8_e5m2)
-
-
-def to_mx_dim0(data_hp: torch.Tensor, block_size: int = 32, scaling_mode: str = "rceil"):
-    """MXFP8-e4m3 quantization of a 2D tensor along dim 0 ("columnwise").
-
-    Same numerics as `to_mx` on the transposed input, but without materializing
-    a transposed high-precision copy: qdata keeps the input's (M, K) shape and
-    row-major layout; only the scale blocks run along M.
-
-    Training GEMMs whose reduction dim is the token axis (wgrad) or the
-    out-feature axis (dgrad) need this orientation: MX scale blocks must run
-    along the reduction dim, and since SM100 accepts MN-major operands the data
-    layout can stay row-major — rowwise and dim0 copies differ in fp8 *values*
-    (per-block scales differ), so each must be quantized from the hp source.
-
-    Args:
-        data_hp: (M, K) bf16 or fp32 tensor, contiguous, M % block_size == 0.
-    Returns:
-        qdata: (M, K) float8_e4m3fn, row-major
-        scale: (M // block_size, K) float8_e8m0fnu
-    """
-    assert data_hp.ndim == 2
-    assert data_hp.dtype in (torch.bfloat16, torch.float32)
-    assert data_hp.shape[0] % block_size == 0
-    assert data_hp.is_contiguous()
-    assert scaling_mode in ("rceil", "floor")
-
-    m, k = data_hp.shape
-    blocks = data_hp.view(m // block_size, block_size, k)
-    max_abs = torch.amax(torch.abs(blocks), 1, keepdim=True).to(torch.float32)
-
-    if scaling_mode == "rceil":
-        scale_e8m0_biased = _compute_e8m0_scale_rceil(max_abs, F8E4M3_MAX)
-    else:
-        scale_e8m0_biased = _compute_e8m0_scale_floor(max_abs, F8E4M3_MAX_POW2)
-
-    scale_fp32 = (torch.bitwise_left_shift(scale_e8m0_biased.to(torch.int32), MBITS_F32)).view(
-        torch.float32
-    )
-    scale_fp32 = torch.clamp(scale_fp32, min=F32_MIN_NORMAL)
-
-    data_lp = blocks.to(torch.float32) / scale_fp32
-    if not torch._dynamo.is_compiling():
-        data_lp = torch.clamp(data_lp, min=-F8E4M3_MAX, max=F8E4M3_MAX)
-
-    qdata = data_lp.to(torch.float8_e4m3fn).view(m, k)
-    scale = scale_e8m0_biased.view(torch.float8_e8m0fnu).squeeze(1)
-    return qdata, scale
+    return scale_biased, torch.clamp(scale_fp32, min=F32_MIN_NORMAL)
 
 
 def _f32_to_floatx_unpacked(x: torch.Tensor, ebits: int, mbits: int) -> torch.Tensor:
@@ -282,91 +181,77 @@ def _compute_e8m0_scale_rceil(max_abs: torch.Tensor, target_max: float) -> torch
     return scale_biased
 
 
-def to_mxfp4(x: torch.Tensor, block_size: int = 32):
-    """MXFP4 quantization: E2M1 data + E8M0 per-block scales, FLOOR scaling.
-
-    Args:
-        x: (..., K) bf16/fp16/fp32, contiguous, K % block_size == 0.
-    Returns:
-        qdata_packed: uint8, shape (..., K // 2). Two FP4 values per byte
-                      (first -> low nibble, second -> high nibble).
-        scale: float8_e8m0fnu, shape (..., K // block_size).
-    """
-    assert x.dtype in (torch.bfloat16, torch.float16, torch.float32)
-    assert x.shape[-1] % block_size == 0
-    assert x.is_contiguous()
-
-    orig_shape = x.shape
-    data_hp = x.reshape(*orig_shape[:-1], orig_shape[-1] // block_size, block_size)
-    max_abs = torch.amax(torch.abs(data_hp), -1).unsqueeze(-1)
-    data_hp = data_hp.to(torch.float32)
-    max_abs = max_abs.to(torch.float32)
-
-    scale_biased = _compute_e8m0_scale_floor(max_abs, F4_E2M1_MAX_POW2)
-    scale_fp32 = (torch.bitwise_left_shift(scale_biased.to(torch.int32), MBITS_F32)).view(
-        torch.float32
-    )
-    scale_fp32 = torch.clamp(scale_fp32, min=F32_MIN_NORMAL)
-
-    data_lp = data_hp / scale_fp32
-    data_lp = data_lp.reshape(orig_shape)
-    data_lp = _f32_to_floatx_unpacked(data_lp.float(), EBITS_F4_E2M1, MBITS_F4_E2M1)
-    data_lp = _pack_uint4(data_lp)
-
-    scale = scale_biased.view(torch.float8_e8m0fnu).squeeze(-1)
-    return data_lp, scale
-
-
-# fp6 max-normal exponents (E2M3: 1.875 * 2^2 = 7.5; E3M2: 1.75 * 2^4 = 28)
+# fp6 max-normal values & exponents (E2M3: 1.875 * 2^2 = 7.5; E3M2: 1.75 * 2^4 = 28)
+F6_E2M3_MAX = 7.5
 F6_E2M3_MAX_POW2 = 2
+F6_E3M2_MAX = 28.0
 F6_E3M2_MAX_POW2 = 4
 
+# Per-format MX quantization table:
+#   fmt_name -> (ebits, mbits, max_val, max_pow2, pack_kind, fp8_dtype)
+_MX_QUANT_SPECS = {
+    "mxfp8_e4m3": (4, 3, F8E4M3_MAX, F8E4M3_MAX_POW2, None, torch.float8_e4m3fn),
+    "mxfp8_e5m2": (5, 2, F8E5M2_MAX, F8E5M2_MAX_POW2, None, torch.float8_e5m2),
+    "mxfp4": (EBITS_F4_E2M1, MBITS_F4_E2M1, F4_E2M1_MAX, F4_E2M1_MAX_POW2, "u4", None),
+    "mxfp6_e2m3_packed": (2, 3, F6_E2M3_MAX, F6_E2M3_MAX_POW2, "u6", None),
+    "mxfp6_e3m2_packed": (3, 2, F6_E3M2_MAX, F6_E3M2_MAX_POW2, "u6", None),
+}
 
-def _to_mx_floatx_unpacked(x: torch.Tensor, block_size: int, ebits: int, mbits: int, max_pow2: int):
-    """E8M0-scaled quantization to UNPACKED floatx codes (one code per uint8,
-    in the low bits), FLOOR scaling. The code<->value logic is shared; storage
-    packing (e.g. :func:`pack_uint6` for fp6) is a separate step on top.
 
-    Returns (codes uint8 (..., K), scale float8_e8m0fnu (..., K // block_size)).
+def quantize_mx(
+    x: torch.Tensor,
+    fmt_name: str,
+    *,
+    block_size: int = 32,
+    dim: int = -1,
+    scaling_mode: str | None = None,
+):
+    """Unified E8M0-scaled MX quantizer parameterized by canonical format name.
+
+    Supports all MX formats in ``_MX_QUANT_SPECS`` (mxfp8_e4m3, mxfp8_e5m2,
+    mxfp4, packed mxfp6_e2m3/e3m2), both ``dim=-1`` (rowwise)
+    and ``dim=-2`` (columnwise, FP8 only), and ``scaling_mode`` in
+    ``("rceil", "floor")`` (default: ``"rceil"``).
     """
+    spec = _MX_QUANT_SPECS.get(fmt_name)
+    if spec is None:
+        raise ValueError(f"unknown MX format {fmt_name!r}; known: {sorted(_MX_QUANT_SPECS)}")
+    ebits, mbits, max_val, max_pow2, pack_kind, fp8_dtype = spec
+    mode = "rceil" if scaling_mode is None else scaling_mode
     assert x.dtype in (torch.bfloat16, torch.float16, torch.float32)
-    assert x.shape[-1] % block_size == 0
     assert x.is_contiguous()
 
     orig_shape = x.shape
-    data_hp = x.reshape(*orig_shape[:-1], orig_shape[-1] // block_size, block_size)
-    max_abs = torch.amax(torch.abs(data_hp), -1).unsqueeze(-1)
-    data_hp = data_hp.to(torch.float32)
-    max_abs = max_abs.to(torch.float32)
+    if dim == -2:
+        assert fp8_dtype is not None, (
+            f"dim=-2 quantization is only supported for FP8, got {fmt_name}"
+        )
+        assert x.ndim in (2, 3)
+        assert orig_shape[-2] % block_size == 0
+        *batch, m, k = orig_shape
+        blocks = x.view(*batch, m // block_size, block_size, k)
+        reduce_dim = -2
+    elif dim == -1:
+        assert orig_shape[-1] % block_size == 0
+        blocks = x.reshape(*orig_shape[:-1], orig_shape[-1] // block_size, block_size)
+        reduce_dim = -1
+    else:
+        raise ValueError(f"dim must be -1 or -2, got {dim}")
 
-    scale_biased = _compute_e8m0_scale_floor(max_abs, max_pow2)
-    scale_fp32 = (torch.bitwise_left_shift(scale_biased.to(torch.int32), MBITS_F32)).view(
-        torch.float32
-    )
-    scale_fp32 = torch.clamp(scale_fp32, min=F32_MIN_NORMAL)
+    max_abs = torch.amax(torch.abs(blocks), reduce_dim, keepdim=True).to(torch.float32)
+    scale_biased, scale_fp32 = _e8m0_scale_and_fp32(max_abs, max_val, max_pow2, mode)
+    data_lp = blocks.to(torch.float32) / scale_fp32
+    scale = scale_biased.view(torch.float8_e8m0fnu).squeeze(reduce_dim)
 
-    data_lp = (data_hp / scale_fp32).reshape(orig_shape)
-    codes = _f32_to_floatx_unpacked(data_lp.float(), ebits, mbits)
-    scale = scale_biased.view(torch.float8_e8m0fnu).squeeze(-1)
-    return codes, scale
+    if fp8_dtype is not None:
+        # Always saturate before casting to fp8 (keeps eager and Inductor bit-identical,
+        # including E5M2 FLOOR where unclipped values > 57344 would otherwise become inf).
+        data_lp = torch.clamp(data_lp, min=-max_val, max=max_val)
+        qdata = data_lp.to(fp8_dtype).reshape(orig_shape)
+        return qdata, scale
 
-
-def to_mxfp6_e2m3_packed(x: torch.Tensor, block_size: int = 32):
-    """MXFP6-E2M3 quantization: packed 6-bit codes + E8M0 scales.
-
-    Returns (qdata_packed uint8 (..., 3*K//4) - see :func:`pack_uint6` for the
-    bit stream layout - and scale float8_e8m0fnu (..., K // block_size)).
-    Requires K % 4 == 0 (subsumed by K % block_size == 0 for block_size 32).
-    """
-    codes, scale = _to_mx_floatx_unpacked(x, block_size, 2, 3, F6_E2M3_MAX_POW2)
-    return pack_uint6(codes), scale
-
-
-def to_mxfp6_e3m2_packed(x: torch.Tensor, block_size: int = 32):
-    """MXFP6-E3M2 quantization: packed 6-bit codes + E8M0 scales (see
-    :func:`to_mxfp6_e2m3_packed` for the layout)."""
-    codes, scale = _to_mx_floatx_unpacked(x, block_size, 3, 2, F6_E3M2_MAX_POW2)
-    return pack_uint6(codes), scale
+    codes = _f32_to_floatx_unpacked(data_lp.reshape(orig_shape).float(), ebits, mbits)
+    return (_pack_uint4(codes) if pack_kind == "u4" else pack_uint6(codes)), scale
 
 
 def nvfp4_per_tensor_scale(amax: torch.Tensor) -> torch.Tensor:
@@ -374,11 +259,11 @@ def nvfp4_per_tensor_scale(amax: torch.Tensor) -> torch.Tensor:
     return amax.to(torch.float32) / (F8E4M3_MAX * F4_E2M1_MAX)
 
 
-def to_nvfp4(x: torch.Tensor, block_size: int = 16, per_tensor_scale=None):
+def _quantize_nvfp4(x: torch.Tensor, block_size: int = 16, per_tensor_scale=None):
     """NVFP4 quantization: E2M1 data + E4M3 per-block scales + optional fp32 per-tensor scale.
 
     Args:
-        x: (..., K) bf16/fp32, contiguous, K % 16 == 0.
+        x: (..., K) bf16/fp16/fp32, contiguous, K % 16 == 0.
         block_size: must be 16.
         per_tensor_scale: scalar fp32 tensor, or None (uses 1.0 / returns unit).
     Returns:
@@ -386,7 +271,7 @@ def to_nvfp4(x: torch.Tensor, block_size: int = 16, per_tensor_scale=None):
         scale: float8_e4m3fn, shape (..., K // 16)
         per_tensor_scale: scalar fp32 tensor (1.0 if None was passed)
     """
-    assert x.dtype in (torch.bfloat16, torch.float32)
+    assert x.dtype in (torch.bfloat16, torch.float16, torch.float32)
     assert x.shape[-1] % block_size == 0
     assert x.is_contiguous()
     assert block_size == 16, "NVFP4 requires block_size=16"
@@ -448,26 +333,65 @@ else:
     )
     setattr(_dynamo_cfg, _limit_name, max(getattr(_dynamo_cfg, _limit_name), 64))
 
-to_mx_compiled = torch.compile(to_mx, **_COMPILE_KW)
-to_mx_e5m2_compiled = torch.compile(to_mx_e5m2, **_COMPILE_KW)
-to_mx_dim0_compiled = torch.compile(to_mx_dim0, **_COMPILE_KW)
-to_mxfp4_compiled = torch.compile(to_mxfp4, **_COMPILE_KW)
-to_nvfp4_compiled = torch.compile(to_nvfp4, **_COMPILE_KW)
 
-# In-repo quantizers by canonical format name: (eager fn, torch.compile'd fn).
-# Membership is the single source of "which formats can be quantized in-repo";
-# formats without an entry are from_parts-only until an encoder lands.
-to_mxfp6_e2m3_packed_compiled = torch.compile(to_mxfp6_e2m3_packed, dynamic=True)
-to_mxfp6_e3m2_packed_compiled = torch.compile(to_mxfp6_e3m2_packed, dynamic=True)
+SUPPORTED_QUANTIZE_FORMATS = frozenset(_MX_QUANT_SPECS) | {"nvfp4"}
 
-QUANTIZERS = {
-    "mxfp8_e4m3": (to_mx, to_mx_compiled),
-    "mxfp8_e5m2": (to_mx_e5m2, to_mx_e5m2_compiled),
-    "mxfp4": (to_mxfp4, to_mxfp4_compiled),
-    "mxfp6_e2m3_packed": (to_mxfp6_e2m3_packed, to_mxfp6_e2m3_packed_compiled),
-    "mxfp6_e3m2_packed": (to_mxfp6_e3m2_packed, to_mxfp6_e3m2_packed_compiled),
-    "nvfp4": (to_nvfp4, to_nvfp4_compiled),
-}
+
+def _resolve_fmt_name(fmt) -> str:
+    name = fmt if isinstance(fmt, str) else fmt.name
+    return "mxfp8_e4m3" if name == "mxfp8" else name
+
+
+def quantize_tensor(
+    x: torch.Tensor,
+    fmt,
+    *,
+    block_size: int | None = None,
+    dim: int = -1,
+    scaling_mode: str | None = None,
+    per_tensor_scale=None,
+    compiled: bool = False,
+):
+    """Unified format-parameterized quantizer (eager or per-(format, dim) torch.compile).
+
+    ``fmt`` may be a canonical format name (e.g. ``"mxfp8_e4m3"``, ``"mxfp8_e5m2"``,
+    ``"mxfp4"``, ``"nvfp4"``, ``"mxfp6_e2m3_packed"``) or a ``BlockScaledFormat``.
+    Returns ``(qdata, scale)`` for MX formats and ``(qdata, scale, pts)`` for NVFP4.
+    """
+    fmt_name = _resolve_fmt_name(fmt)
+    if fmt_name == "nvfp4":
+        assert dim == -1, "nvfp4 quantize_tensor supports dim=-1 only"
+        assert scaling_mode is None, "nvfp4 does not take scaling_mode"
+        bs = 16 if block_size is None else block_size
+        if compiled and not torch.compiler.is_compiling():
+            return get_compiled_quantizer(fmt_name, dim=dim)(x, bs, per_tensor_scale)
+        return _quantize_nvfp4(x, bs, per_tensor_scale)
+    assert per_tensor_scale is None, f"{fmt_name} does not take per_tensor_scale"
+    bs = 32 if block_size is None else block_size
+    if compiled and not torch.compiler.is_compiling():
+        return get_compiled_quantizer(fmt_name, dim=dim)(x, bs, scaling_mode)
+    return quantize_mx(x, fmt_name, block_size=bs, dim=dim, scaling_mode=scaling_mode)
+
+
+@functools.lru_cache(maxsize=None)
+def get_compiled_quantizer(fmt_name: str, dim: int = -1):
+    """Return a per-(format, dim) ``torch.compile`` quantizer with its own distinct
+    code object and isolated static-shape budget (``recompile_limit=64``)."""
+    fmt_name = _resolve_fmt_name(fmt_name)
+    if fmt_name == "nvfp4":
+        assert dim == -1, "nvfp4 compiled quantizer supports dim=-1 only"
+        return torch.compile(_quantize_nvfp4, **_COMPILE_KW)
+    if fmt_name not in _MX_QUANT_SPECS:
+        raise ValueError(f"unknown quantizer format {fmt_name!r}")
+
+    def _quant(x: torch.Tensor, block_size: int = 32, scaling_mode: str | None = None):
+        return quantize_mx(x, fmt_name, block_size=block_size, dim=dim, scaling_mode=scaling_mode)
+
+    fn_name = f"quantize_{fmt_name}_dim{abs(dim)}"
+    # Give each (fmt_name, dim) a distinct CodeType so TorchDynamo does not share
+    # one 64-shape recompile budget across all formats.
+    _quant.__code__ = _quant.__code__.replace(co_name=fn_name)
+    return torch.compile(_quant, **_COMPILE_KW)
 
 
 def _ceil_div(a, b):
@@ -615,6 +539,20 @@ def pack_scale_2d_to_blocked_contig(scale_2d: torch.Tensor) -> torch.Tensor:
     # split 128 into (4 outer, 32 inner), then swap to (32, 4)
     blocks = blocks.reshape(l, rm, rk, 4, 32, 4).transpose(3, 4).contiguous()
     return blocks.view(orig_dtype)
+
+
+# Fuse padding and swizzling when running the columnwise quantizer outside a graph.
+_pack_scale_compiled = torch.compile(pack_scale_2d_to_blocked_contig, **_COMPILE_KW)
+
+
+def _quantize_mxfp8_col(x, fmt, scaling_mode):
+    """Keep row-major values, but store the scale grid in (N, K / vec) order."""
+    q, sc = quantize_tensor(x, fmt, dim=-2, scaling_mode=scaling_mode, compiled=True)
+    pack = (
+        pack_scale_2d_to_blocked_contig if torch.compiler.is_compiling() else _pack_scale_compiled
+    )
+    sf = pack(sc.mT.contiguous())
+    return q, sf.squeeze(0) if x.ndim == 2 else sf
 
 
 def unpack_scale_blocked_to_2d(blocked: torch.Tensor, mn: int, sf_k: int) -> torch.Tensor:

@@ -11,6 +11,7 @@ import cutlass
 from quack.blockscaled.operand import (
     BLOCKSCALED_FORMAT_REGISTRY,
     MXFP8_E4M3,
+    MXFP8_E5M2,
     BlockScaledFormat,
     BlockScaledOperand,
     _coerce_format,
@@ -18,14 +19,12 @@ from quack.blockscaled.operand import (
 )
 from quack.blockscaled.quantize import (  # noqa: F401  (pure-torch helpers re-exported)
     FP4_E2M1FN_VALUES,
-    QUANTIZERS,
-    _COMPILE_KW,
+    SUPPORTED_QUANTIZE_FORMATS,
+    _quantize_mxfp8_col,
     _fp4_unpacked_to_value,
     dequant_operand,
     pack_scale_2d_to_blocked_contig,
-    to_mx_compiled,
-    to_mxfp4_compiled,
-    to_nvfp4_compiled,
+    quantize_tensor,
     unpack_scale_blocked_to_2d,
 )
 
@@ -188,15 +187,8 @@ def create_blockscaled_scale_tensor(
 BLOCKSCALED_FORMATS = {
     legacy_format_name(f): (f.qdata_dtype, f.scale_dtype, f.sf_vec_size)
     for f in BLOCKSCALED_FORMAT_REGISTRY.values()
-    if f.name in QUANTIZERS
+    if f.name in SUPPORTED_QUANTIZE_FORMATS
 }
-
-
-# compiled (static shapes) so the swizzle fuses into a couple of kernels instead
-# of an eager pad/permute/contiguous chain; see the dynamic=False and
-# recompile_limit notes in quantize.py (per-wrapper limit where torch supports
-# it, global-config fallback on torch < 2.13)
-_pack_scale_compiled = torch.compile(pack_scale_2d_to_blocked_contig, **_COMPILE_KW)
 
 
 def blockscaled_quantize(
@@ -219,41 +211,37 @@ def blockscaled_quantize(
 
 
 def blockscaled_quantize_dim0(
-    x: torch.Tensor, format: str | BlockScaledFormat = "mxfp8"
+    x: torch.Tensor,
+    format: str | BlockScaledFormat = "mxfp8",
+    *,
+    scaling_mode: str = "rceil",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Quantize a (M, K) bf16/fp32 tensor along M (dim 0) for a blockscaled GEMM
-    whose reduction dim is M — the dgrad/wgrad orientations of training linears.
+    """Quantize a (M, K) or (L, M, K) bf16/fp16/fp32 tensor along dim -2 (M)
+    for a blockscaled GEMM whose reduction dim is M — the dgrad/wgrad
+    orientations of training linears.
 
     Returns ``(q, sf)`` quantizer outputs, NOT a GEMM operand:
-      q:  (M, K) fp8, same row-major layout as ``x``.
-      sf: blocked (rm, rk, 32, 4, 4) scale factors for the logical operand
+      q:  (..., M, K) fp8, same row-major layout as ``x``.
+      sf: blocked (..., rm, rk, 32, 4, 4) scale factors for the logical operand
           (mn=K, sf_k=M/32) - the same tensor serves both usages below.
     Wrap for the GEMM as ``op = BlockScaledOperand.from_parts(q, sf, "mxfp8_e4m3",
-    quant_dim=-2)`` (scales run along M, dim 0): pass ``op`` as an MN-major B
+    quant_dim=-2)`` (scales run along M, dim -2): pass ``op`` as an MN-major B
     operand (reduction dim first), or ``op.mT`` as an MN-major A operand.
 
     ``format`` is resolved like :func:`blockscaled_quantize`'s (``"mxfp8"``,
-    ``"mxfp8_e4m3"`` or the descriptor). Only MXFP8 E4M3 has a dim0 quantizer so far;
-    other formats raise NotImplementedError until theirs is added.
+    ``"mxfp8_e4m3"``, ``"mxfp8_e5m2"``, or the descriptor). Supports MXFP8
+    (E4M3 and E5M2); packed sub-byte formats raise NotImplementedError.
     """
-    from quack.blockscaled.quantize import to_mx_dim0_compiled
-
     fmt = _coerce_format(format)
-    # TODO: dim0 quantizers for the other formats (mxfp8_e5m2, mxfp4, nvfp4). Nothing rules
-    # them out; only to_mx_dim0 (E4M3) is written. E5M2 can keep this row-major layout. Packed
-    # fp4 packs two values per byte along the quantized dim, so its quantizer will emit M-packed
-    # data with M contiguous instead (still no transposed high-precision copy).
-    if fmt != MXFP8_E4M3:
+    if fmt not in (MXFP8_E4M3, MXFP8_E5M2):
         raise NotImplementedError(
             f"dim0 quantization is not implemented yet for {fmt.name} "
-            f"(only {MXFP8_E4M3.name} so far)"
+            f"(only {MXFP8_E4M3.name} and {MXFP8_E5M2.name} so far)"
         )
-    assert x.ndim == 2, f"expected (M, K), got shape {tuple(x.shape)}"
+    assert x.ndim in (2, 3), f"expected (M, K) or (L, M, K), got shape {tuple(x.shape)}"
     sf_vec = fmt.sf_vec_size
-    assert x.shape[0] % sf_vec == 0, f"M ({x.shape[0]}) must be divisible by {sf_vec}"
-    q, sc = to_mx_dim0_compiled(x, sf_vec)  # sc: (M/32, K)
-    sf = _pack_scale_compiled(sc.mT.contiguous().unsqueeze(0))
-    return q, sf.squeeze(0)
+    assert x.shape[-2] % sf_vec == 0, f"M ({x.shape[-2]}) must be divisible by {sf_vec}"
+    return _quantize_mxfp8_col(x, fmt, scaling_mode)
 
 
 def scale_view_for_kernel(scale_contig: torch.Tensor, mn: int, sf_k: int, l: int) -> torch.Tensor:
@@ -342,8 +330,9 @@ def create_blockscaled_operand_quantized(
     x_flat = x_hp.view(l * mn, k)
 
     if is_mxfp8:
-        to_fp8 = to_mx_compiled if fmt == "mxfp8" else QUANTIZERS["mxfp8_e5m2"][1]
-        q_flat, scale_2d = to_fp8(x_flat, sf_vec_size)  # (l*mn, k), (l*mn, sf_k)
+        q_flat, scale_2d = quantize_tensor(
+            x_flat, fmt, block_size=sf_vec_size, compiled=True
+        )  # (l*mn, k), (l*mn, sf_k)
         if is_mn_major:
             # Operand: (mn, k, l) MN-major. Start from (l, mn, k) contig, transpose
             # to (l, k, mn) contig, then permute to (mn, k, l) with strides (1, mn, mn*k).
@@ -360,10 +349,8 @@ def create_blockscaled_operand_quantized(
         ref_mkl = (q_vals * scale_vals).permute(1, 2, 0).contiguous()
         scale_2d = scale_2d.view(l, mn, sf_k)
     elif fmt in ("mxfp4", "nvfp4"):
-        if fmt == "mxfp4":
-            q_packed, scale_2d = to_mxfp4_compiled(x_flat, sf_vec_size)  # (l*mn, k/2), (l*mn, sf_k)
-        else:
-            q_packed, scale_2d, _pts = to_nvfp4_compiled(x_flat, sf_vec_size, None)
+        res = quantize_tensor(x_flat, fmt, block_size=sf_vec_size, compiled=True)
+        q_packed, scale_2d = res[0], res[1]  # (l*mn, k/2), (l*mn, sf_k)
         # q_packed is uint8, two 4-bit codes per byte (low nibble=even K, high=odd K).
         # Decode for ref: code -> {0,.5,1,1.5,2,3,4,6,-0,-.5,...} via lookup.
         codes_lo = (q_packed & 0x0F).view(l, mn, k // 2)
@@ -434,21 +421,13 @@ def create_blockscaled_varlen_m_operands(
 
     def quantize(x2d):
         """(rows, k) bf16 -> packed qdata, 2D scales, and dequantized reference."""
-        if fmt.name in ("mxfp8_e4m3", "mxfp8_e5m2"):
-            q, sc = QUANTIZERS[fmt.name][1](x2d, sf_vec_size)
-            vals = q.float()
-        elif fmt.name in ("mxfp4", "nvfp4"):
-            if fmt.name == "mxfp4":
-                q_packed, sc = to_mxfp4_compiled(x2d, sf_vec_size)
-            else:
-                q_packed, sc, _ = to_nvfp4_compiled(x2d, sf_vec_size, None)
-            q = q_packed.view(torch.uint8).view(torch.float4_e2m1fn_x2)
-            vals = dequant_operand(q, fmt)
-        elif fmt.name in ("mxfp6_e2m3_packed", "mxfp6_e3m2_packed"):
-            q, sc = QUANTIZERS[fmt.name][1](x2d, sf_vec_size)
-            vals = dequant_operand(q, fmt)
-        else:
+        if fmt.name not in SUPPORTED_QUANTIZE_FORMATS:
             raise NotImplementedError(f"varlen_m operand generation does not support {fmt.name}")
+        res = quantize_tensor(x2d, fmt.name, block_size=sf_vec_size, compiled=True)
+        q, sc = res[0], res[1]
+        if q.dtype != fmt.qdata_dtype:
+            q = q.view(fmt.qdata_dtype)
+        vals = dequant_operand(q, fmt)
         ref = vals * sc.float().repeat_interleave(sf_vec_size, dim=-1)
         return q, sc, ref
 
@@ -565,8 +544,6 @@ def create_blockscaled_varlen_k_operands(
     total_k = int(sum(seqlens_k))
     std = randn_std if randn_std is not None else (max(seqlens_k)) ** -0.5
 
-    from quack.blockscaled.quantize import to_mx_compiled
-
     def quantize(mn, k_i, elem_dtype):
         # The quantizer reshapes K into sf_vec_size chunks, so zero-pad k_i up to a
         # multiple of it; zeros never raise a chunk amax, so the real elements
@@ -575,7 +552,8 @@ def create_blockscaled_varlen_k_operands(
         k_q = (k_i + sf_vec_size - 1) // sf_vec_size * sf_vec_size
         hp = torch.zeros(mn, k_q, dtype=torch.bfloat16, device="cuda")
         hp[:, :k_i] = torch.randn(mn, k_i, dtype=torch.bfloat16, device="cuda") * std
-        q, sc = to_mx_compiled(hp, sf_vec_size, elem_dtype=torch_dtype_for_cutlass(elem_dtype))
+        fmt_name = "mxfp8_e4m3" if elem_dtype == cutlass.Float8E4M3FN else "mxfp8_e5m2"
+        q, sc = quantize_tensor(hp, fmt_name, block_size=sf_vec_size, compiled=True)
         q = q[:, :k_i]
         ref = q.float() * sc.float().repeat_interleave(sf_vec_size, dim=-1)[:, :k_i]
         return q, sc, ref

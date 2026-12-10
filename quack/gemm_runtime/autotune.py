@@ -399,7 +399,9 @@ def dedup_scheduler_configs(configs, dynamic_scheduler):
     ]
 
 
-def expand_split_k_configs(configs, A, B, device_capacity: int, blockscaled: bool = False):
+def expand_split_k_configs(
+    configs, A, B, device_capacity: int, *, blockscaled=False, bs_format_a=None, bs_format_b=None
+):
     """Add ``split_k > 1`` variants of each surviving config for occupancy-starved shapes.
 
     With ``split_k=None`` the tuner expands candidates after config validation. When total
@@ -412,6 +414,14 @@ def expand_split_k_configs(configs, A, B, device_capacity: int, blockscaled: boo
     else:
         (M, K), L = A.shape, 1
     N = B.shape[-1]
+    default_tile_k = 64
+    if blockscaled:
+        from quack.gemm_tvm_ffi_utils import resolve_blockscaled_formats
+
+        fmt_a, fmt_b = resolve_blockscaled_formats(bs_format_a, bs_format_b)
+        K = fmt_a.logical_k(K)
+        # Four MMA instructions per tile, K=64 for FP4 pairs and 32 otherwise.
+        default_tile_k = 256 if fmt_a.elem_bits == fmt_b.elem_bits == 4 else 128
     sm_count = torch.cuda.get_device_properties(A.device).multi_processor_count
     expanded = list(configs)
     for conf in configs:
@@ -419,7 +429,7 @@ def expand_split_k_configs(configs, A, B, device_capacity: int, blockscaled: boo
         cta_tile_m = cta_tile_shape_m(c.tile_m, c.cluster_m, device_capacity, blockscaled)
         tile_m, tile_n = (cta_tile_m, c.tile_n) if not c.swap_ab else (c.tile_n, cta_tile_m)
         ntiles = -(-M // tile_m) * -(-N // tile_n) * L
-        k_tiles = -(-K // (c.tile_k or 64))
+        k_tiles = -(-K // (c.tile_k or default_tile_k))
         for s in (2, 4, 8, 16):
             # Only split when output tiles underfill the GPU, cap oversubscription
             # at 4x SM count, and require >= 2 K-tiles per split so prologue/epilogue
@@ -841,6 +851,8 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
             B,
             constraints["device_capacity"],
             blockscaled=constraints["blockscaled"],
+            bs_format_a=kwargs.get("bs_format_a"),
+            bs_format_b=kwargs.get("bs_format_b"),
         )
     return configs
 

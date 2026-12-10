@@ -18,6 +18,14 @@ Already packed checkpoints need no changes. If you saved byte-per-element operan
 use `operand.to_packed()` in 0.6.5 and re-save before upgrading. Renaming the format
 does not repack the data.
 
+For raw quantized values and scales, replace the per-format `to_mx`, `to_mxfp4`,
+`to_mxfp6_*_packed` and `to_nvfp4` helpers with `quack.blockscaled.quantize_tensor(x, fmt)`.
+Use `compiled=True` instead of the `_compiled` suffix and `dim=-2` instead of `to_mx_dim0`.
+For GEMM inputs, prefer `BlockScaledOperand.quantize(x, fmt)` to include scale swizzling.
+
+MXFP4 and MXFP6 now default to `scaling_mode="rceil"`, like MXFP8. Pass
+`scaling_mode="floor"` to reproduce the previous scales. NVFP4 is unchanged.
+
 ### GEMM interface
 
 - `quack.gemm_interface.gemm` now takes only `A` and `B` positionally. Replace

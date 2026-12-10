@@ -38,9 +38,11 @@ import torch
 import torch.utils._pytree as _pytree
 
 from quack.blockscaled.quantize import (
-    QUANTIZERS,
+    SUPPORTED_QUANTIZE_FORMATS,
+    _quantize_mxfp8_col,
     check_blocked_scale_atom,
     pack_scale_2d_to_blocked_contig,
+    quantize_tensor,
 )
 
 __all__ = [
@@ -622,47 +624,78 @@ class BlockScaledOperand:
         *,
         dim: int = -1,
         per_tensor_scale: Optional[torch.Tensor] = None,
+        scaling_mode: Optional[str] = None,
     ) -> "BlockScaledOperand":
-        """Quantize a 2-D/3-D bf16/fp32 tensor along ``dim`` (one of the last two
+        """Quantize a 2-D/3-D bf16/fp16/fp32 tensor along ``dim`` (one of the last two
         dims; default: last).
 
-        ``dim=-2`` quantizes along the second-to-last dim via a transpose copy of
-        ``x`` (the cost CUTLASS/torchao pay for their dim-1 casts too) and returns
-        the ``quant_dim=-2`` view - useful to build a (K, N) B operand directly.
+        For contiguous MXFP8 inputs with 16-byte aligned rows, ``dim=-2`` runs the direct
+        columnwise quantizer without materializing a transposed
+        high-precision copy. For packed formats (fp4/fp6) or non-contiguous
+        inputs, ``dim=-2`` quantizes the transposed copy and returns its ``.mT``
+        view so packing stays along the unit-stride dim.
+
+        All MX formats default to ``scaling_mode="rceil"``. Pass ``"floor"``
+        for exponent-only scaling. NVFP4 does not take ``scaling_mode``.
 
         The NVFP4 ``per_tensor_scale`` is stored on the result and folded into
         GEMM alpha automatically at dispatch (the tuple-era "caller folds
         pts_A*pts_B into alpha" contract does not apply to container operands).
         """
         fmt = _coerce_format(format)
-        if _normalize_quant_dim(dim, x.ndim) == -2:
+        norm_dim = _normalize_quant_dim(dim, x.ndim)
+        if scaling_mode is not None and fmt.has_per_tensor_scale:
+            raise ValueError(f"{fmt.name} does not take scaling_mode")
+        if per_tensor_scale is not None and not fmt.has_per_tensor_scale:
+            raise ValueError(f"{fmt.name} does not take a per_tensor_scale")
+        if norm_dim == -2:
+            # Direct columnwise path keeps row-major storage (no transposed hp copy);
+            # require 16-byte row-stride alignment (N % 16 == 0) so the resulting
+            # N-major FP8 tensor stays TMA-legal. Unaligned N falls back to K-major
+            # transpose (stride K % 32 == 0).
+            if (
+                fmt in (MXFP8_E4M3, MXFP8_E5M2)
+                and x.is_contiguous()
+                and x.ndim in (2, 3)
+                and x.shape[-1] % 16 == 0
+            ):
+                assert x.shape[-2] % fmt.sf_vec_size == 0, (
+                    f"K ({x.shape[-2]}) must be divisible by {fmt.sf_vec_size} for {fmt.name}"
+                )
+                q, sf = _quantize_mxfp8_col(x, fmt, scaling_mode)
+                return _construct(q, sf, fmt, None, x.dtype, -2)
             xt = x.transpose(-1, -2).contiguous()
-            return cls.quantize(xt, fmt, per_tensor_scale=per_tensor_scale).mT
-        quantizer = QUANTIZERS.get(fmt.name)
-        if quantizer is None:
+            return cls.quantize(
+                xt, fmt, per_tensor_scale=per_tensor_scale, scaling_mode=scaling_mode
+            ).mT
+        if fmt.name not in SUPPORTED_QUANTIZE_FORMATS:
             # Every registered format has a quantizer; this is the path for
             # custom (unregistered) descriptors.
             raise NotImplementedError(
                 f"no in-repo quantizer for {fmt.name}; construct pre-quantized data via from_parts"
             )
-        if per_tensor_scale is not None and not fmt.has_per_tensor_scale:
-            raise ValueError(f"{fmt.name} does not take a per_tensor_scale")
         assert x.ndim in (2, 3), f"expected (M, K) or (L, M, K), got shape {tuple(x.shape)}"
         assert x.shape[-1] % fmt.sf_vec_size == 0, (
             f"K ({x.shape[-1]}) must be divisible by {fmt.sf_vec_size} for {fmt.name}"
         )
-        # Under dynamo, call the raw quantizer: the torch.compile'd wrapper would
-        # nest compilation; the raw fn traces into the enclosing graph.
-        fn = quantizer[0] if torch.compiler.is_compiling() else quantizer[1]
         batched = x.ndim == 3
         l, mn, k = x.shape if batched else (1, *x.shape)
         x_flat = x.reshape(l * mn, k)
-        pts = None
-        if fmt.has_per_tensor_scale:
-            q, sc, pts_out = fn(x_flat, fmt.sf_vec_size, per_tensor_scale)
-            pts = pts_out.to(torch.float32) if per_tensor_scale is not None else None
-        else:
-            q, sc = fn(x_flat, fmt.sf_vec_size)
+        res = quantize_tensor(
+            x_flat,
+            fmt.name,
+            block_size=fmt.sf_vec_size,
+            dim=-1,
+            scaling_mode=scaling_mode,
+            per_tensor_scale=per_tensor_scale,
+            compiled=True,
+        )
+        q, sc = res[0], res[1]
+        pts = (
+            res[2].to(torch.float32)
+            if (fmt.has_per_tensor_scale and per_tensor_scale is not None)
+            else None
+        )
         # Quantizers emit the descriptor's storage: fp4 as uint8 nibble pairs
         # (re-viewed to fp4x2), fp6 as a uint8 bit stream, and fp8 directly.
         if q.dtype != fmt.qdata_dtype:

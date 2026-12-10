@@ -212,7 +212,7 @@ def test_pack_uint6_bit_layout():
 def test_fp6_byte_code_migration(fmt, values, codes):
     """96 legacy bytes could also look like 128 packed elements. Never infer from size."""
     import quack.blockscaled as blockscaled
-    from quack.blockscaled.quantize import QUANTIZERS, pack_uint6
+    from quack.blockscaled.quantize import SUPPORTED_QUANTIZE_FORMATS, pack_uint6
 
     x = torch.tensor([values * 24], dtype=torch.float32, device="cuda")
     raw = torch.tensor([codes * 24], dtype=torch.uint8, device="cuda")
@@ -221,7 +221,7 @@ def test_fp6_byte_code_migration(fmt, values, codes):
     assert torch.equal(migrated.qdata, packed.qdata)
     assert torch.equal(migrated.dequantize(torch.float32), x)
     for name in (fmt.name.removesuffix("_packed"), fmt.name.replace("_packed", "_byte")):
-        assert name not in BLOCKSCALED_FORMAT_REGISTRY and name not in QUANTIZERS
+        assert name not in BLOCKSCALED_FORMAT_REGISTRY and name not in SUPPORTED_QUANTIZE_FORMATS
         assert not hasattr(blockscaled, name.upper())
         assert not hasattr(blockscaled, "to_" + name)
         with pytest.raises(ValueError, match=f"removed; use {fmt.name}"):
@@ -240,7 +240,7 @@ def test_packed_fp6_quantize_roundtrip(fmt_name, max_tol, norm_tol):
     under kind::mxf8f6f4). Round-trip quality on randn: e2m3 ~3.7% rel, e3m2
     ~8% rel - both the eager and compiled quantizers must produce the same
     packed layout."""
-    from quack.blockscaled.quantize import QUANTIZERS
+    from quack.blockscaled.quantize import quantize_tensor
 
     m, k = 256, 512
     torch.manual_seed(0)
@@ -255,9 +255,8 @@ def test_packed_fp6_quantize_roundtrip(fmt_name, max_tol, norm_tol):
     assert rel_max < max_tol, f"{fmt_name}: round-trip rel_max={rel_max}"
     assert rel_norm < norm_tol, f"{fmt_name}: round-trip rel_norm={rel_norm}"
     # eager and compiled quantizers agree bit-exactly on the packed layout
-    eager_fn, compiled_fn = QUANTIZERS[fmt_name]
-    q_e, s_e = eager_fn(x, 32)
-    q_c, s_c = compiled_fn(x, 32)
+    q_e, s_e = quantize_tensor(x, fmt_name)
+    q_c, s_c = quantize_tensor(x, fmt_name, compiled=True)
     assert torch.equal(q_e, q_c) and torch.equal(s_e.view(torch.uint8), s_c.view(torch.uint8))
     assert torch.equal(q_e, t.qdata)
     # transpose semantics hold for packed fp6 (quant_dim pinned to the packed dim)
@@ -266,7 +265,7 @@ def test_packed_fp6_quantize_roundtrip(fmt_name, max_tol, norm_tol):
 
 
 def test_mxfp4_packed_codes():
-    from quack.blockscaled.quantize import dequant_operand
+    from quack.blockscaled.quantize import dequant_operand, quantize_tensor
 
     # Unit scale, low nibble first: E2M1 codes 2, 10, 6, 15.
     x = torch.tensor([[1.0, -1.0, 4.0, -6.0] * 8], device="cuda")
@@ -275,6 +274,8 @@ def test_mxfp4_packed_codes():
     assert torch.equal(packed.dequantize(torch.float32), x)
 
     raw = torch.tensor([[2, 10, 6, 15] * 8], device="cuda", dtype=torch.uint8)
+    with pytest.raises(ValueError, match="unknown MX format"):
+        quantize_tensor(x, "mxfp4_byte")
     with pytest.raises(ValueError, match="unknown blockscaled format"):
         BlockScaledOperand.from_parts(raw, packed.scale, "mxfp4_byte")
     with pytest.raises(TypeError, match="float4_e2m1fn_x2"):
@@ -289,7 +290,7 @@ def test_e5m2_from_parts_and_quantizer():
     q = t.qdata.view(torch.uint8).view(torch.float8_e5m2)
     t5 = BlockScaledOperand.from_parts(q, t.scale, MXFP8_E5M2)
     assert t5.format is MXFP8_E5M2
-    # the real e5m2 encoder: to_mx with the e5m2 target (fp8_max 57344)
+    # the real e5m2 encoder: quantize_tensor with the e5m2 target (fp8_max 57344)
     torch.manual_seed(0)
     x = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
     t5q = BlockScaledOperand.quantize(x, MXFP8_E5M2)
@@ -306,11 +307,10 @@ def test_e5m2_from_parts_and_quantizer():
     assert rel_max < 0.13, f"e5m2 round-trip rel_max={rel_max}"
     assert rel_norm < 0.06, f"e5m2 round-trip rel_norm={rel_norm}"
     # eager and compiled encoders agree bit-exactly
-    from quack.blockscaled.quantize import QUANTIZERS
+    from quack.blockscaled.quantize import quantize_tensor
 
-    eager_fn, compiled_fn = QUANTIZERS["mxfp8_e5m2"]
-    q_e, s_e = eager_fn(x, 32)
-    q_c, s_c = compiled_fn(x, 32)
+    q_e, s_e = quantize_tensor(x, "mxfp8_e5m2")
+    q_c, s_c = quantize_tensor(x, "mxfp8_e5m2", compiled=True)
     assert torch.equal(q_e.view(torch.uint8), q_c.view(torch.uint8))
     assert torch.equal(s_e.view(torch.uint8), s_c.view(torch.uint8))
 
