@@ -689,7 +689,7 @@ def exchange(
 
     log_vecsize = min(2, bit_shift)  # vectorize 4 elements during load, unless bit_shift < 2
     log_threads_in_phase = min(5, bit_shift, log_threads_per_transform) - log_vecsize
-    swizzle = cute.make_swizzle(log_threads_in_phase, log_vecsize, bit_shift - log_vecsize)
+    swizzle = cute.make_swizzle(log_threads_in_phase, log_vecsize, 5 - log_vecsize)
     smem_store_layout = cute.make_composed_layout(swizzle, 0, smem_store_base)
     smem_load_layout = cute.make_composed_layout(swizzle, 0, smem_load_base)
     smem_store = cute.make_tensor(smem.iterator, smem_store_layout)
