@@ -939,13 +939,10 @@ def _dropout_mask_oracle(m_dim: int, k_dim: int, seed: int, offset: int, p: floa
     return mask
 
 
-def test_dropout_bitplane_oracle_and_regimes():
-    """Bit-exact verification against an independent scalar Philox oracle across
-    all b=1..8 plane regimes, bf16 & fp16, tile_K=64/128, multi-wave M-tile
-    cache invalidation, and non-aligned odd split_k."""
+def test_dropout_bitplane_params_and_lut():
+    """Exhaustive check of bitplane_params + exact _BITPLANE_LOP3_LUT truth tables."""
     from quack.operand_transform.rng import _BITPLANE_LOP3_LUT, bitplane_params
 
-    # Exhaustive check of bitplane_params + exact _BITPLANE_LOP3_LUT truth tables
     for t in range(256):
         b, k_bits = bitplane_params(t)
         if t == 0:
@@ -967,33 +964,40 @@ def test_dropout_bitplane_oracle_and_regimes():
             kept += y
         assert kept * (256 >> b) == 256 - t, f"threshold {t}: kept={kept}/{1 << b}"
 
-    # Bit-exact GPU vs Python Philox oracle across ALL b=1..8 regimes (incl. b=5, 6)
-    # and both bf16 and fp16, with short K and many M-tile waves (m=1024 -> 8 waves
-    # reusing blk=0 to verify persistent on_work_tile cache invalidation!).
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("p", [0.5, 0.25, 0.125, 0.0625, 3 / 32, 3 / 64, 0.1, 0.3])
+def test_dropout_bitplane_oracle(dtype, p):
+    """Bit-exact GPU vs Python Philox oracle across all b=1..8 plane regimes and bf16/fp16."""
     torch.manual_seed(12)
-    for dtype in (torch.bfloat16, torch.float16):
-        A_small = (torch.randn(128, 128, device="cuda", dtype=dtype).abs() + 0.1) / 8
-        for p in (0.5, 0.25, 0.125, 0.0625, 3 / 32, 3 / 64, 0.1, 0.3):
-            D = _dropout_via_identity(A_small, 777, 3, p)
-            ref_mask = _dropout_mask_oracle(128, 128, 777, 3, p).to("cuda")
-            assert torch.equal(D != 0, ref_mask), f"oracle mismatch for dtype={dtype}, p={p}"
-            assert torch.equal(D[ref_mask], A_small[ref_mask])
+    A_small = (torch.randn(128, 128, device="cuda", dtype=dtype).abs() + 0.1) / 8
+    D = _dropout_via_identity(A_small, 777, 3, p)
+    ref_mask = _dropout_mask_oracle(128, 128, 777, 3, p).to("cuda")
+    assert torch.equal(D != 0, ref_mask), f"oracle mismatch for dtype={dtype}, p={p}"
+    assert torch.equal(D[ref_mask], A_small[ref_mask])
 
-    # Multi-wave M tiles at short K (m=1024, k=128 -> 8 M-waves, all blk=0 for p=0.5)
+
+@pytest.mark.parametrize("p", [0.5, 0.25])
+def test_dropout_bitplane_multiwave_and_tile_k128(p):
+    """Multi-wave M tiles at short K (m=1024, k=128 -> 8 M-waves, all blk=0 for p=0.5)
+    to verify persistent on_work_tile cache invalidation, plus tile_K=128 parity."""
+    torch.manual_seed(12)
     A_mw = (torch.randn(1024, 128, device="cuda", dtype=torch.bfloat16).abs() + 0.1) / 8
-    for p in (0.5, 0.25):
-        D_mw = _dropout_via_identity(A_mw, 55, 9, p, tile_mnk=(128, 128, 64))
-        ref_mw = _dropout_mask_oracle(1024, 128, 55, 9, p).to("cuda")
-        assert torch.equal(D_mw != 0, ref_mw), f"multi-wave cache reset failed for p={p}"
-        D_tk128 = _dropout_via_identity(A_mw, 55, 9, p, tile_mnk=(128, 128, 128))
-        assert torch.equal(D_mw, D_tk128), f"tile_K=128 mismatch for p={p}"
+    D_mw = _dropout_via_identity(A_mw, 55, 9, p, tile_mnk=(128, 128, 64))
+    ref_mw = _dropout_mask_oracle(1024, 128, 55, 9, p).to("cuda")
+    assert torch.equal(D_mw != 0, ref_mw), f"multi-wave cache reset failed for p={p}"
+    D_tk128 = _dropout_via_identity(A_mw, 55, 9, p, tile_mnk=(128, 128, 128))
+    assert torch.equal(D_mw, D_tk128), f"tile_K=128 mismatch for p={p}"
 
-    # Non-aligned split-k: k=384 with tile_k=64 has 6 k-tiles; split_k=2 starts
-    # split 1 at k_tile_start=3 (not divisible by 4 or 2) -> exercises cache reset!
+
+@pytest.mark.parametrize("p", [0.5, 0.25, 0.125])
+def test_dropout_bitplane_odd_split_k_and_pingpong(p):
+    """Non-aligned split-k (k=384, tile_k=64 -> 6 k-tiles; split 1 starts at k_tile_start=3)
+    exercises cache reset, plus pingpong parity."""
+    torch.manual_seed(12)
     A_odd = (torch.randn(256, 384, device="cuda", dtype=torch.bfloat16).abs() + 0.1) / 8
-    for p in (0.5, 0.25, 0.125):
-        D_s1 = _dropout_via_identity(A_odd, 19, 7, p, split_k=1)
-        D_s2 = _dropout_via_identity(A_odd, 19, 7, p, split_k=2)
-        assert torch.equal(D_s1, D_s2), f"odd split_k mask mismatch for p={p}"
-        D_pp = _dropout_via_identity(A_odd, 19, 7, p, pingpong=True)
-        assert torch.equal(D_s1, D_pp), f"pingpong mask mismatch for p={p}"
+    D_s1 = _dropout_via_identity(A_odd, 19, 7, p, split_k=1)
+    D_s2 = _dropout_via_identity(A_odd, 19, 7, p, split_k=2)
+    assert torch.equal(D_s1, D_s2), f"odd split_k mask mismatch for p={p}"
+    D_pp = _dropout_via_identity(A_odd, 19, 7, p, pingpong=True)
+    assert torch.equal(D_s1, D_pp), f"pingpong mask mismatch for p={p}"

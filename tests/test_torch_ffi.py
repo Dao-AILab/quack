@@ -22,10 +22,13 @@ from quack.torch_ffi import (
 from quack.rmsnorm import layernorm_fwd, rmsnorm_fwd, rmsnorm_ref
 from quack.softmax import Softmax, softmax
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not is_available(),
-    reason="Requires CUDA GPU and quack C++ TVM-FFI bridge",
-)
+pytestmark = [
+    pytest.mark.long_running,
+    pytest.mark.skipif(
+        not torch.cuda.is_available() or not is_available(),
+        reason="Requires CUDA GPU and quack C++ TVM-FFI bridge",
+    ),
+]
 
 
 def _capture_op_names(fn, *args):
