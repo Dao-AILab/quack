@@ -228,7 +228,7 @@ class DropoutAMod(TransformModBase):
         self.rounds = rounds
         self.name = f"dropout_a_t{self.threshold}"
         # trailing int: scheme version
-        self._identify(("dropout_a", self.threshold, rounds, 1))
+        self._identify(("dropout_a", self.threshold, rounds, 2))
 
     def __call__(self, gemm):
         from quack.operand_transform.transform import TransformADropout
