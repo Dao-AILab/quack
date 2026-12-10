@@ -21,12 +21,15 @@ from quack.compile_utils import (
     make_fake_tensor as fake_tensor,
     validate_writable_output,
 )
-from quack.dsl import Kernel, cute_op, is_static
+from quack.dsl import Kernel, cute_op, is_static, to_static
 from quack.reduce import row_reduce, online_softmax_reduce
 from quack.reduction_base import ReductionBase
 from quack.cache import jit_cache
 from quack.cute_dsl_utils import max_cluster_size, torch2cute_dtype_map
-from cutlass import Arch
+
+
+def _align_up(size: int, alignment: int) -> int:
+    return (size + alignment - 1) // alignment * alignment
 
 
 class Softmax(ReductionBase):
@@ -47,33 +50,62 @@ class Softmax(ReductionBase):
         self.online_softmax = online_softmax
         self._vecsize = vecsize
 
-    def _threads_per_row(self):
-        N = self.N
+    @staticmethod
+    def _threads_per_row_for(N: int) -> int:
         for limit, threads in [(64, 8), (128, 16), (3072, 32), (6144, 64), (16384, 128)]:
             if N <= limit:
                 return threads
         return 256
 
-    def _set_cluster_n(self):
-        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+    def _threads_per_row(self):
+        return self._threads_per_row_for(self.N)
+
+    @staticmethod
+    def _compute_cluster_n(arch_major: int, dtype_width: int, N: int) -> int:
         # SM8x (Ampere/Ada) lacks cluster support
-        if arch < Arch.sm_90:
-            self.cluster_n = 1
-            return
-        max_cluster = max_cluster_size(arch.major)
-        N = self.N
-        if arch.major == 12 and const_expr(self.dtype.width >= 32):
+        if arch_major < 9:
+            return 1
+        max_cluster = max_cluster_size(arch_major)
+        if arch_major == 12 and dtype_width >= 32:
             # SM12x 99 KB SMEM: fp32 needs tighter clustering (same limits as fp16)
             thresholds = [(16 * 1024, 1), (32 * 1024, 2), (64 * 1024, 4), (128 * 1024, 8)]
-        elif const_expr(self.dtype.width == 16):
+        elif dtype_width == 16:
             thresholds = [(16 * 1024, 1), (32 * 1024, 2), (64 * 1024, 4), (128 * 1024, 8)]
         else:
             thresholds = [(32 * 1024, 1), (64 * 1024, 2), (128 * 1024, 4), (256 * 1024, 8)]
         for limit, cluster in thresholds:
             if N <= limit:
-                self.cluster_n = cluster
-                return
-        self.cluster_n = max_cluster
+                return cluster
+        return max_cluster
+
+    def _set_cluster_n(self):
+        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+        self.cluster_n = self._compute_cluster_n(arch.major, self.dtype.width, self.N)
+
+    @classmethod
+    def smem_bytes(
+        cls,
+        dtype_width: int,
+        N: int,
+        vecsize: int,
+        arch_major: int,
+        online_softmax: bool = True,
+    ) -> int:
+        """Exact per-CTA dynamic SMEM bytes allocated by ``Softmax.kernel``."""
+        tpr = cls._threads_per_row_for(N)
+        num_threads = 128 if N <= 16384 else 256
+        cluster_n = cls._compute_cluster_n(arch_major, dtype_width, N)
+        cluster_n = min(cluster_n, max(1, (N // vecsize) // tpr))
+        num_blocks_N = (N // vecsize + tpr * cluster_n - 1) // (tpr * cluster_n)
+        tiler_m = num_threads // tpr
+        tiler_n = vecsize * num_blocks_N * tpr
+        stage = 1 if online_softmax else 2
+        red_bytes = 8 if online_softmax else 4
+        smem = tiler_m * tiler_n * (dtype_width // 8)
+        smem = _align_up(smem, 8) + (num_threads // 32) * cluster_n * stage * red_bytes
+        if cluster_n > 1:
+            smem = _align_up(smem, 8) + 8 * stage
+        return smem
 
     @cute.jit
     def __call__(
@@ -218,13 +250,24 @@ _SOFTMAX_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 def _softmax_fwd_cpp(x: torch.Tensor, out: torch.Tensor):
     if x.dim() != 2 or out.dim() != 2 or x.shape != out.shape:
         return None
-    if x.dtype not in _SOFTMAX_DTYPES or out.dtype not in _SOFTMAX_DTYPES:
+    if (
+        x.device.type != "cuda"
+        or x.dtype not in _SOFTMAX_DTYPES
+        or out.dtype not in _SOFTMAX_DTYPES
+    ):
         return None
     N = x.size(1)
     if not is_static(N) or N <= 0:
         return None
+    N = to_static(N)
     dt, odt = torch2cute_dtype_map[x.dtype], torch2cute_dtype_map[out.dtype]
-    return Kernel(Softmax.compile, (dt, odt, N), (x, out), div=default_vecsize(N, dt, odt))
+    div = default_vecsize(N, dt, odt)
+    from quack.torch_ffi import get_target_smem_info
+
+    arch_major, _, smem_cap = get_target_smem_info(x.device.index or 0)
+    if smem_cap <= 0 or Softmax.smem_bytes(dt.width, N, div, arch_major) > smem_cap:
+        return None
+    return Kernel(Softmax.compile, (dt, odt, N), (x, out), div=div)
 
 
 @cute_op("quack::_softmax_fwd", mutates_args={"out"}, cpp=_softmax_fwd_cpp)
@@ -269,36 +312,66 @@ class SoftmaxBackward(ReductionBase):
         super().__init__(dtype, N, stage=1, reduction_dtype=Float32)
         self._vecsize = vecsize
 
-    def _threads_per_row(self):
-        N = self.N
+    @staticmethod
+    def _threads_per_row_for(N: int) -> int:
         for limit, threads in [(64, 8), (128, 16), (3072, 32), (6144, 64), (8192, 128)]:
             if N <= limit:
                 return threads
         return 256
 
-    def _set_cluster_n(self):
-        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+    def _threads_per_row(self):
+        return self._threads_per_row_for(self.N)
+
+    @staticmethod
+    def _compute_cluster_n(arch_major: int, dtype_width: int, N: int) -> int:
         # SM8x (Ampere/Ada) lacks cluster support
-        if arch < Arch.sm_90:
-            self.cluster_n = 1
-            return
-        max_cluster = max_cluster_size(arch.major)
-        N = self.N
-        if arch.major == 12 and const_expr(self.dtype.width >= 32):
+        if arch_major < 9:
+            return 1
+        max_cluster = max_cluster_size(arch_major)
+        if arch_major == 12 and dtype_width >= 32:
             # SM12x 99 KB SMEM: fp32 bwd has 2 SMEM tensors, needs tighter clustering
             thresholds = [(8 * 1024, 1), (16 * 1024, 2), (32 * 1024, 4), (64 * 1024, 8)]
-        elif const_expr(self.dtype.width == 16):
-            thresholds = [(16 * 1024, 1), (32 * 1024, 2), (64 * 1024, 4), (128 * 1024, 8)]
         else:
             thresholds = [(16 * 1024, 1), (32 * 1024, 2), (64 * 1024, 4), (128 * 1024, 8)]
         for limit, cluster in thresholds:
             if N <= limit:
-                self.cluster_n = cluster
-                return
-        self.cluster_n = max_cluster
+                return cluster
+        return max_cluster
+
+    def _set_cluster_n(self):
+        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+        self.cluster_n = self._compute_cluster_n(arch.major, self.dtype.width, self.N)
+
+    @staticmethod
+    def _num_threads_for(N: int) -> int:
+        return 128 if N <= 8192 else 256
 
     def _num_threads(self):
-        return 128 if self.N <= 8192 else 256
+        return self._num_threads_for(self.N)
+
+    @classmethod
+    def smem_bytes(
+        cls,
+        dy_width: int,
+        y_width: int,
+        N: int,
+        vecsize: int,
+        arch_major: int,
+    ) -> int:
+        """Exact per-CTA dynamic SMEM bytes allocated by ``SoftmaxBackward.kernel``."""
+        tpr = cls._threads_per_row_for(N)
+        num_threads = cls._num_threads_for(N)
+        cluster_n = cls._compute_cluster_n(arch_major, dy_width, N)
+        cluster_n = min(cluster_n, max(1, (N // vecsize) // tpr))
+        num_blocks_N = (N // vecsize + tpr * cluster_n - 1) // (tpr * cluster_n)
+        tiler_m = num_threads // tpr
+        tiler_n = vecsize * num_blocks_N * tpr
+        smem = tiler_m * tiler_n * (dy_width // 8)
+        smem = _align_up(smem, 16) + tiler_m * tiler_n * (y_width // 8)
+        smem = _align_up(smem, 8) + (num_threads // 32) * cluster_n * 4
+        if cluster_n > 1:
+            smem = _align_up(smem, 8) + 8
+        return smem
 
     @cute.jit
     def __call__(
@@ -443,21 +516,36 @@ def _softmax_bwd_cpp(dy: torch.Tensor, y: torch.Tensor, dx: torch.Tensor):
         or dy.shape != dx.shape
     ):
         return None
-    if dy.dtype not in _SOFTMAX_DTYPES or y.dtype != dy.dtype or dx.dtype not in _SOFTMAX_DTYPES:
+    if (
+        dy.device.type != "cuda"
+        or dy.dtype not in _SOFTMAX_DTYPES
+        or y.dtype != dy.dtype
+        or dx.dtype not in _SOFTMAX_DTYPES
+    ):
         return None
     N = dy.size(1)
     if not is_static(N) or N <= 0:
         return None
+    N = to_static(N)
     dt, ydt, dxdt = (
         torch2cute_dtype_map[dy.dtype],
         torch2cute_dtype_map[y.dtype],
         torch2cute_dtype_map[dx.dtype],
     )
+    div = default_vecsize(N, dt, ydt, dxdt)
+    from quack.torch_ffi import get_target_smem_info
+
+    arch_major, _, smem_cap = get_target_smem_info(dy.device.index or 0)
+    if (
+        smem_cap <= 0
+        or SoftmaxBackward.smem_bytes(dt.width, ydt.width, N, div, arch_major) > smem_cap
+    ):
+        return None
     return Kernel(
         SoftmaxBackward.compile,
         (dt, ydt, dxdt, N),
         (dy, y, dx),
-        div=default_vecsize(N, dt, ydt, dxdt),
+        div=div,
     )
 
 

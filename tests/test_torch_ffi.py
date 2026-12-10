@@ -1142,3 +1142,113 @@ def test_rmsnorm_singleton_refined_sym_scalars_cpp_compile():
     out2_ref, res2_ref = rmsnorm_ref(x2, w2, residual=r2, eps=1e-6)
     torch.testing.assert_close(out2, out2_ref, atol=1e-2, rtol=1e-3)
     torch.testing.assert_close(res2, res2_ref, atol=1e-2, rtol=1e-3)
+
+
+def test_softmax_bwd_smem_overflow_declines_cpp_compile(monkeypatch):
+    """Regression test: tracing ``torch.compile(softmax)(x)`` with ``requires_grad=True``
+    on a shape whose forward fits SMEM but whose backward exceeds per-CTA SMEM (e.g.
+    SM120 99 KB at fp32 N=131072 or bf16/fp16 N=262144; SM110 at fp32 N=262144;
+    SM90/SM100 at fp32 N=524288) must decline C++ lowering for backward without calling
+    ``SoftmaxBackward.compile``, while keeping C++ dispatch for forward."""
+    import importlib
+
+    sm_mod = importlib.import_module("quack.softmax")
+    topk_mod = importlib.import_module("quack.topk")
+    SoftmaxBackward = sm_mod.SoftmaxBackward
+    TopKBackward = topk_mod.TopKBackward
+    from quack.torch_ffi import get_target_smem_info
+
+    # Static SMEM-budget checks across arch families (SM120 99 KB / c8, SM110 227 KB / c8,
+    # SM90 227 KB / c16), including non-power-of-two padding + scratch/barrier boundaries.
+    assert Softmax.smem_bytes(32, 131072, 4, 12) <= 101376
+    assert Softmax.smem_bytes(32, 262144, 4, 12) > 101376
+    assert Softmax.smem_bytes(16, 262144, 8, 12) <= 101376
+    assert Softmax.smem_bytes(32, 200703, 1, 12) == 100872 <= 101376
+    assert Softmax.smem_bytes(32, 202751, 1, 12) == 101896 > 101376
+    assert SoftmaxBackward.smem_bytes(32, 32, 65536, 4, 12) <= 101376
+    assert SoftmaxBackward.smem_bytes(32, 32, 131072, 4, 12) > 101376
+    assert SoftmaxBackward.smem_bytes(16, 16, 131072, 8, 12) <= 101376
+    assert SoftmaxBackward.smem_bytes(16, 16, 262144, 8, 12) > 101376
+    assert Softmax.smem_bytes(32, 262144, 4, 11) <= 232448
+    assert SoftmaxBackward.smem_bytes(32, 32, 131072, 4, 11) <= 232448
+    assert SoftmaxBackward.smem_bytes(32, 32, 262144, 4, 11) > 232448
+    assert Softmax.smem_bytes(32, 524288, 4, 9) <= 232448
+    assert SoftmaxBackward.smem_bytes(32, 32, 262144, 4, 9) <= 232448
+    assert SoftmaxBackward.smem_bytes(32, 32, 524288, 4, 9) > 232448
+    assert TopKBackward.smem_bytes(32, 32768, 4) > 101376
+
+    dev_idx = torch.cuda.current_device()
+    arch_major, _, smem_cap = get_target_smem_info(dev_idx)
+    if smem_cap <= 0:
+        pytest.skip("Unknown target SMEM capacity")
+    N = None
+    cand = 16384
+    while cand <= 4 * 1024 * 1024:
+        if (
+            Softmax.smem_bytes(32, cand, 4, arch_major)
+            <= smem_cap
+            < SoftmaxBackward.smem_bytes(32, 32, cand, 4, arch_major)
+        ):
+            N = cand
+            break
+        cand *= 2
+    if N is None:
+        pytest.skip(f"No power-of-two fp32 fwd-fits/bwd-overflows witness for smem_cap={smem_cap}")
+
+    # Direct cpp-plan rejection checks for oversized forward and standalone topk_bwd
+    N_fwd_over = N * 2
+    assert Softmax.smem_bytes(32, N_fwd_over, 4, arch_major) > smem_cap
+    x_over = torch.empty((0, N_fwd_over), device="cuda", dtype=torch.float32)
+    assert sm_mod._softmax_fwd_cpp(x_over, torch.empty_like(x_over)) is None
+    assert (
+        topk_mod._topk_bwd_cpp(
+            torch.empty((0, 8), device="cuda", dtype=torch.float32),
+            None,
+            torch.empty((0, 8), device="cuda", dtype=torch.int32),
+            8,
+            False,
+            x_over,
+        )
+        is None
+    )
+
+    def _forbid_bwd_compile(*args, **kwargs):
+        raise AssertionError(
+            f"SoftmaxBackward.compile should not be called for SMEM-overflowing N={N}: "
+            f"args={args} kwargs={kwargs}"
+        )
+
+    monkeypatch.setattr(SoftmaxBackward, "compile", staticmethod(_forbid_bwd_compile))
+    monkeypatch.setenv("QUACK_TORCH_FFI", "1")
+    torch._dynamo.reset()
+
+    torch.manual_seed(0)
+    x = (0.1 * torch.randn(2, N, device="cuda", dtype=torch.float32)).requires_grad_(True)
+    ops = _capture_nested_op_names(softmax, x)
+    fwd_ops = [op for k, v in ops.items() if k.startswith("fwd_body") for op in v]
+    bwd_ops = [op for k, v in ops.items() if k.startswith("bwd_body") for op in v]
+    assert any("quack_c.run_tvm_ffi" in s for s in fwd_ops), (
+        f"Expected quack_c dispatch for forward at N={N}, got {ops}"
+    )
+    assert any("quack._softmax_backward" in s for s in bwd_ops), (
+        f"Expected Python op fallback for SMEM-overflowing backward at N={N}, got {ops}"
+    )
+    assert not any("quack_c.run_tvm_ffi" in s for s in bwd_ops), (
+        f"Oversized backward leaked into quack_c at N={N}: {ops}"
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        out = torch.compile(softmax, fullgraph=True)(x)
+    bridge_warns = [
+        str(w.message)
+        for w in caught
+        if issubclass(w.category, RuntimeWarning) and "quack:" in str(w.message)
+    ]
+    assert not bridge_warns, f"Unexpected bridge RuntimeWarnings during trace: {bridge_warns}"
+    out_ref = F.softmax(x.detach(), dim=-1)
+    # Outputs are O(1/N), so check scaled values and row sums (all-zeros would pass raw atol=1e-4).
+    torch.testing.assert_close(out * N, out_ref * N, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(
+        out.sum(dim=-1), torch.ones(2, device=x.device, dtype=torch.float32), atol=1e-4, rtol=1e-4
+    )

@@ -19,7 +19,7 @@ from quack.reduction_base import ReductionBase
 from quack.reduce import row_reduce
 from quack.cache import jit_cache
 from quack.cute_dsl_utils import torch2cute_dtype_map
-from quack.dsl import Kernel, cute_op, is_static
+from quack.dsl import Kernel, cute_op, is_static, to_static
 from quack.sort.bitonic_sort import bitonic_topk
 
 
@@ -302,8 +302,24 @@ class TopKBackward(ReductionBase):
         assert k <= N
         assert k <= 32768
 
+    @staticmethod
+    def _num_threads_for(N: int) -> int:
+        return 128 if N <= 16384 else 256
+
     def _num_threads(self):
-        return 128 if self.N <= 16384 else 256
+        return self._num_threads_for(self.N)
+
+    @classmethod
+    def smem_bytes(cls, dx_width: int, N: int, vecsize: int) -> int:
+        """Exact per-CTA dynamic SMEM bytes allocated by ``TopKBackward.kernel``."""
+        num_threads = cls._num_threads_for(N)
+        tpr = min(N // vecsize, num_threads)
+        cols_per_block = num_threads // tpr
+        num_blocks_N = (N // vecsize + tpr - 1) // tpr
+        tiler_n = vecsize * num_blocks_N * tpr
+        smem = cols_per_block * tiler_n * (dx_width // 8)
+        smem = ((smem + 7) // 8) * 8 + (num_threads // 32) * 4
+        return smem
 
     def _get_tiled_copy(self, N: int, vecsize: Optional[int] = None):
         if vecsize is None:
@@ -488,18 +504,38 @@ def _topk_bwd_cpp(
 ):
     if dvalues.dim() != 2 or indices.dim() != 2 or dx.dim() != 2:
         return None
-    if dvalues.dtype not in _TOPK_DTYPES or dx.dtype not in _TOPK_DTYPES:
+    if (
+        dx.device.type != "cuda"
+        or dvalues.dtype not in _TOPK_DTYPES
+        or dx.dtype not in _TOPK_DTYPES
+    ):
         return None
     if values is not None and (values.dim() != 2 or values.dtype not in _TOPK_DTYPES):
         return None
     N = dx.size(1)
     if not is_static(N, k) or N <= 0 or k <= 0:
         return None
+    N, k = to_static(N), to_static(k)
+    if k > N or k > 32768:
+        return None
     dt = torch2cute_dtype_map[dvalues.dtype]
     vdt = torch2cute_dtype_map[values.dtype] if values is not None else None
     dxdt = torch2cute_dtype_map[dx.dtype]
     div = default_vecsize(N, dt)
     if k % div != 0:
+        return None
+    # TopKBackward.__call__ computes vecsize from largest dtype across all tensors (incl. Int32 indices).
+    largest_width = max(
+        dt.width,
+        vdt.width if vdt is not None else 0,
+        32,
+        dxdt.width,
+    )
+    kernel_vecsize = math.gcd(N, 128 // largest_width)
+    from quack.torch_ffi import get_target_smem_info
+
+    _, _, smem_cap = get_target_smem_info(dx.device.index or 0)
+    if smem_cap <= 0 or TopKBackward.smem_bytes(dxdt.width, N, kernel_vecsize) > smem_cap:
         return None
     return Kernel(
         TopKBackward.compile,

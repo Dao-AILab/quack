@@ -286,6 +286,34 @@ def can_launch() -> bool:
     )
 
 
+@torch._dynamo.assume_constant_result
+def get_target_smem_info(dev_idx: int) -> tuple[int, int, int]:
+    """Return ``(arch_major, arch_minor, usable_smem_bytes)`` for the active compile target.
+
+    Reads the actual CuTe-DSL target from ``BaseDSL._get_dsl().get_arch_enum()`` (matching
+    what kernels inspect and ptxas compiles for, even when ``CUTE_DSL_ARCH`` or
+    ``envar.arch`` differs from the live env), and bounds usable SMEM by
+    ``min(target_cap, physical_optin)`` on ``dev_idx`` so compatible cross-targets (e.g.
+    ``sm_80`` cubins launched on SM86) cannot exceed the runtime device's opt-in SMEM.
+    Returns ``usable_smem_bytes == 0`` when a non-native target's SMEM capacity is unknown
+    so callers can fail closed. Compile targets are assumed immutable per process
+    (matching ``_PLAN_CACHE`` and ``jit_cache``).
+    """
+    from cutlass.base_dsl import BaseDSL
+    from cutlass.memory import SmemAllocator
+
+    props = torch.cuda.get_device_properties(int(dev_idx))
+    phys_cap = int(props.shared_memory_per_block_optin)
+    arch = BaseDSL._get_dsl().get_arch_enum()
+    major, minor = int(arch.major), int(arch.minor)
+    try:
+        target_cap = int(SmemAllocator.capacity_in_bytes(f"sm_{major}{minor}"))
+    except ValueError:
+        target_cap = phys_cap if (major, minor) == (int(props.major), int(props.minor)) else 0
+    cap = min(target_cap, phys_cap) if target_cap > 0 else 0
+    return (major, minor, cap)
+
+
 def get_process_nonce() -> int:
     ext = load_bridge()
     if ext is None:
@@ -550,6 +578,7 @@ __all__ = [
     "ArgSpec",
     "can_launch",
     "get_process_nonce",
+    "get_target_smem_info",
     "is_available",
     "is_enabled",
     "is_strict",
