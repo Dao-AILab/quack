@@ -24,8 +24,15 @@ from quack.cute_dsl_utils import get_device_capacity
 from quack.epilogue import ColVec, RowVec, Scalar, Tile, gemm_epilogue
 from quack.epilogue.frontend import epilogue_from_class
 from quack.epilogue.head_rmsnorm import HeadRstd
-from quack.epilogue.library import linear_d_mod
-from quack.epilogue.ops import ColVecReduce, OnlineLSEReduce, RowVecReduce, TileStore
+from quack.epilogue.library import linear_d_mod, lse_target_epi
+from quack.epilogue.ops import (
+    ColVecLoad,
+    ColVecReduce,
+    ColVecSelect,
+    OnlineLSEReduce,
+    RowVecReduce,
+    TileStore,
+)
 from quack.epilogue.scaled_exp import scaled_exp_target_epi
 from quack.gemm_config import (
     DEFAULT_M_BINS,
@@ -1162,6 +1169,183 @@ def test_epi_n_folding_sinks_cta_m64():
         max_log2_out, torch.round(ref_tiles.amax(-1) * log2e), rtol=0, atol=1.0
     )
     ref_e = torch.exp2(ref_tiles * log2e - max_log2_out.unsqueeze(-1)).view(256, 512)
+    torch.testing.assert_close(res_se["D"].float(), ref_e, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(res_se["sum_exp"], ref_e.sum(-1), rtol=2e-2, atol=2e-2)
+
+
+_select_only_idx = ColVecLoad("target")
+
+
+@gemm_epilogue(
+    outs={"target_logit": ColVecSelect("target_logit", idx_op=_select_only_idx)},
+    extra_ops=(_select_only_idx,),
+)
+def _select_with_c(acc, c):
+    v = acc + c
+    return {"D": v, "target_logit": v}
+
+
+def test_colvec_select_sm100_2cta_tile_m128():
+    """ColVecSelect on SM100 2-CTA tile_m=128 (cta_tile_M=64, cluster_m=2):
+    each N subtile is split across 2 N-warps so a thread's columns advance by
+    step_n = etN // 2, not etN. Covers D-less (aligned & ragged N), with D
+    (bf16 row/col, fp32 row), ignore_index preservation, and epi_m_major=True
+    with C."""
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap not in (10, 11):
+        pytest.skip("SM100/SM110 2-CTA TMEM epilogue")
+    torch.manual_seed(0)
+    m, n, k = 512, 1024, 256
+    A = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) / math.sqrt(k) * 4
+    weight = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) / math.sqrt(k) * 4
+    target = torch.randint(0, n, (m,), device="cuda", dtype=torch.int32)
+    for i, col in enumerate(
+        [0, 31, 32, 63, 64, 95, 96, 127, 128, 159, 160, 191, 192, 223, 255, n - 1]
+    ):
+        target[i] = col
+    target[20:32] = -100
+    valid = target >= 0
+    ref = (A.float() @ weight.float().T).gather(1, target.clamp(min=0).long()[:, None])[:, 0]
+    sentinel = -12345.0
+
+    # D-less across tile_n=128, 192 (ragged N=1024), 256
+    for tile_n in (128, 192, 256):
+        tl = torch.full((m,), sentinel, device="cuda", dtype=torch.float32)
+        lse = torch.empty((m, (n + tile_n - 1) // tile_n), device="cuda", dtype=torch.float32)
+        lse_target_epi.gemm(
+            A,
+            weight,
+            None,
+            epi_args=dict(target=target, lse=lse, target_logit=tl),
+            tile_M=128,
+            tile_N=tile_n,
+            cluster_M=2,
+            cluster_N=1,
+        )
+        torch.testing.assert_close(tl[valid], ref[valid], rtol=1e-3, atol=1e-2)
+        assert (tl[~valid] == sentinel).all()
+
+    # With D (row-major bf16, col-major bf16, row-major fp32)
+    for D in (
+        torch.empty((m, n), device="cuda", dtype=torch.bfloat16),
+        torch.empty((n, m), device="cuda", dtype=torch.bfloat16).T,
+        torch.empty((m, n), device="cuda", dtype=torch.float32),
+    ):
+        tl = torch.full((m,), sentinel, device="cuda", dtype=torch.float32)
+        lse = torch.empty((m, n // 256), device="cuda", dtype=torch.float32)
+        lse_target_epi.gemm(
+            A,
+            weight,
+            D,
+            epi_args=dict(target=target, lse=lse, target_logit=tl),
+            tile_M=128,
+            tile_N=256,
+            cluster_M=2,
+            cluster_N=1,
+        )
+        torch.testing.assert_close(tl[valid], ref[valid], rtol=1e-3, atol=1e-2)
+        assert (tl[~valid] == sentinel).all()
+
+    # Standalone ColVecSelect (epi_m_major=True) with C (shrinks epi_tile_n / step_n)
+    C = torch.randn((m, n), device="cuda", dtype=torch.bfloat16)
+    ref_c = (A.float() @ weight.float().T + C.float()).gather(
+        1, target.clamp(min=0).long()[:, None]
+    )[:, 0]
+    D_c = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    tl_c = torch.full((m,), sentinel, device="cuda", dtype=torch.float32)
+    _select_with_c.gemm(
+        A,
+        weight,
+        D_c,
+        C=C,
+        epi_args=dict(target=target, target_logit=tl_c),
+        tile_M=128,
+        tile_N=256,
+        cluster_M=2,
+        cluster_N=1,
+    )
+    torch.testing.assert_close(tl_c[valid], ref_c[valid], rtol=1e-3, atol=1e-2)
+    assert (tl_c[~valid] == sentinel).all()
+
+
+_head_rstd_out_op = HeadRstd("rstd", eps=1e-6)
+
+
+@gemm_epilogue(
+    ops={"rstd": _head_rstd_out_op},
+    prepass=lambda acc: {"rstd": acc * acc},
+    prepass_outs=("rstd",),
+    extra_ops=(_head_rstd_out_op.out("rstd_out"),),
+)
+def _head_rms_with_out(acc, rstd):
+    return {"D": acc * rstd}
+
+
+def test_grouped_col_stats_sm100_2cta_tile_m128():
+    """GroupedColStatsBase (HeadRstd + GroupedColStatsOut, MaxLog2) on SM100
+    2-CTA tile_m=128 (cta_tile_M=64, cluster_m=2): each N subtile is split
+    across 2 N-warps so a thread's columns advance by step_n = n_e // 2.
+    Covers both warp-nested groups (tile_n=128/256, hd=32/64/128/256) and
+    warp-bisected groups (tile_n=192, warp_span=96, hd=64)."""
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap not in (10, 11):
+        pytest.skip("SM100/SM110 2-CTA TMEM epilogue")
+    torch.manual_seed(0)
+    m, k = 256, 256
+    for tile_n, n, head_dims in (
+        (256, 512, (32, 64, 128, 256)),
+        (128, 512, (32, 64, 128)),
+        (192, 384, (32, 64, 96, 192)),
+    ):
+        A, B = _iface_inputs(m=m, n=n, k=k)
+        ref_d = A.float() @ B.float()
+        cfg = GemmConfig(
+            tile_m=128,
+            tile_n=tile_n,
+            pingpong=False,
+            is_dynamic_persistent=False,
+            cluster_m=2,
+            cluster_n=1,
+            device_capacity=cap,
+        )
+        for hd in head_dims:
+            ref_h = ref_d.view(m, -1, hd)
+            ref_rstd = torch.rsqrt(ref_h.square().mean(-1) + 1e-6)
+            ref_rms = (ref_h * ref_rstd.unsqueeze(-1)).view(m, n)
+            rstd_out = torch.empty((m, n // hd), device="cuda", dtype=torch.float32)
+            res = _head_rms_with_out(A, B, config=cfg, rstd=hd, rstd_out=rstd_out)
+            torch.testing.assert_close(res["D"].float(), ref_rms, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(rstd_out, ref_rstd, rtol=1e-2, atol=1e-2)
+
+    # Combined MaxLog2 + ColVecSelect + ColVecReduce on 2-CTA tile_m=128, tile_n=256
+    A, B = _iface_inputs(m=m, n=512, k=k)
+    ref_d = A.float() @ B.float()
+    cfg_256 = GemmConfig(
+        tile_m=128,
+        tile_n=256,
+        pingpong=False,
+        is_dynamic_persistent=False,
+        cluster_m=2,
+        cluster_n=1,
+        device_capacity=cap,
+    )
+    target = torch.randint(0, 512, (m,), device="cuda", dtype=torch.int32)
+    max_log2_out = torch.empty((m, 512 // 256), device="cuda", dtype=torch.float32)
+    res_se = scaled_exp_target_epi(
+        A, B, config=cfg_256, max_log2=256, target=target, max_log2_out=max_log2_out
+    )
+    torch.testing.assert_close(
+        res_se["target_logit"],
+        ref_d[torch.arange(m, device="cuda"), target.long()],
+        rtol=1e-3,
+        atol=1e-2,
+    )
+    log2e = 1.4426950408889634
+    ref_tiles = ref_d.view(m, 2, 256)
+    torch.testing.assert_close(
+        max_log2_out, torch.round(ref_tiles.amax(-1) * log2e), rtol=0, atol=1.0
+    )
+    ref_e = torch.exp2(ref_tiles * log2e - max_log2_out.unsqueeze(-1)).view(m, 512)
     torch.testing.assert_close(res_se["D"].float(), ref_e, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(res_se["sum_exp"], ref_e.sum(-1), rtol=2e-2, atol=2e-2)
 
