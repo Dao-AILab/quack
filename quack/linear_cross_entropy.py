@@ -301,12 +301,16 @@ def _lce_glue_row(
     k_r = tl.max(tl.where(mt, k, float("-inf")), 0)  # k can be negative (true max)
     L = k_r * _LN2 + tl.log(tl.sum(se * tl.exp2(k - k_r), 0))
     y = tl.load(target_ptr + i)
-    valid = y != ignore_index
+    ignored = y == ignore_index
+    # an out-of-range label is excluded like an ignored one (E[i, y] would land
+    # outside row i) but gets a NaN loss, as in the cross_entropy forward kernel
+    valid = (y >= 0) & (y < V) & (y != ignore_index)
     # exact target logit emitted by the gemm1 epilogue (ColVecSelect): the
-    # same fp32 accumulator value E was computed from. Never written (and
-    # never read) for ignored rows.
+    # same fp32 accumulator value E was computed from. Not written for ignored
+    # rows; never read for ignored or out-of-range rows (an int64 label can
+    # alias a class in its low 32 bits).
     Zy = tl.load(zy_ptr + i, mask=valid, other=0.0)
-    tl.store(loss_ptr + i, tl.where(valid, L - Zy, 0.0))
+    tl.store(loss_ptr + i, tl.where(valid, L - Zy, tl.where(ignored, 0.0, float("nan"))))
     tl.store(kr_ptr + i, k_r)
     # target fix: E[i, y] = (p_y - 1) / s, cancellation in fp32
     ky = tl.load(max_log2_ptr + i * T + y // TILE_N1, mask=valid, other=0.0)
@@ -391,7 +395,8 @@ def lce_glue(
     ignore_index: rows with target == ignore_index get loss = 0 and v = 0 —
     the zero v kills the dx row through the colvec epilogue and the row's dw
     contribution through xs; the target fix is skipped (their Zy was never
-    written by ColVecSelect and is never read). grad_scale (an optional fp32
+    written by ColVecSelect and is never read). A label outside [0, V) that is
+    not ignore_index is excluded the same way but gets a NaN loss. grad_scale (an optional fp32
     scalar TENSOR, e.g. 1/num_valid for mean reduction) is folded into v so
     dx and dw come out pre-scaled; the per-row loss is NOT scaled.
 

@@ -294,3 +294,32 @@ def test_chunked_linear_cross_entropy_partial_grad(frozen, chunk_size, use_scale
     else:
         assert w.grad is None
         assert torch.allclose(x.grad, x_full.grad, atol=1e-5, rtol=1e-3)
+
+
+def _scaled_exp_inputs(M=128, D=192, V=1024):
+    """bf16 x, w and labels for one chunk; skips where scaled-exp LCE is unsupported."""
+    x = torch.empty(M, D, device="cuda", dtype=torch.bfloat16)
+    w = torch.empty(V, D, device="cuda", dtype=torch.bfloat16)
+    _require_scaled_exp(x, w, M, "sum")
+    torch.random.manual_seed(0)
+    x.normal_(0, 0.5)
+    w.normal_(0, D**-0.5)
+    return x, w, torch.randint(0, V, (M,), device="cuda")
+
+
+def test_scaled_exp_lce_out_of_range_target():
+    """Labels -1 and V on two interior rows leave dx and dW as if those rows were ignored and
+    give a NaN loss. The glue used to store its target fix into row i - 1's / i + 1's logits."""
+    x0, w0, t0 = _scaled_exp_inputs()
+
+    def run(labels):
+        x, w, t = x0.clone().requires_grad_(), w0.clone().requires_grad_(), t0.clone()
+        t[[5, 9]] = torch.tensor(labels, device="cuda")
+        loss = chunked_linear_cross_entropy(x, w, t, 128, reduction="sum", use_scaled_exp=True)
+        loss.backward()
+        return loss.detach(), x.grad, w.grad
+
+    loss_ref, dx_ref, dw_ref = run([-100, -100])
+    loss, dx, dw = run([-1, w0.shape[0]])
+    torch.testing.assert_close((dx, dw), (dx_ref, dw_ref), atol=0, rtol=0)
+    assert torch.isfinite(loss_ref) and torch.isnan(loss)
