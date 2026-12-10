@@ -1594,10 +1594,9 @@ def gather_m_get_tma_copy_fn(
     tma_atom: cute.CopyAtom,
     mA: cute.Tensor,  # TMA coord tensor (total_m, K)
     sA: cute.Tensor,  # ((4, tile_M/4), (atom_K, k_atoms), STAGE) — pointer-swizzled
-    sAIdx: cute.Tensor,  # (tile_M,)
+    sAIdx: cute.Tensor,  # (tile_M,) — OOB rows pre-filled with -1 by prefetch warp
     warp_idx: Int32,
     num_warps: int,
-    limit_m: Int32,
 ) -> Callable:
     tile_M = cute.size(sAIdx, mode=[0])
     tile_K = cute.size(sA[None, None, 0]) // tile_M
@@ -1619,15 +1618,6 @@ def gather_m_get_tma_copy_fn(
     tSR_sAIdx = warp_copy_AIdx_s2r.partition_S(sAIdx)
     tSR_rAIdx = load_s2r(tSR_sAIdx)  # ((4, 1), m_per_warp), compact stride ((1, 4), 4)
     m_per_warp = cute.size(tSR_rAIdx, mode=[1])
-    # OOB rows (past limit_m in a ragged tile) must read as zero, not row 0
-    # (the prefetched index there is zero-filled): clamp their gather index
-    # to -1, an OOB TMA coordinate, which hardware zero-fills.
-    tSR_cAIdx = warp_copy_AIdx_s2r.partition_S(cute.make_identity_tensor(tile_M))
-    for m in cutlass.range(m_per_warp, unroll_full=True):
-        for v in range(4):
-            tSR_rAIdx[v, m] = Int32(
-                cutlass.select_(tSR_cAIdx[v, m] < limit_m, tSR_rAIdx[v, m], Int32(-1))
-            )
 
     # Partition sA into single-instruction (4, atom_K) sub-tiles and pair with
     # the warp's RMEM index broadcast view via CopyBulkTensor2DGather4G2SOp.

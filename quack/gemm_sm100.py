@@ -187,7 +187,8 @@ class GemmSm100(GemmTmaBase):
                (CLC multicast try_cancel or STAS); empty: 1 arrive per consumer warp,
                every CTA routed to CTA 0.
       epi (C)  TmaAsync: C-load -> epilogue.   full: TMA tx; empty: 1 arrive per epi warp.
-      a_pref   CpAsync:  A-prefetch -> AB-load (gather_A only). full: 32 lane arrives;
+      a_pref   Async/CpAsync: A-prefetch -> AB-load (gather_A only). full: 1 elect_one
+               arrive (varlen_m + TMA gather, STS -1 for OOB) or 32 cp.async lane arrives;
                empty: 1 arrive per AB-load warp.
       epi_store TmaStore: epilogue TMA-store completion pacing (bulk-group, no mbarrier).
 
@@ -1412,7 +1413,7 @@ class GemmSm100(GemmTmaBase):
             sched_data = storage.sched_data.get_tensor(cute.make_layout((4, self.sched_stage)))
         a_prefetch_pipeline = None
         if const_expr(self.gather_A):
-            a_prefetch_pipeline = self.make_a_prefetch_pipeline()
+            a_prefetch_pipeline = self.make_a_prefetch_pipeline(varlen_m)
 
         tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=int(NamedBarrierGemm.TmemPtr),
@@ -1721,12 +1722,30 @@ class GemmSm100(GemmTmaBase):
                 cute.arch.setmaxregister_decrease(self.num_regs_other)
                 tile_M = self.cta_tile_shape_mnk[0]
                 tile_K = self.cta_tile_shape_mnk[2]
-                tiled_copy_AIdx = copy_utils.tiled_copy_1d(Int32, num_threads=32, is_async=True)
+                prefetch_dim = tile_M if const_expr(varlen_m) else tile_K
+                is_even_prefetch = const_expr(prefetch_dim % 32 == 0)
+                # varlen_m + TMA gather pre-fills OOB entries with -1 via LDG -> STS
+                # so gather_m_get_tma_copy_fn needs no per-element clamping in the
+                # AB-load warps (keeping all 32 row indices in UR registers across K).
+                # varlen_k and cp.async paths keep PipelineCpAsync so multiple K-tiles
+                # of A_idx stay asynchronously in flight.
+                prefetch_neg1 = const_expr(varlen_m and self.use_tma_gather)
+                tiled_copy_AIdx = copy_utils.tiled_copy_1d(
+                    Int32, num_threads=32, is_async=not prefetch_neg1
+                )
                 thr_copy_AIdx = tiled_copy_AIdx.get_slice(cute.arch.lane_idx())
                 tAsAIdx = thr_copy_AIdx.partition_D(sAIdx)
-                tAcAIdx = thr_copy_AIdx.partition_S(
-                    cute.make_identity_tensor(tile_M if varlen_m else tile_K)
+                tAcAIdx = thr_copy_AIdx.partition_S(cute.make_identity_tensor(prefetch_dim))
+                rAIdx = (
+                    cute.make_rmem_tensor(tAsAIdx[None, None, 0].shape, Int32)
+                    if const_expr(prefetch_neg1)
+                    else None
                 )
+                tApAIdx_tile = None
+                if const_expr(not is_even_prefetch):
+                    tApAIdx_tile = cute.make_rmem_tensor((1, tAsAIdx.shape[1]), Boolean)
+                    for m in cutlass.range(tAsAIdx.shape[1], unroll_full=True):
+                        tApAIdx_tile[0, m] = tAcAIdx[0, m] < prefetch_dim
                 # PDL: initial_work_tile_info (varlen scan) and the A_idx
                 # prefetch read gmem the predecessor may still be writing.
                 if const_expr(self.use_pdl):
@@ -1747,16 +1766,42 @@ class GemmSm100(GemmTmaBase):
                         tAgAIdx = thr_copy_AIdx.partition_S(gAIdx)
                         len_m = varlen_manager.len_m(batch_idx)
                         m_limit = len_m - tile_coord_mnkl[0] * tile_M
+                        if const_expr(not is_even_prefetch):
+                            m_limit = min(m_limit, prefetch_dim)
                         tApAIdx_m = cute.make_rmem_tensor((1, tAsAIdx.shape[1]), Boolean)
                         for m in cutlass.range(tAsAIdx.shape[1], unroll_full=True):
                             tApAIdx_m[0, m] = tAcAIdx[0, m] < m_limit
-                        a_prefetch_pipeline.producer_acquire(a_prefetch_producer_state)
-                        cute.copy(
-                            thr_copy_AIdx,
-                            tAgAIdx,
-                            tAsAIdx[None, None, a_prefetch_producer_state.index],
-                            pred=tApAIdx_m,
-                        )
+                        if const_expr(prefetch_neg1):
+                            rAIdx.fill(Int32(-1))
+                            cute.copy(thr_copy_AIdx, tAgAIdx, rAIdx, pred=tApAIdx_m)
+                            a_prefetch_pipeline.producer_acquire(a_prefetch_producer_state)
+                            cute.copy(
+                                thr_copy_AIdx,
+                                rAIdx,
+                                tAsAIdx[None, None, a_prefetch_producer_state.index],
+                                pred=tApAIdx_tile,
+                            )
+                        else:
+                            a_prefetch_pipeline.producer_acquire(a_prefetch_producer_state)
+                            stage_idx = a_prefetch_producer_state.index
+                            if const_expr(is_even_prefetch):
+                                cute.copy(
+                                    thr_copy_AIdx,
+                                    tAgAIdx,
+                                    tAsAIdx[None, None, stage_idx],
+                                    pred=tApAIdx_m,
+                                )
+                            else:
+                                # cp.async with pred=False still zero-fills dst smem; skip
+                                # excess lanes so they never write past this stage.
+                                for m in cutlass.range(tAsAIdx.shape[1], unroll_full=True):
+                                    if tAcAIdx[0, m] < prefetch_dim:
+                                        cute.copy(
+                                            thr_copy_AIdx,
+                                            tAgAIdx[None, m],
+                                            tAsAIdx[None, m, stage_idx],
+                                            pred=tApAIdx_m[None, m],
+                                        )
                         a_prefetch_pipeline.producer_commit(a_prefetch_producer_state)
                         a_prefetch_producer_state.advance()
                     else:
@@ -1767,26 +1812,49 @@ class GemmSm100(GemmTmaBase):
                         k_tile_cnt = cute.ceil_div(len_k, tile_K)
                         for k_tile in cutlass.range(k_tile_cnt - 1, unroll=1):
                             a_prefetch_pipeline.producer_acquire(a_prefetch_producer_state)
-                            cute.copy(
-                                thr_copy_AIdx,
-                                tAgAIdx[None, None, k_tile],
-                                tAsAIdx[None, None, a_prefetch_producer_state.index],
-                            )
+                            stage_idx = a_prefetch_producer_state.index
+                            if const_expr(is_even_prefetch):
+                                cute.copy(
+                                    thr_copy_AIdx,
+                                    tAgAIdx[None, None, k_tile],
+                                    tAsAIdx[None, None, stage_idx],
+                                )
+                            else:
+                                for m in cutlass.range(tAsAIdx.shape[1], unroll_full=True):
+                                    if tAcAIdx[0, m] < prefetch_dim:
+                                        cute.copy(
+                                            thr_copy_AIdx,
+                                            tAgAIdx[None, m, k_tile],
+                                            tAsAIdx[None, m, stage_idx],
+                                        )
                             a_prefetch_pipeline.producer_commit(a_prefetch_producer_state)
                             a_prefetch_producer_state.advance()
                         if 0 < k_tile_cnt:
                             k_tile = k_tile_cnt - 1
                             k_limit = len_k - k_tile * tile_K
+                            if const_expr(not is_even_prefetch):
+                                k_limit = min(k_limit, prefetch_dim)
                             tApAIdx_k = cute.make_rmem_tensor((1, tAsAIdx.shape[1]), Boolean)
                             for m in cutlass.range(tAsAIdx.shape[1], unroll_full=True):
                                 tApAIdx_k[0, m] = tAcAIdx[0, m] < k_limit
                             a_prefetch_pipeline.producer_acquire(a_prefetch_producer_state)
-                            cute.copy(
-                                thr_copy_AIdx,
-                                tAgAIdx[None, None, k_tile],
-                                tAsAIdx[None, None, a_prefetch_producer_state.index],
-                                pred=tApAIdx_k,
-                            )
+                            stage_idx = a_prefetch_producer_state.index
+                            if const_expr(is_even_prefetch):
+                                cute.copy(
+                                    thr_copy_AIdx,
+                                    tAgAIdx[None, None, k_tile],
+                                    tAsAIdx[None, None, stage_idx],
+                                    pred=tApAIdx_k,
+                                )
+                            else:
+                                for m in cutlass.range(tAsAIdx.shape[1], unroll_full=True):
+                                    if tAcAIdx[0, m] < prefetch_dim:
+                                        cute.copy(
+                                            thr_copy_AIdx,
+                                            tAgAIdx[None, m, k_tile],
+                                            tAsAIdx[None, m, stage_idx],
+                                            pred=tApAIdx_k[None, m],
+                                        )
                             a_prefetch_pipeline.producer_commit(a_prefetch_producer_state)
                             a_prefetch_producer_state.advance()
                     # Advance to next tile
@@ -2380,7 +2448,6 @@ class GemmSm100(GemmTmaBase):
                     sAIdx,
                     dma_warp_idx,
                     num_warps=self.num_ab_load_warps,
-                    limit_m=len_m - tile_coord_mnkl[0] * self.cta_tile_shape_mnk[0],
                 )
             elif const_expr(varlen_k):
                 copy_A, prefetch_A = copy_utils.gather_k_get_tma_copy_fn(
@@ -3026,13 +3093,13 @@ class GemmSm100(GemmTmaBase):
         return consumer_arrive_cnt
 
     @cute.jit
-    def make_a_prefetch_pipeline(self) -> pipeline.PipelineAsync:
-        producer_cnt = 32
-        # One cp.async producer warp, all-thread arrives (cp.async.mbarrier.arrive per lane).
+    def make_a_prefetch_pipeline(self, varlen_m: bool) -> pipeline.PipelineAsync:
+        prefetch_neg1 = const_expr(varlen_m and self.use_tma_gather)
+        producer_cnt = 1 if const_expr(prefetch_neg1) else 32
         pipeline_checks.check_arrive_count(
             "sm100 a_prefetch_pipeline.producer",
             producer_cnt,
-            pipeline_checks.async_thread_arrives(1, per_warp=False),
+            pipeline_checks.async_thread_arrives(1, per_warp=prefetch_neg1),
             num_prefetch_warps=1,
         )
         a_prefetch_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, producer_cnt)
@@ -3050,6 +3117,19 @@ class GemmSm100(GemmTmaBase):
         a_prefetch_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, consumer_arrive_cnt
         )
+        if const_expr(prefetch_neg1):
+            # One prefetch warp writing sAIdx via generic STS; elect_one_commit issues
+            # sync_warp + single mbarrier.arrive.release.cta after all 32 lanes store.
+            return QuackPipelineAsync.create(
+                num_stages=self.a_prefetch_stage,
+                producer_group=a_prefetch_producer_group,
+                consumer_group=a_prefetch_consumer_group,
+                defer_sync=True,
+                elect_one_commit=True,
+                syncwarp_before_commit=True,
+                elect_one_release=elect_one_release,
+                syncwarp_before_release=True,
+            )
         return PipelineCpAsync.create(
             num_stages=self.a_prefetch_stage,
             producer_group=a_prefetch_producer_group,
