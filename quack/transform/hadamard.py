@@ -656,6 +656,50 @@ def _hadamard_warp(
             vals[i] = sign * vals[i] + cute.arch.shuffle_sync_bfly(vals[i], offset=offset)
 
 
+def _exchange_swizzle_params(
+    bit_shift: int, log_threads_per_transform: int
+) -> tuple[int, int, int]:
+    """Return `(B, M, S)` for the fp32 SMEM XOR swizzle in `exchange()`.
+
+    Guarantees 0 intra-warp bank conflicts for warp-or-larger transforms
+    (`threads_per_transform >= 32`, i.e. `log_threads_per_transform >= 5`, which holds for
+    every default `N > 128` plan; custom sub-warp `ept` schedules pack multiple rows into one
+    warp with 32-aligned row bases, which a row-local swizzle cannot fix).
+
+    fp32 SMEM has 32 = 2^5 four-byte banks (word-index bits `[0..4]`, byte address `[2..6]`):
+    - Keep bits `[0..M-1]` (`M = min(2, bit_shift)`) untouched so loads vectorize as `2^M` floats
+      (`LDS.128` for `M=2`, `LDS.64` for `M=1`). A load phase has `2^(5-M)` lanes whose varying
+      lane bits `l_0..l_{4-M}` sit at `[bit_shift .. bit_shift + 4 - M]` in `smem_load_base`.
+    - When `bit_shift <= 5`, the low `5 - bit_shift` lane bits are already in bank bits
+      `[bit_shift..4]`, while the remaining `B = bit_shift - M` lane bits wrap past bit 4
+      starting at bit 5. XORing `[5 .. 5+B-1]` into `[M .. M+B-1]` needs `S = 5 - M`
+      (e.g. N=256/8192 `bit_shift=3` -> `Swizzle(1,2,3)`; N=512 `bit_shift=4` -> `Swizzle(2,2,3)`).
+    - When `bit_shift > 5` (e.g. N=16384, `ept=64`, `bit_shift=6`), all `B = 5 - M` varying
+      lane bits start at bit `bit_shift` (bits `[5..bit_shift-1]` are in `v_lo`, not `tidx`),
+      so XORing `[bit_shift .. bit_shift+B-1]` into `[M .. 4]` needs `S = bit_shift - M`
+      (`Swizzle(3,2,4)`). Using `S = 5 - M` here would XOR `v_lo[5]` into `v_lo[2]`, breaking
+      `sX_load`'s layout in `autovec_copy`.
+    - Combined: `S = max(5, bit_shift) - M`, so source bits start at `M + S >= 5`. This also
+      keeps `sX_store` (`STS.32`, lane bits in `[0..4]`) conflict-free since bits `>= 5` are
+      constant across a warp.
+    """
+    log_vecsize = min(2, bit_shift)  # vectorize 4 elements during load, unless bit_shift < 2
+    swizzle_bits = max(0, min(5, bit_shift, log_threads_per_transform) - log_vecsize)
+    swizzle_shift = max(5, bit_shift) - log_vecsize
+    return swizzle_bits, log_vecsize, swizzle_shift
+
+
+def _chunked_swizzle_params(
+    chunk_size: int, num_warps: int, warp_size: int = 32
+) -> tuple[int, int, int]:
+    """Return `(B, M, S)` for the bank-conflict-free SMEM XOR swizzle in chunked exchange."""
+    log_warp_size = _log2_exact(warp_size, "warp_size")
+    log_num_warps = _log2_exact(num_warps, "num_warps")
+    log_vec = _log2_exact(min(4, chunk_size), "vec")
+    swizzle_bits = min(log_warp_size - log_vec, log_num_warps)
+    return swizzle_bits, log_vec, log_warp_size
+
+
 @cute.jit
 def exchange(
     vals: cute.Tensor,  # size ept
@@ -687,9 +731,10 @@ def exchange(
         stride=(radix, (1, threads_per_transform * radix)),
     )
 
-    log_vecsize = min(2, bit_shift)  # vectorize 4 elements during load, unless bit_shift < 2
-    log_threads_in_phase = min(5, bit_shift, log_threads_per_transform) - log_vecsize
-    swizzle = cute.make_swizzle(log_threads_in_phase, log_vecsize, 5 - log_vecsize)
+    swizzle_bits, log_vecsize, swizzle_shift = const_expr(
+        _exchange_swizzle_params(bit_shift, log_threads_per_transform)
+    )
+    swizzle = cute.make_swizzle(swizzle_bits, log_vecsize, swizzle_shift)
     smem_store_layout = cute.make_composed_layout(swizzle, 0, smem_store_base)
     smem_load_layout = cute.make_composed_layout(swizzle, 0, smem_load_base)
     smem_store = cute.make_tensor(smem.iterator, smem_store_layout)
@@ -747,20 +792,21 @@ def _hadamard_cross_warp_chunked(
     lanes_per_group = const_expr(warp_size // num_warps)
 
     vec = const_expr(min(4, chunk_size))
-    log_vec = const_expr(_log2_exact(vec, "vec"))
     num_vecs = const_expr(chunk_size // vec)
 
     # Same XOR bank-swizzle idea as `exchange()`: keep the `log_vec` vector bits
     # untouched (`STS.128`/`LDS.128` when vec=4) and XOR `B` bits of the outer
     # transposed axis (`mode3`) into the bank-group bits `[log_vec..4]`. Here
-    # `S = log_warp_size` (5) rather than `exchange()`'s `bit_shift - log_vec`
+    # `S = log_warp_size` (5) rather than `exchange()`'s `max(5, bit_shift) - log_vecsize`
     # because `(mode1, lane_hi)` occupies all 5 warp bits above `vec` instead of
     # sharing them with `radix`. That makes `bits[log_vec..4] = (lane_hi, mode1 ^ mode3)`
     # identical for `s_store` `(lane_lo, warp)` and `s_trans` `(warp, lane_lo)`:
     # with `warp` constant across a warp and `lane` sweeping `0..31`, every
     # `(32 // vec)`-lane phase hits all 32 4B banks with 0 conflicts.
-    swizzle_bits = const_expr(min(log_warp_size - log_vec, log_num_warps))
-    swizzle = cute.make_swizzle(swizzle_bits, log_vec, log_warp_size)
+    swizzle_bits, log_vec, swizzle_shift = const_expr(
+        _chunked_swizzle_params(chunk_size, num_warps, warp_size)
+    )
+    swizzle = cute.make_swizzle(swizzle_bits, log_vec, swizzle_shift)
     smem_base = cute.make_layout((vec, num_warps, lanes_per_group, num_warps, num_vecs))
     smem_layout = cute.make_composed_layout(swizzle, 0, smem_base)
     smem_view = cute.make_tensor(smem.iterator, smem_layout)
