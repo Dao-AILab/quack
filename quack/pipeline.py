@@ -1,12 +1,13 @@
 # Copyright (c) 2025-2026, Tri Dao.
 
+from contextlib import nullcontext
 from typing import Optional
 from dataclasses import dataclass
 
 import cutlass.cute as cute
 from cutlass import Boolean, Int32, const_expr
 from cutlass.cutlass_dsl import if_generate, and_, dsl_user_op
-from cutlass.cute.typing import Int, Pointer
+from cutlass.cute.typing import Pointer
 from cutlass.experimental import primitives as prims
 from cutlass.pipeline import PipelineState
 from cutlass.pipeline import Agent, CooperativeGroup, PipelineOp
@@ -19,6 +20,14 @@ from cutlass.pipeline import PipelineTmaStore as PipelineTmaStoreOg
 from cutlass.pipeline import PipelineTmaUmma as PipelineTmaUmmaOg
 from cutlass.pipeline import PipelineUmmaAsync as PipelineUmmaAsyncOg
 from cutlass.pipeline import PipelineAsyncUmma as PipelineAsyncUmmaOg
+
+from quack.sync.mbarrier import (
+    ClusterProxy,
+    _validate_cluster_proxy,
+    fence_sync_restrict,
+    mbarrier_arrive_release_cluster,
+    mbarrier_wait_cluster,
+)
 
 
 # ── Shared helpers ───────────────────────────────────────────────────────────
@@ -35,58 +44,6 @@ def _override_create(parent_cls, child_cls):
         return obj
 
     return create
-
-
-@dsl_user_op
-def mbarrier_arrive_release_cluster(
-    mbar_ptr: Pointer, peer_cta_rank_in_cluster: Int, *, loc=None, ip=None
-) -> None:
-    """Arrive on a peer CTA's mbarrier with cluster-scope release semantics.
-
-    cute.arch.mbarrier_arrive with a peer rank emits mbarrier.arrive with the default
-    .release.cta semantics, which does not order this CTA's smem writes with the peer
-    CTA's reads of them (e.g. a 2-CTA tcgen05.mma reading our smem over DSMEM). Emit
-    fence.release.sync_restrict::shared::cta.cluster followed by
-    mbarrier.arrive.relaxed.cluster.shared::cluster instead: the fence releases all smem
-    writes this thread has observed at cluster scope, and a cluster-scope acquire of the
-    barrier phase on the consumer side (mbarrier_test_wait_acquire_cluster) completes the
-    release-acquire relation. This is the cheaper form of mbarrier.arrive.release.cluster,
-    which lowers to MEMBAR.GPU.
-    """
-    prims.fence_sync_restrict(prims.MemOrder.RELEASE, loc=loc, ip=ip)
-    remote_ptr = prims.mapa(
-        mbar_ptr.to_llvm_ptr(loc=loc, ip=ip), peer_cta_rank_in_cluster, loc=loc, ip=ip
-    )
-    prims.mbarrier_arrive(remote_ptr, scope=prims.MemScope.CLUSTER, relaxed=True, loc=loc, ip=ip)
-
-
-@dsl_user_op
-def mbarrier_acquire_cluster(mbar_ptr: Pointer, phase: Int, *, loc=None, ip=None) -> None:
-    """Cluster-scope acquire observation of an already-completed mbarrier phase.
-
-    Emits mbarrier.test_wait.parity.acquire.cluster. The regular waits
-    (mbarrier.try_wait.parity) only acquire at cta scope, which cannot pair with a
-    cluster-scope release from another CTA (mbarrier_arrive_release_cluster). Call this
-    after a regular wait on the same (barrier, phase) has already succeeded: the test_wait
-    then observes the completed phase and upgrades the observation to cluster scope.
-    The result must feed control flow, otherwise the test_wait is dead-code-eliminated;
-    branch to a (never-taken) blocking wait so the observation cannot be dropped.
-    """
-    status = prims.mbarrier_wait_parity(
-        mbar_ptr.to_llvm_ptr(loc=loc, ip=ip),
-        phase,
-        prims.MBarrierWait.TEST,
-        scope=prims.MBarrierScope.CLUSTER,
-        order=prims.MemOrder.ACQUIRE,
-        loc=loc,
-        ip=ip,
-    )
-    if_generate(
-        status == 0,
-        lambda: cute.arch.mbarrier_wait(mbar_ptr, phase, loc=loc, ip=ip),
-        loc=loc,
-        ip=ip,
-    )
 
 
 def _make_state(index: Int32, phase: Int32) -> PipelineState:
@@ -248,6 +205,138 @@ class PipelineAsync(_PipelineIndexPhaseMixin, PipelineAsyncOg):
         )
 
 
+# ── PipelineClusterAsync ─────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class PipelineClusterAsync(PipelineAsync):
+    """1-to-N cluster broadcast pipeline (e.g. TileScheduler STAS or multicast CLC).
+
+    One producer CTA broadcasts into every peer CTA's local smem via transaction-armed
+    barriers (STAS or multicast CLC), and consumers across all CTAs in the cluster
+    release the producer CTA's empty barrier (at rank ``consumer_mask``).
+
+    Uses cluster-scope restricted shared-memory fences + relaxed cluster mbarrier ops
+    (``quack.sync.mbarrier``) instead of ``PipelineAsync``'s CTA-scope ops:
+
+    - ``proxy="generic"``: STAS broadcast (generic-proxy writer & reader) — generic
+      shared::cluster acquire/release on both full and empty barriers.
+    - ``proxy="async"``: multicast CLC (async-proxy writer, generic-proxy reader) —
+      generic shared::cluster acquire on full wait, and directed async::generic proxy
+      release/acquire on the empty (WAR) handoff.
+    """
+
+    _proxy: ClusterProxy = "generic"
+
+    @staticmethod
+    def create(
+        *args,
+        proxy: ClusterProxy = "generic",
+        elect_one_release: bool = False,
+        **kwargs,
+    ):
+        _validate_cluster_proxy(proxy)
+        # PipelineAsyncOg.create(defer_sync=False) only syncs at CTA scope;
+        # cluster pipelines need a cluster barrier after mbarrier init.
+        caller_defer_sync = kwargs.get("defer_sync", False)
+        if not caller_defer_sync:
+            kwargs = {**kwargs, "defer_sync": True}
+        obj = PipelineAsyncOg.create(*args, **kwargs)
+        if obj.consumer_mask is None:
+            raise ValueError(
+                "PipelineClusterAsync requires consumer_mask (target CTA rank in cluster)"
+            )
+        if not caller_defer_sync:
+            cute.arch.mbarrier_init_fence()
+            agent_sync(Agent.ThreadBlockCluster, is_relaxed=True)
+        object.__setattr__(obj, "__class__", PipelineClusterAsync)
+        object.__setattr__(obj, "_elect_one_commit", False)
+        object.__setattr__(obj, "_syncwarp_before_commit", True)
+        object.__setattr__(obj, "_elect_one_release", elect_one_release)
+        object.__setattr__(obj, "_syncwarp_before_release", True)
+        object.__setattr__(obj, "_proxy", proxy)
+        return obj
+
+    @dsl_user_op
+    def producer_acquire(
+        self,
+        state: PipelineState,
+        try_acquire_token: Optional[Boolean] = None,
+        *,
+        loc=None,
+        ip=None,
+    ):
+        assert try_acquire_token is None, (
+            "CTA-scope try_acquire_token cannot skip cluster-scope acquire"
+        )
+        mbarrier_wait_cluster(
+            self.sync_object_empty.get_barrier(state.index, loc=loc, ip=ip),
+            state.phase,
+            proxy=self._proxy,
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def producer_commit(self, state: PipelineState, *, loc=None, ip=None):
+        raise NotImplementedError(
+            "PipelineClusterAsync commits via transaction-armed STAS/CLC "
+            "(mbarrier_arrive_and_expect_tx_cluster), not producer_commit"
+        )
+
+    @dsl_user_op
+    def consumer_wait(
+        self,
+        state: PipelineState,
+        try_wait_token: Optional[Boolean] = None,
+        *,
+        loc=None,
+        ip=None,
+    ):
+        assert try_wait_token is None, "CTA-scope try_wait_token cannot skip cluster-scope acquire"
+        # Consumer reads local smem in the generic proxy (for both STAS and CLC),
+        # so full-barrier RAW acquire is always generic-proxy shared::cluster.
+        mbarrier_wait_cluster(
+            self.sync_object_full.get_barrier(state.index, loc=loc, ip=ip),
+            state.phase,
+            proxy="generic",
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def consumer_release(self, state: PipelineState, *, loc=None, ip=None):
+        with ip if ip is not None else nullcontext():
+            empty_bar = self.sync_object_empty.get_barrier(state.index, loc=loc)
+            if const_expr(self._elect_one_release):
+                # Always sync_warp before an elected cluster release: non-elected lanes'
+                # smem reads need a warp-wide memory-ordering edge before the elected
+                # lane's release fence and remote arrive (convergence alone is insufficient).
+                cute.arch.sync_warp(loc=loc)
+                fence_sync_restrict(prims.MemOrder.RELEASE, self._proxy, loc=loc)
+                with cute.arch.elect_one(loc=loc):
+                    mbarrier_arrive_release_cluster(
+                        empty_bar,
+                        self.consumer_mask,
+                        proxy=self._proxy,
+                        fence=False,
+                        loc=loc,
+                    )
+            else:
+                mbarrier_arrive_release_cluster(
+                    empty_bar,
+                    self.consumer_mask,
+                    proxy=self._proxy,
+                    loc=loc,
+                )
+
+    @dsl_user_op
+    def producer_tail(self, state: PipelineState, *, loc=None, ip=None):
+        for _ in range(self.num_stages):
+            self.producer_acquire(state, loc=loc, ip=ip)
+            state.advance(loc=loc, ip=ip)
+
+
 # ── PipelineCpAsync ──────────────────────────────────────────────────────────
 
 
@@ -347,7 +436,7 @@ class PipelineTmaAsync(_PipelineIndexPhaseMixin, PipelineTmaAsyncOg):
 
 
 @dataclass(frozen=True)
-class PipelineStasAsync(PipelineAsyncOg):
+class PipelineStasAsync(PipelineClusterAsync):
     """Pipeline for a symmetric all-to-all cluster exchange via st.async (STAS).
 
     Models the reduction-buffer exchange of persistent cluster kernels (e.g.
@@ -357,27 +446,18 @@ class PipelineStasAsync(PipelineAsyncOg):
     then reads its own buffer(s) and multicast-releases every peer's empty
     barrier.
 
-    Differences from the stock split-agent pipelines:
+    Inherits cluster-scope ``producer_acquire``, ``consumer_wait``, and
+    ``producer_tail`` from :class:`PipelineClusterAsync` (with ``_proxy="generic"``
+    since ``st.async`` operates in the generic proxy, PTX §9.7.10.12), overriding
+    only ``create`` (ergonomic ``(num_stages, num_warps, cluster_n)`` setup) and
+    ``consumer_release`` (all-to-all ``lane_idx < cluster_n`` remote release instead
+    of releasing a single ``consumer_mask`` rank).
 
-    - The full barrier is a transaction barrier armed and credited inside the
-      data path (quack.reduce.cluster_reduce issues arrive_and_expect_tx and
-      the STAS stores, and waits on it with ``state.phase``), so
-      producer_commit is a no-op and producer_get_barrier hands the raw
-      barrier to the STAS issuer.
-    - Sync slots are decoupled from data slots: a stage owns ONE (full, empty)
-      barrier pair, which may guard several reduction-buffer slots — the
-      issuer arms the barrier with the combined byte count and one wait covers
-      them all (LayerNorm bwd reduces sum(x_hat * wdy) and sum(wdy) per stage
-      through one barrier this way). Buffer-slot indexing is the kernel's
-      concern; the pipeline only tracks stages and phases.
-    - consumer_release arrives with one lane per warp on each peer CTA; the
-      empty barriers are initialized with num_warps * cluster_n arrives to
-      match. The caller must fence the async proxy (which the STAS writes
-      travel) before releasing — proxy ordering is the data path's concern,
-      like the tx arming.
-
-    This is close to PipelineTmaAsync with the transaction arming moved into
-    the data path and point-to-point signaling replaced by all-to-all.
+    Sync slots are decoupled from data slots: a stage owns ONE (full, empty)
+    barrier pair, which may guard several reduction-buffer slots — the issuer
+    arms the barrier with the combined byte count and one wait covers them all
+    (LayerNorm bwd reduces ``sum(x_hat * wdy)`` and ``sum(wdy)`` per stage
+    through one barrier this way).
     """
 
     cluster_n: int = 1
@@ -420,68 +500,29 @@ class PipelineStasAsync(PipelineAsyncOg):
             num_stages,
             None,
             None,
-            cluster_n,
+            cluster_n=cluster_n,
         )
-
-    @dsl_user_op
-    def producer_acquire(
-        self,
-        state: PipelineState,
-        try_acquire_token: Optional[Boolean] = None,
-        *,
-        loc=None,
-        ip=None,
-    ):
-        """Wait until every peer has released this stage. Arming the transaction
-        barrier is left to the STAS issuer (see class docstring)."""
-        self.sync_object_empty.wait(state.index, state.phase, loc=loc, ip=ip)
 
     @dsl_user_op
     def producer_commit(self, state: PipelineState, *, loc=None, ip=None):
         """No-op: the STAS transactions complete the full barrier."""
         pass
 
-    def producer_get_barrier(self, state: PipelineState) -> Pointer:
-        """Full (transaction) barrier of the stage, for arrive_and_expect_tx + STAS."""
-        return self.sync_object_full.get_barrier(state.index)
-
-    @dsl_user_op
-    def consumer_wait(
-        self,
-        state: PipelineState,
-        try_wait_token: Optional[Boolean] = None,
-        *,
-        loc=None,
-        ip=None,
-    ):
-        """Wait for the STAS transactions of this stage. Unused when the STAS
-        issuer performs the wait itself (cluster_reduce does)."""
-        self.sync_object_full.wait(state.index, state.phase, loc=loc, ip=ip)
-
     @dsl_user_op
     def consumer_release(self, state: PipelineState, *, loc=None, ip=None):
         # One lane per warp arrives on each peer (cheaper than all-lane arrives;
-        # empty arrive counts match). The caller must fence the async proxy first.
-        cute.arch.sync_warp()
-        lane_idx = cute.arch.lane_idx()
-        if_generate(
-            lane_idx < self.cluster_n,
-            lambda: self.sync_object_empty.arrive(state.index, lane_idx, loc=loc, ip=ip),
-            loc=loc,
-            ip=ip,
-        )
-
-    @dsl_user_op
-    def producer_tail(self, state: PipelineState, *, loc=None, ip=None):
-        """Prevent the CTA from exiting (invalidating its smem barriers for peer
-        STAS) while peers may still be arriving. ``state`` points at the next
-        useful stage; wait on ALL stages, like PipelineAsync.producer_tail —
-        the remote empty arrives are .release.cta scope, so a cluster observer
-        gets no ordering between arrives to different barriers and draining
-        only the last-used stage would race a still-in-flight earlier arrive."""
-        for _ in range(self.num_stages):
-            self.sync_object_empty.wait(state.index, state.phase, loc=loc, ip=ip)
-            state.advance(loc=loc, ip=ip)
+        # empty arrive counts match). Fence across all lanes before the lane-predicated
+        # relaxed cluster arrive so every lane's local smem reads are released.
+        with ip if ip is not None else nullcontext():
+            cute.arch.sync_warp(loc=loc)
+            fence_sync_restrict(prims.MemOrder.RELEASE, "generic", loc=loc)
+            lane_idx = cute.arch.lane_idx(loc=loc)
+            empty_bar = self.sync_object_empty.get_barrier(state.index, loc=loc)
+            if_generate(
+                lane_idx < self.cluster_n,
+                lambda: mbarrier_arrive_release_cluster(empty_bar, lane_idx, fence=False, loc=loc),
+                loc=loc,
+            )
 
 
 # ── PipelineTmaStore ────────────────────────────────────────────────────────

@@ -1416,9 +1416,8 @@ class RMSNormBackward(ReductionBase):
                 )
 
             if const_expr(self.cluster_n > 1):
-                # The STAS stores travel the async proxy; fence before releasing so
-                # peers' subsequent writes to the slot cannot pass our reads.
-                cute.arch.fence_view_async_shared()
+                # PipelineStasAsync.consumer_release fences local smem reads at cluster
+                # scope before signaling peers' empty barriers.
                 pipeline_reduce.consumer_release(cons_state_reduce)
 
             if const_expr(self.reload_wdy == "smem"):
