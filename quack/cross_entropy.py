@@ -31,6 +31,17 @@ from quack.cute_dsl_utils import max_cluster_size, torch2cute_dtype_map
 from cutlass import Arch
 
 
+def encode_target(target_raw, elem_ty, ignore_index, limit) -> Int32:
+    """Label state as one Int32: >= 0 a class in [0, limit), -1 ``ignore_index``, -2 any other
+    label. Compares in the label's own width, so an int64 label is not truncated first."""
+    u_ty = Uint64 if const_expr(elem_ty == Int64) else Uint32
+    ignored = target_raw == elem_ty(ignore_index)
+    in_range = u_ty(target_raw) < u_ty(limit)
+    return cutlass.select_(
+        ignored, Int32(-1), cutlass.select_(in_range, Int32(target_raw), Int32(-2))
+    )
+
+
 class CrossEntropy(ReductionBase):
     def __init__(
         self,
@@ -188,7 +199,6 @@ class CrossEntropy(ReductionBase):
 
         # Issue mTarget[row] and cp.async(mX -> sX) back-to-back under one row guard so cp.async
         # is never stalled on mTarget[row]'s load scoreboard before commit_group().
-        u_target_ty = Uint64 if const_expr(mTarget.element_type == Int64) else Uint32
         use_async = const_expr(vecsize * mX.element_type.width >= 32)
         row = tXcX[0][0]
         target_raw = mTarget.element_type(ignore_index)
@@ -203,9 +213,7 @@ class CrossEntropy(ReductionBase):
         target = Int32(-1)
         target_weight = Float32.zero
         if row < shape[0]:
-            if target_raw != mTarget.element_type(ignore_index):
-                in_range = Boolean(u_target_ty(target_raw) < u_target_ty(target_limit))
-                target = Int32(target_raw) if in_range else Int32(-2)
+            target = encode_target(target_raw, mTarget.element_type, ignore_index, target_limit)
             if const_expr(mWeight is not None):
                 if target >= Int32(0):
                     target_weight = Float32(mWeight[target])
@@ -633,15 +641,15 @@ class CrossEntropyBackward:
         )
         copy = partial(copy_utils.copy, pred=tXpX)
 
+        # The forward's label encoding (-1 / an OOB row: zero grad, -2: NaN grad, matching the
+        # forward's NaN loss); mWeight is only read for a valid class.
         row = tXcX[0][0]
-        target = Int32.zero
+        target = Int32(-1)
         target_weight = Float32.zero
         if row < shape[0]:
-            target = Int32(mTarget[row])
+            target = encode_target(mTarget[row], mTarget.element_type, ignore_index, shape[1])
             if const_expr(mWeight is not None):
-                # Gate on target != ignore_index: ignore_index may be negative
-                # (PyTorch default -100), and indexing mWeight at that offset is OOB.
-                if target != ignore_index:
+                if target >= Int32(0):
                     target_weight = Float32(mWeight[target])
             else:
                 target_weight = 1.0
@@ -660,10 +668,11 @@ class CrossEntropyBackward:
         dloss = Float32.zero
         lse = Float32.zero
         if row < shape[0]:
-            should_ignore = Boolean(target == ignore_index)
-            # dloss is set to 0 if this index should be ignored
-            if not should_ignore:
+            # dloss stays 0 if this index should be ignored, and poisons the row if it is invalid
+            if target >= Int32(0):
                 dloss = Float32(mDLoss[row])
+            elif target == Int32(-2):
+                dloss = Float32(math.nan)
             lse = Float32(mLSE[row])
 
         log2_e = math.log2(math.e)

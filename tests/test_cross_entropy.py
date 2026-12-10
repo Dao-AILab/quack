@@ -766,3 +766,25 @@ def test_cross_entropy_target_logit_aliasing_and_invalid_targets():
     cross_entropy_fwd_out(x_oob_work2, t_oob, x_oob, loss_oob_tl, None, x_oob_work2, w_oob, -100)
     assert torch.isfinite(loss_oob_tl[0]) and loss_oob_tl[5] == 0.0
     assert torch.isnan(loss_oob_tl[1:5]).all()
+
+
+def test_cross_entropy_bwd_invalid_targets():
+    """The backward classifies labels like the forward: -1, N and an int64 label that aliases a
+    class once truncated get a NaN gradient row; valid and ignored rows are unaffected."""
+    N, ignore_index = 1000, -100
+    torch.random.manual_seed(0)
+    target = torch.tensor([3, ignore_index, -1, N, (1 << 32) + 5, 7], device="cuda")
+    invalid = torch.tensor([False, False, True, True, True, False], device="cuda")
+    x = 0.1 * torch.randn(target.shape[0], N, device="cuda")
+    weight = torch.rand(N, device="cuda") + 0.5
+    dloss = torch.randn(target.shape[0], device="cuda")
+    dx = cross_entropy_bwd(
+        x, target, dloss, torch.logsumexp(x, dim=-1), weight=weight, ignore_index=ignore_index
+    )
+    x_ref = x[~invalid].requires_grad_(True)
+    loss_ref = F.cross_entropy(
+        x_ref, target[~invalid], weight=weight, reduction="none", ignore_index=ignore_index
+    )
+    (dx_ref,) = torch.autograd.grad(loss_ref, x_ref, grad_outputs=dloss[~invalid])
+    assert torch.isnan(dx[invalid]).all()
+    torch.testing.assert_close(dx[~invalid], dx_ref, atol=1e-5, rtol=1e-5)
