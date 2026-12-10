@@ -615,8 +615,12 @@ class TransformADropout(TransformA):
         rounds = self.mod.rounds
         tile_k_mult64 = const_expr(tile_k % 64 == 0)
         # Number of canonical 64-k keep-mask words produced per cache block:
-        #   b=1 -> 4 words (1 Philox / 4x64-k), b=2 -> 2 words, b>=3 -> 1 word.
-        blk_shift = const_expr(2 if b_planes == 1 else (1 if b_planes == 2 else 0))
+        #   b=1 -> 4 words (1 Philox / 4x64-k), b=2 -> 2 words.
+        #   b>=3 -> 2 words on SM90 cooperative (2-tile batching: 2x Philox ILP
+        #   under the async WGMMA queue + zero-RNG odd spans, 0 spills), 1 word
+        #   on SM90 pingpong (register-tight single MMA WG) and SM120 (sync warp-MMA).
+        batch2 = const_expr(b_planes >= 3 and gemm.arch == 90 and not gemm.pingpong)
+        blk_shift = const_expr(2 if b_planes == 1 else (1 if (b_planes == 2 or batch2) else 0))
         words_per_blk = const_expr(1 << blk_shift)
         uses_cache = const_expr(words_per_blk > 1 or not tile_k_mult64)
         self._uses_cache = uses_cache
@@ -672,7 +676,7 @@ class TransformADropout(TransformA):
                             w0, w1 = xw[0, ma], xw[1, ma]
                             if blk != prev_blk:
                                 w0, w1 = rng.gen_mask_words(
-                                    blk, gm[ma], q_val, key_val, b_planes, k_bits, rounds
+                                    blk, gm[ma], q_val, key_val, b_planes, k_bits, rounds, batch2
                                 )
                             xw[0, ma], xw[1, ma] = w0, w1
                             cur_w[ma] = w1 if (k64 & 1) != 0 else w0

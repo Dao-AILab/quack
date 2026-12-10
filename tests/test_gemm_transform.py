@@ -886,7 +886,9 @@ def _philox4x32_7_py(ctr64: int, key64: int) -> tuple[int, int, int, int]:
     return c0, c1, c2, c3
 
 
-def _dropout_mask_oracle(m_dim: int, k_dim: int, seed: int, offset: int, p: float) -> torch.Tensor:
+def _dropout_mask_oracle(
+    m_dim: int, k_dim: int, seed: int, offset: int, p: float, m_offset: int = 0
+) -> torch.Tensor:
     """Independent scalar Python oracle for the canonical bit-plane dropout mask."""
     from quack.operand_transform.rng import PHILOX_OFFSET_MIX, bitplane_params
 
@@ -926,8 +928,9 @@ def _dropout_mask_oracle(m_dim: int, k_dim: int, seed: int, offset: int, p: floa
         return w
 
     for m in range(m_dim):
-        gm = (m // 16) * 8 + (m % 8)
-        v1 = (m // 8) % 2
+        mr = m + m_offset
+        gm = (mr // 16) * 8 + (mr % 8)
+        v1 = (mr // 8) % 2
         for k in range(k_dim):
             k64 = k // 64
             q = (k % 8) // 2
@@ -990,7 +993,7 @@ def test_dropout_bitplane_multiwave_and_tile_k128(p):
     assert torch.equal(D_mw, D_tk128), f"tile_K=128 mismatch for p={p}"
 
 
-@pytest.mark.parametrize("p", [0.5, 0.25, 0.125])
+@pytest.mark.parametrize("p", [0.5, 0.25, 0.125, 0.1])
 def test_dropout_bitplane_odd_split_k_and_pingpong(p):
     """Non-aligned split-k (k=384, tile_k=64 -> 6 k-tiles; split 1 starts at k_tile_start=3)
     exercises cache reset, plus pingpong parity."""
@@ -998,6 +1001,56 @@ def test_dropout_bitplane_odd_split_k_and_pingpong(p):
     A_odd = (torch.randn(256, 384, device="cuda", dtype=torch.bfloat16).abs() + 0.1) / 8
     D_s1 = _dropout_via_identity(A_odd, 19, 7, p, split_k=1)
     D_s2 = _dropout_via_identity(A_odd, 19, 7, p, split_k=2)
+    ref_odd = _dropout_mask_oracle(256, 384, 19, 7, p).to("cuda")
+    assert torch.equal(D_s1 != 0, ref_odd), f"oracle mismatch on k=384 for p={p}"
     assert torch.equal(D_s1, D_s2), f"odd split_k mask mismatch for p={p}"
     D_pp = _dropout_via_identity(A_odd, 19, 7, p, pingpong=True)
     assert torch.equal(D_s1, D_pp), f"pingpong mask mismatch for p={p}"
+
+
+@pytest.mark.parametrize("p", [0.0625, 0.1])
+def test_dropout_2tile_batching_tk128_mma_m2(p):
+    """Verify tile_K=128 + mma_m>=2 (in-tile b=0 miss -> b=4 hit across multiple m-atoms)."""
+    torch.manual_seed(21)
+    tk128_tile = (256, 128, 128) if _ARCH == 9 else (128, 64, 128)
+    A_tk128 = (torch.randn(512, 256, device="cuda", dtype=torch.bfloat16).abs() + 0.1) / 8
+    D_256 = _dropout_via_identity(A_tk128, 31, 4, p, tile_mnk=tk128_tile)
+    ref_256 = _dropout_mask_oracle(512, 256, 31, 4, p).to("cuda")
+    assert torch.equal(D_256 != 0, ref_256), f"tile_K=128 mma_m>=2 mismatch for p={p}"
+    assert torch.equal(D_256[ref_256], A_tk128[ref_256])
+
+
+def test_dropout_2tile_batching_tail_and_persistent_wave():
+    """Verify 2-tile batching on odd 64-k span counts (k=320), partial last K tile (k=160),
+    and second-wave persistent CTA reuse (>132 M-tiles at short K=64)."""
+    torch.manual_seed(21)
+    for k_dim in (320, 160):
+        A_tail = (torch.randn(256, k_dim, device="cuda", dtype=torch.bfloat16).abs() + 0.1) / 8
+        D_tail = _dropout_via_identity(A_tail, 43, 11, 0.1, tile_mnk=(128, 128, 64))
+        ref_tail = _dropout_mask_oracle(256, k_dim, 43, 11, 0.1).to("cuda")
+        assert torch.equal(D_tail != 0, ref_tail), f"tail/odd-span mismatch for k={k_dim}"
+        assert torch.equal(D_tail[ref_tail], A_tail[ref_tail])
+
+    m_big = 160 * 128
+    A_big = (torch.randn(m_big, 64, device="cuda", dtype=torch.bfloat16).abs() + 0.1) / 8
+    D_big = _dropout_via_identity(A_big, 91, 2, 0.1, tile_mnk=(128, 64, 64))
+    ref_head = _dropout_mask_oracle(256, 64, 91, 2, 0.1).to("cuda")
+    ref_tail_wave = _dropout_mask_oracle(4096, 64, 91, 2, 0.1, m_offset=m_big - 4096).to("cuda")
+    assert torch.equal(D_big[:256] != 0, ref_head), "wave-1 mask mismatch at short K=64"
+    assert torch.equal(D_big[-4096:] != 0, ref_tail_wave), (
+        "wave-2 persistent CTA cache reset failed"
+    )
+    assert torch.equal(D_big[-4096:][ref_tail_wave], A_big[-4096:][ref_tail_wave])
+
+
+@pytest.mark.parametrize("p", [0.125, 0.1])
+def test_dropout_sm120_tile_k32(p):
+    """Verify SM120 tile_K=32 sub-span stepping against the canonical oracle."""
+    if _ARCH != 12:
+        pytest.skip("SM120-only tile_K=32 test")
+    torch.manual_seed(21)
+    for k_dim in (96, 160):
+        A_32 = (torch.randn(256, k_dim, device="cuda", dtype=torch.bfloat16).abs() + 0.1) / 8
+        D_32 = _dropout_via_identity(A_32, 67, 5, p, tile_mnk=(128, 128, 32))
+        ref_32 = _dropout_mask_oracle(256, k_dim, 67, 5, p).to("cuda")
+        assert torch.equal(D_32 != 0, ref_32), f"SM120 tile_K=32 mismatch k={k_dim} p={p}"

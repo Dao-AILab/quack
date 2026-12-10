@@ -16,6 +16,9 @@ across all 32 elements of a 64-k word:
   - ``b = 2`` (``p = 0.25, 0.75``): 1 Philox call covers 2 consecutive 64-k words (4x fewer calls).
   - ``b = 3, 4`` (``p = m/8, m/16``): 1 Philox call per 64-k word (2x fewer calls).
   - ``b = 5..8`` (general ``m/256``): 2 Philox calls per 64-k word.
+On SM90 cooperative mainloops, ``b >= 3`` batches two consecutive 64-k words
+together on even spans (``batch2=True``) for 2x Philox ILP while skipping RNG
+on odd spans, preserving bit-identical masks.
 
 The ``b`` bit-planes are combined into a single 32-bit keep-bitmask word using
 ``ceil((b - 1) / 2)`` 3-input ``LOP3`` instructions (exact keep probability
@@ -107,8 +110,8 @@ def _philox_word(k_word, gm, q, key, rounds: int, *, loc=None, ip=None) -> tuple
 
 
 @dsl_user_op
-def gen_mask_words(
-    blk,
+def _gen_one_mask_word(
+    k64,
     gm,
     q,
     key,
@@ -118,19 +121,45 @@ def gen_mask_words(
     *,
     loc=None,
     ip=None,
-) -> tuple:
-    """Generate the ``words_per_blk`` (4 for b=1, 2 for b=2, 1 for b>=3)
-    32-bit keep-bitmask words for canonical block ``blk`` and row-pair ``gm``."""
+) -> Uint32:
+    """Generate one 32-bit keep-bitmask word for canonical 64-k span ``k64`` (``b_planes >= 3``)."""
     if b_planes <= 4:
+        u = _philox_word(k64, gm, q, key, rounds, loc=loc, ip=ip)
+        return combine_bitplanes(u[:b_planes], k_bits, loc=loc, ip=ip)
+    u0 = _philox_word(k64 << 1, gm, q, key, rounds, loc=loc, ip=ip)
+    u1 = _philox_word((k64 << 1) | 1, gm, q, key, rounds, loc=loc, ip=ip)
+    return combine_bitplanes((u0 + u1)[:b_planes], k_bits, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def gen_mask_words(
+    blk,
+    gm,
+    q,
+    key,
+    b_planes: int,
+    k_bits: tuple,
+    rounds: int,
+    batch2: bool = False,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple:
+    """Generate the ``words_per_blk`` (4 for b=1, 2 for b=2 or batch2, 1 otherwise)
+    32-bit keep-bitmask words for canonical block ``blk`` and row-pair ``gm``."""
+    if b_planes <= 2:
         u = _philox_word(blk, gm, q, key, rounds, loc=loc, ip=ip)
         if b_planes == 1:
             return u
-        if b_planes == 2:
-            return (
-                combine_bitplanes(u[:2], k_bits, loc=loc, ip=ip),
-                combine_bitplanes(u[2:], k_bits, loc=loc, ip=ip),
-            )
-        return (combine_bitplanes(u[:b_planes], k_bits, loc=loc, ip=ip),)
-    u0 = _philox_word(blk << 1, gm, q, key, rounds, loc=loc, ip=ip)
-    u1 = _philox_word((blk << 1) | 1, gm, q, key, rounds, loc=loc, ip=ip)
-    return (combine_bitplanes((u0 + u1)[:b_planes], k_bits, loc=loc, ip=ip),)
+        return (
+            combine_bitplanes(u[:2], k_bits, loc=loc, ip=ip),
+            combine_bitplanes(u[2:], k_bits, loc=loc, ip=ip),
+        )
+    if batch2:
+        return (
+            _gen_one_mask_word(blk << 1, gm, q, key, b_planes, k_bits, rounds, loc=loc, ip=ip),
+            _gen_one_mask_word(
+                (blk << 1) | 1, gm, q, key, b_planes, k_bits, rounds, loc=loc, ip=ip
+            ),
+        )
+    return (_gen_one_mask_word(blk, gm, q, key, b_planes, k_bits, rounds, loc=loc, ip=ip),)
