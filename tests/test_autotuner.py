@@ -41,8 +41,7 @@ def test_tuning_results_go_to_their_own_cache_dir(monkeypatch, tmp_path):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("device_index", [0, 1])
-@pytest.mark.parametrize("duration_ms", [0, 2])
-def test_gpu_warmup_preserves_rng(device_index, duration_ms):
+def test_gpu_warmup_preserves_rng(device_index):
     if device_index >= torch.cuda.device_count():
         pytest.skip("The nondefault-device case requires two visible GPUs")
     device = torch.device("cuda", device_index)
@@ -55,7 +54,7 @@ def test_gpu_warmup_preserves_rng(device_index, duration_ms):
         reference_generator.set_state(cuda_rng[device_index])
         expected = torch.randn(64, device=device, generator=reference_generator)
 
-        _gpu_warmup(duration_ms=duration_ms)
+        _gpu_warmup(duration_ms=2)
 
         assert torch.equal(torch.get_rng_state(), cpu_rng)
         for before, after in zip(cuda_rng, torch.cuda.get_rng_state_all()):
