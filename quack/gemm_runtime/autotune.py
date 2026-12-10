@@ -396,7 +396,6 @@ def _config_space(mod, device, transform_a=None):
                 or any(not getattr(op, "optional", False) for op in mod.sinks.values())
             )
         )
-        and not c.use_tma_gather
         and (c.split_k is None or c.split_k == 1)
     ]
     if (
@@ -658,6 +657,7 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
             sfd=sfd,
             sfd_col=sfd_col,
             sfd_min_tile_n=sfd_min_tile_n,
+            allow_tma_gather=True,
             active_sinks=active_sinks,
             caller_sinks=caller_sinks,
             operands=kwargs,
@@ -765,6 +765,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
                 concat_layout=concat_layout,
                 b_kn=bkn_pass,
                 swap_ab=c.swap_ab,
+                use_tma_gather=c.use_tma_gather,
                 transform_a=transform_a,
                 transform_sf=transform_sf,
             )
