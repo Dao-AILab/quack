@@ -681,10 +681,12 @@ def _lce_scaled_exp_fwd_fake(
 def _scaled_exp_lce_loss_only(x: Tensor, weight: Tensor, target: Tensor, ignore_index: int):
     # D-less eval: the logits are never materialized — lse_target_epi emits
     # online-LSE partials (host-finalized) and the exact target logit only.
-    # Ignored rows' target_logit is never written (ColVecSelect skips
-    # out-of-range indices); torch.where discards the uninitialized lanes.
+    # target_logit is valid only for a label in [0, V): outside it ColVecSelect either skips
+    # the row or, for an int64 label, matches its low 32 bits. Check the full label here.
     res = lse_target_epi(x, weight.mT, store_d=False, target=target, tuned=False)
-    return torch.where(target != ignore_index, res["lse"] - res["target_logit"], 0.0)
+    in_range = (target >= 0) & (target < weight.shape[0])
+    loss = torch.where(in_range, res["lse"] - res["target_logit"], float("nan"))
+    return torch.where(target != ignore_index, loss, 0.0)
 
 
 class ScaledExpLinearCrossEntropyFunction(torch.autograd.Function):

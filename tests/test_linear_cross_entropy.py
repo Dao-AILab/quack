@@ -323,3 +323,19 @@ def test_scaled_exp_lce_out_of_range_target():
     loss, dx, dw = run([-1, w0.shape[0]])
     torch.testing.assert_close((dx, dw), (dx_ref, dw_ref), atol=0, rtol=0)
     assert torch.isfinite(loss_ref) and torch.isnan(loss)
+
+
+def test_scaled_exp_lce_loss_only_out_of_range_target():
+    """Loss-only path: -1, V and 3 + 2**32 (low 32 bits a valid class) give a NaN row loss, an
+    ignored row 0, and valid rows match the fp32 reference."""
+    from quack.linear_cross_entropy import _scaled_exp_lce_loss_only
+
+    x, w, t = _scaled_exp_inputs()
+    V = w.shape[0]
+    t[:4] = torch.tensor([-1, V, 3 + 2**32, -100])
+    with torch.no_grad():
+        loss = _scaled_exp_lce_loss_only(x, w, t, -100)
+    logits = x[4:].float() @ w.float().T
+    ref = torch.logsumexp(logits, -1) - logits.gather(1, t[4:, None])[:, 0]
+    assert torch.isnan(loss[:3]).all() and loss[3] == 0
+    torch.testing.assert_close(loss[4:], ref, atol=2e-2, rtol=1e-2)
