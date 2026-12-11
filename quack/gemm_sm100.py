@@ -3520,8 +3520,14 @@ class GemmSm100(GemmTmaBase):
             if mma_tiler_mnk[0] not in [128, 256]:
                 is_valid = False
         mma_inst_n = mma_tiler_mnk[1] if mma_tiler_mnk[1] <= 256 else mma_tiler_mnk[1] // 2
+        use_2cta = is_2cta_sm100(mma_tiler_mnk[0], cluster_shape_mn[0], blockscaled)
         if not blockscaled:
-            if mma_inst_n not in range(32, 257, 32):
+            # 2-CTA with tile_m=128 splits per-CTA M to 64 (2x2 epi warps), requiring
+            # tile_n >= 32 for N-major 8-bit outputs; restrict tile_n=16 to 1-CTA.
+            if mma_inst_n == 16:
+                if use_2cta:
+                    is_valid = False
+            elif mma_inst_n not in range(32, 257, 32):
                 is_valid = False
         else:
             # Blockscaled supports tile_n multiples of 64: the SF tmem datapath

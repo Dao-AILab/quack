@@ -463,6 +463,11 @@ def _try_gemm_epi_cpp(
         if default_cfg_fn is not None:
             cfg = default_cfg_fn(A, B, C, operands, varlen_m, cap)
         else:
+            from quack.gemm_runtime.autotune import has_packed_fp4_out
+
+            packed_out_cpp = out_dtype == torch.float4_e2m1fn_x2 or has_packed_fp4_out(
+                (out or {}).values()
+            )
             cfg = select_valid_config(
                 mod,
                 A.device,
@@ -472,8 +477,12 @@ def _try_gemm_epi_cpp(
                 A=A,
                 B=B,
                 varlen_m=varlen_m,
+                packed_out=packed_out_cpp,
+                b_kn=cap >= 9,
                 lead=lead,
                 num_seqs=num_seqs,
+                operands=operands,
+                device_capacity=cap,
             )
 
     eff_sk = cfg.split_k if split_k is None else split_k
@@ -1227,11 +1236,19 @@ def resolve_bucketed_config(
         raise ValueError(f"split_k must be >= 1 or None, got {split_k!r}")
 
     def _fallback() -> tuple[GemmConfig, int]:
-        from quack.gemm_runtime.autotune import active_sfd_flags, effective_split_k
+        from quack.gemm_runtime.autotune import (
+            active_sfd_flags,
+            effective_split_k,
+            has_packed_fp4_out,
+        )
 
         sfd_fb, sfd_col_fb, sfd_min_tile_n = active_sfd_flags(
             mod, operands, mut_op_names=mut_op_names
         )
+        packed_out_fb = out_dtype == torch.float4_e2m1fn_x2 or has_packed_fp4_out(
+            (out or {}).values()
+        )
+        cap_fb = get_device_capacity(A.device)[0]
         cfg_fb = select_valid_config(
             mod,
             A.device,
@@ -1246,6 +1263,8 @@ def resolve_bucketed_config(
             gather_A=A_idx is not None,
             varlen_m=cu_seqlens_m is not None,
             varlen_k=cu_seqlens_k is not None,
+            packed_out=packed_out_fb,
+            b_kn=cap_fb >= 9,
             sfd=sfd_fb,
             sfd_col=sfd_col_fb,
             sfd_min_tile_n=sfd_min_tile_n,
@@ -1254,6 +1273,9 @@ def resolve_bucketed_config(
             caller_sinks=caller_sink_map,
             operands=operands,
             allow_oversized_sinks=True if tuned else False,
+            split_k=sk_resolved,
+            allow_small_m_swap=not concat_layout,
+            device_capacity=cap_fb,
         )
         eff_sk = effective_split_k(
             None if split_k is None else sk_resolved,

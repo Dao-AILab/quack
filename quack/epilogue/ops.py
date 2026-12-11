@@ -332,6 +332,28 @@ class EpiOp:
     # tile-divisibility checks (folds_m / folds_n).
     folds_m = False
     folds_n = False
+    # Optional sink / quantized-output capability defaults (subclasses override).
+    check_oob = True
+    sink_alloc_shape = None
+    direction = None
+    quant_output = None
+    # True only for orientation-independent ops (safe in extra_ops without relabeling).
+    swap_ab_invariant = False
+
+    def swapped_op(self):
+        """Return the kernel-coordinate op under ``swap_ab`` (or ``None`` if unsupported).
+
+        Orientation-invariant ops (``Scalar``) and ops that transpose via
+        ``FakeArgCtx.swapped`` (plain ``TileLoad`` / ``TileStore``) return
+        ``self``; ``RowVecLoad`` / ``ColVecLoad`` return their dual. All other
+        ops (including subclasses) fail closed with ``None`` unless they opt in.
+        """
+        return None
+
+    @property
+    def supports_swap_ab(self) -> bool:
+        """True when this op has a valid transpose contract under ``swap_ab``."""
+        return self.swapped_op() is not None
 
     def fn_prepare(self, gemm, state, paired):
         """Per-subtile port state derived from this op's begin_loop result.
@@ -561,6 +583,13 @@ class Scalar(EpiOp):
     """Loads a scalar value or device pointer once per tile. No smem."""
 
     fn_port = "scalar"
+
+    @property
+    def swap_ab_invariant(self) -> bool:
+        return type(self) is Scalar
+
+    def swapped_op(self):
+        return self if type(self) is Scalar else None
 
     def __init__(self, name=None, dtype=None, neutral=None):
         super().__init__(name)
@@ -810,6 +839,9 @@ class RowVecLoad(VecLoad):
     dim = 1
     fn_port = "row"
 
+    def swapped_op(self):
+        return ColVecLoad(self.name) if type(self) is RowVecLoad else None
+
 
 RowVec = RowVecLoad
 
@@ -824,6 +856,9 @@ class ColVecLoad(VecLoad):
 
     dim = 0
     fn_port = "col"
+
+    def swapped_op(self):
+        return RowVecLoad(self.name) if type(self) is ColVecLoad else None
 
     @cute.jit
     def _get_gmem_vec(self, param, ctx):
@@ -911,6 +946,17 @@ class TileStore(EpiOp):
             )
         self.quant = quant
         self.optional = bool(optional)
+
+    def swapped_op(self):
+        if (
+            type(self) is TileStore
+            and self.epi_tile_fn is None
+            and not self.gated
+            and self.store_pred_fn is None
+            and self.quant is None
+        ):
+            return self
+        return None
 
     def config_key(self):
         base = (
@@ -1287,6 +1333,9 @@ class TileLoad(EpiOp):
     def __init__(self, name=None, epi_tile_fn=None):
         super().__init__(name)
         self.epi_tile_fn = epi_tile_fn
+
+    def swapped_op(self):
+        return self if type(self) is TileLoad and self.epi_tile_fn is None else None
 
     def config_key(self):
         return (_callable_config_key(self.epi_tile_fn),)

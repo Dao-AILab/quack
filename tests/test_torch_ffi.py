@@ -775,7 +775,9 @@ def test_gemm_compile_call_cpp_dispatch_variants(monkeypatch):
     torch.testing.assert_close(y_vl_c, y_vl_ref, atol=2e-2, rtol=2e-2)
 
     # 6. swap_ab=True with bias (zero-view SM90+ swap-at-trace)
-    cap = torch.cuda.get_device_capability()[0]
+    from quack.cute_dsl_utils import get_device_capacity
+
+    cap = get_device_capacity(A.device)[0]
     swap_cfg = GemmConfig(
         tile_m=128,
         tile_n=128,

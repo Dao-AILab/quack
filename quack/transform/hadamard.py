@@ -69,8 +69,7 @@ def _ensure_last_dim_contiguous(t: Tensor) -> Tensor:
 def _get_num_sms(device: torch.device) -> int:
     if not torch.cuda.is_available():
         return 1
-    device_id = torch.cuda.current_device() if device.index is None else device.index
-    return max(1, get_device_multiprocessor_count(device_id))
+    return max(1, get_device_multiprocessor_count(device))
 
 
 @lru_cache(maxsize=256)

@@ -27,7 +27,6 @@ from quack.blockscaled.operand import (
 from quack.gemm_config import (
     GemmConfig,
     SplitKMode as SplitKMode,
-    blockscaled_default_config,
     default_config as default_config,
     get_all_configs,
 )
@@ -510,9 +509,7 @@ def gemm_tuned(
     varlen_k = cu_seqlens_k is not None
     gather_A = A_idx is not None
     if config is None:
-        if blockscaled:
-            config = blockscaled_default_config(A.shape[-2], B.shape[-1], device_capacity=cap)
-        else:
+        if not blockscaled:
             # Use nvMMH heuristic for pure GEMM (no varlen, no gather, no epilogue).
             # Quantized / packed-FP4 output bypasses it: nvMMH may pick swap_ab /
             # tile_n / 2-CTA shapes the SFD or packed-output path cannot run.
@@ -528,18 +525,25 @@ def gemm_tuned(
             )
             if is_pure_gemm:
                 config = nvmmh_config(A, B, cap)
-            if config is None:
-                config = select_valid_config(
-                    None,
-                    A.device,
-                    A.shape[-2],
-                    B.shape[-1],
-                    gather_A=gather_A,
-                    varlen_m=varlen_m,
-                    varlen_k=varlen_k,
-                    sfd=SFD is not None,
-                    sfd_col=SFDCol is not None,
-                )
+        if config is None:
+            config = select_valid_config(
+                None,
+                A.device,
+                A.shape[-2],
+                B.shape[-1],
+                A=A,
+                B=B,
+                blockscaled=blockscaled,
+                gather_A=gather_A,
+                varlen_m=varlen_m,
+                varlen_k=varlen_k,
+                packed_out=packed_out,
+                sfd=SFD is not None,
+                sfd_col=SFDCol is not None,
+                split_k=split_k or 1,
+                allow_small_m_swap=not concat_layout,
+                device_capacity=cap,
+            )
     if split_k is None:
         split_k = config.split_k
     if gather_A:
@@ -1052,11 +1056,15 @@ class _DefaultGemmMod(GemmMod):
             )
         if cfg is None:
             cfg = select_valid_config(
-                None,
+                self,
                 A.device,
                 A.shape[-2],
                 B.shape[-1],
+                A=A,
+                B=B,
                 varlen_m=varlen_m,
+                operands=operands,
+                device_capacity=cap,
             )
         return cfg
 
