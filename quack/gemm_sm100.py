@@ -1111,24 +1111,12 @@ class GemmSm100(GemmTmaBase):
         self.varlen_n = varlen_n
         if const_expr(varlen_n):
             assert not self.gather_A, "varlen_n does not support gather_A"
+            # a scalar reads no row / block coordinate; the other ops do not address the blocks yet
             assert not any(
                 getattr(epilogue_args, op.name, None) is not None
-                and not op.is_tile_store()
-                and getattr(op, "fn_port", None)
-                != "scalar"  # a scalar reads no row / block coordinate
-                and getattr(op, "quant_output", "D")
-                == "D"  # an aux's quantize codec offsets by block itself
-                # row vectors and row-vector sinks fold the block's column origin themselves
-                and not (
-                    getattr(op, "dim", None) == 1
-                    and getattr(op, "fn_port", None) in ("row", "sink")
-                )
-                # column vectors index M (the weight's rows, per sequence), which is not ragged
-                and not (getattr(op, "dim", None) == 0 and getattr(op, "fn_port", None) == "col")
+                and getattr(op, "fn_port", None) != "scalar"
                 for op in getattr(type(self), "_epi_ops", ())
-            ), (
-                "varlen_n supports tile-store ops, scalars, their quantize codecs, row and column vectors"
-            )
+            ), "varlen_n supports only scalar epilogue arguments"
 
         # Setup attributes that dependent on gemm inputs
         self._setup_attributes(epilogue_args, varlen_args)
@@ -2024,7 +2012,7 @@ class GemmSm100(GemmTmaBase):
             # stale partition desyncs this warp from the load warp's tiles.
             # Varlen only: dense decode reads no gmem, and the extra wait
             # costs ~1% on small dense PDL chains.
-            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
+            if const_expr(self.use_pdl and (varlen_m or varlen_k or self.varlen_n)):
                 cute.arch.griddepcontrol_wait()
             # Persistent tile scheduling loop
             tile_scheduler = TileSchedulerCls()
@@ -2163,7 +2151,7 @@ class GemmSm100(GemmTmaBase):
 
             # PDL: see the MMA warp — the varlen initial-work scan must not
             # read cu_seqlens before the predecessor's writes are visible.
-            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
+            if const_expr(self.use_pdl and (varlen_m or varlen_k or self.varlen_n)):
                 cute.arch.griddepcontrol_wait()
             # Persistent tile scheduling loop
             tile_scheduler = TileSchedulerCls()
