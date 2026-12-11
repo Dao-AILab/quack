@@ -394,7 +394,7 @@ def test_varlen_n_batch_idx_permute():
     """batch_idx_permute reorders the experts' schedule; the output is unchanged."""
     device = torch.device("cuda")
     torch.random.manual_seed(1)
-    p = make_problem(device)
+    p = make_problem("bf16", 256, device)
     w = torch.randn(p.E, H, I, device=device, dtype=torch.bfloat16) * 0.05
     x = torch.randn(p.total, I, device=device, dtype=torch.bfloat16)
     y = torch.empty(p.total, H, device=device, dtype=torch.bfloat16)
