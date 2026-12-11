@@ -12,6 +12,7 @@ Provides both:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import functools
 import math
 import os
@@ -202,6 +203,32 @@ def _clone_tensors(obj: Any, _storage_map: Optional[Dict[tuple, Any]] = None) ->
     return obj
 
 
+def _first_cuda_device(obj: Any) -> Optional[torch.device]:
+    if isinstance(obj, Tensor):
+        return obj.device if obj.is_cuda else None
+    if isinstance(obj, (tuple, list)):
+        for x in obj:
+            dev = _first_cuda_device(x)
+            if dev is not None:
+                return dev
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            dev = _first_cuda_device(v)
+            if dev is not None:
+                return dev
+    return None
+
+
+def _cuda_device_ctx(device: Optional[torch.device]):
+    """Enter ``device`` as the current CUDA device, or a no-op when ``None``.
+
+    Uses ``nullcontext()`` rather than ``torch.cuda.device(None)`` because
+    PyTorch's ``_get_device_index(None, optional=True)`` resolves ``None`` to
+    device 0 and initializes CUDA instead of being a no-op.
+    """
+    return torch.cuda.device(device) if device is not None else nullcontext()
+
+
 def _summarize_times(times: list[float], quantiles=None):
     t = torch.tensor(times, dtype=torch.float64)
     if quantiles is not None:
@@ -246,83 +273,98 @@ def bench_cuda_graph_l2_rotate(
     """
     extra_kwargs = extra_kwargs or {}
     n_sets = len(arg_sets)
+    # Events, synchronize(), and graph capture all target the current device;
+    # switch to the inputs' GPU so callers with mismatched current_device don't
+    # silently capture/time an empty graph on another GPU.
+    dev = _first_cuda_device((arg_sets[0], kwarg_sets[0])) if arg_sets else None
 
-    # A few eager priming launches so JIT compile / allocator init happen
-    # before probing and CUDA graph capture.
-    for _ in range(3):
+    with _cuda_device_ctx(dev):
+        # A few eager priming launches so JIT compile / allocator init happen
+        # before probing and CUDA graph capture.
+        for _ in range(3):
+            fn(*arg_sets[0], **kwarg_sets[0], **extra_kwargs)
+        torch.cuda.synchronize()
+
+        # Probe one eager launch to size the captured graph body.
+        probe_start = torch.cuda.Event(enable_timing=True)
+        probe_end = torch.cuda.Event(enable_timing=True)
+        probe_start.record()
         fn(*arg_sets[0], **kwarg_sets[0], **extra_kwargs)
-    torch.cuda.synchronize()
+        probe_end.record()
+        torch.cuda.synchronize()
+        est_ms = max(probe_start.elapsed_time(probe_end), 1e-3)
 
-    # Probe one eager launch to size the captured graph body.
-    probe_start = torch.cuda.Event(enable_timing=True)
-    probe_end = torch.cuda.Event(enable_timing=True)
-    probe_start.record()
-    fn(*arg_sets[0], **kwarg_sets[0], **extra_kwargs)
-    probe_end.record()
-    torch.cuda.synchronize()
-    est_ms = max(probe_start.elapsed_time(probe_end), 1e-3)
+        # Size graph body to whole rotations of ``n_sets`` targeting ~2-10 ms per
+        # replay, capped so graph capture stays fast even on sub-10 us kernels.
+        target_replay_ms = min(10.0, max(2.0, rep / 10.0)) if rep > 0 else 2.0
+        max_calls_per_graph = max(n_sets, 200)
+        target_calls = max(n_sets, min(max_calls_per_graph, int(target_replay_ms / est_ms)))
+        rounds_per_graph = max(1, (target_calls + n_sets // 2) // n_sets)
+        calls_per_graph = rounds_per_graph * n_sets
 
-    # Size graph body to whole rotations of ``n_sets`` targeting ~2-10 ms per
-    # replay, capped so graph capture stays fast even on sub-10 us kernels.
-    target_replay_ms = min(10.0, max(2.0, rep / 10.0)) if rep > 0 else 2.0
-    max_calls_per_graph = max(n_sets, 200)
-    target_calls = max(n_sets, min(max_calls_per_graph, int(target_replay_ms / est_ms)))
-    rounds_per_graph = max(1, (target_calls + n_sets // 2) // n_sets)
-    calls_per_graph = rounds_per_graph * n_sets
+        # Capture graph. Retain returned outputs across one full rotation of
+        # ``n_sets`` launches so allocating ops (e.g. ``out = torch.empty_like(x)``)
+        # receive distinct addresses per slot instead of reusing one L2-hot buffer.
+        # "thread_local" restricts only this thread while capturing. The default "global" mode
+        # makes CUDA calls from every other thread fail meanwhile, e.g. a DataLoader pin-memory
+        # thread when autotuning runs inside a training loop. Capture runs on a fresh side
+        # stream on the current device, which unrelated threads do not use.
+        # Pass an explicit stream on the current device: when stream=None,
+        # torch.cuda.graph() lazily caches a single process-wide
+        # default_capture_stream on whichever GPU first captured a graph, and
+        # graph.__enter__() enters torch.cuda.stream(default_capture_stream) —
+        # switching the current device back to that GPU even inside
+        # `with torch.cuda.device(dev):`. On any other GPU, that either fails
+        # capture with cudaErrorStreamCaptureInvalidated (PyTorch ops) or
+        # silently captures an empty graph on the first GPU (TVM-FFI kernels).
+        timed_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(
+            timed_graph, stream=torch.cuda.Stream(), capture_error_mode="thread_local"
+        ):
+            for _ in range(rounds_per_graph):
+                _slot_outputs = [
+                    fn(*arg_sets[i], **kwarg_sets[i], **extra_kwargs) for i in range(n_sets)
+                ]
+                del _slot_outputs
+        torch.cuda.synchronize()
 
-    # Capture graph. Retain returned outputs across one full rotation of
-    # ``n_sets`` launches so allocating ops (e.g. ``out = torch.empty_like(x)``)
-    # receive distinct addresses per slot instead of reusing one L2-hot buffer.
-    # "thread_local" restricts only this thread while capturing. The default "global" mode
-    # makes CUDA calls from every other thread fail meanwhile, e.g. a DataLoader pin-memory
-    # thread when autotuning runs inside a training loop. The capture runs on PyTorch's
-    # capture side stream, which unrelated threads do not use.
-    timed_graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(timed_graph, capture_error_mode="thread_local"):
-        for _ in range(rounds_per_graph):
-            _slot_outputs = [
-                fn(*arg_sets[i], **kwarg_sets[i], **extra_kwargs) for i in range(n_sets)
-            ]
-            del _slot_outputs
-    torch.cuda.synchronize()
-
-    # Run one untimed replay so first-replay graph upload doesn't inflate the
-    # probe duration, then probe one replay to size warmup and timed counts.
-    timed_graph.replay()
-    torch.cuda.synchronize()
-    probe_start.record()
-    timed_graph.replay()
-    probe_end.record()
-    torch.cuda.synchronize()
-    replay_ms = max(probe_start.elapsed_time(probe_end), 1e-3)
-
-    # Always enqueue at least 1 untimed replay after the sync above so the GPU
-    # stream has an active backlog before start_events[0] fires.
-    n_warmup_replays = max(1, math.ceil(warmup / replay_ms)) if warmup > 0 else 1
-    if rep <= 0:
-        n_timed_replays = 1
-    else:
-        n_timed_replays = max(1, round(rep / replay_ms))
-        # Ensure enough replay samples for a meaningful median/quantiles when
-        # a single rotation is long (e.g. 64 buffers x 1 ms = 64 ms), without
-        # blowing up on huge multi-hundred-ms kernels.
-        if n_timed_replays < 5 and 5 * replay_ms <= max(500.0, 3.0 * rep):
-            n_timed_replays = 5
-
-    # Enqueue warmup + timed replays back-to-back without intervening syncs so
-    # the GPU stays continuously loaded (steady clocks) across the window.
-    for _ in range(n_warmup_replays):
+        # Run one untimed replay so first-replay graph upload doesn't inflate the
+        # probe duration, then probe one replay to size warmup and timed counts.
         timed_graph.replay()
-    start_events = [torch.cuda.Event(enable_timing=True) for _ in range(n_timed_replays)]
-    end_events = [torch.cuda.Event(enable_timing=True) for _ in range(n_timed_replays)]
-    for s, e in zip(start_events, end_events):
-        s.record()
+        torch.cuda.synchronize()
+        probe_start.record()
         timed_graph.replay()
-        e.record()
-    torch.cuda.synchronize()
+        probe_end.record()
+        torch.cuda.synchronize()
+        replay_ms = max(probe_start.elapsed_time(probe_end), 1e-3)
 
-    times = [s.elapsed_time(e) / calls_per_graph for s, e in zip(start_events, end_events)]
-    return _summarize_times(times, quantiles)
+        # Always enqueue at least 1 untimed replay after the sync above so the GPU
+        # stream has an active backlog before start_events[0] fires.
+        n_warmup_replays = max(1, math.ceil(warmup / replay_ms)) if warmup > 0 else 1
+        if rep <= 0:
+            n_timed_replays = 1
+        else:
+            n_timed_replays = max(1, round(rep / replay_ms))
+            # Ensure enough replay samples for a meaningful median/quantiles when
+            # a single rotation is long (e.g. 64 buffers x 1 ms = 64 ms), without
+            # blowing up on huge multi-hundred-ms kernels.
+            if n_timed_replays < 5 and 5 * replay_ms <= max(500.0, 3.0 * rep):
+                n_timed_replays = 5
+
+        # Enqueue warmup + timed replays back-to-back without intervening syncs so
+        # the GPU stays continuously loaded (steady clocks) across the window.
+        for _ in range(n_warmup_replays):
+            timed_graph.replay()
+        start_events = [torch.cuda.Event(enable_timing=True) for _ in range(n_timed_replays)]
+        end_events = [torch.cuda.Event(enable_timing=True) for _ in range(n_timed_replays)]
+        for s, e in zip(start_events, end_events):
+            s.record()
+            timed_graph.replay()
+            e.record()
+        torch.cuda.synchronize()
+
+        times = [s.elapsed_time(e) / calls_per_graph for s, e in zip(start_events, end_events)]
+        return _summarize_times(times, quantiles)
 
 
 def clone_l2_rotate_inputs(args, kwargs, n_buffers: int):
@@ -352,18 +394,20 @@ def pick_l2_rotate_count(
     tensor_bytes = _tensor_nbytes((args, kwargs))
     if tensor_bytes == 0:
         return min_buffers
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    l2_size = props.L2_cache_size
-    n_by_l2 = (target_ratio * l2_size + tensor_bytes - 1) // tensor_bytes
-    free_bytes, _ = torch.cuda.mem_get_info()
-    # Include cached-but-free blocks in PyTorch's caching allocator so buffer
-    # counts don't drift depending on which provider ran first.
-    cached_free = max(0, torch.cuda.memory_reserved() - torch.cuda.memory_allocated())
-    avail_bytes = free_bytes + cached_free
-    # Cap input clones at 35% of available VRAM, leaving headroom for graph-pool
-    # outputs (up to ~1x inputs for allocating ops) + scratch/fragmentation.
-    n_by_mem = max(1, int(avail_bytes * 0.35) // tensor_bytes)
-    return max(1, min(n_by_mem, max(min_buffers, min(max_buffers, n_by_l2))))
+    # Query L2 size and VRAM headroom on the inputs' GPU, not current_device().
+    with _cuda_device_ctx(_first_cuda_device((args, kwargs))):
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        l2_size = props.L2_cache_size
+        n_by_l2 = (target_ratio * l2_size + tensor_bytes - 1) // tensor_bytes
+        free_bytes, _ = torch.cuda.mem_get_info()
+        # Include cached-but-free blocks in PyTorch's caching allocator so buffer
+        # counts don't drift depending on which provider ran first.
+        cached_free = max(0, torch.cuda.memory_reserved() - torch.cuda.memory_allocated())
+        avail_bytes = free_bytes + cached_free
+        # Cap input clones at 35% of available VRAM, leaving headroom for graph-pool
+        # outputs (up to ~1x inputs for allocating ops) + scratch/fragmentation.
+        n_by_mem = max(1, int(avail_bytes * 0.35) // tensor_bytes)
+        return max(1, min(n_by_mem, max(min_buffers, min(max_buffers, n_by_l2))))
 
 
 def do_bench(
@@ -412,70 +456,76 @@ def do_bench(
     from triton.testing import do_bench as triton_do_bench
 
     fallback_reason = None
-    if isinstance(fn, functools.partial):
-        func = fn.func
-        args = fn.args
-        kwargs = dict(fn.keywords or {})
-        tensor_bytes = _tensor_nbytes((args, kwargs))
-        if tensor_bytes > 0 and grad_to_none is None:
-            arg_sets = kwarg_sets = None
-            try:
-                if l2_cold:
-                    n_bufs = pick_l2_rotate_count(
-                        args,
-                        kwargs,
-                        target_ratio=target_l2_ratio,
-                        min_buffers=min_buffers,
-                        max_buffers=max_buffers,
+    # Keep L2 sizing, graph capture, and the triton.testing.do_bench fallback
+    # on the bound inputs' GPU when current_device() differs.
+    dev = _first_cuda_device((fn.args, fn.keywords)) if isinstance(fn, functools.partial) else None
+    with _cuda_device_ctx(dev):
+        if isinstance(fn, functools.partial):
+            func = fn.func
+            args = fn.args
+            kwargs = dict(fn.keywords or {})
+            tensor_bytes = _tensor_nbytes((args, kwargs))
+            if tensor_bytes > 0 and grad_to_none is None:
+                arg_sets = kwarg_sets = None
+                try:
+                    if l2_cold:
+                        n_bufs = pick_l2_rotate_count(
+                            args,
+                            kwargs,
+                            target_ratio=target_l2_ratio,
+                            min_buffers=min_buffers,
+                            max_buffers=max_buffers,
+                        )
+                        l2_bytes = torch.cuda.get_device_properties(
+                            torch.cuda.current_device()
+                        ).L2_cache_size
+                        achieved_cold = (n_bufs * tensor_bytes) >= 2 * l2_bytes
+                        arg_sets, kwarg_sets = clone_l2_rotate_inputs(args, kwargs, n_bufs)
+                    else:
+                        achieved_cold = False
+                        arg_sets, kwarg_sets = [args], [kwargs]
+                    ms = bench_cuda_graph_l2_rotate(
+                        func,
+                        arg_sets,
+                        kwarg_sets,
+                        extra_kwargs={},
+                        warmup=warmup,
+                        rep=rep,
+                        quantiles=quantiles,
                     )
-                    l2_bytes = torch.cuda.get_device_properties(
-                        torch.cuda.current_device()
-                    ).L2_cache_size
-                    achieved_cold = (n_bufs * tensor_bytes) >= 2 * l2_bytes
-                    arg_sets, kwarg_sets = clone_l2_rotate_inputs(args, kwargs, n_bufs)
-                else:
-                    achieved_cold = False
-                    arg_sets, kwarg_sets = [args], [kwargs]
-                ms = bench_cuda_graph_l2_rotate(
-                    func,
-                    arg_sets,
-                    kwarg_sets,
-                    extra_kwargs={},
-                    warmup=warmup,
-                    rep=rep,
-                    quantiles=quantiles,
-                )
-                return (ms, achieved_cold) if return_l2_cold else ms
-            except RuntimeError as exc:
-                # Release cloned buffers before falling back (e.g. on OOM or
-                # non-graph-capturable ops).
-                del arg_sets, kwarg_sets
-                torch.cuda.empty_cache()
-                fallback_reason = f"CUDA graph path failed ({type(exc).__name__}: {exc})"
-                if strict:
-                    raise
-                warnings.warn(
-                    f"do_bench: {fallback_reason}; falling back to triton.testing.do_bench",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
+                    return (ms, achieved_cold) if return_l2_cold else ms
+                except RuntimeError as exc:
+                    # Release cloned buffers before falling back (e.g. on OOM or
+                    # non-graph-capturable ops).
+                    del arg_sets, kwarg_sets
+                    torch.cuda.empty_cache()
+                    fallback_reason = f"CUDA graph path failed ({type(exc).__name__}: {exc})"
+                    if strict:
+                        raise
+                    warnings.warn(
+                        f"do_bench: {fallback_reason}; falling back to triton.testing.do_bench",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+            else:
+                fallback_reason = "grad_to_none or no bound tensor args"
         else:
-            fallback_reason = "grad_to_none or no bound tensor args"
-    else:
-        fallback_reason = "callable is not functools.partial"
+            fallback_reason = "callable is not functools.partial"
 
-    if strict:
-        raise RuntimeError(f"do_bench(strict=True): cannot use CUDA graph ({fallback_reason})")
-    if not l2_cold:
-        warnings.warn(
-            f"do_bench: l2_cold=False ignored ({fallback_reason}); "
-            "triton.testing.do_bench flushes L2 every iteration",
-            RuntimeWarning,
-            stacklevel=2,
+        if strict:
+            raise RuntimeError(f"do_bench(strict=True): cannot use CUDA graph ({fallback_reason})")
+        if not l2_cold:
+            warnings.warn(
+                f"do_bench: l2_cold=False ignored ({fallback_reason}); "
+                "triton.testing.do_bench flushes L2 every iteration",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        ms = triton_do_bench(
+            fn, warmup=warmup, rep=rep, quantiles=quantiles, grad_to_none=grad_to_none
         )
-    ms = triton_do_bench(fn, warmup=warmup, rep=rep, quantiles=quantiles, grad_to_none=grad_to_none)
-    # triton.testing.do_bench flushes L2 before every launch (always L2-cold).
-    return (ms, True) if return_l2_cold else ms
+        # triton.testing.do_bench flushes L2 before every launch (always L2-cold).
+        return (ms, True) if return_l2_cold else ms
 
 
 def bench_candidates_interleaved(
@@ -518,65 +568,67 @@ def bench_candidates_interleaved(
     if config_kwarg in kwargs:
         raise ValueError(f"{config_kwarg!r} is already bound in functools.partial kwargs")
 
-    tensor_bytes = _tensor_nbytes((args, kwargs))
-    n_bufs = pick_l2_rotate_count(
-        args,
-        kwargs,
-        target_ratio=target_l2_ratio,
-        min_buffers=min_buffers,
-        max_buffers=max_buffers,
-    )
-    l2_bytes = torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size
-    l2_cold = (n_bufs * tensor_bytes) >= 2 * l2_bytes
-    arg_sets, kwarg_sets = clone_l2_rotate_inputs(args, kwargs, n_bufs)
+    # Keep L2 sizing, priming syncs, and graph timing on the inputs' GPU.
+    with _cuda_device_ctx(_first_cuda_device((args, kwargs))):
+        tensor_bytes = _tensor_nbytes((args, kwargs))
+        n_bufs = pick_l2_rotate_count(
+            args,
+            kwargs,
+            target_ratio=target_l2_ratio,
+            min_buffers=min_buffers,
+            max_buffers=max_buffers,
+        )
+        l2_bytes = torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size
+        l2_cold = (n_bufs * tensor_bytes) >= 2 * l2_bytes
+        arg_sets, kwarg_sets = clone_l2_rotate_inputs(args, kwargs, n_bufs)
 
-    valid = []
-    errors: Dict[Any, str] = {}
-    ref_out = [t.detach().clone() for t in ref_outputs] if ref_outputs is not None else None
-    for cfg in candidates:
-        try:
-            if reset_outputs is not None:
-                reset_outputs(arg_sets[0], kwarg_sets[0])
-            func(*arg_sets[0], **kwarg_sets[0], **{config_kwarg: cfg})
-            torch.cuda.synchronize()
-            if verify_outputs is not None:
-                cur_out = list(verify_outputs(arg_sets[0], kwarg_sets[0]))
-                if ref_out is None:
-                    ref_out = [t.detach().clone() for t in cur_out]
-                else:
-                    for actual, expected in zip(cur_out, ref_out, strict=True):
-                        if actual.dtype == torch.bfloat16:
-                            atol, rtol = 1e-1, 2e-2
-                        elif actual.dtype == torch.float16:
-                            atol, rtol = 1e-2, 1e-2
-                        else:
-                            atol, rtol = 5e-3, 1e-2
-                        torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
-            valid.append(cfg)
-        except Exception as exc:
-            errors[cfg] = f"{type(exc).__name__}: {exc}"
-    if not valid:
-        return {}, errors, l2_cold
-
-    samples: Dict[Any, list[float]] = {c: [] for c in valid}
-    active = list(valid)
-    for r in range(rounds):
-        if not active:
-            break
-        order = active[r % len(active) :] + active[: r % len(active)]
-        for cfg in order:
+        valid = []
+        errors: Dict[Any, str] = {}
+        ref_out = [t.detach().clone() for t in ref_outputs] if ref_outputs is not None else None
+        for cfg in candidates:
             try:
-                ms = bench_cuda_graph_l2_rotate(
-                    func,
-                    arg_sets,
-                    kwarg_sets,
-                    extra_kwargs={config_kwarg: cfg},
-                    warmup=warmup,
-                    rep=rep,
-                )
-                samples[cfg].append(ms)
+                if reset_outputs is not None:
+                    reset_outputs(arg_sets[0], kwarg_sets[0])
+                func(*arg_sets[0], **kwarg_sets[0], **{config_kwarg: cfg})
+                torch.cuda.synchronize()
+                if verify_outputs is not None:
+                    cur_out = list(verify_outputs(arg_sets[0], kwarg_sets[0]))
+                    if ref_out is None:
+                        ref_out = [t.detach().clone() for t in cur_out]
+                    else:
+                        for actual, expected in zip(cur_out, ref_out, strict=True):
+                            if actual.dtype == torch.bfloat16:
+                                atol, rtol = 1e-1, 2e-2
+                            elif actual.dtype == torch.float16:
+                                atol, rtol = 1e-2, 1e-2
+                            else:
+                                atol, rtol = 5e-3, 1e-2
+                            torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+                valid.append(cfg)
             except Exception as exc:
                 errors[cfg] = f"{type(exc).__name__}: {exc}"
-                samples.pop(cfg, None)
-                active.remove(cfg)
-    return {cfg: statistics.median(v) for cfg, v in samples.items() if v}, errors, l2_cold
+        if not valid:
+            return {}, errors, l2_cold
+
+        samples: Dict[Any, list[float]] = {c: [] for c in valid}
+        active = list(valid)
+        for r in range(rounds):
+            if not active:
+                break
+            order = active[r % len(active) :] + active[: r % len(active)]
+            for cfg in order:
+                try:
+                    ms = bench_cuda_graph_l2_rotate(
+                        func,
+                        arg_sets,
+                        kwarg_sets,
+                        extra_kwargs={config_kwarg: cfg},
+                        warmup=warmup,
+                        rep=rep,
+                    )
+                    samples[cfg].append(ms)
+                except Exception as exc:
+                    errors[cfg] = f"{type(exc).__name__}: {exc}"
+                    samples.pop(cfg, None)
+                    active.remove(cfg)
+        return {cfg: statistics.median(v) for cfg, v in samples.items() if v}, errors, l2_cold

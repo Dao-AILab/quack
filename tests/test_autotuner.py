@@ -266,3 +266,133 @@ def test_bench_capture_tolerates_cuda_calls_from_another_thread():
     assert captured, "bench_cuda_graph_l2_rotate never entered CUDA graph capture"
     assert not errors, f"the side thread failed during graph capture: {errors[0]}"
     assert ms > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_autotune_sweep_enters_the_inputs_device(monkeypatch, tmp_path):
+    """Pruning and benchmarking enter torch.cuda.device(inputs.device); disk-cache
+    hits (without pruning) and CPU-only inputs do not switch CUDA devices."""
+    import quack.autotuner as at
+    from quack.autotuner import Autotuner, AutotuneConfig
+
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(at, "_gpu_warmup", lambda *a, **k: None)
+    real_device, entered, inside = torch.cuda.device, [], []
+
+    class _Spy(real_device):
+        def __init__(self, device):
+            entered.append(device)
+            super().__init__(device)
+
+        def __enter__(self):
+            inside.append(True)
+            return super().__enter__()
+
+        def __exit__(self, *exc):
+            inside.append(False)
+            return super().__exit__(*exc)
+
+    monkeypatch.setattr(torch.cuda, "device", _Spy)
+
+    def kernel(x, block: int = 0):
+        return x + block
+
+    def bench(fn, quantiles=None, **kw):
+        fn()
+        benched.append(bool(inside) and inside[-1])
+        return [1.0, 1.0, 1.0]
+
+    pruned, benched = [], []
+
+    def prune(configs, named_args, **kw):
+        pruned.append(bool(inside) and inside[-1])
+        return configs
+
+    x = torch.ones(4, device="cuda")
+    configs = [AutotuneConfig(block=b) for b in (0, 1)]
+    tuner = Autotuner(
+        kernel,
+        key=[],
+        configs=configs,
+        prune_configs_by={"early_config_prune": prune},
+        do_bench=bench,
+        cache_results=True,
+    )
+    torch.testing.assert_close(tuner(x), x)
+    assert entered == [x.device, x.device]
+    assert pruned == [True] and benched == [True, True]
+
+    # Disk-cache hit (no pruner): does not touch torch.cuda.device.
+    entered.clear()
+    cached_tuner = Autotuner(kernel, key=[], configs=configs, do_bench=bench, cache_results=True)
+    torch.testing.assert_close(cached_tuner(x), x)
+    assert entered == []
+
+    # CPU-only inputs: does not touch torch.cuda.device.
+    cpu_x = torch.ones(4)
+    cpu_tuner = Autotuner(kernel, key=[], configs=configs, do_bench=bench)
+    torch.testing.assert_close(cpu_tuner(cpu_x), cpu_x)
+    assert entered == []
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two visible GPUs")
+def test_autotune_and_bench_run_on_the_inputs_device(monkeypatch):
+    """With inputs on cuda:1 and cuda:0 current, the default L2-cold CUDA-graph
+    sweep (and bench_utils.do_bench directly) timed an empty graph on cuda:0 and
+    picked an arbitrary config."""
+    from functools import partial
+
+    import quack.autotuner as at
+    from quack.autotuner import Autotuner, AutotuneConfig
+    from quack.bench.bench_utils import do_bench
+
+    seen_prune, seen_warmup = [], []
+    monkeypatch.setattr(
+        at, "_gpu_warmup", lambda *a, **k: seen_warmup.append(torch.cuda.current_device())
+    )
+
+    def matmul_reps(a, b, reps: int = 1):
+        out = a @ b
+        for _ in range(reps - 1):
+            out = a @ b
+        return out
+
+    def prune(configs, named_args, **kw):
+        seen_prune.append(torch.cuda.current_device())
+        return configs
+
+    # Populate torch.cuda.graph.default_capture_stream on cuda:0 first (as any
+    # earlier default CUDA-graph capture in the process would): without an
+    # explicit per-device stream, a later capture on cuda:1 switches back to
+    # cuda:0 and fails or times an empty graph.
+    a0 = torch.randn(64, 64, device="cuda:0", dtype=torch.bfloat16)
+    _ = a0 @ a0
+    with torch.cuda.device(0):
+        g0 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g0):
+            _ = a0 @ a0
+
+    a = torch.randn(512, 512, device="cuda:1", dtype=torch.bfloat16)
+    b = torch.randn(512, 512, device="cuda:1", dtype=torch.bfloat16)
+    ref = a @ b
+    slow_cfg, fast_cfg = AutotuneConfig(reps=20), AutotuneConfig(reps=1)
+    tuner = Autotuner(
+        matmul_reps,
+        key=[],
+        configs=[slow_cfg, fast_cfg],
+        prune_configs_by={"early_config_prune": prune},
+    )
+    with torch.cuda.device(0):
+        out = tuner(a, b)
+        assert torch.cuda.current_device() == 0  # restored after the sweep
+        ms_from_dev0 = do_bench(partial(matmul_reps, a, b, reps=20), warmup=5.0, rep=20.0)
+        assert torch.cuda.current_device() == 0
+    with torch.cuda.device(1):
+        ms_from_dev1 = do_bench(partial(matmul_reps, a, b, reps=20), warmup=5.0, rep=20.0)
+
+    torch.testing.assert_close(out, ref)
+    assert seen_prune == [1] and seen_warmup == [1]
+    assert tuner.best_config == fast_cfg
+    slow_ms, fast_ms = tuner.configs_timings[slow_cfg][0], tuner.configs_timings[fast_cfg][0]
+    assert fast_ms > 1e-3 and slow_ms > 3.0 * fast_ms
+    assert ms_from_dev0 > 0.5 * ms_from_dev1
