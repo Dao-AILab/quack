@@ -452,23 +452,36 @@ def test_rmsnorm_compile_cache():
     assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 3
 
 
+@pytest.mark.parametrize(
+    "shape,param_shape,input_dtype,weight_dtype,bias_dtype",
+    [
+        ((32, 1024), (1024,), torch.float16, torch.float32, torch.float32),
+        ((32, 256), (256,), torch.bfloat16, torch.bfloat16, torch.float32),
+        ((32, 256), (256,), torch.bfloat16, torch.float32, torch.bfloat16),
+        ((32, 256), (256,), torch.bfloat16, None, torch.float32),
+        ((32, 256), (256,), torch.bfloat16, None, torch.bfloat16),
+        ((4, 8, 4, 128), (4, 128), torch.bfloat16, None, torch.float32),
+        ((4, 8, 4, 128), (4, 128), torch.bfloat16, None, torch.bfloat16),
+    ],
+)
 @pytest.mark.parametrize("use_compile", [False, True])
-def test_rmsnorm_with_bias(use_compile):
-    """Test RMSNorm with bias parameter - both forward and backward."""
+def test_rmsnorm_with_bias(shape, param_shape, input_dtype, weight_dtype, bias_dtype, use_compile):
+    """Test RMSNorm with bias parameter (with/without weight, mixed dtypes, per-head)."""
     device = "cuda"
-    M, N = 32, 1024
     eps = 1e-6
-    input_dtype = torch.float16
-    weight_dtype = torch.float32
-    bias_dtype = torch.float32
+    atol = TOLERANCES[input_dtype]
 
     torch.random.manual_seed(0)
-    x = torch.randn(M, N, device=device, dtype=input_dtype, requires_grad=True)
-    weight = torch.randn(N, device=device, dtype=weight_dtype, requires_grad=True)
-    bias = torch.randn(N, device=device, dtype=bias_dtype, requires_grad=True)
+    x = torch.randn(shape, device=device, dtype=input_dtype, requires_grad=True)
+    weight = (
+        torch.randn(param_shape, device=device, dtype=weight_dtype, requires_grad=True)
+        if weight_dtype is not None
+        else None
+    )
+    bias = torch.randn(param_shape, device=device, dtype=bias_dtype, requires_grad=True)
 
     x_ref = x.detach().clone().requires_grad_()
-    weight_ref = weight.detach().clone().requires_grad_()
+    weight_ref = weight.detach().clone().requires_grad_() if weight is not None else None
     bias_ref = bias.detach().clone().requires_grad_()
 
     function = torch.compile(rmsnorm, fullgraph=True) if use_compile else rmsnorm
@@ -482,10 +495,24 @@ def test_rmsnorm_with_bias(use_compile):
 
     assert out.shape == x.shape
     assert out.dtype == input_dtype
-    torch.testing.assert_close(out, out_ref, atol=1e-2, rtol=1e-3)
-    torch.testing.assert_close(x.grad, x_ref.grad, atol=1e-2, rtol=1e-3)
-    torch.testing.assert_close(weight.grad, weight_ref.grad, atol=1e-4, rtol=1e-3)
-    torch.testing.assert_close(bias.grad, bias_ref.grad, atol=1e-4, rtol=1e-3)
+    torch.testing.assert_close(out, out_ref, atol=atol, rtol=1e-3)
+    assert x.grad.shape == x.shape and x.grad.dtype == input_dtype
+    torch.testing.assert_close(x.grad, x_ref.grad, atol=atol, rtol=1e-3)
+
+    def _param_atol(dt, ref):
+        if dt == torch.float32:
+            return 1e-4
+        return 2 * torch.finfo(dt).eps * ref.abs().max()
+
+    if weight is not None:
+        assert weight.grad.shape == param_shape and weight.grad.dtype == weight_dtype
+        torch.testing.assert_close(
+            weight.grad, weight_ref.grad, atol=_param_atol(weight_dtype, weight_ref.grad), rtol=1e-3
+        )
+    assert bias.grad.shape == param_shape and bias.grad.dtype == bias_dtype
+    torch.testing.assert_close(
+        bias.grad, bias_ref.grad, atol=_param_atol(bias_dtype, bias_ref.grad), rtol=1e-3
+    )
 
 
 @pytest.mark.parametrize("backward_type", ["only_output", "both"])
@@ -641,26 +668,63 @@ def test_rmsnorm_fwd_empty(store_rstd):
         assert rstd is None
 
 
+@pytest.mark.parametrize("per_head", [False, True])
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, None])
 @pytest.mark.parametrize("has_bias", [False, True])
-def test_rmsnorm_bwd_empty(has_bias):
+def test_rmsnorm_bwd_empty(has_bias, weight_dtype, per_head):
     """rmsnorm_bwd must not launch a kernel when inputs have zero elements,
     and dw / db must reduce to zero (the gradient over an empty batch)."""
+    device = "cuda"
     dtype = torch.bfloat16
-    N = 4096
-    x = torch.empty(0, N, device="cuda", dtype=dtype)
-    weight = torch.randn(N, device="cuda", dtype=dtype)
-    dout = torch.empty(0, N, device="cuda", dtype=dtype)
-    rstd = torch.empty(0, device="cuda", dtype=torch.float32)
-    dx, dw, db, dresidual = rmsnorm_bwd(x, weight, dout, rstd, has_bias=has_bias)
-    assert dx.shape == x.shape and dx.numel() == 0
-    assert dw is not None and dw.shape == weight.shape
-    assert torch.all(dw == 0)
+    H, N = 4, 128 if per_head else 4096
+    x_shape = (0, H, N) if per_head else (0, N)
+    param_shape = (H, N) if per_head else (N,)
+
+    x = torch.empty(x_shape, device=device, dtype=dtype)
+    weight = torch.randn(param_shape, device=device, dtype=weight_dtype) if weight_dtype else None
+    dout = torch.empty(x_shape, device=device, dtype=dtype)
+    rstd = torch.empty(x_shape[:-1], device=device, dtype=torch.float32)
+
+    # Direct rmsnorm_bwd: default bias_dtype falls back to weight.dtype else x.dtype;
+    # explicit bias_dtype overrides both (e.g. fp32 bias with bf16 or None weight).
+    for bias_dtype in (None, torch.float32) if has_bias else (None,):
+        dx, dw, db, dresidual = rmsnorm_bwd(
+            x, weight, dout, rstd, has_bias=has_bias, bias_dtype=bias_dtype
+        )
+        assert dx.shape == x.shape and dx.numel() == 0
+        if weight is not None:
+            assert dw is not None and dw.shape == param_shape and dw.dtype == weight_dtype
+            assert torch.all(dw == 0)
+        else:
+            assert dw is None
+        if has_bias:
+            expected_db_dtype = bias_dtype if bias_dtype is not None else (weight_dtype or dtype)
+            assert db is not None and db.shape == param_shape and db.dtype == expected_db_dtype
+            assert torch.all(db == 0)
+        else:
+            assert db is None
+        assert dresidual is None
+
+    # End-to-end autograd on empty batch (including 4D per-head input) preserves param grad dtypes.
     if has_bias:
-        assert db is not None and db.shape == weight.shape
-        assert torch.all(db == 0)
-    else:
-        assert db is None
-    assert dresidual is None
+        in_shape = (0, 8, H, N) if per_head else (0, N)
+        for bias_dtype in (torch.float32, torch.bfloat16):
+            x_e2e = torch.empty(in_shape, device=device, dtype=dtype, requires_grad=True)
+            w_e2e = (
+                torch.randn(param_shape, device=device, dtype=weight_dtype, requires_grad=True)
+                if weight_dtype is not None
+                else None
+            )
+            b_e2e = torch.randn(param_shape, device=device, dtype=bias_dtype, requires_grad=True)
+            out = rmsnorm(x_e2e, w_e2e, bias=b_e2e)
+            out.backward(torch.empty_like(out))
+            assert out.shape == in_shape and out.numel() == 0
+            assert x_e2e.grad.shape == in_shape and x_e2e.grad.numel() == 0
+            if w_e2e is not None:
+                assert w_e2e.grad.shape == param_shape and w_e2e.grad.dtype == weight_dtype
+                assert torch.all(w_e2e.grad == 0)
+            assert b_e2e.grad.shape == param_shape and b_e2e.grad.dtype == bias_dtype
+            assert torch.all(b_e2e.grad == 0)
 
 
 # ---------------------------------------------------------------------------

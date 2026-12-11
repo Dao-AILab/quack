@@ -1,12 +1,16 @@
 # Copyright (c) 2025, Tri Dao.
 
+from contextlib import nullcontext
 from typing import NamedTuple, Tuple, Optional
 from dataclasses import dataclass
 from enum import IntEnum
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Uint32, Float32, Boolean, const_expr
+from cutlass import Int32, Int64, Int128, Uint32, Float32, Boolean, const_expr
+from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass._mlir import ir
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.experimental import iket
 from cutlass.experimental import primitives as prims
 
@@ -14,6 +18,7 @@ from cutlass.experimental import primitives as prims
 import quack.utils as utils
 from quack.fast_math import FastDivmod
 from quack.cute_dsl_utils import mlir_namedtuple
+from quack.sync import mbarrier_arrive_and_expect_tx_cluster
 
 
 class RasterOrderOption(IntEnum):
@@ -25,6 +30,71 @@ class RasterOrderOption(IntEnum):
 class RasterOrder(IntEnum):
     AlongM = 0
     AlongN = 1
+
+
+@dsl_user_op
+def _load_clc_response_i128(result_addr: cute.Pointer, *, loc=None, ip=None) -> Int128:
+    with ip if ip is not None else nullcontext():
+        clc_ptr_i128 = cute.recast_ptr(result_addr, dtype=Int128, loc=loc)
+        clc_tensor = cute.make_tensor(clc_ptr_i128, cute.make_layout(1, loc=loc), loc=loc)
+        return clc_tensor[0]
+
+
+@dsl_user_op
+def _clc_is_canceled(result_addr: cute.Pointer, *, loc=None, ip=None) -> Boolean:
+    """Query only clusterlaunchcontrol.query_cancel.is_canceled (no get_first_ctaid)."""
+    with ip if ip is not None else nullcontext():
+        resp = _load_clc_response_i128(result_addr, loc=loc)
+        return prims.clusterlaunchcontrol_query_cancel(
+            prims.ClusterLaunchControlQueryType.IS_CANCELED, resp, loc=loc
+        )
+
+
+@dsl_user_op
+def _clc_response(
+    result_addr: cute.Pointer, *, loc=None, ip=None
+) -> Tuple[Int32, Int32, Int32, Int32]:
+    """Decode a 16-byte CLC response with predicated get_first_ctaid (PTX §9.7.15.19).
+
+    PTX §9.7.15.19 marks clusterlaunchcontrol.query_cancel.get_first_ctaid undefined
+    when is_canceled is false. Stock cute.arch.clc_response executes it unconditionally,
+    and LLVM speculates separate nvvm.clusterlaunchcontrol.query_cancel intrinsics out
+    of an scf.if guard; predicating inside one inline PTX block keeps get_first_ctaid
+    strictly behind @p while emitting a single .v4 query.
+    """
+    with ip if ip is not None else nullcontext():
+        clc_ptr_i64 = cute.recast_ptr(result_addr, dtype=Int64, loc=loc)
+        clc_vec = cute.make_tensor(clc_ptr_i64, cute.make_layout(2, loc=loc), loc=loc).load(loc=loc)
+        lo = Int64(clc_vec[0]).ir_value(loc=loc)
+        hi = Int64(clc_vec[1]).ir_value(loc=loc)
+        struct_ty = ir.Type.parse("!llvm.struct<(i32, i32, i32, i32)>")
+        res = llvm.inline_asm(
+            struct_ty,
+            [lo, hi],
+            "{\n\t"
+            ".reg .pred p;\n\t"
+            ".reg .b128 handle;\n\t"
+            ".reg .b32 unused;\n\t"
+            "mov.b128 handle, {$4, $5};\n\t"
+            "clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 p, handle;\n\t"
+            "selp.u32 $3, 1, 0, p;\n\t"
+            "mov.b32 $0, 0;\n\t"
+            "mov.b32 $1, 0;\n\t"
+            "mov.b32 $2, 0;\n\t"
+            "@p clusterlaunchcontrol.query_cancel.get_first_ctaid.v4.b32.b128 "
+            "{$0, $1, $2, unused}, handle;\n\t"
+            "}",
+            "=r,=r,=r,=r,l,l",
+            has_side_effects=False,
+            loc=loc,
+        )
+        i32 = T.i32()
+        return (
+            Int32(llvm.extractvalue(i32, res, [0], loc=loc)),
+            Int32(llvm.extractvalue(i32, res, [1], loc=loc)),
+            Int32(llvm.extractvalue(i32, res, [2], loc=loc)),
+            Int32(llvm.extractvalue(i32, res, [3], loc=loc)),
+        )
 
 
 class PersistenceMode(IntEnum):
@@ -621,10 +691,8 @@ class TileScheduler:
             pid_m, pid_n, batch_idx, is_valid_i32 = [
                 self._sched_smem[i, self._pipeline_state.index] for i in range(4)
             ]
-            # Need this fence since the STAS from the producer is using the async proxy.
-            # Without this, we get race condition / deadlock.
-            if const_expr(cute.size(params.cluster_shape_mnk) > 1):
-                cute.arch.fence_view_async_shared()
+            # For cluster_size > 1, _scheduler_pipeline (PipelineClusterAsync, proxy="generic")
+            # emits the cluster-scope shared release fence inside consumer_release before signaling CTA 0.
             self._scheduler_pipeline.consumer_release(self._pipeline_state)
             self._pipeline_state.advance()
             is_valid = Boolean(is_valid_i32)
@@ -650,11 +718,14 @@ class TileScheduler:
         iket.range_pop()
         iket.range_push("fetch_decode")
         clc_response_ptr = self._sched_smem[None, self._pipeline_state.index].iterator
-        bidx, bidy, bidz, valid = cute.arch.clc_response(clc_response_ptr, loc=loc, ip=ip)
-        # The CLC response is written by the async proxy; fence so our generic-proxy
-        # read is ordered before the release below lets the producer's next CLC
-        # query overwrite the slot.
-        cute.arch.fence_view_async_shared()
+        bidx, bidy, bidz, valid = _clc_response(clc_response_ptr, loc=loc, ip=ip)
+        # The CLC response is written by the async proxy; order our generic-proxy read
+        # before the producer's next CLC query overwrites the slot. For cluster_size > 1,
+        # _scheduler_pipeline (PipelineClusterAsync, proxy="async") emits the directed
+        # async::generic proxy release/acquire pair on the empty barrier; for 1-CTA clusters,
+        # keep the CTA-local bidirectional async-shared fence here.
+        if const_expr(cute.size(self.params.cluster_shape_mnk) == 1):
+            cute.arch.fence_view_async_shared()
         self._scheduler_pipeline.consumer_release(self._pipeline_state)
         self._pipeline_state.advance()
         # Deliberately decode/swizzle AFTER the release: only the b128 response load
@@ -722,7 +793,10 @@ class TileScheduler:
         if lane_idx < num_cluster_ctas:
             # Arm each CTA's full barrier: fused arrive (count 1, matching the
             # producer group) + expect_tx(16) for the multicast response.
-            cute.arch.mbarrier_arrive_and_expect_tx(mbar_ptr, SCHED_SLOT_BYTES, lane_idx)
+            if const_expr(cute.size(params.cluster_shape_mnk) == 1):
+                cute.arch.mbarrier_arrive_and_expect_tx(mbar_ptr, SCHED_SLOT_BYTES)
+            else:
+                mbarrier_arrive_and_expect_tx_cluster(mbar_ptr, SCHED_SLOT_BYTES, lane_idx)
         clc_response_ptr = self._sched_smem[None, self._pipeline_state.index].iterator
         with cute.arch.elect_one():
             cute.arch.issue_clc_query(mbar_ptr, clc_response_ptr, multicast=True, loc=loc, ip=ip)
@@ -842,9 +916,12 @@ class TileScheduler:
                 cute.arch.sync_warp()
                 cute.arch.mbarrier_wait(mbar_ptr, phase, loc=loc, ip=ip)
                 phase = phase ^ 1
-                _, _, _, valid = cute.arch.clc_response(resp_ptr, loc=loc, ip=ip)
+                valid = _clc_is_canceled(resp_ptr, loc=loc, ip=ip)
                 cute.arch.fence_view_async_shared()
-                if valid != 0:
+                # Order all lanes' reads and async-view fences before the elected lane
+                # loops around and overwrites resp_ptr with the next issue_clc_query.
+                cute.arch.sync_warp()
+                if valid:
                     k = k + 1
                 else:
                     k = budget  # pool empty: done
@@ -931,7 +1008,7 @@ class TileScheduler:
                         peer_cta_rank_in_cluster // params.cluster_shape_mnk[0]
                     ) % params.cluster_shape_mnk[1]
                     mbar_ptr = self._scheduler_pipeline.producer_get_barrier(self._pipeline_state)
-                    cute.arch.mbarrier_arrive_and_expect_tx(
+                    mbarrier_arrive_and_expect_tx_cluster(
                         mbar_ptr, SCHED_SLOT_BYTES, peer_cta_rank_in_cluster
                     )
                     utils.store_shared_remote(

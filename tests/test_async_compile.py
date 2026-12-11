@@ -36,6 +36,11 @@ def _run(cmd, **kwargs):
     the sidecar, still alive, writes at."""
 
     def snapshot(f):
+        if sys.platform == "win32":
+            # Preserve delete sharing while the child still holds the temporary file open.
+            fd = os.open(f.name, os.O_RDONLY | os.O_BINARY | os.O_TEMPORARY)
+            with os.fdopen(fd, "rb") as reader:
+                return reader.read(os.fstat(f.fileno()).st_size).decode(errors="replace")
         return os.pread(f.fileno(), os.fstat(f.fileno()).st_size, 0).decode(errors="replace")
 
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
@@ -76,12 +81,33 @@ def test_run_returns_when_its_process_does(tmp_path):
     try:
         result = _run([sys.executable, "-c", code], timeout=20)
         assert result.returncode == 0 and "exiting" in result.stdout, result.stderr
-        os.kill(int(pid_file.read_text()), 0)  # still running, still holding the output
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            # SYNCHRONIZE permits checking liveness without requesting write access.
+            handle = kernel32.OpenProcess(0x00100000, False, int(pid_file.read_text()))
+            assert handle
+            try:
+                assert kernel32.WaitForSingleObject(handle, 0) == 258  # WAIT_TIMEOUT: alive
+            finally:
+                kernel32.CloseHandle(handle)
+        else:
+            os.kill(int(pid_file.read_text()), 0)  # still running, still holding the output
     finally:
         if pid_file.exists():
             try:
-                os.kill(int(pid_file.read_text()), signal.SIGKILL)
-            except ProcessLookupError:
+                os.kill(
+                    int(pid_file.read_text()),
+                    signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL,
+                )
+            except OSError:
                 pass
 
 
@@ -124,7 +150,7 @@ def test_flock_probe_detects_exclusive_holder(tmp_path):
     pool is already compiling, instead of burning a pool slot on a duplicate
     compile that would just block on the same flock.
     """
-    import fcntl
+    from quack.cache.async_compile import fcntl
 
     lock_path = tmp_path / "key.lock"
     assert not _flock_held_exclusively(str(lock_path))  # nonexistent -> free
@@ -147,7 +173,7 @@ def test_pool_poll_external_lifecycle(tmp_path):
     compiler would leave every waiter deferring forever (until the wedge
     deadline force-synced them one by one).
     """
-    import fcntl
+    from quack.cache.async_compile import fcntl
 
     pool = CompilePool.__new__(CompilePool)  # skip executor spawn: bookkeeping only
     pool._futures = {}
@@ -706,6 +732,10 @@ def test_prewarm_starts_the_sidecar_without_waiting_for_its_preload(tmp_path):
     preload must start without any submit, and a worker forked afterwards
     must come from it. Ordering only, no timing thresholds; the preload gives
     up after 30 s, so a prewarm() that waits for it fails instead of hanging."""
+    from multiprocessing import get_all_start_methods
+
+    if "forkserver" not in get_all_start_methods():
+        pytest.skip("This regression specifically exercises the forkserver preload")
     (tmp_path / "slow_preload.py").write_text(_PREWARM_PRELOAD_SRC)
     env = dict(os.environ, PREWARM_PROBE_DIR=str(tmp_path))
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(tmp_path), env.get("PYTHONPATH")]))
@@ -1474,3 +1504,153 @@ def test_deferred_retry_resets_dynamo_frame_cache(tmp_path):
     assert rc == 0, out
     assert "8 passed" in out, out
     assert "4 test deferrals" in out, out
+
+
+def test_wait_pool_waits_without_raising_and_pool_scope_clears(monkeypatch, tmp_path):
+    """Inside wait_pool(), jit_cache submits cold misses to the active pool and waits
+    for the .o instead of raising CompilePending across C++ custom_op shims; pool_scope()
+    temporarily clears wait_pool() so Autotuner keeps parallel candidate deferral."""
+    import quack.cache as qcache
+    from quack.cache.async_compile import CompilePending, pool_scope, should_wait_pool, wait_pool
+
+    class _FakePool:
+        def __init__(self):
+            self.submitted = []
+            self.polls = 0
+            self.noticed = set()
+            self.refused = {}
+
+        def poll(self, sha):
+            if sha not in self.submitted:
+                return "new", None
+            self.polls += 1
+            return ("done", None) if self.polls >= 2 else ("pending", None)
+
+        def submit(self, sha, fn, args, kwargs, o_path):
+            self.submitted.append(sha)
+            o_path.write_bytes(b"fake-o")
+            return True
+
+        def stats(self):
+            return {"submitted": len(self.submitted), "done": int(self.polls >= 2), "failed": 0}
+
+        def wait(self, sha, timeout=180.0):
+            return CompilePool.wait(self, sha, timeout=timeout)
+
+    fake_pool = _FakePool()
+    monkeypatch.setattr(qcache, "CACHE_ENABLED", True)
+    monkeypatch.setattr(qcache, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr("quack.cache.async_compile._active_pool", fake_pool)
+    monkeypatch.setattr("quack.cache.async_compile._suppress_depth", 0)
+    monkeypatch.setattr(
+        "quack.cache.jit.cute.runtime.load_module",
+        lambda p, enable_tvm_ffi=True: {qcache.jit.EXPORT_FUNC_NAME: ("loaded", str(p))},
+    )
+
+    @qcache.jit_cache
+    def _dummy_compile(x):
+        raise AssertionError("should not compile in-process when pool succeeds")
+
+    # Outside wait_pool(): normal CompilePending deferral
+    with pytest.raises(CompilePending):
+        _dummy_compile(1)
+    assert len(fake_pool.submitted) == 1
+
+    # Inside wait_pool(): submits and waits for the .o, then loads without raising
+    assert not should_wait_pool()
+    with wait_pool():
+        assert should_wait_pool()
+        with pool_scope():
+            # Autotuner's pool_scope() clears wait_pool() so candidates still overlap
+            assert not should_wait_pool()
+        assert should_wait_pool()
+        loaded = _dummy_compile(2)
+        assert loaded[0] == "loaded"
+    assert not should_wait_pool()
+    assert len(fake_pool.submitted) == 2
+
+
+def test_wait_pool_foreign_flock_release_resubmits_locally(monkeypatch, tmp_path):
+    """If a foreign xdist compiler releases its flock without writing .o, wait()
+    returns 'new' and jit_cache must loop back to submit locally rather than
+    falling through to an untracked in-process compile."""
+    import quack.cache as qcache
+    from quack.cache.async_compile import wait_pool
+
+    class _ForeignThenLocalPool:
+        def __init__(self):
+            self.external_marked = []
+            self.submitted = []
+            self.polls = 0
+            self.noticed = set()
+            self.refused = {}
+
+        def mark_external(self, sha, o_path, lock_path):
+            self.external_marked.append(sha)
+
+        def poll(self, sha):
+            if sha in self.submitted:
+                return "done", None
+            if sha in self.external_marked:
+                self.polls += 1
+                # First poll sees foreign pending; second sees foreign released without .o -> "new"
+                if self.polls == 1:
+                    return "pending", None
+                self.external_marked.remove(sha)
+                return "new", None
+            return "new", None
+
+        def submit(self, sha, fn, args, kwargs, o_path):
+            self.submitted.append(sha)
+            o_path.write_bytes(b"fake-o")
+            return True
+
+        def wait(self, sha, timeout=180.0):
+            return CompilePool.wait(self, sha, timeout=timeout)
+
+    pool = _ForeignThenLocalPool()
+    flock_checks = iter([True, False])
+    monkeypatch.setattr(qcache, "CACHE_ENABLED", True)
+    monkeypatch.setattr(qcache, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr("quack.cache.async_compile._active_pool", pool)
+    monkeypatch.setattr("quack.cache.async_compile._suppress_depth", 0)
+    monkeypatch.setattr(
+        "quack.cache.async_compile._flock_held_exclusively", lambda _p: next(flock_checks)
+    )
+    monkeypatch.setattr(
+        "quack.cache.jit.cute.runtime.load_module",
+        lambda p, enable_tvm_ffi=True: {qcache.jit.EXPORT_FUNC_NAME: ("loaded-local", str(p))},
+    )
+
+    @qcache.jit_cache
+    def _dummy_foreign(x):
+        raise AssertionError("must resubmit to local pool, not compile in-process")
+
+    with wait_pool():
+        res = _dummy_foreign(42)
+    assert res[0] == "loaded-local"
+    assert len(pool.submitted) == 1
+
+
+def test_cute_op_postponed_annotations_external_alias(tmp_path, monkeypatch):
+    """@cute_op must infer schema against fn.__globals__ (not _op_fn.__globals__)
+    so modules using `from __future__ import annotations` and `from torch import Tensor`
+    register cleanly."""
+    import importlib
+
+    mod_file = tmp_path / "_test_postponed_cute_op.py"
+    mod_file.write_text(
+        "from __future__ import annotations\n"
+        "from torch import Tensor\n"
+        "from quack.dsl import cute_op\n\n"
+        "@cute_op('quack::_test_postponed_ann', mutates_args={'x'})\n"
+        "def _op(x: Tensor) -> None:\n"
+        "    x.add_(1)\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    mod = importlib.import_module("_test_postponed_cute_op")
+    import torch
+
+    t = torch.zeros(4)
+    mod._op(t)
+    assert torch.equal(t, torch.ones(4))

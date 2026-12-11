@@ -17,7 +17,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update -y && apt-get install -y --no-install-recommends \
         python3 python3.12 python3.12-dev python3-pip \
-        git ca-certificates gcc && \
+        git ca-certificates gcc g++ ninja-build && \
     rm -rf /var/lib/apt/lists/*
 
 ARG TORCH_VERSION=2.15.0
@@ -99,9 +99,31 @@ RUN --mount=type=bind,from=helpers,source=/strip-elf,target=/usr/local/bin/strip
         python3 -c 'import torch; assert "sm_110" in torch._C._cuda_getArchFlags().split(), "torch lacks Thor kernels"'; \
     fi
 
+# Expose a zero-byte CUDA_HOME shim backed by Triton's and nvidia-cu13's wheel
+# headers + libcudart so quack.torch_ffi and TorchInductor cpp_wrapper/AOTI
+# compile without installing the multi-GB CUDA toolkit.
+RUN pkgs=/usr/local/lib/python3.12/dist-packages && \
+    mkdir -p /usr/local/cuda/include /usr/local/cuda/lib64 && \
+    ln -s "$pkgs"/triton/backends/nvidia/include/* /usr/local/cuda/include/ && \
+    ln -s "$pkgs"/nvidia/cu13/include/cccl/* /usr/local/cuda/include/ && \
+    for lib in "$pkgs"/nvidia/cu13/lib/libcudart.so.*; do \
+        soname=${lib##*/} && \
+        ln -s "$lib" "/usr/local/cuda/lib64/$soname" && \
+        ln -sf "$soname" /usr/local/cuda/lib64/libcudart.so; \
+    done && \
+    ln -s "$pkgs"/nvidia/cu13/lib/libcudart_static.a /usr/local/cuda/lib64/libcudart_static.a && \
+    test -f /usr/local/cuda/include/crt/host_config.h && \
+    test -f /usr/local/cuda/include/nv/target && \
+    test -f /usr/local/cuda/lib64/libcudart.so && \
+    test -f /usr/local/cuda/lib64/libcudart_static.a
+
 # Enroot/Pyxis (and Docker's nvidia runtime) only inject the GPU driver into
 # images that ask for it; Apptainer's --nv ignores these.
-ENV NVIDIA_VISIBLE_DEVICES=all \
+# LIBRARY_PATH exposes Jetson Thor's CDI-mounted libcuda.so to g++ -lcuda
+# (harmless when absent on amd64, where libcuda.so lives in /usr/lib/x86_64-linux-gnu).
+ENV CUDA_HOME=/usr/local/cuda \
+    LIBRARY_PATH=/opt/nvidia/l4t-gpu-libs/openrm \
+    NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 CMD ["/bin/bash"]
