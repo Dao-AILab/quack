@@ -2864,6 +2864,7 @@ class ScalarReduce(EpiOp):
         tile_coord_mnkl,
         varlen_manager,
         tidx,
+        tile_shape_mn: cutlass.Constexpr = None,
     ):
         rAcc, sReduce = state[0], state[1]
         num_warps = const_expr(gemm.num_epi_warps)
