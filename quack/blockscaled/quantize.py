@@ -672,3 +672,31 @@ def unpack_scale_blocked_to_2d(blocked: torch.Tensor, mn: int, sf_k: int) -> tor
     u8 = u8.transpose(3, 4).reshape(l, rm, rk, 128, 4)
     u8 = u8.permute(0, 1, 3, 2, 4).reshape(l, rm * 128, rk * 4)
     return u8[:, :mn, :sf_k].contiguous().view(orig_dtype)
+
+
+def interleave_gated_scale(scale: torch.Tensor, n: int, sf_k: int) -> torch.Tensor:
+    """Scale factors for a gated weight used with ``concat_layout=("B",)``.
+
+    A blockscaled gated GEMM can read the weight values in the concat layout
+    ``[gate; up]`` (N = 2 * I rows, as MLP checkpoints store ``gate_up_proj``),
+    but the blocked (rn, rk, 32, 4, 4) scale atoms cannot be re-ordered by the
+    TMA that loads them (each 512 B atom covers 128 consecutive rows, while a
+    tile needs gate and up rows alternating). This returns the scale tensor in
+    the interleaved row order ``[g0, u0, g1, u1, ...]`` that the kernel expects
+    together with concat-layout values. It is a one-time weight preprocessing
+    step: the scale bytes are 1/8 (nvfp4) or 1/32 (mxfp8) of the value bytes.
+
+    Args:
+        scale: (l, rn, rk, 32, 4, 4) or (rn, rk, 32, 4, 4) blocked scale of the
+            concat-layout (N, K) weight.
+        n: N, the number of weight rows (gate + up); must be even.
+        sf_k: number of scale columns (K / sf_vec_size).
+    """
+    assert n % 2 == 0, f"gated weight needs an even number of rows, got N={n}"
+    batched = scale.dim() == 6
+    s = scale if batched else scale.unsqueeze(0)
+    s2 = unpack_scale_blocked_to_2d(s, n, sf_k)  # (l, n, sf_k)
+    half = n // 2
+    s2 = torch.stack([s2[:, :half], s2[:, half:]], dim=2).reshape(s2.shape[0], n, sf_k)
+    out = pack_scale_2d_to_blocked_contig(s2)
+    return out if batched else out[0]
