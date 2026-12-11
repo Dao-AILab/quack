@@ -237,6 +237,7 @@ from quack.gemm_runtime.identity import (
     GemmMod,
     function_semantic_key as _function_semantic_key,
 )
+from quack.tile_scheduler import RasterOrderOption
 from quack.gemm_config import (
     SplitKMode,
     cta_tile_shape_m,
@@ -250,6 +251,7 @@ from quack.gemm_sm120 import GemmSm120
 from quack.operand_transform.host import PackedWeight, TransformedOperand, as_transform_mod
 from quack.operand_transform.transform import TransformAOperand
 from quack.rounding import RoundingMode
+
 
 _SM_BASE = {8: GemmSm80, 9: GemmSm90, 10: GemmSm100, 11: GemmSm100, 12: GemmSm120}
 
@@ -750,6 +752,7 @@ class EpiMod(GemmMod):
         persistent: bool = True,
         is_dynamic_persistent: bool = False,
         max_swizzle_size: int = 8,
+        raster_order: int = RasterOrderOption.Heuristic,  # the scheduler's raster (compile-time)
         tile_count_semaphore=None,
         cu_seqlens_m=None,
         cu_seqlens_k=None,
@@ -772,7 +775,9 @@ class EpiMod(GemmMod):
         #                               (cp.reduce.async.bulk — no C load, half the
         #                               accumulate traffic of C=D). The fn still
         #                               returns the DELTA; requires C=None.
-        ag_args=None,  # AllGather+GEMM flags contract (see quack/distributed/)
+        dist_op=None,  # the distributed operator (quack/distributed/, a DistOp): D is the tensor it stores
+        #                into (out={"D": d}), dist_op_args its bundle; persistent, on its ragged_dim
+        dist_op_args=None,  # the operator's per-call bundle
         # A-operand transform (SM90 RS / SM120 warp-MMA mainloop). Value
         # transforms leave the
         # call contract unchanged. Layout-owning (packed-weight) transforms
@@ -812,7 +817,7 @@ class EpiMod(GemmMod):
             transform_a = as_transform_mod(transform_a)
             owned_fmt = transform_a.owned_fmt
             transform_key = transform_a.plan_key()
-            if varlen or gather_A or blockscaled or concat_key or ag_args is not None:
+            if varlen or gather_A or blockscaled or concat_key or dist_op is not None:
                 raise ValueError("transform_a: plain dense GEMM only")
             if swap_ab:
                 raise ValueError("transform_a + swap_ab: not supported")
@@ -852,8 +857,8 @@ class EpiMod(GemmMod):
                     "epilogue-mod GEMM does not support SplitKMode.SEPARATE (the separate "
                     "reduction kernel cannot run epi mods); use SERIAL or PARALLEL"
                 )
-            if gather_A or swap_ab or ag_args is not None:
-                raise ValueError("split_k does not support gather_A/swap_ab/ag")
+            if gather_A or swap_ab:
+                raise ValueError("split_k does not support gather_A/swap_ab")
             if rounding_mode != RoundingMode.RN:
                 raise ValueError("split_k does not support stochastic rounding")
             if D is None:
@@ -871,14 +876,40 @@ class EpiMod(GemmMod):
                 raise ValueError(
                     "swap_ab supports prepass-less element-mode sink-less epilogues only"
                 )
-            if ag_args is not None:
-                # With swapped slots kernel-A is caller's B: the AG gate would
-                # gate the wrong operand (and the wrong M geometry).
-                raise ValueError("swap_ab does not support ag_args (AG shards kernel-A along M)")
             if any(active_sfd_flags(self, epi_args)[:2]):
                 raise ValueError("swap_ab does not support quantized (SFD/SFDCol) outputs")
             if has_packed_fp4_out((D, *(epi_args.get(k) for k in self.outputs))):
                 raise ValueError("swap_ab does not support packed float4_e2m1fn_x2 outputs")
+        dist_op_key = None
+        if dist_op is not None:
+            if dist_op_args is None:
+                raise ValueError("dist_op requires its dist_op_args bundle")
+            if D is None and dist_op.runs_evt:
+                raise ValueError(
+                    "dist_op: the partial the operator reduces is staged into D, pass D"
+                )
+            if getattr(dist_op, "broadcast", False) and self.outputs:
+                raise ValueError(
+                    "two-shot AR replicates D and reduce outputs; an aux tensor would land on the "
+                    "reducing rank alone (unsupported for now)"
+                )
+            if not persistent:
+                raise ValueError("dist_op: persistent scheduler only")
+            if dist_op.num_warps and is_dynamic_persistent:
+                raise ValueError("comm warps mirror the static schedule: no CLC")
+            ragged = "m" if varlen_m else None
+            if ragged != dist_op.ragged_dim:
+                raise ValueError(
+                    f"dist_op runs on ragged dim {dist_op.ragged_dim!r}, the call is {ragged!r}"
+                )
+            # swap_ab: kernel-A is the caller's B, so a gate on A would gate the wrong operand
+            if concat_key or swap_ab or split_k > 1:
+                raise ValueError("dist_op: no concat_layout / swap_ab / split_k")
+            if transform_a is not None:
+                raise ValueError("dist_op does not compose with transform_a")
+            dist_op_key = dist_op.plan_key()
+        elif dist_op_args is not None:
+            raise ValueError("dist_op_args without a dist_op")
         # Warm fast path: probe the plan cache on raw-input metadata before any
         # validation or kind inference — a hit is exactly a replay of a
         # previously validated call (the key subsumes everything validation
@@ -901,6 +932,7 @@ class EpiMod(GemmMod):
             persistent,
             is_dynamic_persistent,
             max_swizzle_size,
+            raster_order,
             A.device,
             tensor_key(cu_seqlens_m),
             tensor_key(cu_seqlens_k),
@@ -918,7 +950,7 @@ class EpiMod(GemmMod):
             split_k,
             int(split_k_mode),
             add_to_output,
-            ag_args is not None,
+            dist_op_key,
             transform_key,
             # one slot for the transform's sf-side tensor: the W4 SF strip
             # (owned) or the runtime-operand view (value mods with args)
@@ -951,7 +983,7 @@ class EpiMod(GemmMod):
                     D,
                     C,
                     epi_args,
-                    ag_args=ag_args,
+                    dist_op_args=dist_op_args,
                     tile_count_semaphore=tile_count_semaphore,
                     cu_seqlens_m=cu_seqlens_m,
                     cu_seqlens_k=cu_seqlens_k,
@@ -1065,11 +1097,13 @@ class EpiMod(GemmMod):
                     raise ValueError("packed m-major C/D outer strides must permit a f32 view")
                 packed_form = "m"
         else:
-            _require_shape("C", C, base_shape)
+            # an operator's D has the extent it declares (RS: the slab); C is applied there and shares it
+            cd_shape = base_shape if dist_op is None else dist_op.d_shape(base_shape)
+            _require_shape("C", C, cd_shape)
             d_shape = (
-                (*base_shape[:-1], base_shape[-1] // 2)
+                (*cd_shape[:-1], cd_shape[-1] // 2)
                 if (D is not None and D.dtype == torch.float4_e2m1fn_x2)
-                else base_shape
+                else cd_shape
             )
             _require_shape("D", D, d_shape)
             if owned_fmt is not None and D is not None:
@@ -1086,10 +1120,14 @@ class EpiMod(GemmMod):
                 raise ValueError(f"missing epilogue output buffer '{out_name}'")
             active_outputs.append(out_name)
             aux = epi_args[out_name]
-            out_n = n_gemm // 2 if paired_acc else n_gemm
+            # an aux output follows D's rows (an operator's D: d_shape, e.g. RS's slab)
+            out_m = m if dist_op is None else dist_op.d_shape((m, n_gemm))[0]
+            out_n = n_gemm
+            if paired_acc:
+                out_n //= 2
             if aux.dtype == torch.float4_e2m1fn_x2:
                 out_n //= 2  # fp4 values are stored packed, two per byte
-            _require_shape(out_name, aux, _tile_shape(batch, m, out_n, varlen_m))
+            _require_shape(out_name, aux, _tile_shape(batch, out_m, out_n, varlen_m))
             if paired_acc:
                 if aux.element_size() != 2 and aux.dtype not in (
                     torch.float8_e4m3fn,
@@ -1154,12 +1192,14 @@ class EpiMod(GemmMod):
                         f"got shape {tuple(val.shape)} stride {tuple(val.stride())}"
                     )
             batch_l = batch if batch is not None else 1
+            # a vector along M follows D's rows (an operator's D: d_shape, e.g. RS's slab)
+            m_d = m_i if dist_op is None else dist_op.d_shape((m_i, n_i))[0]
             if kind == "pinned":
                 validate = getattr(pins[name], "host_validate", None)
                 if validate is not None:
                     validate(
                         val,
-                        m=m_i,
+                        m=m_d,
                         n=n_i,
                         tile_M=tile_M,
                         tile_N=tile_N,
@@ -1172,7 +1212,7 @@ class EpiMod(GemmMod):
             elif visit_kind == "row":
                 _require_shape(name, val, (batch_l, n_i))
             elif visit_kind == "col":
-                expected = (m_i,) if varlen_m else (batch_l, m_i)
+                expected = (m_d,) if varlen_m else (batch_l, m_d)
                 _require_shape(name, val, expected)
             elif visit_kind == "tile":
                 _require_shape(name, val, base_shape)
@@ -1208,7 +1248,12 @@ class EpiMod(GemmMod):
                 )
             alloc = getattr(op, "sink_alloc_shape", None)
             if alloc is not None:
-                lead_k = (m,) if varlen_m or batch is None else (batch, m)
+                # a per-row sink follows D's rows (an operator's D: d_shape, e.g. RS's slab); a per-M-tile
+                # sink (dim 1) counts the GEMM's tiles
+                m_k = m
+                if dist_op is not None and getattr(op, "dim", 0) == 0:
+                    m_k = dist_op.d_shape((m, n_gemm))[0]
+                lead_k = (m_k,) if varlen_m or batch is None else (batch, m_k)
                 num_seqs_k = (
                     cu_seqlens_m.shape[0] - 1
                     if varlen_m and getattr(op, "folds_m", False)
@@ -1359,6 +1404,7 @@ class EpiMod(GemmMod):
             persistent=persistent,
             is_dynamic_persistent=is_dynamic_persistent,
             max_swizzle_size=max_swizzle_size,
+            raster_order=raster_order,
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             gather_A=gather_A,
@@ -1379,9 +1425,9 @@ class EpiMod(GemmMod):
             post_init_attrs=post_init_attrs,
             minted_by=(self, mint_key),
             packed_cd=packed_form,
-            has_ag=ag_args is not None,
             split_k=split_k,
             split_k_mode=split_k_mode,
+            dist_op=dist_op,
         )
         self._plan_cache[key] = plan
         if _launch:
@@ -1392,7 +1438,7 @@ class EpiMod(GemmMod):
                 D,
                 C,
                 epi_values,
-                ag_args=ag_args,
+                dist_op_args=dist_op_args,
                 tile_count_semaphore=tile_count_semaphore,
                 cu_seqlens_m=cu_seqlens_m,
                 cu_seqlens_k=cu_seqlens_k,
@@ -1671,6 +1717,7 @@ class EpiMod(GemmMod):
             persistent=True,
             is_dynamic_persistent=dyn,
             max_swizzle_size=config.max_swizzle_size,
+            raster_order=config.raster_order,
             tile_count_semaphore=semaphore,
             cu_seqlens_m=cu_seqlens_m_ctx,
             cu_seqlens_k=cu_seqlens_k_ctx,
@@ -1690,6 +1737,8 @@ class EpiMod(GemmMod):
             transform_a=ctx.get("transform_a"),
             transform_sf=ctx.get("transform_sf"),
             add_to_output=ctx.get("add_to_output", False),
+            dist_op=ctx.get("dist_op"),
+            dist_op_args=ctx.get("dist_op_args"),
             _launch=_launch,
         )
         return config, dyn, plan, sink_bufs
@@ -1725,6 +1774,9 @@ class EpiMod(GemmMod):
         m_bins=None,  # configurable dynamic-M buckets under torch.compile
         split_k=None,  # None = auto (config.split_k), or explicit >= 1 (SERIAL/PARALLEL)
         split_k_mode=SplitKMode.SERIAL,
+        dist_op=None,  # the distributed operator (see EpiMod.gemm): a DistOp, with the tensor it stores
+        #                into as out={"D": d} and its bundle as dist_op_args
+        dist_op_args=None,  # the operator's per-call bundle
         **operands,  # epilogue operand tensors/scalars by fn-parameter name
     ):
         """Eager torch-facing call: resolve config (autotune via
@@ -1878,9 +1930,9 @@ class EpiMod(GemmMod):
                         operands[k_op] = F.pad(v_op, (0, pad_n))
 
         if torch.compiler.is_compiling():
-            if epi_key_overrides is not None:
+            if epi_key_overrides is not None or dist_op is not None:
                 raise NotImplementedError(
-                    "epi_key_overrides under torch.compile: not supported yet"
+                    "epi_key_overrides/dist_op under torch.compile: not supported yet"
                 )
             from quack.gemm_runtime.torch_op import compile_call
 
@@ -1982,6 +2034,7 @@ class EpiMod(GemmMod):
                 split_k,
                 int(SplitKMode.SERIAL if split_k == 1 else split_k_mode),
                 tuple(sorted(concat_layout)) if concat_layout else (),
+                None if dist_op is None else dist_op.plan_key(),
             )
             entry = self._call_cache.get(ck)
             if entry is not None:
@@ -2023,6 +2076,7 @@ class EpiMod(GemmMod):
                     A_idx=A_idx,
                     SFA=SFB if swapped else SFA,
                     SFB=SFA if swapped else SFB,
+                    dist_op_args=dist_op_args,
                 )
                 result = dict(outs) if store_d else {kk: v for kk, v in outs.items() if kk != "D"}
                 if n_out_clip is not None and n_out_clip != n_pad_clip:
@@ -2061,6 +2115,7 @@ class EpiMod(GemmMod):
             and epi_key_overrides is None
             and not add_to_output
             and split_k in (None, 1)
+            and dist_op is None  # the operator's buffers are sized per tile: explicit config only
         )
         if use_tuner:
             from quack.gemm_runtime.autotune import sink_arg_shapes, tuned_mod_gemm
@@ -2150,6 +2205,8 @@ class EpiMod(GemmMod):
                 add_to_output=add_to_output,
                 split_k=split_k,
                 split_k_mode=split_k_mode,
+                dist_op=dist_op,
+                dist_op_args=dist_op_args,
             )
             from quack.gemm_runtime.autotune import active_sfd_flags
 
@@ -2749,6 +2806,7 @@ class StaticEpi:
             persistent=True,
             is_dynamic_persistent=dyn,
             max_swizzle_size=cfg.max_swizzle_size,
+            raster_order=cfg.raster_order,
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             gather_A=gather_A,

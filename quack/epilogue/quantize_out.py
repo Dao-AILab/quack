@@ -104,6 +104,7 @@ class _SfdRowState(NamedTuple):
     warp_member: Int32  # this warp's index within its exchange group
     sExch: Optional[cute.Tensor]  # (sf slots of the subtile, warp_span, 2) f32 smem
     tDcD: Optional[cute.Tensor]  # partitioned (m, n) coords for smem slot / OOB masking
+    epilogue_barrier: object  # the running warp group's barrier (ctx), for the exchange
     row_limit_m: Optional[Int32] = None  # varlen_m col-direction unpadded M limit
 
 
@@ -302,7 +303,7 @@ class BlockScaleFactorStore(EpiOp):
         # aux target (postact interleaves gate/up at pair granularity).
         vec_acc = vec * acc_mult
         assert gemm.cta_tile_shape_mnk[1] % vec_acc == 0
-        epi_tile_n = gemm.epi_tile[1]
+        epi_tile_n = gemm.epi_smem_tile()[1]  # the storing warps' subtile
         # Each SF vector must be produced within a single epilogue subtile: the
         # contiguous N run of a subtile must cover whole SF vectors. On SM100,
         # blackwell_helpers.compute_epilogue_tile_shape builds
@@ -441,7 +442,7 @@ class BlockScaleFactorStore(EpiOp):
         warp_shape = gemm.epi_smem_warp_shape_mnk()
         if not self._xwarp_smem_needed(vec_acc, warp_shape, run, arch=gemm.arch):
             return None
-        return self._xwarp_smem_shape(gemm.epi_tile, self._xwarp_warps(warp_shape))
+        return self._xwarp_smem_shape(gemm.epi_smem_tile(), self._xwarp_warps(warp_shape))
 
     def smem_struct_field(self, gemm, params):
         shape = self._xwarp_smem_shape_for(gemm)
@@ -658,6 +659,7 @@ class BlockScaleFactorStore(EpiOp):
             warp_member,
             sExch,
             tDcD,
+            ctx.epilogue_barrier,
             row_limit_m,
         )
 
@@ -725,7 +727,7 @@ class BlockScaleFactorStore(EpiOp):
             # buffers, so one barrier per subtile is WAR-safe — writes to a
             # buffer are separated from the previous reads of that same
             # buffer by the intervening subtile's barrier).
-            epi_tile = gemm.epi_tile
+            epi_tile = gemm.epi_smem_tile()
             epi_m_size = cute.size(epi_tile[0])
             epi_n_size = cute.size(epi_tile[1])
             cnt_m = gemm.cta_tile_shape_mnk[0] // epi_m_size
@@ -746,7 +748,7 @@ class BlockScaleFactorStore(EpiOp):
                 slot_div,
                 state.warp_member,
                 state.warp_span,
-                gemm.epilogue_barrier,
+                state.epilogue_barrier,
             )
         row_mask = (
             (tDcD_cur, state.row_limit_m) if const_expr(state.row_limit_m is not None) else None
@@ -912,6 +914,7 @@ class BlockScaleFactorStore(EpiOp):
         tile_coord_mnkl,
         varlen_manager,
         tidx,
+        tile_shape_mn: cutlass.Constexpr = None,
     ):
         if const_expr(self._col_redux_path(gemm.arch)):
             # Column-direction SF bytes are stored inline per subtile in
@@ -921,7 +924,7 @@ class BlockScaleFactorStore(EpiOp):
         limit_m, limit_n = state.limit_m, state.limit_n
         lane_span, lane_stride = state.lane_span, state.lane_stride
         vec = getattr(gemm, self._vec_attr())
-        tile_N = gemm.cta_tile_shape_mnk[1]
+        tile_M, tile_N = tile_shape_mn if tile_shape_mn is not None else gemm.cta_tile_shape_mnk[:2]
         # When SF vectors are lane-split, every lane in the subgroup holds
         # identical SF bytes; only the subgroup leader stores. Warp-split
         # vectors (SM120): every member warp holds identical bytes after the
@@ -954,7 +957,7 @@ class BlockScaleFactorStore(EpiOp):
         )
         if is_leader and limit_m > 0:
             if const_expr(whole_tile_ok or half_atom_ok):
-                if limit_m >= gemm.cta_tile_shape_mnk[0] and limit_n >= tile_N:
+                if limit_m >= tile_M and limit_n >= tile_N:
                     if const_expr(whole_tile_ok):
                         tDgSFD_flt = cute.filter_zeros(tDgSFD)
                         self._sf_packed_copy(

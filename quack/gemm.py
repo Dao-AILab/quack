@@ -1,7 +1,7 @@
 # Copyright (c) 2025-2026, QuACK team.
 # GEMM host plan/launch layer backed by quack.gemm_runtime.host.
 
-from typing import NamedTuple, Optional
+from typing import Optional
 
 import torch
 from torch import Tensor
@@ -22,16 +22,16 @@ from quack.gemm_runtime.host import (
     run_gemm_epi_plan,
 )
 from quack.gemm_tvm_ffi_utils import (
+    dist_op_raster_order,
     resolve_blockscaled_formats,
     scalar_mode,
     tensor_key,
-    validate_ag_geometry,
     validate_blockscaled_sf,
 )
 from quack.rounding import RoundingMode
+from quack.tile_scheduler import RasterOrderOption
 
 __all__ = [
-    "AllGatherArguments",
     "GemmDefaultEpiMixin",
     "GemmDefaultSm80",
     "GemmDefaultSm90",
@@ -54,24 +54,6 @@ _SM_TO_DEFAULT_CLS = {
 _gemm_plan_cache = BoundedPlanCache()
 
 
-class AllGatherArguments(NamedTuple):
-    """AllGather+GEMM scheduler arguments (see quack/distributed/): the typed
-    host-side mirror of the ag_* fields in TileSchedulerArguments — the
-    kernel-facing structure cute.jit consumes. flags[shard * num_chunks + c]
-    >= *epoch gates a tile's first TMA; num_shards/first_shard drive the
-    shard-major rotated decode; num_chunks is the sub-shard arrival
-    granularity."""
-
-    flags: Tensor  # (num_shards * num_chunks,) int32, symmetric
-    epoch: Tensor  # (1,) int32, 4B-aligned, device-resident epoch slot
-    num_shards: int  # world_size: shards along M
-    # Index of the shard whose tiles are scheduled FIRST; consumption walks
-    # the ring from there. Each rank passes its own rank — the local shard
-    # is resident immediately, remote shards arrive in ring order.
-    first_shard: int
-    num_chunks: int = 1  # sub-shard arrival granularity (flags per shard)
-
-
 def gemm(
     # (l, m, k), or (m, k) unbatched dense (SM90+; B/D/C must be 2D too), or (total_m, k)
     # if varlen_m or (m, total_k) if varlen_k or (whatever, k) if gather_A_varlen_m or
@@ -91,6 +73,7 @@ def gemm(
     persistent: bool = True,
     is_dynamic_persistent: bool = False,
     max_swizzle_size: int = 8,
+    raster_order: int = RasterOrderOption.Heuristic,  # the scheduler's raster (compile-time)
     rowvec_bias: Optional[Tensor] = None,  # (l, n)
     colvec_bias: Optional[Tensor] = None,  # (l, m), or (total_m,) if varlen_m
     alpha: float | Tensor = 1.0,
@@ -132,11 +115,11 @@ def gemm(
     # over (N, M), for backward consumers contracting over this output's M.
     # Mutually exclusive with SFD.
     SFDCol: Optional[Tensor] = None,
-    # AllGather+GEMM (SM90+, see quack/distributed/all_gather_gemm.py): A is the full
-    # gathered (M, K) buffer being filled by a copy stream; (flags, epoch,
-    # num_shards, first_shard) drive the shard-major rotated schedule and the
-    # load-warp arrival gate.
-    ag_args: Optional[AllGatherArguments] = None,
+    # The distributed operator (quack/distributed/, a DistOp) and its per-call bundle. AllGather
+    # (SM90+): A is the full gathered (M, K) buffer being filled by a copy stream; the bundle's
+    # flags/epoch drive the load-warp arrival gate and its shard geometry the shard-major schedule.
+    dist_op=None,
+    dist_op_args=None,
     *,
     # Swap-at-trace (SM90+ split_k=1; non-varlen_k SM100/110 when blockscaled):
     # A-slot receives caller B (k, n) and transposes via a_transposed; D/C cross
@@ -154,11 +137,8 @@ def gemm(
         else 0
     )
     concat_key = tuple(sorted(concat_layout)) if concat_layout else ()
-    # Shard/chunk geometry (see validate_ag_geometry): enforced at launch for
-    # every frontend via plan_scheduler_args; checked here too so a bad-geometry
-    # cold call fails before the (expensive) compile.
-    if ag_args is not None:
-        validate_ag_geometry(A, ag_args, tile_M, cluster_M)
+    if (dist_op is None) != (dist_op_args is None):
+        raise ValueError("dist_op and dist_op_args go together")
     # The key captures every input the plan build below reads (shapes and
     # strides subsume the majors, the validation asserts, and the fp4/SF shape
     # checks), so a cache hit is exactly a replay of a previously validated
@@ -188,6 +168,7 @@ def gemm(
         persistent,
         is_dynamic_persistent,
         max_swizzle_size,
+        raster_order,
         add_to_output,
         rounding_mode,
         use_tma_gather,
@@ -202,7 +183,7 @@ def gemm(
         swap_ab,
         bs_format_a,
         bs_format_b,
-        ag_args is not None,
+        dist_op.plan_key() if dist_op is not None else None,
         tensor_key(SFD),
         tensor_key(SFDCol),
         sfd_norm_mode,
@@ -225,6 +206,7 @@ def gemm(
             persistent=persistent,
             is_dynamic_persistent=is_dynamic_persistent,
             max_swizzle_size=max_swizzle_size,
+            raster_order=raster_order,
             rowvec_bias=rowvec_bias,
             colvec_bias=colvec_bias,
             alpha=alpha,
@@ -247,7 +229,7 @@ def gemm(
             swap_ab=swap_ab,
             bs_format_a=bs_format_a,
             bs_format_b=bs_format_b,
-            has_ag=ag_args is not None,
+            dist_op=dist_op,
             SFD=SFD,
             sfd_norm_const=sfd_norm_const,
             SFDCol=SFDCol,
@@ -274,7 +256,6 @@ def gemm(
         D,
         C,
         epi_values,
-        ag_args=ag_args,
         tile_count_semaphore=tile_count_semaphore,
         cu_seqlens_m=cu_seqlens_m,
         cu_seqlens_k=cu_seqlens_k,
@@ -282,6 +263,7 @@ def gemm(
         batch_idx_permute=batch_idx_permute,
         SFA=SFA,
         SFB=SFB,
+        dist_op_args=dist_op_args,
     )
     return plan
 
@@ -303,6 +285,7 @@ def _build_gemm_plan(
     persistent,
     is_dynamic_persistent,
     max_swizzle_size,
+    raster_order,
     rowvec_bias,
     colvec_bias,
     alpha,
@@ -325,7 +308,7 @@ def _build_gemm_plan(
     swap_ab=False,
     bs_format_a=None,
     bs_format_b=None,
-    has_ag=False,
+    dist_op=None,
     SFD=None,
     sfd_norm_const=None,
     SFDCol=None,
@@ -341,10 +324,14 @@ def _build_gemm_plan(
     if gather_A:
         assert varlen, "gather_A requires varlen"
         assert cluster_N == 1, "gather_A requires cluster_N=1"
-    if has_ag:
-        assert not varlen and not gather_A, "AllGather+GEMM requires a dense GEMM"
-        assert persistent, "AllGather+GEMM requires the persistent scheduler"
-        assert split_k == 1, "AllGather+GEMM does not support split_k yet"
+    if dist_op is not None:
+        ragged = "m" if varlen_m else None
+        assert ragged == dist_op.ragged_dim and not varlen_k, (
+            f"dist_op runs on ragged dim {dist_op.ragged_dim!r}, the call is {ragged!r}"
+        )
+        assert persistent, "dist_op requires the persistent scheduler"
+        assert split_k == 1, "dist_op does not support split_k"
+        raster_order = dist_op_raster_order(dist_op, raster_order)
     if batch_idx_permute is not None and varlen_m:
         assert (
             batch_idx_permute.ndim == 1 and batch_idx_permute.shape[0] == cu_seqlens_m.shape[0] - 1
@@ -387,10 +374,9 @@ def _build_gemm_plan(
     assert device_capacity[0] in [8, 9, 10, 11, 12], (
         "Only SM8x, SM90, SM100, SM110, and SM120 are supported"
     )
-    if has_ag:
-        # SM8x is the one arch without the load-warp gate (no specialized load
-        # warp in the cp.async kernel); every TMA arch supports AG.
-        assert device_capacity[0] >= 9, "AllGather+GEMM requires SM90+"
+    if dist_op is not None:
+        # SM8x has no specialized load warp (cp.async kernel) for the operator's hooks
+        assert device_capacity[0] >= 9, "dist_op requires SM90+"
     sf_dtype, sf_vec_size = None, None
     a_mma_dtype, b_mma_dtype = None, None
     if blockscaled:
@@ -472,6 +458,10 @@ def _build_gemm_plan(
         assert device_capacity[0] in [10, 11, 12], (
             "Quantized output (SFD) requires SM100/SM110/SM120"
         )
+        assert not getattr(dist_op, "broadcast", False), (
+            "two-shot AR replicates D only; its scale factors would land on the reducing rank alone "
+            "(unsupported for now)"
+        )
         assert SFD.dim() == 6 and SFD.shape[-3:] == (32, 4, 4), (
             f"SFD must be (l, rm, rk, 32, 4, 4), got {tuple(SFD.shape)}"
         )
@@ -534,7 +524,7 @@ def _build_gemm_plan(
             or SFD is not None
             or SFDCol is not None
             or split_k > 1
-            or has_ag
+            or dist_op is not None
         ), (
             "swap_ab at trace requires non-varlen_m, non-gather, non-SFD, non-packed-fp4-out, "
             "split_k=1 GEMM (SM100/110 non-varlen_k if blockscaled)"
@@ -575,6 +565,7 @@ def _build_gemm_plan(
         persistent=persistent,
         is_dynamic_persistent=is_dynamic_persistent,
         max_swizzle_size=max_swizzle_size,
+        raster_order=raster_order,
         varlen_m=varlen_m,
         varlen_k=varlen_k,
         gather_A=gather_A,
@@ -591,8 +582,8 @@ def _build_gemm_plan(
         a_mma_dtype=a_mma_dtype,
         b_mma_dtype=b_mma_dtype,
         post_init_attrs=tuple(post_init_attrs),
-        has_ag=has_ag,
         split_k=split_k,
         split_k_mode=split_k_mode,
         use_d_as_c=use_d_as_c,
+        dist_op=dist_op,
     )

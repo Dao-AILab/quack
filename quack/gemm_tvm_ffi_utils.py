@@ -14,7 +14,7 @@ from quack.compile_utils import make_fake_tensor as fake_tensor
 from quack.compile_utils import div_for_dtype, fake_batched  # noqa: F401  (re-exported)
 from quack.gemm_config import SplitKMode
 from quack.cute_dsl_utils import get_compile_target_capacity, torch2cute_dtype_map
-from quack.tile_scheduler import AgSchedulerArguments, TileSchedulerOptions
+from quack.tile_scheduler import RasterOrderOption, TileSchedulerOptions
 from quack.varlen_utils import VarlenArguments
 
 
@@ -246,7 +246,7 @@ def make_scheduler_args(
     max_swizzle_size,
     tile_count_semaphore,
     batch_idx_permute=None,
-    ag_args=None,  # quack.gemm.AllGatherArguments or None
+    shard_tile_order=None,  # the operator's make_scheduler_args(dist_op_args), or None
 ):
     return TileSchedulerOptions(
         max_active_clusters=Int32(max_active_clusters),
@@ -255,44 +255,40 @@ def make_scheduler_args(
         tile_count_semaphore=(
             tile_count_semaphore.data_ptr() if tile_count_semaphore is not None else None
         ),
-        ag=(
-            AgSchedulerArguments(
-                flags=ag_args.flags,
-                epoch=ag_args.epoch,
-                num_shards=Int32(ag_args.num_shards),
-                first_shard=Int32(ag_args.first_shard),
-                num_chunks=Int32(ag_args.num_chunks),
-            )
-            if ag_args is not None
-            else None
-        ),
+        shard_tile_order=shard_tile_order,
         batch_idx_permute=batch_idx_permute,
     )
 
 
-def make_fake_scheduler_args(has_semaphore, has_batch_idx_permute, l_sym, has_ag=False):
+def dist_op_raster_order(dist_op, raster_order):
+    """The operator's raster when it sets one (the caller's must agree or be Heuristic)."""
+    if dist_op is None or dist_op.raster_order is None:
+        return raster_order
+    assert raster_order in (RasterOrderOption.Heuristic, dist_op.raster_order), (
+        f"raster_order {raster_order} conflicts with the dist_op's {dist_op.raster_order}"
+    )
+    return dist_op.raster_order
+
+
+def make_fake_scheduler_args(
+    has_semaphore,
+    has_batch_idx_permute,
+    l_sym,
+    raster_order=RasterOrderOption.Heuristic,  # constexpr: baked here, the launch value is ignored
+    # the operator's make_scheduler_args on its fake bundle: its tile order, or its tile counter (a fake tensor)
+    shard_tile_order=None,
+    tile_count_semaphore=None,
+):
     return TileSchedulerOptions(
         max_active_clusters=Int32(1),
+        raster_order=RasterOrderOption(raster_order),
         max_swizzle_size=Int32(8),
         tile_count_semaphore=(
             make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=4)
-            if has_semaphore
+            if has_semaphore or tile_count_semaphore is not None
             else None
         ),
-        ag=(
-            AgSchedulerArguments(
-                flags=fake_tensor(Int32, (cute.sym_int(),), leading_dim=0, divisibility=4),
-                # divisibility=1 elem => assumed_align=4 B: the gate reads one
-                # scalar int32, and the runtime tensor is a 1-elem VIEW that
-                # may sit 4 bytes off its allocation base (parity-1 slot).
-                epoch=fake_tensor(Int32, (cute.sym_int(),), leading_dim=0, divisibility=1),
-                num_shards=Int32(1),
-                first_shard=Int32(0),
-                num_chunks=Int32(1),
-            )
-            if has_ag
-            else None
-        ),
+        shard_tile_order=shard_tile_order,
         batch_idx_permute=(
             fake_tensor(Int32, (l_sym,), leading_dim=0, divisibility=4)
             if has_batch_idx_permute
@@ -415,18 +411,21 @@ def validate_ag_geometry(A, ag_args, tile_M, cluster_M):
     (plan_scheduler_args — the plan knows the exact tile config); gemm() also
     calls it pre-compile to fail fast on the cold path."""
     m_rows = A.shape[-2]
-    assert m_rows % ag_args.num_shards == 0, (
-        f"AG+GEMM: M ({m_rows}) must divide into num_shards ({ag_args.num_shards})"
+    num_shards, num_chunks = int(ag_args.num_shards), int(ag_args.num_chunks)
+    assert m_rows % num_shards == 0, (
+        f"AG+GEMM: M ({m_rows}) must divide into num_shards ({num_shards})"
     )
-    shard_rows = m_rows // ag_args.num_shards
-    assert shard_rows % (tile_M * cluster_M * ag_args.num_chunks) == 0, (
+    shard_rows = m_rows // num_shards
+    assert shard_rows % (tile_M * cluster_M * num_chunks) == 0, (
         f"AG+GEMM: shard rows ({shard_rows}) must be a multiple of tile_M * cluster_M * "
-        f"arrival_chunks ({tile_M} * {cluster_M} * {ag_args.num_chunks}) so shard/chunk "
+        f"arrival_chunks ({tile_M} * {cluster_M} * {num_chunks}) so shard/chunk "
         f"boundaries land on whole scheduler clusters"
     )
 
 
-def plan_scheduler_args(plan, tile_count_semaphore, batch_idx_permute=None, ag_args=None, A=None):
+def plan_scheduler_args(
+    plan, tile_count_semaphore, batch_idx_permute=None, dist_op_args=None, A=None
+):
     """Per-call TileSchedulerOptions for a cached plan.
 
     Must mirror make_fake_scheduler_args in the variant's _compile_* function:
@@ -434,33 +433,40 @@ def plan_scheduler_args(plan, tile_count_semaphore, batch_idx_permute=None, ag_a
     instead), so when the compiled signature has None there the semaphore the
     caller passed is dropped rather than forwarded.
 
-    AG+GEMM callers must pass A (the gathered kernel-A tensor) so the shard
-    geometry is validated against the plan's tile config on every launch —
-    frontends can't forget it by construction.
+    The operator's tile order (plan.dist_op.make_scheduler_args(dist_op_args)) is per call;
+    callers with one pass A (the kernel-A tensor) so the shard geometry is validated against
+    the plan's tile config on every launch — frontends can't forget it by construction.
     """
-    if ag_args is not None:
-        assert A is not None, "plan_scheduler_args: ag_args requires A for geometry validation"
-        validate_ag_geometry(A, ag_args, plan.tile_M, plan.cluster_M)
-    if plan.scheduler_static is not None:
+    op_sched = plan.dist_op.make_scheduler_args(dist_op_args) if plan.dist_op is not None else {}
+    if "shard_tile_order" in op_sched:
+        assert A is not None, (
+            "plan_scheduler_args: a shard tile order requires A for geometry validation"
+        )
+        validate_ag_geometry(A, dist_op_args, plan.tile_M, plan.cluster_M)
+    if not op_sched and plan.scheduler_static is not None:
         return plan.scheduler_static
     return make_scheduler_args(
         plan.max_active_clusters,
         plan.max_swizzle_size,
-        tile_count_semaphore if plan.scheduler_uses_semaphore else None,
+        op_sched.pop(
+            "tile_count_semaphore", tile_count_semaphore if plan.scheduler_uses_semaphore else None
+        ),
         batch_idx_permute,
-        ag_args=ag_args,
+        **op_sched,
     )
 
 
-def launch_gemm(plan, A, B, D, C, epi_args, scheduler_args, varlen_args, SFA=None, SFB=None):
+def launch_gemm(
+    plan, A, B, D, C, epi_args, scheduler_args, varlen_args, SFA=None, SFB=None, dist_op_args=None
+):
     """Invoke the compiled kernel. Kernel signatures uniformly take trailing
     (SFA, SFB) — None unless blockscaled — and the compiled TVM-FFI arg spec
     bakes the full declared arity, so they are always passed. A layout-owning
     transform's A is a TransformAOperand bundle — one slot, the host never
-    unpacks it."""
+    unpacks it. Every kernel also declares a trailing dist_op_args (None without an operator)."""
     if SFA is not None:
         _validate_tma_unpack_operands(A, B)
-    plan.compiled_fn(A, B, D, C, epi_args, scheduler_args, varlen_args, SFA, SFB)
+    plan.compiled_fn(A, B, D, C, epi_args, scheduler_args, varlen_args, SFA, SFB, dist_op_args)
 
 
 def make_fake_gemm_tensors(
@@ -669,8 +675,13 @@ def compile_gemm_kernel(
     cd_packed=None,
     a_mma_dtype=None,
     b_mma_dtype=None,
+    dist_op=None,  # the distributed operator (quack.gemm_base.DistOp): ctor kwarg + its dist_op_args fakes
 ):
     """Build GemmCls instance, apply SM90 partial, and cute.compile with TVM-FFI."""
+    # each kernel states which operators it hosts (SM120: gate-only; SM8x has no persistent load warp)
+    assert dist_op is None or device_capacity[0] in [9, 10, 11, 12], (
+        "distributed operators need a TMA arch (SM90+)"
+    )
     split_k_kwargs = {}
     if split_k != 1:
         assert device_capacity[0] in [9, 10, 11, 12], "split_k requires SM90/SM100/SM120"
@@ -704,6 +715,8 @@ def compile_gemm_kernel(
             split_k_kwargs["use_clc_persistence"] = (
                 is_dynamic_persistent and persistent and get_compile_target_capacity()[0] >= 10
             )
+        if dist_op is not None:
+            split_k_kwargs["dist_op"] = dist_op
         GemmCls = partial(GemmCls, pingpong=pingpong, is_persistent=persistent, **split_k_kwargs)
     elif device_capacity[0] in [10, 11]:
         GemmCls = partial(
@@ -714,6 +727,7 @@ def compile_gemm_kernel(
             a_mma_dtype=a_mma_dtype,
             b_mma_dtype=b_mma_dtype,
             **split_k_kwargs,
+            **({"dist_op": dist_op} if dist_op is not None else {}),
         )
     gemm_obj = GemmCls(
         Float32,
@@ -738,6 +752,15 @@ def compile_gemm_kernel(
     # natively. The compiled TVM-FFI arg spec bakes the full declared arity
     # (defaults included), so they are always passed here and at launch.
     sf_args = (mSFA, mSFB)
+    # every kernel declares a trailing dist_op_args (defaults are baked into the arity): its fakes, or None
+    d_dtype = mD.element_type if mD is not None else None  # sink-only epilogues have no D
+    dist_op_args = (dist_op.fake_args(d_dtype) if dist_op is not None else None,)
+    if dist_op is not None and "tile_count_semaphore" in dist_op.make_scheduler_args(
+        dist_op_args[0]
+    ):
+        assert not is_dynamic_persistent, (
+            "the operator runs its tile counter: leave is_dynamic_persistent False"
+        )
     return cute.compile(
         gemm_obj,
         mA,
@@ -749,5 +772,6 @@ def compile_gemm_kernel(
         varlen_args,
         stream,
         *sf_args,
+        *dist_op_args,
         options="--enable-tvm-ffi",
     )
