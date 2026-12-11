@@ -390,6 +390,23 @@ def test_fc2_plain_d_gemm(fmt):
 
 
 @sm100_only
+def test_varlen_n_batch_idx_permute():
+    """batch_idx_permute reorders the experts' schedule; the output is unchanged."""
+    device = torch.device("cuda")
+    torch.random.manual_seed(1)
+    p = make_problem(device)
+    w = torch.randn(p.E, H, I, device=device, dtype=torch.bfloat16) * 0.05
+    x = torch.randn(p.total, I, device=device, dtype=torch.bfloat16)
+    y = torch.empty(p.total, H, device=device, dtype=torch.bfloat16)
+    perm = torch.tensor([3, 0, 4, 1, 2], dtype=torch.int32, device=device)
+    gemm(w, x, y.T, None, None, 256, 256, 2, 1, cu_seqlens_n=p.cu, batch_idx_permute=perm)
+    torch.cuda.synchronize()
+    for e in range(p.E):
+        ref = x[p.cu[e] : p.cu[e + 1]].float() @ w[e].float().T
+        assert_bf16_close(y[p.cu[e] : p.cu[e + 1]], ref, f"expert {e}")
+
+
+@sm100_only
 @pytest.mark.parametrize("use_clc", [True, False])
 def test_fc2_plain_d(use_clc):
     """fc2: plain D, weights (H, I) x tokens (total, I)^T, y.T m-major."""

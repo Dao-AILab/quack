@@ -1133,6 +1133,7 @@ class GemmBase:
                 cluster_shape_mnk=self.cluster_shape_mnk,
                 tile_count_semaphore=scheduler_args.tile_count_semaphore,
                 persistence_mode=persistence_mode,
+                batch_idx_permute=scheduler_args.batch_idx_permute,
                 varlen_dim=1,
             )
         elif const_expr(varlen_args.mCuSeqlensM is None):

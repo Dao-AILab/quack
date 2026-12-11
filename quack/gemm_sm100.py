@@ -2165,7 +2165,7 @@ class GemmSm100(GemmTmaBase):
             # stale partition desyncs this warp from the load warp's tiles.
             # Varlen only: dense decode reads no gmem, and the extra wait
             # costs ~1% on small dense PDL chains.
-            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
+            if const_expr(self.use_pdl and (varlen_m or varlen_k or self.varlen_n)):
                 cute.arch.griddepcontrol_wait()
             # Persistent tile scheduling loop
             tile_scheduler = TileSchedulerCls()
@@ -2304,7 +2304,7 @@ class GemmSm100(GemmTmaBase):
 
             # PDL: see the MMA warp — the varlen initial-work scan must not
             # read cu_seqlens before the predecessor's writes are visible.
-            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
+            if const_expr(self.use_pdl and (varlen_m or varlen_k or self.varlen_n)):
                 cute.arch.griddepcontrol_wait()
             # Persistent tile scheduling loop
             tile_scheduler = TileSchedulerCls()

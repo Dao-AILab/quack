@@ -350,12 +350,10 @@ def _build_gemm_plan(
         assert persistent, "dist_op requires the persistent scheduler"
         assert split_k == 1, "dist_op does not support split_k"
         raster_order = dist_op_raster_order(dist_op, raster_order)
-    if batch_idx_permute is not None and varlen_m:
-        assert (
-            batch_idx_permute.ndim == 1 and batch_idx_permute.shape[0] == cu_seqlens_m.shape[0] - 1
-        ), (
-            f"batch_idx_permute must have shape ({cu_seqlens_m.shape[0] - 1},), "
-            f"got {tuple(batch_idx_permute.shape)}"
+    if batch_idx_permute is not None and (varlen_m or varlen_n):
+        num_seqs = (cu_seqlens_m if varlen_m else cu_seqlens_n).shape[0] - 1
+        assert batch_idx_permute.ndim == 1 and batch_idx_permute.shape[0] == num_seqs, (
+            f"batch_idx_permute must have shape ({num_seqs},), got {tuple(batch_idx_permute.shape)}"
         )
     assert split_k >= 1, "split_k must be >= 1"
     if split_k > 1:
@@ -395,9 +393,10 @@ def _build_gemm_plan(
     if dist_op is not None:
         # SM8x has no specialized load warp (cp.async kernel) for the operator's hooks
         assert device_capacity[0] >= 9, "dist_op requires SM90+"
-    if varlen_n:  # swap-AB grouping exists for the runtime-N MMA; wgmma has none, and on our EP
-        # shapes neither full tiles nor compiled N variants beat cu_seqlens_m (H100, 2026-11)
-        assert device_capacity[0] >= 10, "cu_seqlens_n is SM100+; use cu_seqlens_m on SM90"
+    if varlen_n:  # swap-AB grouping exists for the runtime-N MMA; wgmma has none
+        assert device_capacity[0] in (10, 11), (
+            "cu_seqlens_n is SM100/SM110; use cu_seqlens_m elsewhere"
+        )
     sf_dtype, sf_vec_size = None, None
     a_mma_dtype, b_mma_dtype = None, None
     if blockscaled:
