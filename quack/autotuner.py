@@ -115,6 +115,20 @@ def _gpu_warmup(duration_ms=200):
     gpu_thermal_warmup(duration_ms / 1000.0)
 
 
+def _call_on_device(device, fn, *args, **kwargs):
+    """Run ``fn(*args, **kwargs)`` with ``device`` as the current CUDA device.
+
+    Short-circuits when ``device is None`` instead of passing ``None`` to
+    ``torch.cuda.device``: despite PyTorch's docstring, ``torch.cuda.device(None)``
+    resolves to device 0 (via ``_get_device_index(None, optional=True)``) and
+    initializes CUDA, whereas CPU-only callers should not touch CUDA at all.
+    """
+    if device is None:
+        return fn(*args, **kwargs)
+    with torch.cuda.device(device):
+        return fn(*args, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Candidate-config compilation
 #
@@ -385,7 +399,12 @@ class Autotuner:
             if key not in self.cache:
                 self.nargs = dict(zip(self.arg_names, args))
                 used_cached_result = False
-                pruned_configs = self.prune_configs(kwargs)
+                # Pruners (e.g. rmsnorm arch/smem checks) may query the current
+                # device; switch only when a pruner/perf_model is actually set.
+                if self.early_config_prune is not None or self.perf_model is not None:
+                    pruned_configs = _call_on_device(device, self.prune_configs, kwargs)
+                else:
+                    pruned_configs = self.configs
 
                 @torch.compiler.disable  # Don't want any tracing here
                 @torch.no_grad()  # Don't save benchmark tensors for backward
@@ -529,13 +548,19 @@ class Autotuner:
                     self.cache[key] = builtins.min(timings, key=timings.get)
                     self.configs_timings = timings
 
-                # Warm-up, L2 sizing, capture and timing all use the current device:
-                # make it the inputs' device (no-op when there is no CUDA tensor).
-                with torch.cuda.device(-1 if device is None else device):
-                    if self.cache_results:
-                        self.check_disk_cache(key, pruned_configs, benchmark)
-                    else:
-                        benchmark()
+                # _gpu_warmup, pick_l2_rotate_count, CUDA-graph capture/timing,
+                # and triton.testing.do_bench all target torch.cuda.current_device().
+                # With inputs on another GPU (e.g. cuda:1 while cuda:0 is current),
+                # events and graph capture run on cuda:0 while kernels launch on
+                # cuda:1, timing an empty graph (~0.05 us) and persisting a bogus
+                # config. Wrap benchmark() rather than check_disk_cache() so
+                # disk-cache hits (pure JSON reads) skip the device switch.
+                if self.cache_results:
+                    self.check_disk_cache(
+                        key, pruned_configs, partial(_call_on_device, device, benchmark)
+                    )
+                else:
+                    _call_on_device(device, benchmark)
 
             config = self.cache[key]
         else:
