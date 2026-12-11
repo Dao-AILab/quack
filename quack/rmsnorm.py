@@ -1885,6 +1885,7 @@ def rmsnorm_bwd(
     has_bias: bool = False,
     has_residual: bool = False,
     weight_offset: float = 0.0,
+    bias_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[Tensor, Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
     device = x.device
     N = x.size(-1)
@@ -1930,6 +1931,9 @@ def rmsnorm_bwd(
     db_shape = (sm_count, H, N) if per_head else (sm_count, N)
     db_partial = torch.empty(db_shape, device=device, dtype=torch.float32) if has_bias else None
 
+    db_dtype = (
+        bias_dtype if bias_dtype is not None else (weight.dtype if weight is not None else x.dtype)
+    )
     if x.numel() > 0:
         _rmsnorm_bwd(
             x,
@@ -1944,12 +1948,16 @@ def rmsnorm_bwd(
             sm_count,
             weight_offset=weight_offset,
         )
-        # we have summed the partial gradients in fp32, now we convert back to the weight dtype
+        # we have summed the partial gradients in fp32, now we convert back to the parameter dtype
         dw = dw_partial.sum(dim=0).to(weight.dtype) if weight is not None else None
-        db = db_partial.sum(dim=0).to(weight.dtype) if has_bias else None
+        db = db_partial.sum(dim=0).to(db_dtype) if has_bias else None
     else:
         dw = torch.zeros_like(weight) if weight is not None else None
-        db = torch.zeros_like(weight) if has_bias else None
+        db = (
+            torch.zeros((H, N) if per_head else (N,), device=device, dtype=db_dtype)
+            if has_bias
+            else None
+        )
     # dresidual is the same as dx in this case
     if has_residual and dresidual is None:
         dresidual = dx
@@ -2181,6 +2189,7 @@ class RMSNormFunction(torch.autograd.Function):
         )
         ctx.save_for_backward(x if residual is None else residual_out, weight, rstd)
         ctx.has_bias = bias is not None
+        ctx.bias_dtype = bias.dtype if bias is not None else None
         ctx.has_residual = residual is not None
         ctx.prenorm = prenorm
         ctx.weight_offset = weight_offset
@@ -2206,6 +2215,7 @@ class RMSNormFunction(torch.autograd.Function):
             ctx.has_bias,
             has_residual=ctx.has_residual,
             weight_offset=ctx.weight_offset,
+            bias_dtype=ctx.bias_dtype,
         )
         return dx, dw, db, dresidual, *([None] * 5)
 
