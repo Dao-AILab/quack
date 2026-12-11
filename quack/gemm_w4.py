@@ -27,14 +27,20 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-from quack.cute_dsl_utils import get_device_capacity
+from quack.cute_dsl_utils import get_device_capacity, get_max_active_clusters
+from quack.gemm_config import SplitKMode
 from quack.operand_transform.formats import decode_format
 from quack.epilogue.ops import ColVecLoad, RowVecLoad
 from quack.epilogue.frontend import gemm_epilogue
-from quack.gemm_runtime.host import BoundedPlanCache, run_gemm_epi_plan
+from quack.gemm_runtime.host import (
+    BoundedPlanCache,
+    alloc_split_k_kernel_buffers,
+    run_gemm_epi_plan,
+)
 from quack.gemm_tvm_ffi_utils import scalar_mode, tensor_key
 from quack.operand_transform.host import (
     PackedWeight,
+    as_transform_mod,
     pick_w4_cfg as _pick_w4_cfg,
     pick_w4a8_cfg as _pick_w4a8_cfg,
 )
@@ -74,7 +80,18 @@ def gemm_w4a16(
     use_pdl: bool = True,
     wformat="qtip2s",  # W4_FORMATS name or DecodeFormat instance
     split_k: Optional[int] = None,  # None = auto: 2 when the grid starves the machine
+    split_k_buffers: Optional[tuple[Tensor, Tensor]] = None,  # caller-owned (sem, ws)
 ) -> Tensor:
+    """W4A16 GEMM: ``act @ dequant(blob).T`` with the weight decoded in registers.
+
+    ``split_k_buffers``: optional caller-owned ``(semaphore, workspace)`` for
+    split_k > 1, from :func:`gemm_w4a16_split_k_buffers`. By default each call
+    allocates fresh scratch and zeroes the turnstiles (stream-safe, but one
+    extra fill kernel per call). The serial split-k kernel leaves every
+    turnstile back at 0, so a buffer zeroed once can be reused across calls and
+    CUDA-graph replays; the caller must not use one buffer on two streams at
+    the same time.
+    """
     if isinstance(blob, PackedWeight):
         if sf is None:
             sf = blob.sf
@@ -114,6 +131,7 @@ def gemm_w4a16(
             out,
             None,
             {"alpha": tensor_scale},
+            split_k_buffers=split_k_buffers,
         )
         return out[:, :n_out_c] if n_out_c != n_full else out
 
@@ -167,11 +185,54 @@ def gemm_w4a16(
         max_swizzle_size=max_swizzle_size,
         split_k=split_k,
         post_init_attrs=() if use_pdl else (("use_pdl", False),),
+        split_k_buffers=split_k_buffers,
     )
     _w4a16_call_cache[fast_key] = (plan, n_full, n_out)
     if n_out != n_full:
         out = out[:, :n_out]
     return out
+
+
+def gemm_w4a16_split_k_buffers(
+    m: int,
+    n_full: int,
+    tile_m: int,
+    tile_n: int,
+    cluster_n: int = 1,
+    device=None,
+    split_k: int = 2,
+    wformat="qtip2s",
+) -> tuple[Tensor, Tensor]:
+    """Zeroed ``(semaphore, workspace)`` for reuse via ``gemm_w4a16(...,
+    split_k_buffers=)`` at activation rows ``m``, padded weight rows ``n_full``
+    and the given explicit tiles (pass the same tile_m / tile_n / cluster_n /
+    split_k / wformat to every call that uses them). One buffer per (m, shape, tiles);
+    single stream at a time."""
+    device = torch.device("cuda") if device is None else torch.device(device)
+    # Only the shape/dtype/device of D are read: a stride-0 view allocates nothing.
+    # D is the caller-oriented (m, n_full) output the kernel sees transposed.
+    D = torch.empty(1, dtype=torch.bfloat16, device=device).expand(m, n_full)
+    # Same one-wave residency as the per-call scratch (run_gemm_epi_plan), so the
+    # workspace size selects the same commit protocol (sliced vs turnstile).
+    cap = get_device_capacity(device)
+    occupancy = as_transform_mod(decode_format(wformat)).target_occupancy(cap[0], tile_m, tile_n)
+    max_resident_ctas = (
+        get_max_active_clusters(cluster_n, device_capacity=cap, device_id=device.index or 0)
+        * cluster_n
+        * occupancy
+    )
+    return alloc_split_k_kernel_buffers(
+        D,
+        split_k=split_k,
+        split_k_mode=SplitKMode.SERIAL,
+        tile_M=tile_m,
+        tile_N=tile_n,
+        cluster_M=1,
+        cluster_N=cluster_n,
+        device_capacity_major=cap[0],
+        d_transposed=True,
+        max_resident_ctas=max_resident_ctas,
+    )
 
 
 # The per-token activation scale is a k-invariant per-output-row factor: it
