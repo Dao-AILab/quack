@@ -262,7 +262,7 @@ def gated_quant_mod(activation):
     mxfp8/mxfp4/nvfp4 together with the SF dtype), ``postact_sf`` the blocked
     (l?, rm, rk, 32, 4, 4) scale-factor tensor the kernel writes (rk over the
     HALF-width postact N), and the optional ``sfd_norm_const`` scalar folds
-    1/per_tensor_scale into the SFs (nvfp4). SM100 only. SF vectors live in
+    1/per_tensor_scale into the SFs (nvfp4). SM100 and SM120. SF vectors live in
     accumulator space — one vector of ``vec`` postact values spans 2*vec acc
     columns — see BlockScaleFactorStore(output=...)."""
     return _GATED_QUANT_MODS[activation]

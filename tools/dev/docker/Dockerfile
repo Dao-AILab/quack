@@ -182,18 +182,18 @@ ENV PATH=/usr/local/cuda/bin:${PATH}
 # cu134 is the newest official CUDA wheel for PyTorch 2.15.0.
 ARG TORCH_CUDA=cu134
 ARG TORCH_VERSION=2.15.0
-ARG CUDNN_VERSION=9.28.1.4
-# The cuBLAS that CUDA_APT_SUFFIX's toolkit ships (CUDA 13.5: 13.10.0.20); torch
+ARG CUDNN_VERSION=9.29.0.40
+# The cuBLAS that CUDA_APT_SUFFIX's toolkit ships (CUDA 13.5.1: 13.11.0.59); torch
 # pins an older one. Bump together with CUDA_APT_SUFFIX.
-ARG CUBLAS_VERSION=13.10.0.20
-ARG CUDNN_FRONTEND_VERSION=1.33.0
-ARG CUDA_PYTHON_VERSION=13.5.0
-ARG CUTLASS_DSL_VERSION=4.8.1
-ARG TILELANG_VERSION=0.1.15
-ARG MATMUL_HEURISTICS_VERSION=0.1.0.27
+ARG CUBLAS_VERSION=13.11.0.59
+ARG CUDNN_FRONTEND_VERSION=1.35.0
+ARG CUDA_PYTHON_VERSION=13.5.1
+ARG CUTLASS_DSL_VERSION=4.9.0
+ARG TILELANG_VERSION=0.1.16
+ARG MATMUL_HEURISTICS_VERSION=0.2.0.6
 ARG NSIGHT_PYTHON_VERSION=1.1.1
 ARG COMPILEIQ_VERSION=1.1.0
-ARG UV_VERSION=0.13.9
+ARG UV_VERSION=0.13.13
 # Match .pre-commit-config.yaml and CI to keep local formatting consistent.
 ARG RUFF_VERSION=0.17.6
 # From PyPI: a 2 MB static binary, where apt's clang-format pulls in 180 MB of LLVM.
@@ -328,7 +328,7 @@ BASH
 
 # Independent CLI: a version bump needn't reinstall CUDA or torch. dpkg does not
 # resolve dependencies; gh's only one is git, installed by the system layer.
-ARG GH_VERSION=2.105.0
+ARG GH_VERSION=2.106.1
 RUN curl -fsSL -o /tmp/gh.deb \
         "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${TARGETARCH}.deb" && \
     dpkg -i /tmp/gh.deb && rm /tmp/gh.deb

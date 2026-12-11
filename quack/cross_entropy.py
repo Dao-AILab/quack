@@ -12,7 +12,7 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Float32, Boolean, const_expr
+from cutlass import Int32, Int64, Uint32, Uint64, Float32, Boolean, const_expr
 
 import quack.utils as utils
 import quack.copy_utils as copy_utils
@@ -92,8 +92,6 @@ class CrossEntropy(ReductionBase):
         stream: cuda.CUstream,
     ):
         assert mX.element_type == self.dtype
-        if const_expr(mTargetLogit is None):
-            mTargetLogit = mX
         if const_expr(mdX is not None):
             assert mdX.element_type == self.dtype
         self._set_cluster_n()
@@ -133,7 +131,7 @@ class CrossEntropy(ReductionBase):
         self,
         mX: cute.Tensor,  # (M, N)
         mTarget: cute.Tensor,  # (M,)
-        mTargetLogit: cute.Tensor,  # (M, K) or (M,)
+        mTargetLogit: Optional[cute.Tensor],  # (M, K) or (M,); None reads from sX
         mLoss: cute.Tensor,  # (M,)
         mLSE: Optional[cute.Tensor],  # (M,)
         mdX: Optional[cute.Tensor],  # (M, N) - if provided, compute gradient
@@ -176,40 +174,62 @@ class CrossEntropy(ReductionBase):
         num_warps = cute.size(tiled_copy) // cute.arch.WARP_SIZE
         self._initialize_cluster(tidx, mbar_ptr, num_warps)
 
+        target_limit = (
+            shape[1]
+            if const_expr(mTargetLogit is None)
+            else mTargetLogit.shape[1]
+            if const_expr(cute.rank(mTargetLogit.shape) == 2)
+            else mWeight.shape[0]
+            if const_expr(mWeight is not None)
+            else shape[1]
+            if const_expr(mdX is not None)
+            else (1 << 31)
+        )
+
+        # Issue mTarget[row] and cp.async(mX -> sX) back-to-back under one row guard so cp.async
+        # is never stalled on mTarget[row]'s load scoreboard before commit_group().
+        u_target_ty = Uint64 if const_expr(mTarget.element_type == Int64) else Uint32
+        use_async = const_expr(vecsize * mX.element_type.width >= 32)
         row = tXcX[0][0]
-        target = Int32.zero
+        target_raw = mTarget.element_type(ignore_index)
+        if row < shape[0]:
+            target_raw = mTarget[row]
+            copy(tXgX, tXsX, is_async=use_async)
+        if const_expr(use_async):
+            cute.arch.cp_async_commit_group()
+
+        # Encode label state in a single Int32 `target` (>= 0: valid in-range class, -1: ignored
+        # or OOB row, -2: out-of-range non-ignored class -> NaN loss) while cp.async is in flight.
+        target = Int32(-1)
         target_weight = Float32.zero
         if row < shape[0]:
-            target = Int32(mTarget[row])
+            if target_raw != mTarget.element_type(ignore_index):
+                in_range = Boolean(u_target_ty(target_raw) < u_target_ty(target_limit))
+                target = Int32(target_raw) if in_range else Int32(-2)
             if const_expr(mWeight is not None):
-                # Gate on target != ignore_index: ignore_index may be negative
-                # (PyTorch default -100), and indexing mWeight at that offset is OOB.
-                if target != ignore_index:
+                if target >= Int32(0):
                     target_weight = Float32(mWeight[target])
             else:
                 target_weight = 1.0
 
-        use_async = const_expr(vecsize * mX.element_type.width >= 32)
-        if row < shape[0]:
-            copy(tXgX, tXsX, is_async=use_async)
+        target_logit = Float32.zero
+        should_ignore = Boolean(target == Int32(-1))
+        if const_expr(mTargetLogit is not None):
+            if row < shape[0] and tXcX[0][1] == 0 and target >= Int32(0):
+                # Only load target logit if valid and not ignoring this index
+                if const_expr(cute.rank(mTargetLogit.shape) == 2):
+                    target_logit = Float32(mTargetLogit[row, target])
+                else:
+                    assert cute.rank(mTargetLogit.shape) == 1
+                    target_logit = Float32(mTargetLogit[row])
+
         if const_expr(use_async):
-            cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(0)
         # Fill OOB values with -inf
         if const_expr(not is_even_N):
             utils.fill_oob(tXsX, tXpX, -tXsX.element_type.inf)
         cute.autovec_copy(tXsX, tXrX)
         x = tXrX.load().to(Float32)
-
-        target_logit = Float32.zero
-        should_ignore = Boolean(target == ignore_index)
-        if row < shape[0] and tXcX[0][1] == 0 and not should_ignore:
-            # Only load target logit if not ignoring this index
-            if const_expr(cute.rank(mTargetLogit.shape) == 2):
-                target_logit = Float32(mTargetLogit[row, target])
-            else:
-                assert cute.rank(mTargetLogit.shape) == 1
-                target_logit = Float32(mTargetLogit[row])
 
         if const_expr(not self.online_softmax):
             max_x = row_reduce(
@@ -246,18 +266,39 @@ class CrossEntropy(ReductionBase):
                 return_exp_x=const_expr(mdX is not None),
             )
 
-        # Write loss and lse to gmem
-        if (
-            tXcX[0][1] == 0
-            and row < shape[0]
-            and (self.cluster_n == 1 or cute.arch.block_idx_in_cluster() == 0)
-        ):
-            lse = max_x + cute.math.log(denom, fastmath=True)
-            # Set loss to 0 if this index should be ignored, otherwise compute normally
-            loss_val = target_weight * (lse - target_logit) if not should_ignore else Float32.zero
-            mLoss[row] = mLoss.element_type(loss_val)
-            if const_expr(mLSE is not None):
-                mLSE[row] = lse
+        # Write loss and lse to gmem. When mTargetLogit is None, the thread that populated
+        # sX[local_row, local_col] reads its own sX cell and writes mLoss[row] (avoiding cross-CTA
+        # global reads of mX that race with peer CTAs' in-place mdX stores); when mTargetLogit is
+        # provided, mTargetLogit's width K may exceed mX's width N (partial-LSE mode), so global
+        # col-0 thread (which loaded target_logit) owns the mLoss[row] write.
+        if row < shape[0]:
+            if tXcX[0][1] == 0:
+                if const_expr(mLSE is not None):
+                    mLSE[row] = max_x + cute.math.log(denom, fastmath=True)
+                if target < Int32(0):
+                    mLoss[row] = mLoss.element_type(
+                        Float32.zero if should_ignore else Float32(math.nan)
+                    )
+            if target >= Int32(0):
+                if const_expr(mTargetLogit is None):
+                    tXsC = thr_copy.partition_D(cute.make_identity_tensor(tiler_mn))[
+                        (0, None), None, None
+                    ]
+                    local_col = (
+                        target
+                        if const_expr(self.cluster_n == 1)
+                        else target - cluster_y * tiler_mn[1]
+                    )
+                    ucol = Uint32(local_col)
+                    owner_col = Int32(((ucol // vecsize) % threads_per_row) * vecsize)
+                    is_owner = Boolean(ucol < Uint32(tiler_mn[1]) and tXsC[0][1] == owner_col)
+                else:
+                    is_owner = Boolean(tXcX[0][1] == 0)
+                if is_owner:
+                    if const_expr(mTargetLogit is None):
+                        target_logit = Float32(sX[tXsC[0][0], local_col])
+                    lse = max_x + cute.math.log(denom, fastmath=True)
+                    mLoss[row] = mLoss.element_type(target_weight * (lse - target_logit))
 
         # Compute gradient if mdX is provided
         if const_expr(mdX is not None):
@@ -367,6 +408,18 @@ def cross_entropy_fwd_out(
         weight: Optional weight vector of shape (N,)
         ignore_index: Index to ignore in loss computation
 
+    Warning:
+        Aliasing / overlap with ``dx`` is only supported in the following cases:
+        - ``dx`` is ``x`` (same ``(M, N)`` view with non-overlapping rows) and ``target_logit`` is
+          ``None`` (or ``target_logit is x``), where target logits are read from shared memory
+          before ``dx`` is written.
+        - ``target_logit`` and ``dx`` share an underlying storage allocation but access strictly
+          disjoint elements (e.g. ``dx = buf[0], target_logit = buf[1]`` or
+          ``dx = buf[:, :N], target_logit = buf[:, N]``).
+        Passing an explicit ``target_logit`` view (other than ``x`` itself) whose elements overlap
+        ``dx`` in memory — or overlapping ``x`` and ``dx`` across rows / with shifted offsets — is
+        not supported and can race across cluster CTAs.
+
     Returns:
         None (mutates loss, lse, and optionally dx in-place)
     """
@@ -374,6 +427,8 @@ def cross_entropy_fwd_out(
     assert target.dim() == 1, "Target must be 1D"
     assert x.dtype in [torch.float16, torch.bfloat16, torch.float32], "Unsupported input dtype"
     assert target.dtype in [torch.int32, torch.int64], "Target must be int32 or int64"
+    if target_logit is x:
+        target_logit = None
     if target_logit is not None:
         assert target_logit.dtype in [torch.float16, torch.bfloat16, torch.float32]
     if x.size(0) == 0:
@@ -439,6 +494,8 @@ def cross_entropy_fwd(
     return_dx: bool = False,
     inplace_backward: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor]:
+    """Cross entropy forward pass (allocates output tensors; see ``cross_entropy_fwd_out`` for
+    in-place ``inplace_backward=True`` / ``target_logit`` aliasing constraints)."""
     M = x.size(0)
     device = x.device
     loss = torch.empty(M, device=device, dtype=torch.float32)

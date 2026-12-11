@@ -103,14 +103,9 @@ def _and_imm_xor(a: Int32, xor_reg: Int32, *, loc=None, ip=None) -> Int32:
     """(a & QTIP_RMASK) ^ xor_reg in one LOP3 (mask immediate, base pinned in
     a vector register so ptxas cannot UR-rematerialize it in the mainloop)."""
     # immLut: a=0xF0, b=0xCC, c=0xAA -> (a & b) ^ c = 0x6A
-    res = asm_i32(
-        [Int32(a).ir_value(loc=loc, ip=ip), Int32(xor_reg).ir_value(loc=loc, ip=ip)],
-        f"lop3.b32 $0, $1, {_s32(QTIP_RMASK)}, $2, 0x6A;",
-        "=r,r,r",
-        loc=loc,
-        ip=ip,
+    return cute.arch.lop3(
+        Int32(a), Int32(_s32(QTIP_RMASK)), Int32(xor_reg), (0xF0 & 0xCC) ^ 0xAA, loc=loc, ip=ip
     )
-    return Int32(res)
 
 
 def make_qtip_consts():

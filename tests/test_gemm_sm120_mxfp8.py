@@ -170,6 +170,41 @@ def test_sm120_b_n_major_tiles(tile_mn, pingpong):
 
 
 @requires_sm120
+@pytest.mark.parametrize(
+    "tile_mn,pingpong",
+    [
+        ((128, 128), False),
+        ((128, 128), True),
+        ((128, 64), False),
+        ((64, 128), False),
+        ((128, 160), False),
+        ((128, 192), False),
+    ],
+)
+def test_sm120_dense_fp8_b_n_major_tiles(tile_mn, pingpong):
+    """Dense (non-blockscaled) fp8 GEMM on SM120 with N-major B must ride
+    _nmajor_b_tiled_copy / _retile_b (both MmaMXF8Op unit-scale tiles and
+    MmaFP8Op tile_m=64 fallback) and match K-major B bit-for-bit."""
+    torch.manual_seed(0)
+    m, n, k = 512, 640, 512
+    A = (torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * k**-0.5).to(torch.float8_e4m3fn)
+    W = (torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * k**-0.5).to(torch.float8_e4m3fn)
+    B_kmaj = W.mT  # (K, N) with K contiguous
+    B_nmaj = W.t().contiguous()  # (K, N) with N contiguous -> N-major B
+    config = _sm120_config(*tile_mn, pingpong=pingpong)
+    out_kmaj = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+    out_nmaj = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+    gemm_tuned.fn(A, B_kmaj, out_kmaj, config=config)
+    gemm_tuned.fn(A, B_nmaj, out_nmaj, config=config)
+    ref = A.float() @ W.float().t()
+    rel = _rel_err(out_kmaj, ref)
+    assert rel < 5e-3, f"tile={tile_mn} pingpong={pingpong}: rel_err={rel}"
+    assert torch.equal(out_nmaj, out_kmaj), (
+        f"tile={tile_mn} pingpong={pingpong}: n-major != k-major"
+    )
+
+
+@requires_sm120
 @pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4"])
 def test_sm120_cluster_rejected(fmt):
     """Clusters other than 1x1 are rejected up front. Before, the multicast loads compiled

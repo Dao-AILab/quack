@@ -141,8 +141,8 @@ def gemm(
     # (total_n, k) and D (m, total_n) m-major; (l+1,) cumulative n.
     cu_seqlens_n: Optional[Tensor] = None,
     *,
-    # Swap-at-trace (dense SM90+ non-concat non-blockscaled split_k=1): A-slot
-    # receives caller B (k, n) and transposes via a_transposed; D/C cross
+    # Swap-at-trace (SM90+ split_k=1; non-varlen_k SM100/110 when blockscaled):
+    # A-slot receives caller B (k, n) and transposes via a_transposed; D/C cross
     # caller-oriented (m, n) and transpose via cd_transposed (zero host views).
     swap_ab: bool = False,
 ) -> GemmEpiPlan:
@@ -437,6 +437,7 @@ def _build_gemm_plan(
             num_batches=num_batches,
             varlen_k=varlen_k,
             b_kn=b_kn,
+            a_kn=swap_ab,
             fmt_a=fmt_a,
             fmt_b=fmt_b,
             varlen_n_tile_n=tile_N if varlen_n else None,
@@ -550,12 +551,16 @@ def _build_gemm_plan(
             b_kn
             or varlen_m
             or gather_A
-            or blockscaled
+            or (blockscaled and (varlen_k or device_capacity[0] not in [10, 11]))
+            or D.dtype == torch.float4_e2m1fn_x2
             or SFD is not None
             or SFDCol is not None
             or split_k > 1
             or has_ag
-        ), "swap_ab at trace requires dense or non-gather varlen_k non-blockscaled split_k=1 GEMM"
+        ), (
+            "swap_ab at trace requires non-varlen_m, non-gather, non-SFD, non-packed-fp4-out, "
+            "split_k=1 GEMM (SM100/110 non-varlen_k if blockscaled)"
+        )
 
     post_init_attrs = []
     if rounding_mode != RoundingMode.RN:

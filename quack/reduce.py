@@ -10,6 +10,7 @@ from cutlass import Arch, Int32, Int64, Float32, Boolean, const_expr
 from cutlass.experimental import primitives as prims
 
 import quack.utils as utils
+from quack.sync import mbarrier_arrive_and_expect_tx_cluster, mbarrier_wait_cluster
 
 _BUILTIN_MAX = max
 _BUILTIN_MIN = min
@@ -180,6 +181,54 @@ def block_reduce(
 
 
 @cute.jit
+def _cluster_exchange(
+    vals: tuple,
+    bufs: tuple,
+    mbar_ptr: cute.Pointer,
+    row_idx: Int32,
+    col_idx: Int32,
+    phase: Optional[Int32] = None,
+) -> None:
+    """Broadcast each warp's partial(s) to every CTA in the cluster via STAS and wait.
+
+    Each buffer has shape (rows_per_block, (warps_per_row, cluster_n)). Each entry in
+    ``vals`` is either a scalar or a tuple/list of scalars packed into the corresponding
+    buffer's element width (e.g. ``(max_x, sum_exp_x)`` into an ``Int64`` slot). Arms
+    mbar_ptr once with the combined byte count, writes every value to every peer CTA's
+    buffer via st.async.shared::cluster.mbarrier::complete_tx::bytes, and waits with
+    cluster-scope shared-memory acquire semantics to pair with the peers' cluster-scope
+    complete-tx.
+    """
+    cta_rank_in_cluster = cute.arch.block_idx_in_cluster()
+    lane_idx, warp_idx = cute.arch.lane_idx(), cute.arch.warp_idx()
+    rows_per_block, (warps_per_row, cluster_n) = bufs[0].shape
+    if warp_idx == 0:
+        with cute.arch.elect_one():
+            num_warps = rows_per_block * warps_per_row
+            tx_bytes = sum(num_warps * cluster_n * buf.element_type.width // 8 for buf in bufs)
+            mbarrier_arrive_and_expect_tx_cluster(mbar_ptr, tx_bytes)
+    if lane_idx < cluster_n:
+        for buf, v in zip(bufs, vals):
+            items = v if const_expr(isinstance(v, (tuple, list))) else (v,)
+            v_bits = sum(
+                32
+                if const_expr(isinstance(item, (int, float)))
+                else (item.width if hasattr(item, "width") else item.type.width)
+                for item in items
+            )
+            assert v_bits == buf.element_type.width, (
+                f"STAS payload width ({v_bits}b) != buffer element width ({buf.element_type.width}b)"
+            )
+            utils.store_shared_remote(
+                v,
+                utils.elem_pointer(buf, (row_idx, (col_idx, cta_rank_in_cluster))),
+                mbar_ptr,
+                peer_cta_rank_in_cluster=lane_idx,
+            )
+    mbarrier_wait_cluster(mbar_ptr, phase if phase is not None else 0)
+
+
+@cute.jit
 def cluster_reduce(
     val: cute.Numeric | tuple,
     op: Callable,
@@ -200,24 +249,10 @@ def cluster_reduce(
     vals = val if const_expr(is_multi) else (val,)
     bufs = reduction_buffer if const_expr(is_multi) else (reduction_buffer,)
     assert len(vals) == len(bufs), "one reduction buffer per value"
-    cta_rank_in_cluster = cute.arch.block_idx_in_cluster()
     lane_idx, warp_idx = cute.arch.lane_idx(), cute.arch.warp_idx()
     rows_per_block, (warps_per_row, cluster_n) = bufs[0].shape
     row_idx, col_idx = warp_idx // warps_per_row, warp_idx % warps_per_row
-    if warp_idx == 0:
-        with cute.arch.elect_one():
-            num_warps = rows_per_block * warps_per_row
-            tx_bytes = sum(num_warps * cluster_n * buf.element_type.width // 8 for buf in bufs)
-            cute.arch.mbarrier_arrive_and_expect_tx(mbar_ptr, tx_bytes)
-    if lane_idx < cluster_n:
-        for buf, v in zip(bufs, vals):
-            utils.store_shared_remote(
-                v,
-                utils.elem_pointer(buf, (row_idx, (col_idx, cta_rank_in_cluster))),
-                mbar_ptr,
-                peer_cta_rank_in_cluster=lane_idx,
-            )
-    cute.arch.mbarrier_wait(mbar_ptr, phase=phase if phase is not None else 0)
+    _cluster_exchange(vals, bufs, mbar_ptr, row_idx, col_idx, phase=phase)
     results = []
     num_iter = cute.ceil_div(warps_per_row * cluster_n, cute.arch.WARP_SIZE)
     for buf in bufs:
@@ -346,8 +381,12 @@ def online_softmax_reduce(
     phase: Optional[Int32] = None,
     return_exp_x: bool = False,
 ) -> [Float32, Float32, Optional[cute.TensorSSA]]:
+    """Online softmax reduction across warp, block, and optional cluster.
+
+    reduction_buffer must have shape (num_warps / warps_per_row, (warps_per_row, cluster_n))
+    and dtype Int64 (each slot packs a (max_x, sum_exp_x) Float32 pair).
+    """
     assert x.dtype == Float32, "x must be of type Float32"
-    """reduction_buffer must have shape (num_warps / warps_per_row, (warps_per_row, cluster_n), 2)"""
     max_x = warp_reduce(
         x.reduce(cute.ReductionOp.MAX, init_val=-Float32.inf, reduction_profile=0),
         cute.arch.fmax,
@@ -396,24 +435,14 @@ def online_softmax_reduce(
                     exp_x *= cute.math.exp(max_x - max_x_final_safe, fastmath=True)
                 max_x = max_x_final
             else:
-                cta_rank_in_cluster = cute.arch.block_idx_in_cluster()
-                if warp_idx == 0:
-                    with cute.arch.elect_one():
-                        num_warps = rows_per_block * warps_per_row
-                        cute.arch.mbarrier_arrive_and_expect_tx(
-                            mbar_ptr,
-                            num_warps * cluster_n * reduction_buffer.element_type.width // 8,
-                        )
-                if lane_idx < cluster_n:
-                    utils.store_shared_remote(
-                        utils.f32x2_to_i64(max_x, sum_exp_x),
-                        utils.elem_pointer(
-                            reduction_buffer, (row_idx, (col_idx, cta_rank_in_cluster))
-                        ),
-                        mbar_ptr,
-                        peer_cta_rank_in_cluster=lane_idx,
-                    )
-                cute.arch.mbarrier_wait(mbar_ptr, phase=phase if phase is not None else 0)
+                _cluster_exchange(
+                    ((max_x, sum_exp_x),),
+                    (reduction_buffer,),
+                    mbar_ptr,
+                    row_idx,
+                    col_idx,
+                    phase=phase,
+                )
                 num_iter = cute.ceil_div(warps_per_row * cluster_n, cute.arch.WARP_SIZE)
                 max_x_single_warp = cute.make_rmem_tensor(num_iter, Float32)
                 max_x_single_warp.fill(-Float32.inf)

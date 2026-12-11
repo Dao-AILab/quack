@@ -224,8 +224,6 @@ from quack.epilogue.ops import (
     Tile,  # noqa: F401  (re-export)
     TileLoad,
     TileStore,
-    VecLoad,
-    VecReduce,
 )
 from quack.epilogue.math import F2, F16Lanes, Pair, pack, unpack  # noqa: F401  (re-exports)
 from quack.epilogue.visit import _EpiModMixinBase
@@ -678,13 +676,61 @@ class EpiMod(GemmMod):
         self._minted[key] = cls
         return cls
 
+    def _unpack_blockscaled_pair(self, A, B, operands, *, caller: str, copy_operands: bool = False):
+        """Unpack a ``BlockScaledOperand`` pair into ``(A, B, SFA, SFB, fmt_a, fmt_b, operands)``.
+
+        Validates ``quant_dim`` and folds any NVFP4 ``per_tensor_scale`` into
+        ``operands["alpha"]`` (non-mutating when ``copy_operands=True``).
+        """
+        if not (isinstance(A, BlockScaledOperand) and isinstance(B, BlockScaledOperand)):
+            raise TypeError("BlockScaledOperand must be passed for both A and B")
+        if A.quant_dim != -1:
+            raise ValueError("BlockScaledOperand A must have quant_dim=-1")
+        if B.quant_dim != -2:
+            raise ValueError("BlockScaledOperand B must have quant_dim=-2")
+        if A.per_tensor_scale is not None or B.per_tensor_scale is not None:
+            if "alpha" not in self.valid_kwargs:
+                raise ValueError(
+                    f"{caller} cannot fold BlockScaledOperand per_tensor_scale "
+                    "without an 'alpha' parameter"
+                )
+            pts = A.per_tensor_scale
+            if B.per_tensor_scale is not None:
+                pts = B.per_tensor_scale if pts is None else pts * B.per_tensor_scale
+            pts = pts.reshape(1)
+            if copy_operands:
+                operands = dict(operands)
+            existing_alpha = operands.get("alpha")
+            operands["alpha"] = pts if existing_alpha is None else existing_alpha * pts
+        return A.qdata, B.qdata, A.scale, B.scale, A.format.name, B.format.name, operands
+
     def gemm_tuned(self, A, B, D, C=None, *, epi_args: dict, b_kn: bool = False):
         """Autotuned gemm(): config-space sweep via quack.gemm_runtime.autotune (lazy
         import — this module sits below gemm_config in the import graph).
+        Unpacks :class:`BlockScaledOperand` pairs directly (with ``b_kn=True``).
         Returns TunedModGemm(plan, config, sinks); see tuned_mod_gemm."""
         from quack.gemm_runtime.autotune import tuned_mod_gemm
 
-        return tuned_mod_gemm(self, A, B, D, C, epi_args=epi_args, b_kn=b_kn)
+        sfa = sfb = bs_format_a = bs_format_b = None
+        if isinstance(A, BlockScaledOperand) or isinstance(B, BlockScaledOperand):
+            A, B, sfa, sfb, bs_format_a, bs_format_b, epi_args = self._unpack_blockscaled_pair(
+                A, B, epi_args, caller=f"{self.fn.__name__}.gemm_tuned()", copy_operands=True
+            )
+            b_kn = True
+
+        return tuned_mod_gemm(
+            self,
+            A,
+            B,
+            D,
+            C,
+            epi_args=epi_args,
+            b_kn=b_kn,
+            SFA=sfa,
+            SFB=sfb,
+            bs_format_a=bs_format_a,
+            bs_format_b=bs_format_b,
+        )
 
     def gemm(
         self,
@@ -719,7 +765,7 @@ class EpiMod(GemmMod):
         # are passed) — the descriptors drive validation and the MMA dtypes.
         bs_format_a=None,
         bs_format_b=None,
-        swap_ab=False,  # swap-at-trace: requires b_kn (B given (k, n)); dense element mode
+        swap_ab=False,  # swap-at-trace: requires b_kn (B given (k, n)); element mode, sink-less
         split_k: int = 1,  # K-dim split factor (SERIAL/PARALLEL only; see quack.gemm)
         split_k_mode: int = SplitKMode.SERIAL,
         add_to_output: bool = False,  # D += result via the TMA reduce-add store atom
@@ -786,6 +832,7 @@ class EpiMod(GemmMod):
             raise ValueError("transform_sf without a layout-owning transform_a")
         else:
             A_slot, B_slot = (B, A) if swap_ab else (A, B)
+        SFA_slot, SFB_slot = (SFB, SFA) if swap_ab else (SFA, SFB)
         if tile_count_semaphore is not None and not is_dynamic_persistent:
             raise ValueError("tile_count_semaphore requires is_dynamic_persistent=True")
         if add_to_output:
@@ -812,16 +859,26 @@ class EpiMod(GemmMod):
             if D is None:
                 raise ValueError("split_k requires the D output tensor")
         if swap_ab:
+            from quack.gemm_runtime.autotune import active_sfd_flags, has_packed_fp4_out
+
             if not b_kn:
                 raise ValueError("swap_ab requires b_kn=True (B passed (k, n))")
-            if varlen_m or gather_A or blockscaled:
-                raise ValueError("swap_ab: dense non-blockscaled only")
-            if self.mode != "element" or active_sink_names_pre:
-                raise ValueError("swap_ab supports element-mode sink-less epilogues only")
+            if varlen_m or gather_A:
+                raise ValueError("swap_ab does not support varlen_m or gather_A")
+            if blockscaled and (varlen_k or get_device_capacity(A.device)[0] not in (10, 11)):
+                raise ValueError("blockscaled swap_ab requires non-varlen_k SM100/SM110 GEMM")
+            if self.mode != "element" or active_sink_names_pre or self.prepass is not None:
+                raise ValueError(
+                    "swap_ab supports prepass-less element-mode sink-less epilogues only"
+                )
             if ag_args is not None:
                 # With swapped slots kernel-A is caller's B: the AG gate would
                 # gate the wrong operand (and the wrong M geometry).
                 raise ValueError("swap_ab does not support ag_args (AG shards kernel-A along M)")
+            if any(active_sfd_flags(self, epi_args)[:2]):
+                raise ValueError("swap_ab does not support quantized (SFD/SFDCol) outputs")
+            if has_packed_fp4_out((D, *(epi_args.get(k) for k in self.outputs))):
+                raise ValueError("swap_ab does not support packed float4_e2m1fn_x2 outputs")
         # Warm fast path: probe the plan cache on raw-input metadata before any
         # validation or kind inference — a hit is exactly a replay of a
         # previously validated call (the key subsumes everything validation
@@ -899,8 +956,8 @@ class EpiMod(GemmMod):
                     cu_seqlens_m=cu_seqlens_m,
                     cu_seqlens_k=cu_seqlens_k,
                     A_idx=A_idx,
-                    SFA=SFA,
-                    SFB=SFB,
+                    SFA=SFA_slot,
+                    SFB=SFB_slot,
                     split_k_buffers=split_k_buffers,
                 )
             return plan
@@ -1050,17 +1107,17 @@ class EpiMod(GemmMod):
         flipped = swap_ab or owned_fmt is not None
         pins = {}
         for name, op in self.ops.items():
-            if flipped and type(op) in (ColVecLoad, RowVecLoad):
-                pins[name] = (RowVecLoad if type(op) is ColVecLoad else ColVecLoad)(name)
-            elif flipped and isinstance(op, (VecLoad, VecReduce)):
-                # Only reject if this op is actually active on this call!
-                val_chk = epi_args.get(name)
-                if not op.is_inactive_value(val_chk):
+            if flipped:
+                sw = op.swapped_op()
+                if sw is not None:
+                    pins[name] = sw
+                elif not op.is_inactive_value(epi_args.get(name)):
                     raise ValueError(
-                        f"swap_ab/transform_a: pinned vec op {name!r} of type {type(op).__name__} "
+                        f"swap_ab/transform_a: pinned op {name!r} of type {type(op).__name__} "
                         "has no swapped orientation"
                     )
-                pins[name] = op
+                else:
+                    pins[name] = op
             else:
                 pins[name] = op
         epi_values = {}
@@ -1230,6 +1287,8 @@ class EpiMod(GemmMod):
                 fmt_a=fmt_a,
                 fmt_b=fmt_b,
             )
+            if swap_ab:
+                a_mma_dtype, b_mma_dtype = b_mma_dtype, a_mma_dtype
         visit_sig = tuple(
             (name, _pinned_visit_kind(pins[name]) if name in pins else kind)
             for name, kind in kind_sig
@@ -1312,9 +1371,9 @@ class EpiMod(GemmMod):
             concat_layout=slot_concat,
             sf_dtype=sf_dtype,
             sf_vec_size=sf_vec_size,
-            sf_batched=SFA.ndim == 6 if blockscaled else True,
-            sfa_batched=SFA.ndim == 6 if blockscaled else None,
-            sfb_batched=SFB.ndim == 6 if blockscaled else None,
+            sf_batched=SFA_slot.ndim == 6 if blockscaled else True,
+            sfa_batched=SFA_slot.ndim == 6 if blockscaled else None,
+            sfb_batched=SFB_slot.ndim == 6 if blockscaled else None,
             a_mma_dtype=a_mma_dtype,
             b_mma_dtype=b_mma_dtype,
             post_init_attrs=post_init_attrs,
@@ -1338,8 +1397,8 @@ class EpiMod(GemmMod):
                 cu_seqlens_m=cu_seqlens_m,
                 cu_seqlens_k=cu_seqlens_k,
                 A_idx=A_idx,
-                SFA=SFA,
-                SFB=SFB,
+                SFA=SFA_slot,
+                SFB=SFB_slot,
                 split_k_buffers=split_k_buffers,
             )
         return plan
@@ -1445,6 +1504,67 @@ class EpiMod(GemmMod):
             concat_layout=concat_layout,
         )
         return res.config, 1
+
+    def _build_cpp_plan(
+        self,
+        A_syn,
+        B_syn,
+        D_syn,
+        C_syn,
+        *,
+        cfg,
+        epi_args,
+        cu_seqlens_m=None,
+        dynamic_scheduler: bool = False,
+    ):
+        varlen_m = cu_seqlens_m is not None
+        active_sinks = tuple(s for s in self.sinks if epi_args.get(s) is not None)
+        lead = self._lead_shape(A_syn, cu_seqlens_m, None)
+        self._validate_explicit_config(
+            cfg,
+            A=A_syn,
+            transform_a=None,
+            n_full=B_syn.shape[-1],
+            m=lead[-1],
+            n=B_syn.shape[-1],
+            lead=lead,
+            cu_seqlens_m=cu_seqlens_m,
+            A_idx=None,
+            SFA=None,
+            b_kn=True,
+            sfd=False,
+            sfd_col=False,
+            outputs=(D_syn, *(epi_args.get(k) for k in self.outputs)),
+            active_sinks=active_sinks,
+            caller_sinks={},
+            operands=epi_args,
+            caller="torch_ffi",
+        )
+        dyn = bool(dynamic_scheduler or cfg.is_dynamic_persistent)
+        plan = self.gemm(
+            A_syn,
+            B_syn,
+            D_syn,
+            C_syn,
+            epi_args=epi_args,
+            tile_M=cfg.tile_m,
+            tile_N=cfg.tile_n,
+            tile_K=cfg.tile_k,
+            num_warps=cfg.num_warps,
+            cluster_M=cfg.cluster_m,
+            cluster_N=cfg.cluster_n,
+            pingpong=cfg.pingpong,
+            persistent=True,
+            is_dynamic_persistent=dyn,
+            max_swizzle_size=cfg.max_swizzle_size,
+            cu_seqlens_m=cu_seqlens_m,
+            b_kn=True,
+            swap_ab=cfg.swap_ab,
+            split_k=1,
+            use_tma_gather=cfg.use_tma_gather,
+            _launch=False,
+        )
+        return plan, {}
 
     def _alloc_sinks(
         self,
@@ -1662,27 +1782,9 @@ class EpiMod(GemmMod):
             B = B.blob
 
         if isinstance(A, BlockScaledOperand) or isinstance(B, BlockScaledOperand):
-            if not (isinstance(A, BlockScaledOperand) and isinstance(B, BlockScaledOperand)):
-                raise TypeError("BlockScaledOperand must be passed for both A and B")
-            if A.quant_dim != -1:
-                raise ValueError("BlockScaledOperand A must have quant_dim=-1")
-            if B.quant_dim != -2:
-                raise ValueError("BlockScaledOperand B must have quant_dim=-2")
-            SFA, bs_format_a = A.scale, A.format.name
-            SFB, bs_format_b = B.scale, B.format.name
-            if A.per_tensor_scale is not None or B.per_tensor_scale is not None:
-                if "alpha" not in self.valid_kwargs:
-                    raise ValueError(
-                        f"{self.fn.__name__}() cannot fold BlockScaledOperand per_tensor_scale "
-                        "without an 'alpha' parameter"
-                    )
-                pts = A.per_tensor_scale
-                if B.per_tensor_scale is not None:
-                    pts = B.per_tensor_scale if pts is None else pts * B.per_tensor_scale
-                pts = pts.reshape(1)
-                existing_alpha = operands.get("alpha")
-                operands["alpha"] = pts if existing_alpha is None else existing_alpha * pts
-            A, B = A.qdata, B.qdata
+            A, B, SFA, SFB, bs_format_a, bs_format_b, operands = self._unpack_blockscaled_pair(
+                A, B, operands, caller=f"{self.fn.__name__}()"
+            )
             if out_dtype is None:
                 out_dtype = C.dtype if C is not None else torch.bfloat16
 
@@ -1919,8 +2021,8 @@ class EpiMod(GemmMod):
                     cu_seqlens_m=cu_seqlens_m,
                     cu_seqlens_k=cu_seqlens_k,
                     A_idx=A_idx,
-                    SFA=SFA,
-                    SFB=SFB,
+                    SFA=SFB if swapped else SFA,
+                    SFB=SFA if swapped else SFB,
                 )
                 result = dict(outs) if store_d else {kk: v for kk, v in outs.items() if kk != "D"}
                 if n_out_clip is not None and n_out_clip != n_pad_clip:
@@ -2070,6 +2172,7 @@ class EpiMod(GemmMod):
                     sfd=sfd_active,
                     sfd_col=sfd_col_active,
                     sfd_min_tile_n=sfd_min_tile_n,
+                    outputs=(D, *(out.get(k) for k in active_outputs)),
                     active_sinks=active_sinks,
                     caller_sinks=caller_sinks,
                     operands=operands,
@@ -2077,7 +2180,7 @@ class EpiMod(GemmMod):
                 )
                 cfg = config
             else:
-                from quack.gemm_runtime.autotune import select_valid_config
+                from quack.gemm_runtime.autotune import has_packed_fp4_out, select_valid_config
 
                 cfg = select_valid_config(
                     self,
@@ -2092,6 +2195,8 @@ class EpiMod(GemmMod):
                     gather_A=A_idx is not None,
                     varlen_m=varlen_m,
                     varlen_k=varlen_k,
+                    packed_out=has_packed_fp4_out((D, *(out.get(k) for k in active_outputs))),
+                    b_kn=b_kn,
                     sfd=sfd_active,
                     sfd_col=sfd_col_active,
                     sfd_min_tile_n=sfd_min_tile_n,
@@ -2100,6 +2205,8 @@ class EpiMod(GemmMod):
                     caller_sinks=caller_sinks,
                     operands=operands,
                     allow_oversized_sinks=False,
+                    split_k=split_k or 1,
+                    allow_small_m_swap=not concat_layout,
                 )
             if needs_transform_operands:
                 ctx["A_bundle"] = transform_a.bundle(A, transform_operands, cfg.tile_m, cfg.tile_k)
@@ -2147,13 +2254,14 @@ class EpiMod(GemmMod):
         sfd,
         sfd_col,
         sfd_min_tile_n=32,
+        outputs=(),
         active_sinks,
         caller_sinks,
         operands,
         caller,
         cu_seqlens_k=None,
     ):
-        from quack.gemm_runtime.autotune import config_valid
+        from quack.gemm_runtime.autotune import config_valid, has_packed_fp4_out
 
         cap = get_device_capacity(A.device)[0]
         if config_valid(
@@ -2170,6 +2278,7 @@ class EpiMod(GemmMod):
             varlen_m=cu_seqlens_m is not None,
             varlen_k=cu_seqlens_k is not None,
             blockscaled=SFA is not None,
+            packed_out=has_packed_fp4_out(outputs),
             b_kn=b_kn,
             sfd=sfd,
             sfd_col=sfd_col,
@@ -2181,8 +2290,8 @@ class EpiMod(GemmMod):
             exact_caller_sinks=True,
         ):
             return
-        if config.swap_ab and (self.mode != "element" or active_sinks):
-            raise ValueError("swap_ab supports element-mode sink-less epilogues only")
+        if config.swap_ab and (self.mode != "element" or active_sinks or self.prepass is not None):
+            raise ValueError("swap_ab supports prepass-less element-mode sink-less epilogues only")
         if transform_a is not None and cap not in (9, 12):
             raise ValueError(f"transform_a requires SM90 or SM120 (got SM{cap * 10})")
         raise ValueError(f"Invalid GemmConfig for {caller}: {config}")
@@ -2240,25 +2349,9 @@ class EpiMod(GemmMod):
             transform_sf = B.sf
             B = B.blob
         if isinstance(A, BlockScaledOperand) or isinstance(B, BlockScaledOperand):
-            if not (isinstance(A, BlockScaledOperand) and isinstance(B, BlockScaledOperand)):
-                raise TypeError("BlockScaledOperand must be passed for both A and B")
-            if A.quant_dim != -1 or B.quant_dim != -2:
-                raise ValueError("BlockScaledOperand requires A.quant_dim=-1 and B.quant_dim=-2")
-            SFA, bs_format_a = A.scale, A.format.name
-            SFB, bs_format_b = B.scale, B.format.name
-            if A.per_tensor_scale is not None or B.per_tensor_scale is not None:
-                if "alpha" not in self.valid_kwargs:
-                    raise ValueError(
-                        f"{self.fn.__name__}.plan() cannot fold BlockScaledOperand "
-                        "per_tensor_scale without an 'alpha' parameter"
-                    )
-                pts = A.per_tensor_scale
-                if B.per_tensor_scale is not None:
-                    pts = B.per_tensor_scale if pts is None else pts * B.per_tensor_scale
-                pts = pts.reshape(1)
-                existing_alpha = operands.get("alpha")
-                operands["alpha"] = pts if existing_alpha is None else existing_alpha * pts
-            A, B = A.qdata, B.qdata
+            A, B, SFA, SFB, bs_format_a, bs_format_b, operands = self._unpack_blockscaled_pair(
+                A, B, operands, caller=f"{self.fn.__name__}.plan()"
+            )
         varlen_m = cu_seqlens_m is not None
         varlen_k = cu_seqlens_k is not None
         b_kn = get_device_capacity(A.device)[0] >= 9
@@ -2285,7 +2378,11 @@ class EpiMod(GemmMod):
             if transform_a.owned_fmt is not None:
                 B_d = B  # the blob crosses kernel-native
                 n = n_full_plan = transform_a.padded_n(B)
-        from quack.gemm_runtime.autotune import active_sfd_flags, select_valid_config
+        from quack.gemm_runtime.autotune import (
+            active_sfd_flags,
+            has_packed_fp4_out,
+            select_valid_config,
+        )
 
         lead_plan = self._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k)
         caller_sinks_plan = {k: operands[k] for k in active_sinks if operands.get(k) is not None}
@@ -2307,6 +2404,7 @@ class EpiMod(GemmMod):
                 sfd=sfd_plan,
                 sfd_col=sfd_col_plan,
                 sfd_min_tile_n=sfd_min_tile_n_plan,
+                outputs=(D, *(out.get(k) for k in active_outputs)),
                 active_sinks=active_sinks,
                 caller_sinks=caller_sinks_plan,
                 operands=operands,
@@ -2327,6 +2425,8 @@ class EpiMod(GemmMod):
                 gather_A=A_idx is not None,
                 varlen_m=varlen_m,
                 varlen_k=varlen_k,
+                packed_out=has_packed_fp4_out((D, *(out.get(k) for k in active_outputs))),
+                b_kn=b_kn,
                 sfd=sfd_plan,
                 sfd_col=sfd_col_plan,
                 sfd_min_tile_n=sfd_min_tile_n_plan,
@@ -2335,6 +2435,8 @@ class EpiMod(GemmMod):
                 caller_sinks=caller_sinks_plan,
                 operands=operands,
                 allow_oversized_sinks=False,
+                split_k=split_k or 1,
+                allow_small_m_swap=not concat_layout,
             )
         dyn = dynamic_scheduler or cfg.is_dynamic_persistent
         if transform_a is not None and transform_a.owned_fmt is None and transform_a.needs_operands:
@@ -2587,8 +2689,8 @@ class EpiPlan:
             cu_seqlens_m=cu_seqlens_m,
             cu_seqlens_k=cu_seqlens_k,
             A_idx=A_idx,
-            SFA=SFA,
-            SFB=SFB,
+            SFA=SFB if self.swapped else SFA,
+            SFB=SFA if self.swapped else SFB,
         )
 
 

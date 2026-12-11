@@ -134,7 +134,7 @@ def blockscaled_config_ok(c: GemmConfig, device_capacity: Optional[int] = None) 
         # SM120 warp-MMA blockscaled (MXFP8): the SF smem layouts and fragment
         # partition helpers are whole-128-tile granular, and SM120 has no TMA multicast.
         return (
-            not c.swap_ab  # untested with blockscaled; SFA/SFB would swap too
+            not c.swap_ab  # blockscaled swap_ab is untested on SM120
             and c.tile_k is None  # tile_k is derived from the SF atom column
             and c.tile_m in (128, 256)
             and c.tile_n in (128, 256)
@@ -144,7 +144,6 @@ def blockscaled_config_ok(c: GemmConfig, device_capacity: Optional[int] = None) 
         )
     return (
         cap in (10, 11)
-        and not c.swap_ab  # untested with blockscaled; SFA/SFB would swap too
         and c.tile_k is None  # tile_k is derived from the MMA instruction
         and c.tile_m in (128, 256)
         and (c.tile_m != 256 or c.cluster_m % 2 == 0)
@@ -407,6 +406,58 @@ def blockscaled_default_config(m: int, n: int, device_capacity: int = 10) -> Gem
     else:
         tile_m, tile_n, cluster = 128, 128, (1, 1)
     return _blockscaled_config(tile_m, tile_n, cluster)
+
+
+_SM100_SWAP_CONFIGS = {
+    tile_n: GemmConfig(
+        tile_m=256 if tile_n >= 64 else 128,
+        tile_n=tile_n,
+        cluster_m=2 if tile_n >= 64 else 1,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=True,
+        swap_ab=True,
+        device_capacity=10,
+    )
+    for tile_n in (16, 32, 64, 128)
+}
+
+
+def small_m_swap_config(
+    m: int,
+    n: int,
+    sm_count: Optional[int],
+    device_capacity: int,
+    blockscaled: bool = False,
+    l: int = 1,
+    split_k: int = 1,
+) -> Optional[GemmConfig]:
+    """Per-arch swap-AB default for decode-size M, or None.
+
+    On SM100/SM110 (0 < M <= 128), swaps weights onto kernel M and tokens onto
+    the narrowest legal token tile ((64, 128) for blockscaled, since the SF
+    TMEM datapath is 64-N granular; (16, 32, 64, 128) for dense; tiles >= 64
+    use 2-CTA MMA). Splits into a smaller tile when total CTAs fit within 3/4
+    of an SM wave, avoiding extra weight reads once weight tiles already fill
+    over half the GPU.
+    """
+    if device_capacity in (10, 11):
+        if m <= 0 or m > 128 or n <= 0:
+            return None
+        token_tiles = (64, 128) if blockscaled else (16, 32, 64, 128)
+        weight_tiles = ((n + 127) // 128) * l * split_k
+        wave_budget = (3 * sm_count) // 4 if sm_count is not None else 0
+        tile_n = next(
+            (
+                t
+                for t in token_tiles
+                if t >= m
+                or (sm_count is not None and weight_tiles * ((m + t - 1) // t) <= wave_budget)
+            ),
+            token_tiles[-1],
+        )
+        return _SM100_SWAP_CONFIGS[tile_n]
+    return None
 
 
 @lru_cache(maxsize=None)

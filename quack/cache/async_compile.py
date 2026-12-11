@@ -40,13 +40,20 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import fcntl
 import importlib
 import os
 import pickle
+import sys
+import threading
+import time
 from concurrent.futures import Future, ProcessPoolExecutor
-from multiprocessing import forkserver, get_context
+from multiprocessing import get_context
 from typing import NamedTuple, Optional
+
+if sys.platform == "win32":
+    import quack.cache._filelock as fcntl
+else:
+    import fcntl
 
 import cloudpickle
 
@@ -261,7 +268,8 @@ def _pool_worker(mod_name: str, qualname: str, key_b64: str, o_path: str) -> Opt
 
 
 def _start_method() -> str:
-    return os.environ.get("QUACK_ASYNC_COMPILE_START", "forkserver")
+    default_start = "spawn" if sys.platform == "win32" else "forkserver"
+    return os.environ.get("QUACK_ASYNC_COMPILE_START", default_start)
 
 
 def _make_executor(jobs: int, start_method: Optional[str] = None) -> ProcessPoolExecutor:
@@ -392,6 +400,8 @@ class CompilePool:
         """
         with _neutral_main():
             if self._start_method == "forkserver":
+                from multiprocessing import forkserver
+
                 forkserver.ensure_running()
             else:
                 self._executor.submit(os.getpid)
@@ -486,6 +496,17 @@ class CompilePool:
             "errors": errors,
         }
 
+    def wait(self, sha: str, timeout: float = 180.0) -> tuple[str, Optional[str]]:
+        """Block until ``sha`` leaves ``'pending'`` or ``timeout`` seconds elapse."""
+        deadline = time.monotonic() + timeout
+        while True:
+            state, err = self.poll(sha)
+            if state != "pending":
+                return state, err
+            if time.monotonic() >= deadline:
+                return "failed", f"pool timed out waiting for {sha[:12]} after {timeout:.0f}s"
+            time.sleep(0.05)
+
     def shutdown(self) -> None:
         if self._own_executor:
             self._executor.shutdown(wait=False, cancel_futures=True)
@@ -498,6 +519,31 @@ class CompilePool:
 
 _active_pool: Optional[CompilePool] = None
 _suppress_depth = 0
+_wait_tls = threading.local()
+
+
+def should_wait_pool() -> bool:
+    """True inside :class:`wait_pool` (e.g. opaque Python ``custom_op`` bodies)."""
+    return getattr(_wait_tls, "depth", 0) > 0
+
+
+class wait_pool:
+    """Context manager: submit cold misses to the active pool and wait for their
+    ``.o`` right inside ``jit_cache`` instead of raising :class:`CompilePending`.
+
+    Used at opaque Python ``torch.library.custom_op`` boundaries so C++ dispatch
+    shims such as Inductor's ``cpp_wrapper`` (``aoti_torch_call_dispatcher``)
+    never see ``CompilePending(BaseException)`` and convert it into ``RuntimeError``.
+    Preserves ``--async-compile-strict`` (still compiles in the pool), normal
+    ``.o`` loading, and worker-failure / stall fallbacks.
+    """
+
+    def __enter__(self):
+        _wait_tls.depth = getattr(_wait_tls, "depth", 0) + 1
+        return self
+
+    def __exit__(self, *exc):
+        _wait_tls.depth = max(0, getattr(_wait_tls, "depth", 0) - 1)
 
 
 class suppress_pool:
@@ -554,13 +600,18 @@ def pool_scope():
     lands (see ``Autotuner.__call__``).
     """
     global _active_pool
-    if _active_pool is not None:
-        yield _active_pool
-        return
-    pool = CompilePool(executor=get_shared_executor())
-    _active_pool = pool
+    prev_wait = getattr(_wait_tls, "depth", 0)
+    _wait_tls.depth = 0
     try:
-        yield pool
+        if _active_pool is not None:
+            yield _active_pool
+            return
+        pool = CompilePool(executor=get_shared_executor())
+        _active_pool = pool
+        try:
+            yield pool
+        finally:
+            _active_pool = None
+            pool.shutdown()
     finally:
-        _active_pool = None
-        pool.shutdown()
+        _wait_tls.depth = prev_wait

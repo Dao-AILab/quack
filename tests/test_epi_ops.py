@@ -1,6 +1,9 @@
 import cutlass
+import cutlass.cute as cute
+import pytest
 
 from quack.epilogue.ops import ColVecReduce, EpiSmemBytes, RowVecLoad, TileLoad, TileStore
+from quack.layout_utils import convert_layout_zero_stride
 from quack.testing.trace import run_traced
 
 # smem_bytes needs a live MLIR context for cute layout algebra. run_traced,
@@ -63,5 +66,122 @@ def test_tile_load_smem_accounting_is_c_stage():
         assert op.smem_bytes(_ArgTensor(), (64, 128, 64), (64, 32)) == EpiSmemBytes(
             c_stage=64 * 32 * 4
         )
+
+    run_traced(check)
+
+
+def test_convert_layout_zero_stride():
+    """Verify convert_layout_zero_stride element-by-element across matched,
+    mismatched-compact, degenerate, coordinate-tensor, and rejected cases."""
+
+    def _ref_map(inp_layout, ref_layout):
+        ref_flat = cute.flatten(ref_layout)
+        shapes = [int(ref_flat[i].shape) for i in range(cute.rank(ref_flat))]
+        nz = [i for i in range(len(shapes)) if int(ref_flat[i].stride) != 0 and shapes[i] != 1]
+        z = [i for i in range(len(shapes)) if i not in nz]
+        weights = []
+        w = 1
+        for s in shapes:
+            weights.append(w)
+            w *= s
+
+        def _flat_from_digits(val, indices):
+            off = 0
+            for idx in indices:
+                off += (val % shapes[idx]) * weights[idx]
+                val //= shapes[idx]
+            return off
+
+        n_m = 1
+        for i in nz:
+            n_m *= shapes[i]
+        n_n = 1
+        for i in z:
+            n_n *= shapes[i]
+        expected = {}
+        for m in range(n_m):
+            for n in range(n_n):
+                flat_i = _flat_from_digits(m, nz) + _flat_from_digits(n, z)
+                expected[(m, n)] = int(cute.crd2idx(flat_i, inp_layout))
+        return n_m, n_n, expected
+
+    def check():
+        cases = [
+            # 16dp TMEM load reduce state vs tRS_rD-shaped fragment
+            (
+                cute.make_layout(((8, 4), 1, 1), stride=((1, 8), 0, 0)),
+                cute.make_layout((((2, 2, 8), 1), 1, 1), stride=(((0, 8, 0), 0), 0, 0)),
+            ),
+            # Col-major bf16 D reduce state vs tRS_rD-shaped fragment (1-CTA M=128 / 2-CTA)
+            (
+                cute.make_layout(((8, 2), 2, 1), stride=((1, 8), 16, 0)),
+                cute.make_layout((((2, 2, 4), 1), 2, 1), stride=(((0, 4, 0), 0), 8, 0)),
+            ),
+            # Aliasing reduce state against itself
+            (
+                cute.make_layout((((2, 2, 8), 1), 1, 1), stride=(((0, 8, 0), 0), 0, 0)),
+                cute.make_layout((((2, 2, 8), 1), 1, 1), stride=(((0, 8, 0), 0), 0, 0)),
+            ),
+            # 32dp all-zero ref against tRS_rD-shaped fragment
+            (
+                cute.make_layout(((8, 4), 1, 1), stride=((1, 8), 0, 0)),
+                cute.make_layout(((32, 1), 1, 1), stride=((0, 0), 0, 0)),
+            ),
+            # All-nonzero ref (no zero-stride modes)
+            (
+                cute.make_layout(((8, 4), 1, 1), stride=((1, 8), 0, 0)),
+                cute.make_layout((4, 8), stride=(1, 4)),
+            ),
+            # Size-1 degenerate and size-1 nonzero mode
+            (
+                cute.make_layout((1, 1), stride=(0, 0)),
+                cute.make_layout((1, 1), stride=(0, 0)),
+            ),
+            (
+                cute.make_layout((2, 1, 2, 4), stride=(1, 0, 2, 4)),
+                cute.make_layout((2, 1, 2, 4), stride=(0, 1, 8, 0)),
+            ),
+            # Non-contiguous matched-shape input with interleaved multi-mode nonzero ref
+            (
+                cute.make_layout((2, 3, 2, 4), stride=(1, 10, 50, 100)),
+                cute.make_layout((2, 3, 2, 4), stride=(0, 1, 0, 3)),
+            ),
+            # Uniform non-unit stride 1D-coalesceable mismatched input
+            (
+                cute.make_layout((8, 4), stride=(2, 16)),
+                cute.make_layout((((2, 2, 8), 1), 1, 1), stride=(((0, 8, 0), 0), 0, 0)),
+            ),
+        ]
+        for inp, ref in cases:
+            out = convert_layout_zero_stride(inp, ref)
+            n_m, n_n, expected = _ref_map(inp, ref)
+            assert cute.rank(out) == 2
+            assert int(cute.size(out, mode=[0])) == n_m
+            assert int(cute.size(out, mode=[1])) == n_n
+            for m in range(n_m):
+                for n in range(n_n):
+                    assert int(cute.crd2idx((m, n), out)) == expected[(m, n)]
+
+        # Tensor inputs: rmem fragment + ScaledBasis identity tensor + [None, 0] slice
+        ref_16dp = cute.make_layout((((2, 2, 8), 1), 1, 1), stride=(((0, 8, 0), 0), 0, 0))
+        rfrag = cute.make_rmem_tensor(((8, 4), 1, 1), cutlass.Float32)
+        rfrag_mn = convert_layout_zero_stride(rfrag, ref_16dp)
+        assert isinstance(rfrag_mn, cute.Tensor)
+        assert int(cute.size(rfrag_mn[None, 0])) == 2
+
+        id_t = cute.make_identity_tensor((2, 2, 8))
+        id_ref = cute.make_layout((2, 2, 8), stride=(0, 8, 0))
+        id_mn = convert_layout_zero_stride(id_t, id_ref)
+        assert isinstance(id_mn, cute.Tensor)
+        assert int(cute.size(id_mn, mode=[0])) == 2
+        assert int(cute.size(id_mn, mode=[1])) == 16
+        assert int(cute.size(id_mn[None, 0])) == 2
+
+        # Non-compact mismatched input must be rejected (would silently corrupt offsets)
+        with pytest.raises(AssertionError, match="compact"):
+            convert_layout_zero_stride(
+                cute.make_layout((3, 4), stride=(1, 8)),
+                cute.make_layout((2, 6), stride=(0, 1)),
+            )
 
     run_traced(check)

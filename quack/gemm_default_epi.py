@@ -134,11 +134,15 @@ class GemmDefaultEpiMixin(ComposableEpiMixin):
         # Use .get(): inactive ops are filtered out of epi_loop_tensors.
         # Under split-K this runs exactly once per output tile, on the finalizing
         # entity, with the fully reduced accumulator in tRS_rD — no per-split gating.
+        # alpha / beta come from epi_loop_tensors, i.e. the values Scalar.begin loaded once per
+        # tile, not from the params pointers: a device-pointer scalar re-read here is a global
+        # load per subtile (the compiler keeps them), each an L2 round trip in front of the
+        # subtile's math.
         apply_linear_epilogue(
             tRS_rD,
             tRS_rC,
-            params.alpha if const_expr(hasattr(params, "alpha")) else None,
-            params.beta if const_expr(hasattr(params, "beta")) else None,
+            epi_loop_tensors.get("alpha"),
+            epi_loop_tensors.get("beta"),
             epi_loop_tensors.get("mRowVecBroadcast"),
             epi_loop_tensors.get("mColVecBroadcast"),
         )

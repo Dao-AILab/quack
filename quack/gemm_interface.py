@@ -27,7 +27,6 @@ from quack.blockscaled.operand import (
 from quack.gemm_config import (
     GemmConfig,
     SplitKMode as SplitKMode,
-    blockscaled_default_config,
     default_config as default_config,
     get_all_configs,
 )
@@ -40,6 +39,7 @@ from quack.gemm import gemm as gemm_dispatch
 from quack.gemm_runtime.autotune import (
     config_valid,
     expand_split_k_configs,
+    has_packed_fp4_out,
     select_valid_config,
     symmetric_config_valid,
 )
@@ -389,6 +389,16 @@ def _sf_batch_canonicalize(SFA: Tensor, SFB: Tensor, batched: bool) -> Tuple[Ten
     return SFA, SFB
 
 
+@torch._dynamo.assume_constant_result
+def _nvmmh_query_const(m: int, n: int, k: int, dt_s: str, device_capacity: int):
+    try:
+        from quack.nvmmh_heuristic import _nvmmh_query_config
+
+        return _nvmmh_query_config(m, n, k, getattr(torch, dt_s), device_capacity)
+    except Exception:
+        return None
+
+
 def nvmmh_config(A, B, device_capacity):
     """Use nvMatmulHeuristics to pick a config for pure GEMM (no varlen/gather/epilogue).
 
@@ -408,6 +418,7 @@ def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
     varlen_m = kwargs.get("cu_seqlens_m") is not None
     varlen_k = kwargs.get("cu_seqlens_k") is not None
     blockscaled = kwargs.get("SFA") is not None
+    packed_out = has_packed_fp4_out((kwargs.get("out"),))
     sfd = kwargs.get("SFD") is not None
     sfd_col = kwargs.get("SFDCol") is not None
     rounding = int(kwargs.get("rounding_mode", RoundingMode.RN))
@@ -422,6 +433,7 @@ def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             blockscaled=blockscaled,
+            packed_out=packed_out,
             sfd=sfd,
             sfd_col=sfd_col,
             allow_tma_gather=True,
@@ -492,16 +504,15 @@ def gemm_tuned(
     cap = get_device_capacity(A.device)[0]
     blockscaled = SFA is not None
     quant_out = SFD is not None or SFDCol is not None
+    packed_out = has_packed_fp4_out((out,))
     varlen_m = cu_seqlens_m is not None
     varlen_k = cu_seqlens_k is not None
     gather_A = A_idx is not None
     if config is None:
-        if blockscaled:
-            config = blockscaled_default_config(A.shape[-2], B.shape[-1], device_capacity=cap)
-        else:
+        if not blockscaled:
             # Use nvMMH heuristic for pure GEMM (no varlen, no gather, no epilogue).
-            # Quantized output bypasses it: nvMMH may pick swap_ab / tile_n / 2-CTA
-            # shapes the SFD epilogue cannot run (see sfd_config_valid).
+            # Quantized / packed-FP4 output bypasses it: nvMMH may pick swap_ab /
+            # tile_n / 2-CTA shapes the SFD or packed-output path cannot run.
             is_pure_gemm = (
                 not varlen_m
                 and not varlen_k
@@ -510,21 +521,29 @@ def gemm_tuned(
                 and bias is None
                 and not add_to_output
                 and not quant_out
+                and not packed_out
             )
             if is_pure_gemm:
                 config = nvmmh_config(A, B, cap)
-            if config is None:
-                config = select_valid_config(
-                    None,
-                    A.device,
-                    A.shape[-2],
-                    B.shape[-1],
-                    gather_A=gather_A,
-                    varlen_m=varlen_m,
-                    varlen_k=varlen_k,
-                    sfd=SFD is not None,
-                    sfd_col=SFDCol is not None,
-                )
+        if config is None:
+            config = select_valid_config(
+                None,
+                A.device,
+                A.shape[-2],
+                B.shape[-1],
+                A=A,
+                B=B,
+                blockscaled=blockscaled,
+                gather_A=gather_A,
+                varlen_m=varlen_m,
+                varlen_k=varlen_k,
+                packed_out=packed_out,
+                sfd=SFD is not None,
+                sfd_col=SFDCol is not None,
+                split_k=split_k or 1,
+                allow_small_m_swap=not concat_layout,
+                device_capacity=cap,
+            )
     if split_k is None:
         split_k = config.split_k
     if gather_A:
@@ -536,6 +555,7 @@ def gemm_tuned(
         varlen_m=varlen_m,
         varlen_k=varlen_k,
         blockscaled=blockscaled,
+        packed_out=packed_out,
         sfd=SFD is not None,
         sfd_col=SFDCol is not None,
         allow_tma_gather=True,
@@ -570,6 +590,43 @@ def gemm_tuned(
         SFDCol=SFDCol,
     )
     return config, split_k, dynamic_scheduler, dispatch_plan
+
+
+def _default_gemm_routing_flags(
+    A: Tensor,
+    B: Tensor,
+    out: Tensor,
+    C: Optional[Tensor],
+    *,
+    swap_ab: bool,
+    capacity: int,
+    varlen: bool,
+    split_k: int,
+    batch_idx_permute: Optional[Tensor],
+) -> Tuple[bool, bool, bool]:
+    """Trace-time relabel flags shared by ``_gemm_execute`` and ``_DefaultGemmMod._call_cache``.
+
+    ``b_kn`` passes B in its native caller orientation ((K, N), (L, K, N), or
+    varlen_k (total_K, N)); ``swap_at_trace`` relabels swapped (B, A, out, C)
+    at trace time (``a_transposed`` + ``cd_transposed`` — legality of ``swap_ab``
+    against varlen/gather/SFD/arch was already enforced by ``config_valid``);
+    ``dense_2d`` keeps unbatched operands rank-2 so the kernel appends the
+    trivial batch mode.
+    """
+    sm90_plus = capacity >= 9
+    swap_at_trace = swap_ab and sm90_plus and split_k == 1
+    b_kn = sm90_plus and not swap_ab
+    dense_2d = (
+        A.ndim == 2
+        and B.ndim == 2
+        and out.ndim == 2
+        and (C is None or C.ndim == 2)
+        and not varlen
+        and split_k == 1
+        and batch_idx_permute is None
+        and sm90_plus
+    )
+    return b_kn, dense_2d, swap_at_trace
 
 
 def _gemm_execute(
@@ -612,36 +669,19 @@ def _gemm_execute(
     varlen_k = cu_seqlens_k is not None
     varlen = varlen_m or varlen_k
     capacity = get_device_capacity(A.device)[0]
-    sm90_plus = capacity >= 9
-    # Trace-time relabels replace per-call torch views (~1.5us of dispatcher
-    # overhead each): b_kn passes B in its native caller orientation ((K, N),
-    # (L, K, N), or varlen_k (total_K, N)), swap_at_trace relabels swapped
-    # (B, A, out, C) at trace time (a_transposed + cd_transposed), and dense_2d
-    # keeps unbatched operands rank-2 — the kernel transposes / appends the
-    # trivial batch mode at trace time.
-    swap_at_trace = (
-        config.swap_ab
-        and sm90_plus
-        and not varlen_m
-        and A_idx is None
-        and SFA is None
-        and SFD is None
-        and SFDCol is None
-        and split_k == 1
+    b_kn, dense_2d, swap_at_trace = _default_gemm_routing_flags(
+        A,
+        B,
+        out,
+        C,
+        swap_ab=config.swap_ab,
+        capacity=capacity,
+        varlen=varlen,
+        split_k=split_k,
+        batch_idx_permute=batch_idx_permute,
     )
-    b_kn = sm90_plus and not config.swap_ab
     if not b_kn and not swap_at_trace:
         B = B.mT  # (N, K) or (L, N, K) or (N, total_K)
-    dense_2d = (
-        A.ndim == 2
-        and B.ndim == 2
-        and out.ndim == 2
-        and (C is None or C.ndim == 2)
-        and not varlen
-        and split_k == 1
-        and batch_idx_permute is None
-        and sm90_plus
-    )
     if not dense_2d:
         if A.ndim == 2 and not varlen:
             A = A.unsqueeze(0)  # (1, M, K)
@@ -679,11 +719,16 @@ def _gemm_execute(
     # Map public "bias" concat key to the kernel's broadcast port (strip when bias is None).
     concat_layout = _resolve_bias_concat_key(bias, concat_layout)
     # When swap_ab, A↔B (out/C stay, but .mT flips their strides so the kernel
-    # auto-detects the correct non-contiguous dim).
+    # auto-detects the correct non-contiguous dim). Blocked scale factors are
+    # per-operand (SFA over M rows, SFB over N rows), so they and the formats
+    # swap with their operands.
     swap = config.swap_ab
     host_swap = swap and not swap_at_trace
     A_d = A if not swap else B
     B_d = B if not swap else A
+    if swap:
+        SFA, SFB = SFB, SFA
+        bs_format_a, bs_format_b = bs_format_b, bs_format_a
     out_d = out if not host_swap else out.mT
     C_d = (C if not host_swap else C.mT) if C is not None else None
     rowvec_d = bias if not swap else None
@@ -992,6 +1037,101 @@ class _DefaultGemmMod(GemmMod):
         )
         return cfg, sk
 
+    def _default_cpp_config(self, A, B, C, operands, varlen_m: bool, cap: int):
+        from quack.dsl.cpp_spec import is_static
+
+        cfg = None
+        if (
+            not varlen_m
+            and C is None
+            and operands.get("bias") is None
+            and is_static(A.shape[-2], B.shape[-1], A.shape[-1])
+        ):
+            cfg = _nvmmh_query_const(
+                int(A.shape[-2]),
+                int(B.shape[-1]),
+                int(A.shape[-1]),
+                str(A.dtype).split(".")[-1],
+                int(cap),
+            )
+        if cfg is None:
+            cfg = select_valid_config(
+                self,
+                A.device,
+                A.shape[-2],
+                B.shape[-1],
+                A=A,
+                B=B,
+                varlen_m=varlen_m,
+                operands=operands,
+                device_capacity=cap,
+            )
+        return cfg
+
+    def _build_cpp_plan(
+        self,
+        A_syn,
+        B_syn,
+        D_syn,
+        C_syn,
+        *,
+        cfg,
+        epi_args,
+        cu_seqlens_m=None,
+        dynamic_scheduler: bool = False,
+    ):
+        from quack.gemm import _build_gemm_plan
+
+        cap = get_device_capacity(A_syn.device)[0]
+        varlen_m = cu_seqlens_m is not None
+        if not config_valid(
+            cfg,
+            device_capacity=cap,
+            varlen_m=varlen_m,
+            packed_out=has_packed_fp4_out((D_syn,)),
+        ):
+            raise ValueError(f"Invalid GemmConfig for plain GEMM call: {cfg}")
+        swap = bool(cfg.swap_ab)
+        dyn = bool(dynamic_scheduler or cfg.is_dynamic_persistent)
+        plan = _build_gemm_plan(
+            B_syn if swap else A_syn,
+            A_syn if swap else B_syn,
+            D_syn,
+            C_syn,
+            tile_count_semaphore=None,
+            tile_M=cfg.tile_m,
+            tile_N=cfg.tile_n,
+            cluster_M=cfg.cluster_m,
+            cluster_N=cfg.cluster_n,
+            cluster_K=cfg.cluster_k,
+            tile_K=cfg.tile_k,
+            pingpong=cfg.pingpong,
+            persistent=True,
+            is_dynamic_persistent=dyn,
+            max_swizzle_size=cfg.max_swizzle_size,
+            rowvec_bias=None if swap else epi_args.get("bias"),
+            colvec_bias=epi_args.get("bias") if swap else None,
+            alpha=epi_args.get("alpha", 1.0),
+            beta=epi_args.get("beta", 1.0),
+            sr_seed=None,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=None,
+            A_idx=None,
+            batch_idx_permute=None,
+            add_to_output=False,
+            rounding_mode=RoundingMode.RN,
+            use_tma_gather=cfg.use_tma_gather,
+            concat_layout=(),
+            num_warps=cfg.num_warps,
+            SFA=None,
+            SFB=None,
+            split_k=1,
+            split_k_mode=SplitKMode.SERIAL,
+            b_kn=not swap,
+            swap_ab=swap,
+        )
+        return plan, {"mRowVecBroadcast": "bias", "mColVecBroadcast": "bias"}
+
     @torch.compiler.disable
     def _run_eager(
         self,
@@ -1135,8 +1275,8 @@ class _DefaultGemmMod(GemmMod):
                     cu_seqlens_k=cu_seqlens_k,
                     A_idx=A_idx,
                     batch_idx_permute=batch_idx_permute,
-                    SFA=SFA_w,
-                    SFB=SFB_w,
+                    SFA=SFB_w if swap_c else SFA_w,
+                    SFB=SFA_w if swap_c else SFB_w,
                 )
                 return {"D": D}
 
@@ -1208,27 +1348,16 @@ class _DefaultGemmMod(GemmMod):
         )
         if ck is not None:
             cap = get_device_capacity(A.device)[0]
-            sm90_plus = cap >= 9
-            b_kn_c = sm90_plus and not cfg_res.swap_ab
-            swap_at_trace_c = (
-                cfg_res.swap_ab
-                and sm90_plus
-                and not varlen_m
-                and A_idx is None
-                and SFA is None
-                and SFD is None
-                and SFDCol is None
-                and sk_res == 1
-            )
-            dense_2d_c = (
-                A.ndim == 2
-                and B.ndim == 2
-                and D.ndim == 2
-                and (C is None or C.ndim == 2)
-                and not varlen
-                and sk_res == 1
-                and batch_idx_permute is None
-                and sm90_plus
+            b_kn_c, dense_2d_c, swap_at_trace_c = _default_gemm_routing_flags(
+                A,
+                B,
+                D,
+                C,
+                swap_ab=cfg_res.swap_ab,
+                capacity=cap,
+                varlen=varlen,
+                split_k=sk_res,
+                batch_idx_permute=batch_idx_permute,
             )
             self._call_cache[ck] = (
                 dplan,
@@ -1966,21 +2095,24 @@ def _gemm_add_functional(
     tuned: bool = True,
 ) -> Tensor:
     """Functional D = alpha * A @ B + beta * C [+ bias]."""
+    from quack.cache.async_compile import wait_pool
+
     if A.stride(-1) != 1:
         A = A.contiguous()
     if C.stride(-1) != 1:
         C = C.contiguous()
-    return gemm_add(
-        A,
-        B,
-        C,
-        bias=bias,
-        alpha=_merge_tensor(alpha, alpha_tensor),
-        beta=_merge_tensor(beta, beta_tensor),
-        out_dtype=out_dtype,
-        dynamic_scheduler=dynamic_scheduler,
-        tuned=tuned,
-    )
+    with wait_pool():
+        return gemm_add(
+            A,
+            B,
+            C,
+            bias=bias,
+            alpha=_merge_tensor(alpha, alpha_tensor),
+            beta=_merge_tensor(beta, beta_tensor),
+            out_dtype=out_dtype,
+            dynamic_scheduler=dynamic_scheduler,
+            tuned=tuned,
+        )
 
 
 @_gemm_add_functional.register_fake
@@ -2013,17 +2145,20 @@ def _gemm_functional(
     tuned: bool = True,
 ) -> Tensor:
     """Functional D = alpha * A @ B [+ bias]."""
+    from quack.cache.async_compile import wait_pool
+
     if A.stride(-1) != 1:
         A = A.contiguous()
-    return gemm(
-        A,
-        B,
-        bias=bias,
-        alpha=_merge_tensor(alpha, alpha_tensor),
-        out_dtype=out_dtype,
-        dynamic_scheduler=dynamic_scheduler,
-        tuned=tuned,
-    )
+    with wait_pool():
+        return gemm(
+            A,
+            B,
+            bias=bias,
+            alpha=_merge_tensor(alpha, alpha_tensor),
+            out_dtype=out_dtype,
+            dynamic_scheduler=dynamic_scheduler,
+            tuned=tuned,
+        )
 
 
 @_gemm_functional.register_fake
