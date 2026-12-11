@@ -111,7 +111,7 @@ class _EpiModMixinBase(ComposableEpiMixin):
             ops_by_name[name].fn_sink_flush(self, sink_states[name], tmps[name])
 
     @cute.jit
-    def epi_prepass_end(self, params, epi_tensors):
+    def epi_prepass_end(self, params, epi_tensors, epilogue_barrier):
         # Flush register-accumulated statistics to smem (ops that batch the
         # prepass sweep in registers expose fn_prepass_end), then order every
         # thread's raw partial-plane stores before register resolution and any
@@ -121,7 +121,7 @@ class _EpiModMixinBase(ComposableEpiMixin):
             op = ops_by_name[name]
             if const_expr(hasattr(op, "fn_prepass_end")):
                 op.fn_prepass_end(self, epi_tensors[name])
-        self.epilogue_barrier.arrive_and_wait()
+        epilogue_barrier.arrive_and_wait()
         # Resolve pass (grouped stats under a split-N warp layout): after the
         # barrier publishes every raw partial plane, each consumer warp folds
         # the planes into its own finalized register values. There are no
@@ -275,7 +275,17 @@ class _EpiModMixinBase(ComposableEpiMixin):
             # GemmGatedMixin: flat_divide pair views built OUTSIDE the loop so
             # every in-loop access is a plain loop index (the SM100 vectorizer
             # rejects affine indices like 2*i), scalar calls + vectorize=True.
-            aux_shape = cute.recast_layout(2, 1, tRS_rD.layout).shape
+            # pair_dim "m": the 16dp256b load's rows r / r+8 sit at register stride 2 (TileStore
+            # pair_dim), so the pair view strides the registers instead of taking neighbors.
+            pair_m = const_expr(getattr(self, "_epi_mod_pair_dim", "n") == "m")
+            pair_tiler = cute.make_layout(2, stride=2) if pair_m else cute.make_layout(2)
+            if const_expr(pair_m):
+                assert all(kind != "tile" for _, kind in self._epi_mod_operands), (
+                    "M-paired gated fn takes no tile operand (its C is the packed pair)"
+                )
+            acc_pair = cute.flat_divide(tRS_rD, pair_tiler)
+            acc0, acc1 = acc_pair[0, ...], acc_pair[1, ...]
+            aux_shape = acc0.shape if pair_m else cute.recast_layout(2, 1, tRS_rD.layout).shape
             outs = tuple(
                 cute.make_rmem_tensor(aux_shape, self.acc_dtype) for _ in self._epi_mod_outputs
             )
@@ -302,13 +312,11 @@ class _EpiModMixinBase(ComposableEpiMixin):
                 stmp
                 if is_g
                 else (
-                    cute.flat_divide(stmp, cute.make_layout(2))[0, ...],
-                    cute.flat_divide(stmp, cute.make_layout(2))[1, ...],
+                    cute.flat_divide(stmp, pair_tiler)[0, ...],
+                    cute.flat_divide(stmp, pair_tiler)[1, ...],
                 )
                 for stmp, is_g in zip(sink_tmps, sink_is_gated)
             )
-            acc_pair = cute.flat_divide(tRS_rD, cute.make_layout(2))
-            acc0, acc1 = acc_pair[0, ...], acc_pair[1, ...]
             n_groups = cute.size(acc0)
 
             def _dense(view):
@@ -320,16 +328,19 @@ class _EpiModMixinBase(ComposableEpiMixin):
                     out[j] = view[j]
                 return out
 
+            # the vector that varies across a pair's two lanes: the row vector for N pairs (adjacent
+            # columns), the column vector for M pairs (the gate / up rows); the other one is identical
+            # in both lanes and is handed to the fn as one value
+            varies = lambda kind: (kind == "row") != pair_m
             views = {}
             for name, kind in self._epi_mod_operands:
                 if const_expr(kind in ("scalar", "apply")):
                     views[name] = frags[name]
                 else:
-                    p = cute.flat_divide(frags[name], cute.make_layout(2))
-                    if const_expr(kind == "col"):
-                        # colvec broadcasts along N: both lanes are identical.
+                    p = cute.flat_divide(frags[name], pair_tiler)
+                    if const_expr(kind in ("col", "row") and not varies(kind)):
                         views[name] = _dense(p[0, ...])
-                    elif const_expr(kind == "row"):
+                    elif const_expr(kind in ("col", "row")):
                         views[name] = (_dense(p[0, ...]), _dense(p[1, ...]))
                     else:  # tile / c views are dense by construction
                         views[name] = (p[0, ...], p[1, ...])
@@ -343,7 +354,7 @@ class _EpiModMixinBase(ComposableEpiMixin):
                         if kind == "scalar"
                         else (
                             views[name][i]
-                            if kind == "col"
+                            if kind in ("col", "row") and not varies(kind)
                             else Pair(views[name][0][i], views[name][1][i])
                         )
                     )

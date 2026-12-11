@@ -134,7 +134,7 @@ def dswiglu_mod(acc, c):
     return {"D": pack(dx, dy), "postact": out}
 
 
-def make_dgated_moe_mod(dgate):
+def make_dgated_moe_mod(dgate, pair_dim="n"):
     """MoE-expert fc2-dgrad epilogue factory (the gpt-oss shape: biased FFN +
     per-token router score on the expert output). acc = d(expert_out) @ W2^T
     UNSCALED, score colvec = the router weight. Emits:
@@ -146,33 +146,34 @@ def make_dgated_moe_mod(dgate):
         per token — the router score grad, one fma via the scaled reduce;
       * the fc1 bias grad as an N-wide rowvec PAIR (the preact is 2N-wide and
         a rowvec slot is one f32): host interleaves db[0::2] = dbias_g,
-        db[1::2] = dbias_u, matching the packed (x, y) preact layout."""
+        db[1::2] = dbias_u, matching the packed (x, y) preact layout.
+    pair_dim "m" (the swap-AB fc2 dgrad under cu_seqlens_n: A = W2^T per
+    expert, tokens along N): the preact pairs pack along M (C / D (2I, total)
+    m-major, pairwise-interleaved rows), score is a (total,) rowvec, dscore a
+    row-vector reduce over I, postact (I, total) m-major. No bias grads there
+    yet: they would be per-expert column reduces into a (num_seqs, I) sink."""
+    bias = pair_dim == "n"
+    ops = {"score": (ColVecLoad if bias else RowVecLoad)("score")}
+    reduces = {"dscore": (ColVecReduce if bias else RowVecReduce)("dscore", scaled=True)}
+    if bias:
+        reduces.update(dbias_g=RowVecReduce("dbias_g"), dbias_u=RowVecReduce("dbias_u"))
 
-    @gemm_epilogue(
-        outputs=("postact",),
-        ops={"score": ColVecLoad("score")},
-        reduces={
-            "dscore": ColVecReduce("dscore", scaled=True),
-            "dbias_g": RowVecReduce("dbias_g"),
-            "dbias_u": RowVecReduce("dbias_u"),
-        },
-        mode="packed_cd_b16x2",
-    )
+    @gemm_epilogue(outputs=("postact",), ops=ops, reduces=reduces, mode="packed_cd_b16x2")
     def dgated_moe_mod(acc, c, score):
         x, y = unpack(c)
         dx, dy, out = dgate(x, y, acc * score)
-        return {
-            "D": pack(dx, dy),
-            "postact": out * score,
-            "dscore": (out, acc),
-            "dbias_g": dx,
-            "dbias_u": dy,
-        }
+        outs = {"D": pack(dx, dy), "postact": out * score, "dscore": (out, acc)}
+        if bias:
+            outs.update(dbias_g=dx, dbias_u=dy)
+        return outs
 
     return dgated_moe_mod
 
 
 dswiglu_moe_mod = make_dgated_moe_mod(dswiglu)
+dswiglu_moe_swap_mod = make_dgated_moe_mod(
+    dswiglu, pair_dim="m"
+)  # the swap-AB (tokens on N) fc2 dgrad
 
 
 # gpt-oss exact: swiglu_oai with the swiglu_limit=7.0 preact clamp (grads
@@ -212,26 +213,37 @@ def swiglu_mod(acc):
     return {"postact": swiglu(gate, up)}
 
 
-def _make_gated_quant_mod(activation):
+def _make_gated_quant_mod(activation, pair_dim, has_alpha):
     """Build a gated activation + quantized postact epilogue mod."""
     act = gate_fn_map[activation]
-
-    @gemm_epilogue(
+    decorate = gemm_epilogue(
         outputs=(
             TileStore(
                 "postact",
                 gated=True,
-                quant=BlockScaleFactorStore("postact_sf", output="postact"),
+                pair_dim=pair_dim,
+                quant=BlockScaleFactorStore(
+                    "postact_sf", output="postact", direction="row" if pair_dim == "n" else "col"
+                ),
             ),
         ),
         extra_ops=(Scalar("sfd_norm_const"),),
         mode="acc_pair",
+        ops={"alpha": Scalar("alpha")} if has_alpha else None,
     )
-    def gated_quant_epi(acc):
-        gate, up = unpack(acc)
-        return {"postact": act(gate, up)}
+    if has_alpha:
 
-    return gated_quant_epi
+        def gated_quant_epi(acc, alpha):
+            gate, up = unpack(acc * alpha)
+            return {"postact": act(gate, up)}
+
+    else:
+
+        def gated_quant_epi(acc):
+            gate, up = unpack(acc)
+            return {"postact": act(gate, up)}
+
+    return decorate(gated_quant_epi)
 
 
 def _register_global_mod(attr_name: str, mod):
@@ -251,12 +263,17 @@ def _slug(x) -> str:
 
 
 _GATED_QUANT_MODS = {
-    gate_k: _register_global_mod(f"_mod_gated_quant_{_slug(gate_k)}", _make_gated_quant_mod(gate_k))
+    (gate_k, pair_dim, has_alpha): _register_global_mod(
+        f"_mod_gated_quant_{_slug(gate_k)}_{pair_dim}_alpha{int(has_alpha)}",
+        _make_gated_quant_mod(gate_k, pair_dim, has_alpha),
+    )
     for gate_k in gate_fn_map
+    for pair_dim in ("n", "m")
+    for has_alpha in (False, True)
 }
 
 
-def gated_quant_mod(activation):
+def gated_quant_mod(activation, pair_dim="n", has_alpha=False):
     """gemm + gated activation + QUANTIZED postact (the MoE FC1 fusion):
     ``postact`` is fp8 e4m3 or packed fp4 values (its dtype picks
     mxfp8/mxfp4/nvfp4 together with the SF dtype), ``postact_sf`` the blocked
@@ -264,11 +281,16 @@ def gated_quant_mod(activation):
     HALF-width postact N), and the optional ``sfd_norm_const`` scalar folds
     1/per_tensor_scale into the SFs (nvfp4). SM100 and SM120. SF vectors live in
     accumulator space — one vector of ``vec`` postact values spans 2*vec acc
-    columns — see BlockScaleFactorStore(output=...)."""
-    return _GATED_QUANT_MODS[activation]
+    columns — see BlockScaleFactorStore(output=...).
+    pair_dim "m" (the swap-AB fc1: weights on M, gate/up rows interleaved per
+    8): the postact is (I, tokens) m-major and its SF vectors run along I, the
+    next GEMM's K (column direction).
+    has_alpha: the ``alpha`` scalar scales the accumulator before the
+    activation (nvfp4 inputs' per-tensor scales), as in linear_act_mod."""
+    return _GATED_QUANT_MODS[activation, pair_dim, has_alpha]
 
 
-swiglu_quant_mod = _GATED_QUANT_MODS["swiglu"]
+swiglu_quant_mod = _GATED_QUANT_MODS["swiglu", "n", False]
 
 
 @gemm_epilogue(outputs=("postact",), mode="acc_pair")

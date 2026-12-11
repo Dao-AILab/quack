@@ -34,8 +34,10 @@ from quack.cute_dsl_utils import get_max_active_clusters, torch2cute_dtype_map
 from quack.gemm_config import SplitKMode, cta_tile_shape_m
 from quack.epilogue.ops import EpiOp, TileLoad, TileStore, VecLoad
 from quack.split_k_reduce import split_k_reduce
+from quack.tile_scheduler import RasterOrderOption
 from quack.gemm_tvm_ffi_utils import (
     compile_gemm_kernel,
+    dist_op_raster_order,
     fake_batched,
     launch_gemm,
     make_fake_gemm_tensors,
@@ -84,6 +86,7 @@ class FakeArgCtx(NamedTuple):
     batched: bool
     varlen_m: bool
     swapped: bool = False
+    varlen_n: bool = False  # the swap-AB grouped GEMM: n is total_n, outputs 2-D (m, n)
 
 
 def _ops_by_name(GemmCls):
@@ -294,7 +297,6 @@ def _compile_gemm_epi(
     b_mma_dtype=None,
     post_init_attrs=(),  # ((attr, value), ...) setattr'd on the gemm object pre-trace
     packed_cd=None,  # "n" | "m": raw 16-bit D/C, f32-recast at trace (dgated)
-    has_ag=False,  # AllGather+GEMM: ag scheduler fields in the compiled signature
     split_k=1,  # K-dim split factor, constexpr kernel specialization
     split_k_mode=SplitKMode.SERIAL,  # SERIAL/PARALLEL in-kernel; SEPARATE uses f32 workspace
     # A-operand transform (SM90 RS / SM120 warp-MMA mainloop, quack.operand_transform):
@@ -308,6 +310,9 @@ def _compile_gemm_epi(
     sfa_batched=None,
     sfb_batched=None,
     num_warps=None,
+    dist_op=None,  # the DistOp object (picklable; its state is in the key)
+    raster_order=RasterOrderOption.Heuristic,
+    varlen_n=False,
 ):
     """Compile one epilogue-GEMM variant against fake symbolic tensors.
 
@@ -354,6 +359,7 @@ def _compile_gemm_epi(
             packed_cd=packed_cd,
             a_mma_dtype=a_mma_dtype,
             b_mma_dtype=b_mma_dtype,
+            varlen_n=varlen_n,
         )
         if split_k > 1 and split_k_mode == SplitKMode.SEPARATE:
             # D is the f32 partials workspace; its batch extent is l * split_k,
@@ -361,6 +367,28 @@ def _compile_gemm_epi(
             mD = fake_batched(
                 d_dtype, m, n, cute.sym_int(), 1 if d_major == "n" else 0, 128 // d_dtype.width
             )
+        if dist_op is not None and d_dtype is not None:
+            # the operator's D has its own M extent (d_shape: RS's slab): untie it from A's M in the
+            # compiled signature (varlen: 2-D). The epilogue operands index M in the operator's frame
+            # (d_shape rows, in accumulator space: not A's M, not a packed D's): untied as well, the
+            # frontend checks their shapes against d_shape. C is applied in that frame too (after the
+            # reduce, at the result's coordinates) and shares D's M
+            m = cute.sym_int()
+            m_d = cute.sym_int()
+            l_d = l if batched and not (varlen_m or varlen_n) else None
+            # the N extents stay the fakes' own (a packed C / D is 2 x GEMM-N; fp4 D is packed)
+            mD = fake_batched(
+                d_dtype, m_d, mD.shape[-1], l_d, 1 if d_major == "n" else 0, div_for_dtype(d_dtype)
+            )
+            if c_dtype is not None:
+                mC = fake_batched(
+                    c_dtype,
+                    m_d,
+                    mC.shape[-1],
+                    l_d,
+                    1 if c_major == "n" else 0,
+                    div_for_dtype(c_dtype),
+                )
         if transform_mod is not None and transform_mod.needs_operands:
             assert not (varlen_m or varlen_k or gather_A or batched or swap_ab or concat_layout), (
                 "transform runtime operands support the plain dense path only"
@@ -368,7 +396,7 @@ def _compile_gemm_epi(
             mA = transform_mod.fake_bundle(
                 mA, a_dtype, tile_shape_mn[0], tile_shape_mn[2] if len(tile_shape_mn) == 3 else None
             )
-    fctx = FakeArgCtx(m, n, k, l, batched, varlen_m, swap_ab or owned_fmt is not None)
+    fctx = FakeArgCtx(m, n, k, l, batched, varlen_m, swap_ab or owned_fmt is not None, varlen_n)
     ops = _ops_by_name(GemmCls)
     fields = {}
     for name, key in epi_keys:
@@ -391,17 +419,21 @@ def _compile_gemm_epi(
         (is_dynamic_persistent and device_capacity[0] <= 9),
         has_batch_idx_permute,
         l,
-        has_ag=has_ag,
+        raster_order=raster_order,
+        **(dist_op.make_scheduler_args(dist_op.fake_args(d_dtype)) if dist_op is not None else {}),
     )
     aidx_len = m if varlen_m else (k if varlen_k else None)
-    varlen_args = make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len)
+    varlen_args = make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len, varlen_n=varlen_n)
     if sf_dtype is not None:
         sfa_b = sf_batched if sfa_batched is None else sfa_batched
         sfb_b = sf_batched if sfb_batched is None else sfb_batched
         mSFA = make_fake_sf_tensor(
             sf_dtype, 1 if (varlen_m or varlen_k) else (l if sfa_b else None)
         )
-        mSFB = make_fake_sf_tensor(sf_dtype, 1 if varlen_k else (l if sfb_b else None))
+        # varlen_n: SFB is the per-block atoms, batch 1
+        mSFB = make_fake_sf_tensor(
+            sf_dtype, 1 if (varlen_k or varlen_n) else (l if sfb_b else None)
+        )
     else:
         mSFA, mSFB = None, None
     post_init = None
@@ -444,6 +476,7 @@ def _compile_gemm_epi(
         cd_packed=packed_cd,
         split_k=split_k,
         split_k_mode=split_k_mode,
+        dist_op=dist_op,
     )
 
 
@@ -467,6 +500,9 @@ class GemmEpiPlan(NamedTuple):
     epi_arg_keys: tuple  # ((op_name, key), ...) as compiled
     tile_M: int  # scheduler-cluster geometry, for launch-time AG validation
     cluster_M: int  # (see validate_ag_geometry in plan_scheduler_args)
+    dist_op: (
+        object  # the operator: make_scheduler_args(dist_op_args) = its per-call scheduler options
+    )
     # Launch-overhead precomputation (host hot path): (name, converter, key)
     # triples — converter is the op's bound ``host_call_arg``, or None when the
     # op inherits the identity default — plus an all-None EpilogueArguments
@@ -529,7 +565,7 @@ def _resolve_concat_layout(
     varlen_m: bool,
     varlen_k: bool,
     blockscaled: bool = False,
-    has_ag: bool = False,
+    has_dist_op: bool = False,
     swap_ab: bool = False,
 ) -> tuple[tuple[str, int], ...]:
     """Validate ``concat_layout`` keys and resolve each active operand to its
@@ -580,9 +616,9 @@ def _resolve_concat_layout(
                 raise ValueError(f"blockscaled GEMM does not support concat_layout on {key!r}")
             if key == "out" and "D" in quantized_outs:
                 raise ValueError("quantized output does not support concat_layout on 'out'")
-            if has_ag and key == "A" and mode == 0:
+            if has_dist_op and key == "A" and mode == 0:
                 raise ValueError(
-                    "AllGather+GEMM does not support concat_layout on 'A' along the sharded M dim"
+                    "a dist_op does not support concat_layout on 'A' along M (AllGather shards it)"
                 )
             if varlen_m and key in ("A", "out", "C") and mode == 0:
                 raise ValueError(
@@ -664,6 +700,7 @@ def build_gemm_epi_plan(
     persistent=True,
     is_dynamic_persistent=False,
     max_swizzle_size=8,
+    raster_order=RasterOrderOption.Heuristic,
     varlen_m=False,
     varlen_k=False,
     gather_A=False,
@@ -682,14 +719,16 @@ def build_gemm_epi_plan(
     post_init_attrs=(),
     minted_by=None,
     packed_cd=None,
-    has_ag=False,
     split_k=1,
     split_k_mode=SplitKMode.SERIAL,
     transform_a=None,
     use_d_as_c=False,
+    dist_op=None,  # DistOp object (see quack/distributed/): persistent, on its ragged_dim
+    varlen_n=False,  # the swap-AB grouped GEMM: A (l, m, k), B (total_n, k), D (m, total_n)
 ) -> GemmEpiPlan:
     """Derive majors/dtypes/epi keys from tensor metadata and compile (or hit
     the jit cache). Variant wrappers call this after their validation asserts."""
+    raster_order = dist_op_raster_order(dist_op, raster_order)
     transform_mod, owned_fmt, transform_dims = None, None, None
     if transform_a is not None:
         from quack.operand_transform.host import as_transform_mod
@@ -767,7 +806,7 @@ def build_gemm_epi_plan(
         varlen_m=varlen_m,
         varlen_k=varlen_k,
         blockscaled=sf_dtype is not None,
-        has_ag=has_ag,
+        has_dist_op=dist_op is not None,
         swap_ab=swap_ab,
     )
     resolved_concat_map = dict(resolved_concat)
@@ -859,7 +898,6 @@ def build_gemm_epi_plan(
         b_mma_dtype=b_mma_dtype,
         post_init_attrs=post_init_attrs,
         packed_cd=packed_cd,
-        has_ag=has_ag,
         split_k=split_k,
         split_k_mode=split_k_mode,
         transform_a=transform_mod,
@@ -869,6 +907,9 @@ def build_gemm_epi_plan(
         sfa_batched=sfa_batched,
         sfb_batched=sfb_batched,
         num_warps=num_warps,
+        dist_op=dist_op,
+        raster_order=raster_order,
+        varlen_n=varlen_n,
     )
 
     cluster_size = cluster_M * cluster_N * cluster_K
@@ -877,12 +918,12 @@ def build_gemm_epi_plan(
     )
     # Must mirror make_fake_scheduler_args above: only the SM90 dynamic
     # scheduler consumes the semaphore, so it is the only non-static case.
-    # AG plans get PER-CALL scheduler args (the flags epoch advances every
-    # iteration), never the prebuilt static tuple.
+    # An operator's scheduler options are per call (run_gemm_epi_plan skips the
+    # prebuilt static tuple then).
     scheduler_uses_semaphore = is_dynamic_persistent and device_capacity[0] <= 9
     scheduler_static = (
         make_scheduler_args(max_active_clusters, max_swizzle_size, None)
-        if not scheduler_uses_semaphore and not has_batch_idx_permute and not has_ag
+        if not scheduler_uses_semaphore and not has_batch_idx_permute
         else None
     )
     plan_ops = _ops_by_name(GemmCls)
@@ -937,6 +978,7 @@ def build_gemm_epi_plan(
         use_d_as_c=use_d_as_c,
         alias_clone_pairs=alias_clone_pairs,
         occupancy=occupancy,
+        dist_op=dist_op,
     )
 
 
@@ -948,7 +990,6 @@ def run_gemm_epi_plan(
     C,
     epi_values,
     *,
-    ag_args=None,
     tile_count_semaphore=None,
     cu_seqlens_m=None,
     cu_seqlens_k=None,
@@ -957,6 +998,8 @@ def run_gemm_epi_plan(
     SFA=None,
     SFB=None,
     split_k_buffers=None,
+    dist_op_args=None,  # the operator's per-call bundle (plans compiled with dist_op=)
+    cu_seqlens_n=None,
 ) -> None:
     """Launch a resolved plan: only per-call pointers and scalar values here.
 
@@ -1076,13 +1119,31 @@ def run_gemm_epi_plan(
 
     scheduler_args = (
         plan.scheduler_static
-        if (plan.scheduler_static is not None and ag_args is None and batch_idx_permute is None)
+        if (
+            plan.scheduler_static is not None and dist_op_args is None and batch_idx_permute is None
+        )
         else plan_scheduler_args(
-            plan, tile_count_semaphore, batch_idx_permute=batch_idx_permute, ag_args=ag_args, A=A
+            plan,
+            tile_count_semaphore,
+            batch_idx_permute=batch_idx_permute,
+            dist_op_args=dist_op_args,
+            A=A,
         )
     )
-    varlen_args = make_varlen_args(cu_seqlens_m, cu_seqlens_k, A_idx)
-    launch_gemm(plan, A, B, D_gemm, C_gemm, epi_args, scheduler_args, varlen_args, SFA, SFB)
+    varlen_args = make_varlen_args(cu_seqlens_m, cu_seqlens_k, A_idx, cu_seqlens_n=cu_seqlens_n)
+    launch_gemm(
+        plan,
+        A,
+        B,
+        D_gemm,
+        C_gemm,
+        epi_args,
+        scheduler_args,
+        varlen_args,
+        SFA,
+        SFB,
+        dist_op_args=dist_op_args,
+    )
 
     if staged_ws is not None:
         ev = epi_values or {}

@@ -197,105 +197,28 @@ class WorkTileInfo:
         )
 
 
-@cute.jit
-def ag_wait_m_tile(
-    params, pid_m: Int32, cluster_shape_m: cutlass.Constexpr[int], last_gate: Int32
-) -> Int32:
-    """AllGather+GEMM arrival gate — the pipeline's consumer_wait on the
-    fine-grained FULL flags (see quack/distributed/all_gather_gemm.py module
-    docstring for the full/empty mapping): spin until the M-chunk owning CTA
-    tile pid_m has been delivered into local HBM
-    (flags[shard * num_chunks + chunk] >= *epoch, modular).
-    num_chunks == 1 degenerates to shard-granular gating.
+@mlir_namedtuple
+class ShardTileOrder(NamedTuple):
+    """Shard-major tile order, set by AllGather.make_scheduler_args from its bundle: A's M dim is
+    sharded across num_shards ranks, delivered in ring order; work ids decode shard-major, rotated so
+    first_shard's tiles are issued first, with the usual L2 swizzle *inside* each shard."""
 
-    1-entry satisfied-gate cache: flags are monotonic within a launch, so a
-    gate that passed once stays passed; consecutive tiles overwhelmingly map
-    to the same (shard, chunk) (the schedule sweeps N fastest within a cid_m
-    group), so remembering the LAST passed gate index skips the sys-scope
-    flag load for most tiles. The gate index is recomputed per tile from its
-    coordinates; the cache update is the RETURN VALUE, which callers thread
-    back in as last_gate (init -1). Only worth anything at comm-bound
-    corners — the check already rides in producer_acquire slack when
-    compute-bound.
-
-    Called from the AB-load warp before the tile's first TMA issue. flags
-    are plain local gmem, remote-written by the owning rank's transport (a
-    4-byte CE copy of the device epoch after each chunk's data send); the
-    values are monotonically increasing per-call epochs, so there is no
-    reset (and no reset barrier).
-
-    RELAXED loads, deliberately: acquire-sys lowers to LDG.STRONG.SYS +
-    CCTL.IVALL — a full L1 invalidate on the issuing SM per tile, even when
-    the flag is long set. The ordering it would buy is unnecessary for this
-    consumer: the gated data is read by TMA, which fetches at the L2
-    coherence point where the CE writes already landed (they are
-    stream-ordered before the flag memset, and the memset itself is
-    L2-visible when this load observes it). L1 staleness cannot reach a TMA
-    read. NCCL's CE-collective flag waits use the same relaxed/volatile
-    pattern. If a SIMT (L1-cached) consumer of the gated bytes is ever added,
-    this needs an acquire (or proxy fence) on the spun path.
-    """
-    cid_m = pid_m // cluster_shape_m
-    shard = cid_m // params.ag.nclusters_m_per_shard
-    chunk = (cid_m - shard * params.ag.nclusters_m_per_shard) // params.ag.nclusters_m_per_chunk
-    gate = shard * params.ag.num_chunks + chunk
-    if gate != last_gate:
-        # The epoch is DEVICE-resident (a 1-element tensor the host bumps
-        # with a captured kernel) so the whole call is CUDA-graph-capturable
-        # — nothing host-baked. One L2-hot load per gate miss.
-        epoch = cute.arch.load(params.ag.epoch.iterator.llvm_ptr, Int32, sem="relaxed", scope="gpu")
-        ptr = params.ag.flags.iterator + gate
-        val = cute.arch.load(ptr.llvm_ptr, Int32, sem="relaxed", scope="sys")
-        # Modular GEQ (TE's CHECK_IDS trick): satisfied iff (val - epoch) has
-        # the sign bit clear under wrapping int32 arithmetic — flags may run
-        # up to 2^31 ahead across wraps, so there is NO wraparound resync.
-        while (val - epoch) < 0:
-            val = cute.arch.load(ptr.llvm_ptr, Int32, sem="relaxed", scope="sys")
-    return gate
+    num_shards: Int32
+    first_shard: Int32
 
 
 @mlir_namedtuple
-class AgSchedulerArguments(NamedTuple):
-    """AllGather+GEMM scheduler arguments — the kernel-side twin of
-    quack.gemm.AllGatherArguments, same field names (see
-    quack/distributed/all_gather_gemm.py). A's M dim is sharded across
-    num_shards ranks and delivered into local HBM by a transport that
-    publishes per-shard arrival flags. The scheduler decodes work ids
-    shard-major (ring-rotated by first_shard so the local shard's tiles are
-    issued first) with the usual L2 swizzle *inside* each shard, and the
-    load warp spins until flags[shard] >= *epoch before touching A."""
+class ShardTileOrderParams(NamedTuple):
+    """Decode-ready shard tile order: ShardTileOrder plus the derived per-shard cluster geometry.
+    Work ids decode shard-major with the L2 swizzle confined to one shard's
+    (nclusters_m_per_shard, ncluster_n) sub-problem — the group/serpentine divmods in
+    TileScheduler.Params are built on the SUB-shape when this is set; problem_shape_ncluster_mnl
+    stays the full problem (grid sizing and validity)."""
 
-    # (num_shards * num_chunks,) Int32, monotonic epoch values; chunk-major
-    # within a shard (flag idx = shard * num_chunks + chunk).
-    flags: cute.Tensor
-    epoch: cute.Tensor  # (1,) Int32, device-resident, read through the pointer
     num_shards: Int32
     first_shard: Int32
-    # Sub-shard arrival granularity: shards are delivered (and flagged) in
-    # num_chunks equal M-slices, so a tile's gate releases when its CHUNK has
-    # landed rather than the whole shard. 1 = shard-granular (mirrors the
-    # host twin's default).
-    num_chunks: Int32 = Int32(1)
-
-
-@mlir_namedtuple
-class AgParams(NamedTuple):
-    """Decode-ready AllGather scheduler params: AgSchedulerArguments' gate
-    fields plus the derived per-shard/per-chunk cluster geometry. Work ids
-    decode shard-major with the L2 swizzle confined to one shard's
-    (nclusters_m_per_shard, ncluster_n) sub-problem — the group/serpentine
-    divmods in TileScheduler.Params are built on the SUB-shape when this is
-    set; problem_shape_ncluster_mnl stays the full problem (grid sizing and
-    validity)."""
-
-    flags: cute.Tensor
-    epoch: cute.Tensor
-    num_shards: Int32
-    first_shard: Int32
-    num_chunks: Int32
     clusters_per_shard_fdd: FastDivmod
     nclusters_m_per_shard: Int32
-    nclusters_m_per_chunk: Int32
 
 
 # Grouping arguments together that should be passed to __call__
@@ -306,7 +229,7 @@ class TileSchedulerOptions(NamedTuple):
     max_swizzle_size: Int32 = Int32(8)
     tile_count_semaphore: Optional[cute.Pointer] = None
     batch_idx_permute: Optional[cute.Tensor] = None
-    ag: Optional[AgSchedulerArguments] = None
+    shard_tile_order: Optional[ShardTileOrder] = None
 
 
 @dataclass
@@ -321,7 +244,7 @@ class TileSchedulerArguments:
     # Split-K: the L (z) dimension of the work-id space is multiplied by num_split_k, with the
     # split index as the fastest-varying component. problem_shape_ntile_mnl[2] stays the true L.
     num_split_k: cutlass.Constexpr[int] = 1
-    ag: Optional[AgSchedulerArguments] = None
+    shard_tile_order: Optional[ShardTileOrder] = None
 
 
 class TileScheduler:
@@ -344,7 +267,7 @@ class TileScheduler:
         cluster_shape_mnk: cutlass.Constexpr[cute.Shape]
         persistence_mode: cutlass.Constexpr[PersistenceMode]
         num_split_k: cutlass.Constexpr[int] = 1
-        ag: Optional[AgParams] = None
+        shard_tile_order: Optional[ShardTileOrderParams] = None
 
         @staticmethod
         @cute.jit
@@ -358,25 +281,22 @@ class TileScheduler:
                 args.problem_shape_ntile_mnl[2],
             )
             num_clusters_per_problem = cute.size(problem_shape_ncluster_mn)
-            # AllGather: raster/group/serpentine operate on one shard's sub-problem.
-            ag_params = None
+            # shard tile order: raster/group/serpentine operate on one shard's sub-problem.
+            shard_params = None
             problem_shape_ncluster_mn_swz = problem_shape_ncluster_mn
-            if const_expr(args.ag is not None):
-                ag_nclusters_m_per_shard = problem_shape_ncluster_mn[0] // args.ag.num_shards
-                ag_params = AgParams(
-                    flags=args.ag.flags,
-                    epoch=args.ag.epoch,
-                    num_shards=args.ag.num_shards,
-                    first_shard=args.ag.first_shard,
-                    num_chunks=args.ag.num_chunks,
+            if const_expr(args.shard_tile_order is not None):
+                order = args.shard_tile_order
+                nclusters_m_per_shard = problem_shape_ncluster_mn[0] // order.num_shards
+                shard_params = ShardTileOrderParams(
+                    num_shards=order.num_shards,
+                    first_shard=order.first_shard,
                     clusters_per_shard_fdd=FastDivmod(
-                        ag_nclusters_m_per_shard * problem_shape_ncluster_mn[1]
+                        nclusters_m_per_shard * problem_shape_ncluster_mn[1]
                     ),
-                    nclusters_m_per_shard=ag_nclusters_m_per_shard,
-                    nclusters_m_per_chunk=ag_nclusters_m_per_shard // args.ag.num_chunks,
+                    nclusters_m_per_shard=nclusters_m_per_shard,
                 )
                 problem_shape_ncluster_mn_swz = (
-                    ag_nclusters_m_per_shard,
+                    nclusters_m_per_shard,
                     problem_shape_ncluster_mn[1],
                 )
             # NOTE(ag raster, tried July 2026 — negative result): resolving the
@@ -422,7 +342,7 @@ class TileScheduler:
                 args.cluster_shape_mnk,
                 args.persistence_mode,
                 args.num_split_k,
-                ag_params,
+                shard_params,
             )
 
     def __init__(
@@ -585,10 +505,10 @@ class TileScheduler:
                 if params.raster_order == RasterOrder.AlongM
                 else (
                     params.problem_shape_ncluster_mnl[0]
-                    if const_expr(params.ag is None)
-                    # AllGather: the swizzle runs inside one shard, so the
+                    if const_expr(params.shard_tile_order is None)
+                    # shard tile order: the swizzle runs inside one shard, so the
                     # serpentine reflects over the shard's M extent.
-                    else params.ag.nclusters_m_per_shard
+                    else params.shard_tile_order.nclusters_m_per_shard
                 )
             )
             cid_slow = ncluster_slow - 1 - cid_slow
@@ -689,17 +609,18 @@ class TileScheduler:
             # the misses are uniformly spread and already pipeline-hidden —
             # prefetch has nothing to smooth. This cost is fundamental to
             # consuming shards in arrival order; spend effort elsewhere.
-            ag_shard = Int32(0)
-            if const_expr(params.ag is not None):
-                ag_shard, cluster_id_in_problem = divmod(
-                    cluster_id_in_problem, params.ag.clusters_per_shard_fdd
+            shard = Int32(0)
+            if const_expr(params.shard_tile_order is not None):
+                order = params.shard_tile_order
+                shard, cluster_id_in_problem = divmod(
+                    cluster_id_in_problem, order.clusters_per_shard_fdd
                 )
-                ag_shard = ag_shard + params.ag.first_shard
-                if ag_shard >= params.ag.num_shards:
-                    ag_shard = ag_shard - params.ag.num_shards
+                shard = shard + order.first_shard
+                if shard >= order.num_shards:
+                    shard = shard - order.num_shards
             cid_m, cid_n = self._swizzle_cta(cluster_id_in_problem, loc=loc, ip=ip)
-            if const_expr(params.ag is not None):
-                cid_m = cid_m + ag_shard * params.ag.nclusters_m_per_shard
+            if const_expr(params.shard_tile_order is not None):
+                cid_m = cid_m + shard * params.shard_tile_order.nclusters_m_per_shard
             pid_m, pid_n = self._cluster_id_to_cta_id(
                 cid_m, cid_n, rem_mn, block_zero_only=block_zero_only, loc=loc, ip=ip
             )
@@ -1023,11 +944,14 @@ class TileScheduler:
         elif const_expr(params.persistence_mode == PersistenceMode.DYNAMIC):
             next_work_linear_idx = Int32(0)
             if cute.arch.lane_idx() == 0:
-                # If varlen_m, problem_shape_ncluster_mnl[0] is None (exact tile count W is
+                # If varlen, the ragged dim's cluster count is None (exact tile count W is
                 # unknown on host), so use atomic_add(1) here; the unique W-th (final)
                 # fetcher resets tile_count_semaphore back to 0 in
                 # VarlenMTileScheduler._delinearize_work_idx once it learns W.
-                if const_expr(params.problem_shape_ncluster_mnl[0] is not None):
+                if const_expr(
+                    params.problem_shape_ncluster_mnl[0] is not None
+                    and params.problem_shape_ncluster_mnl[1] is not None
+                ):
                     next_work_linear_idx = num_persistent_clusters + prims.atomicrmw(
                         prims.AtomicOp.INC,
                         params.tile_count_semaphore.llvm_ptr,
@@ -1387,8 +1311,8 @@ class TriangularTileScheduler(TileScheduler):
 @dataclass
 class VarlenMTileSchedulerArguments:
     problem_shape_ntile_mnl: cute.Shape
-    total_m: Int32
-    cu_seqlens_m: cute.Tensor
+    total_m: Int32  # total extent of the ragged dim
+    cu_seqlens_m: cute.Tensor  # cu_seqlens of the ragged dim
     raster_order: cutlass.Constexpr[RasterOrderOption]
     group_size: Int32
     tile_shape_mn: cutlass.Constexpr[cute.Shape]
@@ -1397,6 +1321,7 @@ class VarlenMTileSchedulerArguments:
     batch_idx_permute: Optional[cute.Tensor] = None
     persistence_mode: cutlass.Constexpr[PersistenceMode] = PersistenceMode.NONE
     num_split_k: cutlass.Constexpr[int] = 1
+    varlen_dim: cutlass.Constexpr[int] = 0  # 0: ragged M (varlen_m), 1: ragged N (varlen_n)
 
 
 class VarlenMTileScheduler(TileScheduler):
@@ -1418,17 +1343,23 @@ class VarlenMTileScheduler(TileScheduler):
         cluster_shape_mnk: cutlass.Constexpr[cute.Shape]
         persistence_mode: cutlass.Constexpr[PersistenceMode]
         num_split_k: cutlass.Constexpr[int] = 1
+        varlen_dim: cutlass.Constexpr[int] = 0
 
         @staticmethod
         @cute.jit
         def create(
             args: TileSchedulerArguments, *, loc=None, ip=None
         ) -> "VarlenMTileScheduler.Params":
-            # problem_shape_ntile_mnl[0] will be None for VarlenM
+            # problem_shape_ntile_mnl[varlen_dim] is None: the ragged dim is per batch
             problem_shape_ntile_mn = cute.select(args.problem_shape_ntile_mnl, mode=[0, 1])
+            fixed = 1 - args.varlen_dim
+            ncluster_fixed = cute.ceil_div(
+                problem_shape_ntile_mn[fixed], args.cluster_shape_mnk[fixed]
+            )
             problem_shape_ncluster_mn = (
-                None,
-                cute.ceil_div(problem_shape_ntile_mn[1], args.cluster_shape_mnk[1]),
+                (None, ncluster_fixed)
+                if const_expr(args.varlen_dim == 0)
+                else (ncluster_fixed, None)
             )
             problem_shape_ncluster_mnl = problem_shape_ncluster_mn + (
                 args.problem_shape_ntile_mnl[2],
@@ -1476,11 +1407,21 @@ class VarlenMTileScheduler(TileScheduler):
                 args.cluster_shape_mnk,
                 args.persistence_mode,
                 args.num_split_k,
+                varlen_dim=args.varlen_dim,
             )
 
     @staticmethod
     def to_underlying_arguments(args: TileSchedulerArguments, *, loc=None, ip=None) -> Params:
         return VarlenMTileScheduler.Params.create(args, loc=loc, ip=ip)
+
+    def _block_size(self) -> int:
+        """Rows of the ragged dim covered by one cluster."""
+        vd = self.params.varlen_dim
+        return self.params.tile_shape_mn[vd] * self.params.cluster_shape_mnk[vd]
+
+    def _ncluster_fixed(self) -> Int32:
+        """Cluster count of the non-ragged dim."""
+        return self.params.problem_shape_ncluster_mnl[1 - self.params.varlen_dim]
 
     @staticmethod
     @cute.jit
@@ -1503,7 +1444,8 @@ class VarlenMTileScheduler(TileScheduler):
         loc=None,
         ip=None,
     ) -> Tuple[Int32, Int32, Int32]:
-        block_size = params.tile_shape_mn[0] * params.cluster_shape_mnk[0]
+        vd = params.varlen_dim
+        block_size = params.tile_shape_mn[vd] * params.cluster_shape_mnk[vd]
         num_batch = params.problem_shape_ncluster_mnl[2]
         # Tight upper bound on sum(ceil(len_i / block)) given only (total_m, L):
         # achieved by adversarial lengths ≡ 1 (mod block), so no smaller grid is safe
@@ -1517,7 +1459,7 @@ class VarlenMTileScheduler(TileScheduler):
         )
         total_clusters_max = Int32(
             total_clusters_m_max
-            * Int64(params.problem_shape_ncluster_mnl[1])
+            * Int64(params.problem_shape_ncluster_mnl[1 - vd])
             * Int64(params.num_split_k)
         )
         if const_expr(params.persistence_mode in [PersistenceMode.NONE, PersistenceMode.CLC]):
@@ -1536,38 +1478,40 @@ class VarlenMTileScheduler(TileScheduler):
 
     @cute.jit
     def _swizzle_cta(
-        self, cluster_id_in_problem: Int32, num_clusters_m: Int32, *, loc=None, ip=None
+        self, cluster_id_in_problem: Int32, num_clusters_var: Int32, *, loc=None, ip=None
     ) -> Tuple[Int32, Int32]:
         params = self.params
+        # num_clusters_var is the batch's cluster count along the ragged dim
+        if const_expr(params.varlen_dim == 0):
+            num_clusters_m, num_clusters_n = num_clusters_var, params.problem_shape_ncluster_mnl[1]
+        else:
+            num_clusters_m, num_clusters_n = params.problem_shape_ncluster_mnl[0], num_clusters_var
+        if const_expr(params.raster_order == RasterOrder.AlongM):
+            ncluster_fast, ncluster_slow = num_clusters_m, num_clusters_n
+        else:
+            ncluster_fast, ncluster_slow = num_clusters_n, num_clusters_m
         # CTA Swizzle to promote L2 data reuse
         if const_expr(params.num_clusters_in_group_fdd is not None):
             group_id, id_in_group = divmod(cluster_id_in_problem, params.num_clusters_in_group_fdd)
             num_clusters_in_group = params.num_clusters_in_group_fdd.divisor
-        else:
-            assert params.raster_order == RasterOrder.AlongN
-            num_clusters_in_group = params.group_size * num_clusters_m
+        else:  # the slow dim is the ragged one
+            num_clusters_in_group = params.group_size * ncluster_slow
             group_id = cluster_id_in_problem // num_clusters_in_group
             id_in_group = cluster_id_in_problem - group_id * num_clusters_in_group
         cid_fast_in_group, cid_slow = Int32(0), Int32(0)
         if const_expr(params.group_size_fdd is not None and params.group_size_tail_fdd is not None):
-            num_clusters = num_clusters_m * params.problem_shape_ncluster_mnl[1]
+            num_clusters = num_clusters_m * num_clusters_n
             if (group_id + 1) * num_clusters_in_group <= num_clusters:
                 cid_slow, cid_fast_in_group = divmod(id_in_group, params.group_size_fdd)
             else:  # tail part
                 cid_slow, cid_fast_in_group = divmod(id_in_group, params.group_size_tail_fdd)
-        else:
-            assert params.raster_order == RasterOrder.AlongM
+        else:  # the fast dim is the ragged one
             group_size_actual = cutlass.min(
-                params.group_size, num_clusters_m - group_id * params.group_size
+                params.group_size, ncluster_fast - group_id * params.group_size
             )
             cid_slow = id_in_group // group_size_actual
             cid_fast_in_group = id_in_group - cid_slow * group_size_actual
         if (group_id & 1) == 1:  # serpentine order
-            ncluster_slow = (
-                params.problem_shape_ncluster_mnl[1]
-                if params.raster_order == RasterOrder.AlongM
-                else num_clusters_m
-            )
             cid_slow = ncluster_slow - 1 - cid_slow
         cid_fast = group_id * params.group_size + cid_fast_in_group
         cid_m, cid_n = cid_fast, cid_slow
@@ -1617,7 +1561,8 @@ class VarlenMTileScheduler(TileScheduler):
         params = self.params
         lane_idx = cute.arch.lane_idx()
         num_batch = self.params.problem_shape_ncluster_mnl[2]
-        block_size = params.tile_shape_mn[0] * params.cluster_shape_mnk[0]
+        block_size = self._block_size()
+        ncluster_fixed = self._ncluster_fixed()
         batch_idx = self._current_batch_idx
         if const_expr(params.num_split_k == 1):
             next_tile_idx = work_idx
@@ -1664,7 +1609,7 @@ class VarlenMTileScheduler(TileScheduler):
                     num_clusters_m = self._get_num_m_blocks(
                         lane_idx, bidb_start=batch_idx, block_size=block_size
                     )
-                    num_clusters = num_clusters_m * params.problem_shape_ncluster_mnl[1]
+                    num_clusters = num_clusters_m * ncluster_fixed
                     num_clusters_cumulative = utils.warp_prefix_sum(num_clusters, lane_idx)
                     # Total number of blocks for the next 31 problems, same for all lanes
                     clusters_in_problems = cute.arch.shuffle_sync(
@@ -1722,10 +1667,7 @@ class VarlenMTileScheduler(TileScheduler):
                     )
                     num_clusters_m = cute.arch.shuffle_sync(num_clusters_m, batch_idx_in_problems)
                     num_work_idx_before_cur_batch = problems_start_tile + num_clusters_prev_lane
-                    cur_batch_end = (
-                        num_work_idx_before_cur_batch
-                        + num_clusters_m * params.problem_shape_ncluster_mnl[1]
-                    )
+                    cur_batch_end = num_work_idx_before_cur_batch + num_clusters_m * ncluster_fixed
         else:
             batch_idx = Int32(num_batch)
 

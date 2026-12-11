@@ -238,7 +238,11 @@ class RotaryCosSinTMALoad(TileLoad):
         tile_coord_mnkl,
         varlen_manager,
         epi_pipeline,
+        tile_shape_mn=None,
     ):
+        assert tile_shape_mn is None or tuple(tile_shape_mn) == tuple(
+            gemm.cta_tile_shape_mnk[:2]
+        ), "RotaryCosSinTMALoad is framed on the CTA tile"
         # Dense: the TMA prep appends a stride-0 batch mode (all batches share
         # the table). varlen_k: append_batch_if_2d is False, so the shared table
         # stays rank-2; use it directly. varlen_m: rank-2 (total_m, head_dim)

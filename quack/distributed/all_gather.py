@@ -7,12 +7,12 @@ separate design doc.
 Abstraction: from the GEMM kernel's perspective, AG-capability is exactly
 (a) the shard-major rotated scheduler decode and (b) one flag gate in the
 AB-load warp before a tile's first TMA — both in shared code, so ANY quack
-GEMM variant participates via one host-side ``ag_args`` kwarg. The driver
-half (:class:`AllGatherRunner`) owns buffers/flags/transport and wraps the
-GEMM(s) in a context::
+GEMM variant participates through the :class:`AllGather` operator. The
+driver half (:class:`AllGatherRunner`) owns buffers/flags/transport and
+wraps the GEMM(s) in a context::
 
-    with runner.gather(a_shard) as (a_full, ag_args):
-        d = gemm(a_full, b, ..., ag_args=ag_args)  # any quack GEMM(s)
+    with runner.prepare(a_shard) as (a_full, ag_args):
+        d = gemm(a_full, b, ..., dist_op=AllGather(), dist_op_args=ag_args)
 
 Contrast with the ecosystem: TransformerEngine's ub overlap lives INSIDE
 its own GEMM wrapper (cuBLAS can't gate mid-kernel, so TE must chunk the
@@ -128,7 +128,7 @@ consumer pipeline; sync objects map onto full/empty roles):
   ============================  =========================================
   arrival flags (+ epoch)       fine-grained FULL, per (shard, chunk);
                                 consumer_wait = the in-kernel load-warp
-                                gate (ag_wait_m_tile)
+                                gate (AllGather.wait_tile)
   ev_reuse[buffer]              collective EMPTY, one per buffer (EMPTY
                                 is a per-buffer property); waiting it =
                                 producer_acquire (staging + remote sends)
@@ -195,7 +195,7 @@ anyway. Typical totals at compute-bound shapes: ~3.5% TP2 / ~7% TP4 /
 already pipeline-hidden); A needs none (the inbound CE writes ARE one).
 
 CUDA graphs: whole calls are OUTER-capture-safe — torch.cuda.graph around
-ANY number of gather() calls. Capture records enqueued work as a DAG
+ANY number of prepare() calls. Capture records enqueued work as a DAG
 (edges = stream order + event record->wait pairs); Python runs ONCE, at
 capture; replay executes the DAG without re-entering Python. Ordinary
 single-stream tensor code captures with no special handling; this file
@@ -207,13 +207,14 @@ check below maps to one of them:
    its docstring has the proof that the skip is redundant, not unsafe.
 2. FORKED SIDE STREAMS LEFT DANGLING: capture_end requires every forked
    branch rejoined, but a plain per-call join bakes barrier_i ->
-   compute_{i+1} edges — the 1-buffer lockstep schedule. gather() joins
+   compute_{i+1} edges — the 1-buffer lockstep schedule, the default
+   (capture_lockstep=True). With capture_lockstep=False prepare() joins
    and then RESTORES the pre-join capture dependency set, making the
    side-branch tails graph LEAVES (still inside the graph — replay N+1
    waits for every node of replay N — but off the captured critical
-   path). capture_lockstep=True keeps the join edges instead; both
+   path). Both
    schedules and their measurements are documented at the join site in
-   gather().
+   prepare().
 3. HOST VALUES BAKE at capture. Designed away rather than checked: the
    epoch lives in DEVICE memory and flag writes are 4-byte copies FROM
    it — values are read at node execution, fresh and monotone for ANY
@@ -249,16 +250,22 @@ beyond WORLD, torch-library custom op for compile-compat.
 """
 
 from contextlib import contextmanager
+from typing import NamedTuple
 
+import cutlass.cute as cute
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from cuda.bindings import runtime
+from cutlass import Int32
 
 from quack.blockscaled.operand import BlockScaledFormat, BlockScaledOperand
-from quack.gemm import AllGatherArguments
+from quack.compile_utils import make_fake_tensor
+from quack.cute_dsl_utils import mlir_namedtuple
+from quack.gemm_base import DistOp
+from quack.tile_scheduler import ShardTileOrder
 
-__all__ = ["AllGatherRunner", "BlockScaledAllGatherRunner"]
+__all__ = ["AllGather", "AllGatherArguments", "AllGatherRunner", "BlockScaledAllGatherRunner"]
 
 _SET_CAPTURE_DEPS = (
     runtime.cudaStreamUpdateCaptureDependenciesFlags.cudaStreamSetCaptureDependencies
@@ -270,6 +277,76 @@ def _check(err_ret):
     if int(err) != 0:
         raise RuntimeError(f"CUDA error {err}")
     return ret[0] if len(ret) == 1 else tuple(ret)
+
+
+@mlir_namedtuple
+class AllGatherArguments(NamedTuple):
+    """AllGather's bundle (the GEMM's dist_op_args; what prepare() yields). The gate spins on the
+    flags; make_scheduler_args reads the shard geometry off it for the scheduler's shard tile order
+    (the shard-major rotated decode, validated against the tile config by validate_ag_geometry)."""
+
+    # (num_shards * num_chunks,) Int32, symmetric, chunk-major within a shard (flag idx =
+    # shard * num_chunks + chunk), each a copy of the call's device epoch once that chunk landed
+    flags: cute.Tensor
+    epoch: (
+        cute.Tensor
+    )  # (1,) Int32, 4B-aligned, device-resident epoch slot read through the pointer
+    num_shards: Int32  # world_size: shards along M
+    # Index of the shard whose tiles are scheduled FIRST; consumption walks
+    # the ring from there. Each rank passes its own rank — the local shard
+    # is resident immediately, remote shards arrive in ring order.
+    first_shard: Int32
+    num_chunks: Int32 = Int32(1)  # sub-shard arrival granularity (flags per shard)
+
+
+class AllGather(DistOp):
+    """AllGather + GEMM: the transport is the copy engine (AllGatherRunner below), so the operator
+    is only the load-warp gate on the shard / chunk arrival flags, under any tile order. No comm warps."""
+
+    def fake_args(self, d_dtype):
+        return AllGatherArguments(
+            make_fake_tensor(Int32, (cute.sym_int(),), leading_dim=0, divisibility=4),
+            # divisibility=1 elem => assumed_align=4 B: the runtime epoch is a 1-elem VIEW that may
+            # sit 4 bytes off its allocation base (parity-1 slot)
+            make_fake_tensor(Int32, (cute.sym_int(),), leading_dim=0, divisibility=1),
+            Int32(0),
+            Int32(0),
+            Int32(0),
+        )
+
+    def make_scheduler_args(self, dist_op_args):
+        """Shard-major from this rank's shard: tiles are consumed in arrival order."""
+        order = ShardTileOrder(Int32(dist_op_args.num_shards), Int32(dist_op_args.first_shard))
+        return {"shard_tile_order": order}
+
+    @cute.jit
+    def wait_tile(self, gemm, ctx, tile_coord_mnkl, gate: Int32) -> Int32:
+        """Spin until the (shard, chunk) of A owning this tile has landed: flags[gate] >= *epoch,
+        modular (TE's CHECK_IDS trick: flags may run up to 2^31 ahead across wraps, no resync).
+        gate is the 1-entry satisfied-gate cache: flags are monotonic within a launch and consecutive
+        tiles mostly share a (shard, chunk), so a repeated gate index skips the sys-scope load.
+
+        RELAXED loads, deliberately: acquire-sys lowers to LDG.STRONG.SYS + CCTL.IVALL, a full L1
+        invalidate per tile. Unnecessary here: the gated bytes are read by TMA at L2, where the CE
+        writes already landed (stream-ordered before the flag copy). A SIMT (L1-cached) consumer of
+        the gated bytes would need an acquire or proxy fence on the spun path."""
+        args = ctx.args
+        nclusters_m_per_shard = ctx.sched_params.problem_shape_ncluster_mnl[0] // args.num_shards
+        nclusters_m_per_chunk = nclusters_m_per_shard // args.num_chunks
+        cid_m = tile_coord_mnkl[0] // gemm.cluster_shape_mnk[0]
+        shard = cid_m // nclusters_m_per_shard
+        chunk = (cid_m - shard * nclusters_m_per_shard) // nclusters_m_per_chunk
+        new_gate = shard * args.num_chunks + chunk
+        if new_gate != gate:
+            # device-resident epoch (the host bumps it with a captured kernel): graph-capturable
+            epoch = cute.arch.load(
+                ctx.args.epoch.iterator.llvm_ptr, Int32, sem="relaxed", scope="gpu"
+            )
+            ptr = ctx.args.flags.iterator + new_gate
+            val = cute.arch.load(ptr.llvm_ptr, Int32, sem="relaxed", scope="sys")
+            while (val - epoch) < 0:
+                val = cute.arch.load(ptr.llvm_ptr, Int32, sem="relaxed", scope="sys")
+        return new_gate
 
 
 class AllGatherRunner:
@@ -284,16 +361,16 @@ class AllGatherRunner:
       runner's end-of-iteration event and reuse barrier; multi-kernel gemms
       are fine),
     - reads A only from the yielded ``a_full`` buffer,
-    - forwards ``ag_args`` (a :class:`quack.gemm.AllGatherArguments`, or
-      None on the world_size == 1 fast path) verbatim to a persistent dense
-      quack GEMM — ``ag_args`` is a universal kwarg, any variant works
+    - forwards ``ag_args`` (an :class:`AllGatherArguments`, or None on the
+      world_size == 1 fast path) verbatim to a persistent dense quack GEMM as
+      ``dist_op=AllGather(), dist_op_args=ag_args`` — any variant works
       (plain, act/epilogue, blockscaled, ...).
 
     From the kernel's perspective AG-capability is exactly (a) the
-    shard-major rotated scheduler decode and (b) that one flag gate before a
-    tile's first TMA — both live in shared code (TileScheduler /
-    the arch base class), so enabling a new GEMM variant is one host-side
-    ``ag_args`` kwarg. The single geometry fact the two halves share —
+    shard-major rotated scheduler decode (TileScheduler's ``shard_tile_order`` bundle) and
+    (b) that one flag gate before a tile's first TMA (the AllGather
+    operator's wait_tile) — both live in shared code, so enabling a new GEMM
+    variant is nothing. The single geometry fact the two halves share —
     shard and chunk boundaries must land on whole scheduler clusters
     (multiples of tile_M * cluster_M) — is asserted at every launch by the
     shared plan_scheduler_args choke point (validate_ag_geometry), which
@@ -315,13 +392,14 @@ class AllGatherRunner:
         # its exact config (validate_ag_geometry).
         arrival_chunks: int = 1,
         # Captured-schedule choice, read at CAPTURE time (bakes per graph;
-        # flip the attribute between captures to mix). False = dep-restore:
-        # captured calls keep the eager schedule's 2-buffer skew slack.
-        # True = every captured call paced behind the cross-rank barrier
-        # (the 1-buffer-style schedule) — measured FASTER in uniform
-        # steady-state replay loops (TP4 1.5-5%), worse in theory under
-        # per-rank jitter (each call waits the fleet max). See gather().
-        capture_lockstep: bool = False,
+        # flip the attribute between captures to mix). True (default) = every
+        # captured call paced behind the cross-rank barrier (the
+        # 1-buffer-style schedule) — measured faster in steady-state replay
+        # loops where the stage is transport-bound, equal where it is
+        # GEMM-bound, and independent of the captured call count.
+        # False = dep-restore: captured calls keep the eager schedule's
+        # 2-buffer skew slack. See prepare().
+        capture_lockstep: bool = True,
     ):
         self.group = group if group is not None else dist.group.WORLD
         self.rank = dist.get_rank(self.group)
@@ -354,7 +432,7 @@ class AllGatherRunner:
         # Arrival flags, chunk-major within a shard: flag[shard * chunks + c]
         # is set (a 4-byte copy of the call's device epoch) once chunk c of
         # that shard is in local HBM. The kernel gate releases per chunk
-        # (ag_wait_m_tile). Written REMOTELY (to the peer VA after each
+        # (AllGather.wait_tile). Written REMOTELY (to the peer VA after each
         # send) -> symmetric.
         self.flags = symm_mem.empty(
             self.world_size * arrival_chunks, dtype=torch.int32, device=self.device
@@ -389,7 +467,7 @@ class AllGatherRunner:
         # the epoch tensor 4-byte aligned — one scalar load — so rows at 4-byte
         # offsets from the base are fine.)
         self.epoch = torch.zeros(3, 1, dtype=torch.int32, device=self.device)
-        # Outer-capture bookkeeping: gather() detects a NEW capture via the
+        # Outer-capture bookkeeping: prepare() detects a NEW capture via the
         # capture-sequence id and resets the per-buffer "reuse recorded in
         # this capture" flags (consumed by _wait_reuse's skip logic).
         self._capture_id = None
@@ -418,8 +496,8 @@ class AllGatherRunner:
         # a count cannot name a buffer: replayed graphs end on their BAKED
         # final parity regardless of how many times they replayed).
         self.last_parity = 0
-        self._capture_parity = 0  # capture-local parity sequencer (see gather())
-        self._in_gather = False  # reentrancy guard for gather()
+        self._capture_parity = 0  # capture-local parity sequencer (see prepare())
+        self._in_gather = False  # reentrancy guard for prepare()
         dist.barrier(self.group)  # flags zeroed everywhere before first use
 
     def gathered_a(self) -> torch.Tensor:
@@ -433,17 +511,37 @@ class AllGatherRunner:
         """
         return self.bufs[self.last_parity]
 
+    def _capture_id_now(self) -> int:
+        # GetCaptureInfo returns (status, id, graph, deps, edgeData, numDeps);
+        # [1] is the unique capture-sequence id int.
+        _, cap_id, *_ = _check(
+            runtime.cudaStreamGetCaptureInfo(torch.cuda.current_stream(self.device).cuda_stream)
+        )
+        return cap_id
+
+    def _next_parity(self) -> int:
+        """Parity the NEXT prepare() call will pick (read-only). Captured calls
+        sequence from the capture-local bit; a new capture seeds it from the
+        eager state; eager calls alternate last_parity."""
+        if torch.cuda.is_current_stream_capturing():
+            in_this_capture = self._capture_id_now() == self._capture_id
+            base = self._capture_parity if in_this_capture else self.last_parity
+        else:
+            base = self.last_parity
+        return base ^ 1
+
     def next_local_slot(self) -> torch.Tensor:
-        """The local-shard slice of the buffer the NEXT gather() will use.
+        """The local-shard slice of the buffer the NEXT prepare() will use,
+        eager or inside a capture (same selection as prepare()).
 
         Zero-copy producer fusion: have the op producing A write directly into
-        this view, then pass it as ``a_shard`` — gather() detects the aliasing
+        this view, then pass it as ``a_shard`` — prepare() detects the aliasing
         and skips the staging copy. NOTE: writing here races with lagging peers
         of the PREVIOUS call unless the producer runs after ev_reuse; when in
-        doubt, pass a plain tensor and let gather() stage it. Tracks
-        last_parity (see gathered_a): after graph replays, quiesce() first.
+        doubt, pass a plain tensor and let prepare() stage it. After graph
+        replays, quiesce() first (see gathered_a).
         """
-        buf = self.bufs[self.last_parity ^ 1]
+        buf = self.bufs[self._next_parity()]
         return buf[self.rank * self.shard_m : (self.rank + 1) * self.shard_m]
 
     @property
@@ -460,7 +558,7 @@ class AllGatherRunner:
         last_parity: int | None = None,
         replay_stream: torch.cuda.Stream | None = None,
     ):
-        """THE sanctioned boundary for switching between eager gather()
+        """THE sanctioned boundary for switching between eager prepare()
         calls and graph replays (either direction). Call it on every rank at
         the same point in the call sequence (standard collective congruence
         — ranks must run identical eager/replay sequences), on the stream
@@ -550,7 +648,7 @@ class AllGatherRunner:
         call after graph work waits the last EAGER record (satisfied —
         redundant-but-valid under the sync-boundary contract in the module
         docstring)."""
-        # (new-capture detection/reset happens once per call, in gather())
+        # (new-capture detection/reset happens once per call, in prepare())
         if torch.cuda.is_current_stream_capturing():
             if self._reuse_in_capture[parity]:
                 stream.wait_event(self.ev_reuse_capture[parity])
@@ -639,11 +737,11 @@ class AllGatherRunner:
         self.ev_shard_staged.record()
 
     @contextmanager
-    def gather(self, a_shard: torch.Tensor):
+    def prepare(self, a_shard: torch.Tensor):
         """Overlapped all-gather around any GEMM(s) — the primary API::
 
-            with runner.gather(a_shard) as (a_full, ag_args):
-                d = gemm(a_full, b, ..., ag_args=ag_args)
+            with runner.prepare(a_shard) as (a_full, ag_args):
+                d = gemm(a_full, b, ..., dist_op=AllGather(), dist_op_args=ag_args)
 
         On ENTER: acquire the rotating buffer, stage the local shard, commit
         its arrival flags. a_full is NOT gathered yet — the body's GEMM
@@ -651,10 +749,10 @@ class AllGatherRunner:
 
         The BODY must enqueue every consumer of a_full on the current stream
         and forward ag_args (an AllGatherArguments; None on the
-        world_size == 1 fast path) to the quack GEMM(s) — ag_args is a
-        universal kwarg, any variant works. ("Gate" in this file always
-        means the AG flag gate in the AB-load warp, ag_wait_m_tile — not a
-        gated activation.) Several GEMMs may share one gather (e.g. q/k/v
+        world_size == 1 fast path) to the quack GEMM(s) as the AllGather
+        operator's dist_op_args — any variant works. ("Gate" in this file always
+        means the AG flag gate in the AB-load warp, AllGather.wait_tile — not
+        a gated activation.) Several GEMMs may share one gather (e.g. q/k/v
         projections) — they all wait on the same flags.
 
         On EXIT: record consumer_release, enqueue the CE sends and the reuse
@@ -677,7 +775,7 @@ class AllGatherRunner:
         """
         assert a_shard.shape == (self.shard_m, self.k) and a_shard.dtype == self.dtype
         assert a_shard.stride(-1) == 1, "A shard must be K-major (row-contiguous)"
-        assert not self._in_gather, "gather() calls cannot nest or overlap"
+        assert not self._in_gather, "prepare() calls cannot nest or overlap"
         self._in_gather = True
         try:
             # last_parity tracks the buffer of the last EXECUTED call.
@@ -687,23 +785,15 @@ class AllGatherRunner:
             # quiesce(). Captured parities sequence from a capture-local
             # bit seeded from the eager state, so a capture continues the
             # eager buffer alternation.
+            parity = self._next_parity()  # before _capture_id is updated below
             if torch.cuda.is_current_stream_capturing():
-                # GetCaptureInfo returns (status, id, graph, deps, edgeData,
-                # numDeps); [1] is the unique capture-sequence id int.
-                _, cap_id, *_ = _check(
-                    runtime.cudaStreamGetCaptureInfo(
-                        torch.cuda.current_stream(self.device).cuda_stream
-                    )
-                )
+                cap_id = self._capture_id_now()
                 if cap_id != self._capture_id:  # new capture begins
                     self._capture_id = cap_id
                     self._reuse_in_capture = [False] * len(self.bufs)
-                    self._capture_parity = self.last_parity
-                self._capture_parity ^= 1
-                parity = self._capture_parity
+                self._capture_parity = parity
             else:
-                self.last_parity ^= 1
-                parity = self.last_parity
+                self.last_parity = parity
             buf = self.bufs[parity]
 
             if self.world_size == 1:
@@ -793,9 +883,9 @@ class AllGatherRunner:
                 #   steady-state loops (TP4 1.5-5%, TP2 big shapes ~1-4%:
                 #   barrier pacing keeps send bursts out of peers' compute
                 #   windows, and with no skew to absorb the slack buys
-                #   nothing). Prefer under jitter-free replay loops; the
-                #   dep-restore default may flip after a quiet-window TP8
-                #   A/B.
+                #   nothing). The default: at qkv-8B TP4 it holds 231-239 us
+                #   from 2 to 200 captured calls while dep-restore slows
+                #   from 226-235 to 251-258; equal at gate_up-70B.
                 compute_stream = torch.cuda.current_stream(self.device)
                 if not self.capture_lockstep:
                     _, _, _, deps, _, num_deps = _check(
@@ -820,19 +910,19 @@ class BlockScaledAllGatherRunner(AllGatherRunner):
     gather the quantized values AND the blocked scale factors under ONE
     flag set, fully overlapped with the GEMM.
 
-    Same ``gather()`` interface as the parent, made type-symmetric:
-    ``gather(X)`` yields ``(X_gathered, ag_args)``. A plain
+    Same ``prepare()`` interface as the parent, made type-symmetric:
+    ``prepare(X)`` yields ``(X_gathered, dist_op_args)``. A plain
     ``torch.Tensor`` X runs the parent verbatim; a
     :class:`~quack.blockscaled.operand.BlockScaledOperand` X engages the
     SFA lane and yields a gathered ``BlockScaledOperand``::
 
         runner = BlockScaledAllGatherRunner(shard_m, k, "mxfp8_e4m3")
         shard = BlockScaledOperand(a_q, sfa_blocked, "mxfp8_e4m3")
-        with runner.gather(shard) as (a_op, ag_args):
+        with runner.prepare(shard) as (a_op, ag_args):
             gemm(a_op.qdata, b_q, d, None, None, tm, tn, cm, cn,
                  SFA=a_op.scale, SFB=sfb, bs_format_a="mxfp8_e4m3",
                  bs_format_b="mxfp8_e5m2",  # B format independent, as in dense
-                 ag_args=ag_args)
+                 dist_op=AllGather(), dist_op_args=ag_args)
 
     Any number of blockscaled GEMMs may share the gather, exactly as with
     the parent. The operand is quack's canonical (qdata, scale, format)
@@ -844,7 +934,7 @@ class BlockScaledAllGatherRunner(AllGatherRunner):
     A blockscaled GEMM consumes two distributed tensors per shard — the
     qdata bytes and their per-block scale factors — but the AG gate
     contract is per-shard, not per-tensor: the AB-load warp's gate
-    (ag_wait_m_tile) precedes ALL of a tile's TMA loads, SFA included. So
+    (AllGather.wait_tile) precedes ALL of a tile's TMA loads, SFA included. So
     the ONLY missing piece is transport-side: get the shard's SFA bytes
     into a resident symmetric buffer before that shard's flag lands.
     Without this, callers pre-gather SFA with an exposed NCCL all-gather
@@ -864,7 +954,7 @@ class BlockScaledAllGatherRunner(AllGatherRunner):
        rank * sfa_shard_bytes.
 
     2. ORDERING: SFA peer sends are enqueued on the parent's push_stream
-       DURING the gather() body, i.e. BEFORE the parent's __exit__ enqueues
+       DURING the prepare() body, i.e. BEFORE the parent's __exit__ enqueues
        the [A send, flag write] pairs. Same-stream CE order therefore places
        every peer's SFA memcpy before that peer's flag write: one flag
        publishes both payloads, by the same flag-implies-data argument the
@@ -910,7 +1000,7 @@ class BlockScaledAllGatherRunner(AllGatherRunner):
         a_format: str = "mxfp8_e4m3",
         group: dist.ProcessGroup | None = None,
         device: torch.device | None = None,
-        capture_lockstep: bool = False,
+        capture_lockstep: bool = True,
     ):
         fmt = BlockScaledFormat.from_name(a_format)
         # storage extent of one row, in container elements (all registered
@@ -972,8 +1062,8 @@ class BlockScaledAllGatherRunner(AllGatherRunner):
         return u8
 
     @contextmanager
-    def gather(self, shard):
-        """Overlapped all-gather around any GEMM(s): ``gather(X)`` yields
+    def prepare(self, shard):
+        """Overlapped all-gather around any GEMM(s): ``prepare(X)`` yields
         ``(X_gathered, ag_args)``.
 
         - ``torch.Tensor`` X: the parent's byte-only gather, verbatim.
@@ -986,7 +1076,7 @@ class BlockScaledAllGatherRunner(AllGatherRunner):
         on this runner; regather in backward (see the parent's docstring).
         """
         if isinstance(shard, torch.Tensor):
-            with super().gather(shard) as result:
+            with super().prepare(shard) as result:
                 yield result
             return
         assert isinstance(shard, BlockScaledOperand), (
@@ -1009,7 +1099,7 @@ class BlockScaledAllGatherRunner(AllGatherRunner):
             f"got {tuple(shard.qdata.shape)}"
         )
         sfa_src = self._sfa_shard_src(shard)
-        with super().gather(shard.qdata.view(torch.uint8)) as (a_full_u8, ag_args):
+        with super().prepare(shard.qdata.view(torch.uint8)) as (a_full_u8, ag_args):
             parity = self._current_parity()
             sfa_buf = self.sfa_bufs[parity]
             gathered = BlockScaledOperand(

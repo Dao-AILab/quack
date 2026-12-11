@@ -47,6 +47,163 @@ class NamedBarrierGemm(enum.IntEnum):
     ClcThrottle = enum.auto()
 
 
+# the comm warp group's named barrier, after quack's ids
+COMM_BARRIER_ID = max(NamedBarrierGemm) + 1
+
+
+class PartialStore(DStore):
+    """D's store op for a runs_evt operator's raw partial: the convert targets the wire's dtype
+    (d_stage_dtype), round-to-nearest; the output's dtype and codec are the comm warps' D."""
+
+    @cute.jit
+    def store_convert(
+        self, gemm, tRS_rD, sr_seed, tidx, tile_coord_mnkl, num_prev_subtiles, epi_idx
+    ):
+        return tRS_rD.to(gemm.d_stage_dtype)
+
+
+class DistOpCtx:
+    """What a kernel hands the operator's hooks: built once per kernel after setup, the same object at
+    every call point. Operators unpack the fields they use into locals before any dynamic loop (the DSL
+    cannot read a Python object inside a staged region)."""
+
+    def __init__(
+        self,
+        args=None,  # the operator's per-call bundle (dist_op_args)
+        smem=None,  # its SharedStorage field (storage.dist_op)
+        sched_params=None,  # the tile scheduler params (gates read their bundles here)
+        TileSchedulerCls=None,  # the scheduler factory, for warps that replay the static schedule
+        epi_params=None,  # the epilogue's params and smem tensors: a finalizing operator re-enters
+        epi_smem_tensors=None,  # gemm.epilogue with them
+        varlen=None,  # the VarlenManager
+        mC=None,  # runs_evt: the C operand (gmem), read per subtile by the comm warps
+        mD=None,  # runs_evt: the output D (gmem), committed per subtile by the comm warps
+    ):
+        self.args, self.smem, self.sched_params = args, smem, sched_params
+        self.TileSchedulerCls, self.varlen = TileSchedulerCls, varlen
+        self.epi_params, self.epi_smem_tensors = epi_params, epi_smem_tensors
+        self.mC, self.mD = mC, mD
+
+
+def grouped_ragged_dim(sm: int) -> str:
+    """The grouped GEMM the MoE operators (dispatch, combine) run on, per arch: "n" (swap-AB, cu_seqlens_n)
+    on SM100+, whose runtime-N MMA sizes each block's MMA; "m" (cu_seqlens_m) on SM90, which has no runtime N
+    and where on our EP shapes neither full tiles nor compiled N variants beat grouped M (H100, 2026-11)."""
+    return "n" if sm >= 10 else "m"
+
+
+class DistOp:
+    """A distributed operator fused into the GEMM (GemmSmXX(..., dist_op=DistOp subclass)). It owns the
+    per-tile gate (wait_tile) and publish (signal_tile), its comm warps (num_warps, regs = (epilogue,
+    other, comm) or None, smem via smem_bytes / smem_struct as storage.dist_op), the s2g of the GEMM's
+    staged subtile (store_tile) and what is staged (runs_evt / scrub_partial, epi_warp_shape_mnk when it
+    runs the EVT itself). The GEMM owns the mainloop, the epilogue and the staging of the store; every
+    hook sees the kernel through one DistOpCtx. This base is the no-operator default."""
+
+    num_warps = 0
+    regs = None
+    # the EVT runs in the operator (after reducing across ranks), not in the GEMM: the GEMM's epilogue
+    # warps store the raw partial into D (epilogue(store_partial=True)) and run no op
+    runs_evt = False
+    # the tile raster the operator needs (RasterOrderOption); None: the caller's
+    raster_order = None
+    # the ragged GEMM dim the operator runs on: None dense, "m" (cu_seqlens_m: rows are tokens), "n"
+    # (cu_seqlens_n: the swap-AB grouped GEMM); the host admits only a call of that shape
+    ragged_dim = None
+
+    def pick_num_comm_warps(self, cta_tile_shape_mnk, max_warps: int) -> int:
+        """Host, in a kernel's constructor: how many of the max_warps comm warps this arch offers the
+        operator runs on this CTA tile. Default: all it asks for (num_warps)."""
+        return min(self.num_warps, max_warps)
+
+    def smem_bytes(self, gemm) -> int:
+        """Bytes off the A/B/epilogue stage budget (smem_struct's size)."""
+        return 0
+
+    def smem_struct(self, gemm):
+        """The SharedStorage field; zero bytes by default."""
+        return cute.struct.MemRange[Int32, 0]
+
+    def plan_key(self):
+        """Hashable identity for plan / jit caches: the class and its constructor state."""
+        return (type(self).__module__, type(self).__qualname__, tuple(sorted(vars(self).items())))
+
+    def fake_args(self, d_dtype):
+        """The dist_op_args bundle of fake tensors for cute.compile (None: the kernel takes none)."""
+        return None
+
+    def make_scheduler_args(self, dist_op_args):
+        """Host: the scheduler options the operator sets, as TileSchedulerOptions fields from its bundle:
+        shard_tile_order (a tile_scheduler.ShardTileOrder, AG's arrival order) or tile_count_semaphore
+        (the operator's tile counter: the dynamic scheduler over the resident grid, CLC off, the
+        semaphore zeroed per call by its runner). Called on fake_args at compile; {} = the caller's."""
+        return {}
+
+    def epi_warp_shape_mnk(self, gemm):
+        """runs_evt: the (m, n, k) warp arrangement the comm warps run the epi ops in (what the
+        ops' smem is laid out for); the tile they run on is an argument of their epilogue call."""
+        return None
+
+    def epi_tile(self, gemm):
+        """runs_evt: the (m, n) subtile the comm warps run the epi ops on (what the aux outputs' smem
+        stage and TMA box are sized for); their epilogue call's epi_tile."""
+        return None
+
+    def d_shape(self, shape):
+        """Host: the operator's output shape (D) for a problem whose GEMM output is `shape` (RS: the
+        slab); the buffer factory allocates it, the frontend validates it from this one place."""
+        return shape
+
+    def partial_tensor(self, dist_op_args):
+        """runs_evt: the operator's buffer the GEMM's epilogue warps stage and TMA-store their raw
+        partial into, in D's place (its dtype is the wire's); D itself is committed by the comm warps."""
+        return None
+
+    @cute.jit
+    def store_sink(self, dst: cute.Tensor, idx, value):
+        """runs_evt: where an epilogue reduce output's slot lands, dst[idx] = value (the ops call it
+        through gemm.store_sink). Local by default; an operator whose result is replicated into every
+        rank stores it into every rank's copy too (the slot is complete on the one rank that reduced
+        its stripe)."""
+        dst[idx] = value
+
+    def store_tile(self, gemm, ctx, sD, epi_tile, tidx, tile_coord_mnkl, batch_idx, varlen_manager):
+        """Trace-time, in the epilogue warps, per schedule tile: the s2g of its staged subtiles, as
+        (coord, copy) with one set. coord: a tile coordinate for the GEMM's TMA store (default this
+        tile; under runs_evt the store's target is partial_tensor). copy: the operator's own jit callable
+        (src_idx, dst_idx) every epilogue thread runs on smem stage src_idx (combine: each row's slice into
+        its origin rank's slot). The staging (accumulator -> registers -> epi ops -> smem) stays the GEMM's."""
+        return tile_coord_mnkl, None
+
+    @cute.jit
+    def scrub_partial(self, frg):
+        """runs_evt: the operator's wire encoding of the converted (d_dtype) partial, in place, before it
+        is staged for the store (Lamport: no -0.0, the sentinel); the store itself stays the GEMM's."""
+        return
+
+    @cute.jit
+    def wait_tile(self, gemm, ctx, tile_coord_mnkl, gate: Int32) -> Int32:
+        """Load warp, before the tile's first TMA. gate is an Int32 the GEMM threads across tiles
+        (init -1): a satisfied-gate cache or whatever state the operator returns."""
+        return gate
+
+    @cute.jit
+    def signal_tile(
+        self, gemm, ctx, tile_coord_mnkl, epi_store_pipeline, is_tma_warp: Boolean, tidx: Int32
+    ):
+        """Epilogue warps, after the tile's epilogue is issued. Publishing stored bytes means draining
+        epi_store_pipeline (the TMA warp's) first."""
+        return
+
+    @cute.jit
+    def comm_warps(self, gemm, ctx, warp_idx: Int32, tidx: Int32):
+        """The comm warps' whole body: its own tile iteration (ctx.TileSchedulerCls stepped locally, or a
+        walk), gemm.comm_barrier for its syncs, teardown included. Never a consumer of the scheduler
+        pipeline. ctx's epilogue materials are for a finalizing operator re-entering gemm.epilogue;
+        ctx.mC is the C operand it reads per subtile itself (load_C)."""
+        return
+
+
 def reinterpret_packed_fp6(mT, dtype):
     """View a (mn, 3k/4[, l]) Uint8 tensor as a (mn, k[, l]) packed-fp6 tensor.
 
@@ -255,6 +412,26 @@ class GemmBase:
     EpilogueParams = ParamsBase
 
     def epi_smem_warp_shape_mnk(self):
+        """The warps the epilogue and its ops' smem are laid out for: the operator's frame when it
+        warps run the epilogue (runs_evt), else this arch's epilogue warps."""
+        if self.dist_op.runs_evt:
+            return self.dist_op.epi_warp_shape_mnk(self)
+        return self.epi_warp_shape_mnk()
+
+    def epi_smem_tile(self):
+        """The subtile the aux outputs are staged on: the operator's when its warps run the epilogue
+        (runs_evt), else this arch's epi_tile."""
+        if self.dist_op.runs_evt:
+            return self.dist_op.epi_tile(self)
+        return self.epi_tile
+
+    @cute.jit
+    def store_sink(self, dst: cute.Tensor, idx, value):
+        """An epilogue reduce output's slot store, dst[idx] = value: where it lands is the operator's."""
+        self.dist_op.store_sink(dst, idx, value)
+
+    def epi_warp_shape_mnk(self):
+        """This arch's epilogue warps as (m, n, k)."""
         return (self.num_epi_warps, 1, 1)
 
     def epi_r2s_pair_xor(self) -> bool:
@@ -300,15 +477,37 @@ class GemmBase:
         tile_scheduler,
         tidx: Int32,
         is_tma_warp: cutlass.Boolean,
+        # Register-direct D store per subtile, replacing the smem+TMA copy_D path
+        # (a distributed operator's warps).
+        commit_D: Optional[Callable] = None,
+        # Register-direct C load per subtile, replacing the smem-staged C (a distributed operator's
+        # warps read C from gmem themselves).
+        load_C: Optional[Callable] = None,
+        # Store the raw accumulator as D (converted, the operator's scrub_partial applied) and run no
+        # epi op, C load or aux output: the operator's warps run the epilogue on the reduced value.
+        store_partial: cutlass.Constexpr[bool] = False,
+        # The tile the epilogue is framed on: the CTA tile unless the caller runs it on a
+        # sub-tile (a reducer's comm warps: a (cta_m / world, cta_n) stripe). Constexpr: a
+        # plain tuple kwarg would be staged to runtime Int32s.
+        tile_shape_mn: cutlass.Constexpr = None,
     ) -> Tuple[cutlass.pipeline.PipelineState, cutlass.pipeline.PipelineState]:
         from cutlass.cute.experimental import iket
 
+        frame_mn = const_expr(
+            tile_shape_mn if tile_shape_mn is not None else self.cta_tile_shape_mnk[:2]
+        )
         has_C = const_expr(tRS_rC is not None)
-        has_epi_load = const_expr(self.epi_c_stage > 0)
-        has_D = const_expr(copy_D is not None)
+        has_epi_load = const_expr(self.epi_c_stage > 0 and load_C is None and not store_partial)
+        has_D = const_expr(copy_D is not None or commit_D is not None)
+        assert not (copy_D is not None and commit_D is not None), (
+            "copy_D (smem+TMA) and commit_D (register-direct) are alternative D store paths"
+        )
+        assert not (load_C is not None and tSR_sC is not None), (
+            "tSR_sC (smem-staged) and load_C (register-direct) are alternative C paths"
+        )
         use_tma_epi = const_expr(epi_store_pipeline is not None)
         use_tma_c = const_expr(epi_pipeline is not None)
-        inline_epi_load = const_expr(copy_C is not None)
+        inline_epi_load = const_expr(copy_C is not None and not store_partial)
 
         # Store contexts — one per stored output, D first (when present), then
         # the aux TileStore outputs. Each is ``(op, quant, tiled_copy, tRS_s,
@@ -319,43 +518,60 @@ class GemmBase:
         # ``store_pred`` is None for an unconditional store, else a
         # per-CTA-tile Boolean (e.g. GemmSymmetric skips the mirrored write
         # on diagonal tiles). D's host pieces stay kernel-built (see DStore).
-        store_ctxs = self.epi_setup_aux_out(
-            params,
-            epi_smem_tensors,
-            tiled_copy_r2s,
-            tiled_copy_t2r,
-            tile_coord_mnkl,
-            varlen_manager,
-            tidx,
-        )
-        if const_expr(has_D):
-            store_ctxs = (
-                (DStore(), self._epi_store_quant("D"), tiled_copy_r2s, tRS_sD, copy_D, None),
-            ) + store_ctxs
+        if const_expr(store_partial):
+            # the raw partial as D alone: no aux output, no codec; the convert then the operator's fixup
+            assert has_D and self.rounding_mode != RoundingMode.RS, (
+                "store_partial commits D with round-to-nearest"
+            )
+            store_ctxs = ((PartialStore(), None, tiled_copy_r2s, tRS_sD, copy_D, None),)
+        else:
+            store_ctxs = self.epi_setup_aux_out(
+                params,
+                epi_smem_tensors,
+                tiled_copy_r2s,
+                tiled_copy_t2r,
+                tile_coord_mnkl,
+                varlen_manager,
+                tidx,
+                tile_shape_mn=frame_mn,
+            )
+            if const_expr(has_D):
+                # D's stage: smem + TMA (copy_D), or none for a register-direct commit (commit_D)
+                store_ctxs = (
+                    (
+                        DStore(),
+                        self._epi_store_quant("D"),
+                        tiled_copy_r2s if copy_D is not None else None,
+                        tRS_sD,
+                        copy_D,
+                        None,
+                    ),
+                ) + store_ctxs
 
-        epi_tile_shape = cute.zipped_divide(
-            cute.make_layout(self.cta_tile_shape_mnk[:2]), epi_tile
-        ).shape[1]
+        epi_tile_shape = cute.zipped_divide(cute.make_layout(frame_mn), epi_tile).shape[1]
         epi_tile_layout = cute.make_ordered_layout(
             epi_tile_shape, order=(0, 1) if const_expr(self.epi_m_major) else (1, 0)
         )
         epi_tile_num = cute.size(epi_tile_shape)
         num_prev_subtiles = tile_scheduler.num_tiles_executed * epi_tile_num
 
-        epi_tensors = self.epi_begin(
-            params,
-            epi_smem_tensors,
-            epi_tile,
-            tiled_copy_t2r,
-            tiled_copy_r2s,
-            tile_coord_mnkl,
-            varlen_manager,
-            epilogue_barrier,
-            tidx,
-            tRS_rD.layout,
-        )
+        epi_tensors = None
+        if const_expr(not store_partial):
+            epi_tensors = self.epi_begin(
+                params,
+                epi_smem_tensors,
+                epi_tile,
+                tiled_copy_t2r,
+                tiled_copy_r2s,
+                tile_coord_mnkl,
+                varlen_manager,
+                epilogue_barrier,
+                tidx,
+                tRS_rD.layout,
+                tile_shape_mn=frame_mn,
+            )
 
-        if const_expr(self.epi_needs_acc_prepass):
+        if const_expr(self.epi_needs_acc_prepass and not store_partial):
             assert self.arch in (90, 100, 120), (
                 "acc prepass needs a re-readable accumulator (SM90/SM120 registers / SM100 tmem)"
             )
@@ -376,7 +592,7 @@ class GemmBase:
                 epi_coord = epi_tile_layout.get_hier_coord(epi_idx)
                 load_acc_subtile(tRS_rD, epi_coord, no_release=True)
                 self.epi_prepass_subtile(params, epi_tensors, tRS_rD, epi_coord, epi_idx)
-            self.epi_prepass_end(params, epi_tensors)
+            self.epi_prepass_end(params, epi_tensors, epilogue_barrier)
 
         if const_expr(inline_epi_load):
             for epi_idx in cutlass.range(min(epi_tile_num, self.epi_c_stage), unroll=1):
@@ -399,6 +615,8 @@ class GemmBase:
             # folding wrapper built in epilogue_split_k, so tRS_rD holds the
             # completed accumulator — the epilogue itself is split-K-free.
             load_acc_subtile(tRS_rD, epi_coord)
+            if const_expr(load_C is not None):
+                load_C(tRS_rC, epi_coord)
             if const_expr(has_epi_load):
                 if const_expr(use_tma_c):
                     iket.range_push("epi_c_wait")
@@ -419,7 +637,9 @@ class GemmBase:
                     cute.copy(tiled_copy_s2r, tSR_sC[None, None, None, c_buffer], tSR_rC)
                     # TODO: cp.async wait once we switch to cp.async
                     epilogue_barrier.arrive_and_wait()
-            epi_loop_tensors = self.epi_begin_loop(params, epi_tensors, epi_coord)
+            epi_loop_tensors = {}
+            if const_expr(not store_partial):
+                epi_loop_tensors = self.epi_begin_loop(params, epi_tensors, epi_coord)
             if const_expr(inline_epi_load and epi_idx + self.epi_c_stage < epi_tile_num):
                 epi_coord_C = epi_tile_layout.get_hier_coord(epi_idx + self.epi_c_stage)
                 if const_expr(use_tma_c):
@@ -437,23 +657,27 @@ class GemmBase:
             # Returns a tuple of register tensors — one per aux output.
             # Length matches ``aux_out_ctxs``. ``()`` for the default
             # epilogue (no aux output).
-            iket.range_push("epi_math")
-            tRS_rAuxOuts = self.epi_visit_subtile(params, epi_loop_tensors, tRS_rD, tRS_rC)
-            iket.range_pop()
-            # end_loop sees the final D fragment and may mutate it in place
-            # before the dtype convert below.
-            self.epi_end_loop(
-                params,
-                epi_tensors,
-                epi_coord,
-                tRS_rD,
-                epi_tile,
-                tiled_copy_t2r,
-                tiled_copy_r2s,
-                tile_coord_mnkl,
-                varlen_manager,
-                tidx,
-            )
+            tRS_rAuxOuts = ()
+            if const_expr(not store_partial):
+                iket.range_push("epi_math")
+                tRS_rAuxOuts = self.epi_visit_subtile(params, epi_loop_tensors, tRS_rD, tRS_rC)
+                iket.range_pop()
+                # end_loop sees the final D fragment and may mutate it in place
+                # before the dtype convert below.
+                self.epi_end_loop(
+                    params,
+                    epi_tensors,
+                    epi_coord,
+                    tRS_rD,
+                    epi_tile,
+                    tiled_copy_t2r,
+                    tiled_copy_r2s,
+                    tile_coord_mnkl,
+                    varlen_manager,
+                    tidx,
+                    tile_shape_mn=frame_mn,
+                    epilogue_barrier=epilogue_barrier,
+                )
             # Quantize (optional per-output codec) + convert each stored
             # output to its storage dtype. The quantize rescales the final
             # fragment in place and collects the SF bytes (flushed in the
@@ -477,6 +701,8 @@ class GemmBase:
                         epi_idx,
                     )
                 )
+            if const_expr(store_partial):
+                self.dist_op.scrub_partial(store_frags_out[0])
             iket.range_push("epi_store_acq")
             if const_expr(use_tma_epi):
                 if is_tma_warp:
@@ -493,13 +719,14 @@ class GemmBase:
             iket.range_push("epi_r2s")
             for i in cutlass.range_constexpr(len(store_ctxs)):
                 op, _, tiled_copy_st, tRS_s, _, _ = store_ctxs[i]
-                op.store_r2s(
-                    self,
-                    tiled_copy_st,
-                    store_frags_out[i],
-                    tRS_s[None, None, None, epi_buffer],
-                    tidx,
-                )
+                if const_expr(tiled_copy_st is not None):
+                    op.store_r2s(
+                        self,
+                        tiled_copy_st,
+                        store_frags_out[i],
+                        tRS_s[None, None, None, epi_buffer],
+                        tidx,
+                    )
             iket.range_pop()
             if const_expr(use_tma_epi):
                 iket.range_push("epi_store_issue")
@@ -508,34 +735,40 @@ class GemmBase:
                 if is_tma_warp:
                     for i in cutlass.range_constexpr(len(store_ctxs)):
                         _, _, _, _, copy_out, store_pred = store_ctxs[i]
-                        if const_expr(store_pred is None):
-                            copy_out(src_idx=epi_buffer, dst_idx=epi_coord)
-                        else:
-                            if store_pred:
+                        if const_expr(copy_out is not None):
+                            if const_expr(store_pred is None):
                                 copy_out(src_idx=epi_buffer, dst_idx=epi_coord)
+                            else:
+                                if store_pred:
+                                    copy_out(src_idx=epi_buffer, dst_idx=epi_coord)
                     epi_store_pipeline.producer_commit()
                 iket.range_pop()
             else:
                 epilogue_barrier.arrive_and_wait()
                 for i in cutlass.range_constexpr(len(store_ctxs)):
                     _, _, _, _, copy_out, store_pred = store_ctxs[i]
-                    if const_expr(store_pred is None):
-                        copy_out(src_idx=epi_buffer, dst_idx=epi_coord)
-                    else:
-                        if store_pred:
+                    if const_expr(copy_out is not None):
+                        if const_expr(store_pred is None):
                             copy_out(src_idx=epi_buffer, dst_idx=epi_coord)
+                        else:
+                            if store_pred:
+                                copy_out(src_idx=epi_buffer, dst_idx=epi_coord)
                 epilogue_barrier.arrive_and_wait()
+            if const_expr(commit_D is not None):
+                commit_D(store_frags_out[0], epi_coord)  # D's converted (quantized) fragment
 
-        self.epi_end(
-            params,
-            epi_tensors,
-            epi_tile,
-            tiled_copy_t2r,
-            tiled_copy_r2s,
-            tile_coord_mnkl,
-            varlen_manager,
-            tidx,
-        )
+        if const_expr(not store_partial):
+            self.epi_end(
+                params,
+                epi_tensors,
+                epi_tile,
+                tiled_copy_t2r,
+                tiled_copy_r2s,
+                tile_coord_mnkl,
+                varlen_manager,
+                tidx,
+                tile_shape_mn=frame_mn,
+            )
 
         return epi_read_state, epi_producer_state
 
@@ -810,7 +1043,12 @@ class GemmBase:
                 # workspace with generic loads, so no async-proxy fence is needed
                 # after the acquire.
                 split_k_sem.wait_eq(self.split_k - 1)
-            epi_read_state, epi_producer_state = epi_fn(finalizer_load_acc)
+            if const_expr(self.dist_op.runs_evt):
+                # the operator's warps finalize (reduce across ranks, then the epilogue): this rank's
+                # epilogue warps commit the raw partial through the D store path
+                epi_read_state, epi_producer_state = epi_fn(finalizer_load_acc, store_partial=True)
+            else:
+                epi_read_state, epi_producer_state = epi_fn(finalizer_load_acc)
             if const_expr(self.split_k > 1 and self.split_k_mode != SplitKMode.SEPARATE):
                 # Self-clean the flag (fresh-zeros allocation also works, but this keeps
                 # the tensor reusable if the host ever caches it).
@@ -826,9 +1064,30 @@ class GemmBase:
                         epi_store_pipeline.producer_tail()
         return epi_read_state, epi_producer_state
 
-    def get_scheduler_class(self, varlen_m: bool = False):
+    def dist_op_setup(self, dist_op, comm_warp_ids, static_schedule: bool = True):
+        """Host, in a kernel's constructor: bind the operator and the warps this arch gives it
+        (comm_warp_ids: the kernel's choice, up to dist_op.num_warps; a new group on SM100, the producer
+        group's spare warps on SM90). Derives the comm barrier; comm warps need a static schedule to replay."""
+        self.dist_op = dist_op if dist_op is not None else DistOp()
+        self.comm_warp_ids = tuple(comm_warp_ids)
+        self.num_comm_warps = len(self.comm_warp_ids)
+        assert self.num_comm_warps <= self.dist_op.num_warps and (
+            (self.num_comm_warps > 0) == (self.dist_op.num_warps > 0)
+        ), "comm_warp_ids: some of the operator's warps, up to dist_op.num_warps"
+        assert static_schedule or not self.num_comm_warps, (
+            "comm warps need the resident grid (static or the tile counter): no CLC"
+        )
+        self.comm_barrier = (
+            pipeline.NamedBarrier(
+                barrier_id=COMM_BARRIER_ID, num_threads=self.num_comm_warps * cute.arch.WARP_SIZE
+            )
+            if self.num_comm_warps
+            else None
+        )
+
+    def get_scheduler_class(self, varlen_m: bool = False, varlen_n: bool = False):
         """Return the scheduler class to use. Override in subclasses for custom schedulers."""
-        return TileScheduler if not varlen_m else VarlenMTileScheduler
+        return TileScheduler if not (varlen_m or varlen_n) else VarlenMTileScheduler
 
     def resolve_epi_m_major(self, epilogue_args: EpilogueArguments):
         return True
@@ -852,7 +1111,32 @@ class GemmBase:
                 persistence_mode = PersistenceMode.DYNAMIC
             else:
                 persistence_mode = PersistenceMode.STATIC
-        if const_expr(varlen_args.mCuSeqlensM is None):
+        if const_expr(varlen_args.mCuSeqlensN is not None):
+            # varlen_n (swap-AB grouped GEMM): the ragged dim is N; A is (M, K, L) per batch.
+            assert getattr(scheduler_args, "shard_tile_order", None) is None, (
+                "the shard tile order does not support varlen_n"
+            )
+            assert self.split_k == 1, "split_k does not support varlen_n"
+            assert not self.gather_A, "varlen_n does not support gather_A"
+            problem_shape_ntile_mnl = (
+                cute.ceil_div(cute.size(mA, mode=[0]), self.cta_tile_shape_mnk[0]),
+                None,
+                varlen_args.mCuSeqlensN.shape[0] - 1,
+            )
+            tile_sched_args = VarlenMTileSchedulerArguments(
+                problem_shape_ntile_mnl=problem_shape_ntile_mnl,
+                total_m=cute.size(mB, mode=[0]),  # the ragged dim's rows bound the grid
+                cu_seqlens_m=varlen_args.mCuSeqlensN,
+                raster_order=scheduler_args.raster_order,
+                group_size=scheduler_args.max_swizzle_size,
+                tile_shape_mn=self.cta_tile_shape_mnk[:2],
+                cluster_shape_mnk=self.cluster_shape_mnk,
+                tile_count_semaphore=scheduler_args.tile_count_semaphore,
+                persistence_mode=persistence_mode,
+                batch_idx_permute=scheduler_args.batch_idx_permute,
+                varlen_dim=1,
+            )
+        elif const_expr(varlen_args.mCuSeqlensM is None):
             num_problems = (
                 mD.shape[2]
                 if mD is not None
@@ -891,11 +1175,11 @@ class GemmBase:
                 batch_idx_permute=scheduler_args.batch_idx_permute,
                 persistence_mode=persistence_mode,
                 num_split_k=self.split_k,
-                ag=getattr(scheduler_args, "ag", None),
+                shard_tile_order=getattr(scheduler_args, "shard_tile_order", None),
             )
         else:
-            assert getattr(scheduler_args, "ag", None) is None, (
-                "AllGather+GEMM does not support varlen_m"
+            assert getattr(scheduler_args, "shard_tile_order", None) is None, (
+                "the shard tile order does not support varlen_m"
             )
             assert self.split_k == 1 or self.split_k_mode != SplitKMode.SEPARATE, (
                 "SplitKMode.SEPARATE does not support varlen_m; use SERIAL or PARALLEL"
@@ -953,6 +1237,7 @@ class GemmBase:
         epilogue_barrier: cutlass.pipeline.NamedBarrier,
         tidx: Int32,
         tRS_rD_layout=None,
+        tile_shape_mn: cutlass.Constexpr = None,
     ) -> Tuple[cute.Tensor, ...]:
         return ()
 
@@ -993,6 +1278,8 @@ class GemmBase:
         tile_coord_mnkl: cute.Coord,
         varlen_manager,
         tidx,
+        tile_shape_mn: cutlass.Constexpr = None,
+        epilogue_barrier=None,
     ) -> None:
         pass
 
@@ -1007,6 +1294,7 @@ class GemmBase:
         tile_coord_mnkl: cute.Coord,
         varlen_manager,
         tidx,
+        tile_shape_mn: cutlass.Constexpr = None,
     ) -> None:
         pass
 
@@ -1059,6 +1347,7 @@ class GemmBase:
         tile_coord_mnkl,
         varlen_manager,
         tidx,
+        tile_shape_mn=None,
     ):
         """Return a tuple of ``(op, quant, tiled_copy, tRS_sAuxOut,
         copy_aux_out, store_pred)`` store contexts — one per aux output (see
@@ -1197,6 +1486,7 @@ class GemmTmaBase(GemmBase):
         mC: Optional[cute.Tensor],
         epilogue_args,
         varlen_m: bool,
+        varlen_n: bool = False,
     ):
         add_to_output = const_expr(
             self.add_to_output
@@ -1207,10 +1497,15 @@ class GemmTmaBase(GemmBase):
         # kernel); partials travel through the f32 workspace, not through D.
         tma_atom_d, tma_tensor_d = None, None
         if const_expr(mD is not None):
+            if const_expr(varlen_m or varlen_n):
+                # Ragged store: TMA clips rows (cols) past the sequence end.
+                mD_tma = copy_utils.create_ragged_tensor_for_tma(
+                    mD, ragged_dim=0 if varlen_m else 1, ptr_shift=False
+                )
+            else:
+                mD_tma = mD
             tma_atom_d, tma_tensor_d = self._make_tma_epi_atoms_and_tensors(
-                copy_utils.create_ragged_tensor_for_tma(mD, ragged_dim=0, ptr_shift=False)
-                if varlen_m
-                else mD,
+                mD_tma,
                 self.epi_smem_layout_staged,
                 self.epi_tile,
                 op_type="store" if not add_to_output else "add",
@@ -1219,10 +1514,15 @@ class GemmTmaBase(GemmBase):
         if const_expr(mC is not None):
             # Same zero-fill contract as A: with an active M-fold sink, C rows
             # past a sequence end must load as zero, not the next sequence's.
+            # varlen_n: C is ragged along N like D (the block's columns).
+            if const_expr(varlen_n):
+                mC_tma = copy_utils.create_ragged_tensor_for_tma(mC, ragged_dim=1, ptr_shift=False)
+            elif const_expr(varlen_m and self.epilogue_zero_fill_varlen_m(epilogue_args)):
+                mC_tma = copy_utils.create_ragged_tensor_for_tma(mC, ragged_dim=0, ptr_shift=False)
+            else:
+                mC_tma = mC
             tma_atom_c, tma_tensor_c = self._make_tma_epi_atoms_and_tensors(
-                copy_utils.create_ragged_tensor_for_tma(mC, ragged_dim=0, ptr_shift=False)
-                if varlen_m and self.epilogue_zero_fill_varlen_m(epilogue_args)
-                else mC,
+                mC_tma,
                 self.epi_c_smem_layout_staged,
                 self.epi_tile,
                 op_type="load",
@@ -1348,8 +1648,11 @@ class GemmTmaBase(GemmBase):
             syncwarp_before_release=True,
         )
 
-    def make_epi_store_pipeline(self):
-        num_epi_threads = self.num_epi_warps * cute.arch.WARP_SIZE
+    def make_epi_store_pipeline(self, num_warps=None):
+        """The TMA store pipeline of a group of warps (default: this arch's epilogue warps)."""
+        num_epi_threads = (
+            num_warps if num_warps is not None else self.num_epi_warps
+        ) * cute.arch.WARP_SIZE
         epi_store_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, num_epi_threads)
         return pipeline.PipelineTmaStore.create(
             num_stages=self.epi_stage, producer_group=epi_store_producer_group

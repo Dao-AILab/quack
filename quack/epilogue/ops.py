@@ -67,7 +67,13 @@ def assume_stride_divisibility(tensor):
 
 
 def setup_epi_tensor(
-    gemm, tensor, epi_tile=None, op_type="store", stage=None, zero_fill: bool = False
+    gemm,
+    tensor,
+    epi_tile=None,
+    op_type="store",
+    stage=None,
+    zero_fill: bool = False,
+    ragged_dim=0,
 ):
     """Create copy metadata + smem layout for a supplemental epilogue tensor.
 
@@ -77,6 +83,7 @@ def setup_epi_tensor(
         epi_tile: Epilogue tile shape. Defaults to gemm.epi_tile.
         op_type: "store" or "load".
         zero_fill: Under varlen_m loads, rag the TMA descriptor so OOB rows zero-fill.
+        ragged_dim: the varlen dim the TMA store clips (0 = rows / varlen_m, 1 = cols / varlen_n).
 
     Returns:
         (copy_atom, tensor, smem_layout_staged, epi_tile). copy_atom is None for pre-TMA archs.
@@ -89,13 +96,17 @@ def setup_epi_tensor(
     layout = LayoutEnum.from_tensor(tensor)
     utils_cls = blackwell_helpers if gemm.arch >= 100 else sm90_utils
     smem_layout_staged = utils_cls.make_smem_layout_epi(dtype, layout, epi_tile, stage)
-    # Ragging-for-TMA (2-extra-dim wraparound, ptr_shift=False): always for varlen_m
-    # stores, and for varlen_m loads when an active M-fold sink needs OOB rows zero-filled.
-    if getattr(gemm, "varlen_m", False) and (op_type != "load" or zero_fill):
+    # Ragging-for-TMA (2-extra-dim wraparound, ptr_shift=False): always for varlen_m /
+    # varlen_n stores, and for varlen_m loads when an active M-fold sink needs OOB rows
+    # zero-filled.
+    varlen_mn = getattr(gemm, "varlen_m", False) or getattr(gemm, "varlen_n", False)
+    if varlen_mn and (op_type != "load" or zero_fill):
         assert cute.rank(tensor) == 2, (
-            f"varlen_m epilogue tensor expects rank-2 packed tensor, got rank {cute.rank(tensor)}"
+            f"varlen epilogue tensor expects rank-2 packed tensor, got rank {cute.rank(tensor)}"
         )
-        tma_input = copy_utils.create_ragged_tensor_for_tma(tensor, ragged_dim=0, ptr_shift=False)
+        tma_input = copy_utils.create_ragged_tensor_for_tma(
+            tensor, ragged_dim=ragged_dim, ptr_shift=False
+        )
     else:
         tma_input = tensor
     tma_atom, tma_tensor = gemm._make_tma_epi_atoms_and_tensors(
@@ -158,6 +169,9 @@ class EpiContext:
         epilogue_barrier,
         tidx,
         tRS_rD_layout=None,
+        # The tile the epilogue is framed on (None: the CTA tile); callers may run the
+        # epilogue on a sub-tile (split-rank reducer: a (cta_m / world, cta_n) stripe).
+        tile_shape_mn=None,
     ):
         self.epi_tile = epi_tile
         self.tiled_copy_t2r = tiled_copy_t2r
@@ -167,10 +181,13 @@ class EpiContext:
         self.epilogue_barrier = epilogue_barrier
         self.tidx = tidx
         self.tRS_rD_layout = tRS_rD_layout
-        self.tile_M = gemm.cta_tile_shape_mnk[0]
-        self.tile_N = gemm.cta_tile_shape_mnk[1]
+        if tile_shape_mn is None:
+            tile_shape_mn = gemm.cta_tile_shape_mnk[:2]
+        self.tile_M = tile_shape_mn[0]
+        self.tile_N = tile_shape_mn[1]
         self.batch_idx = tile_coord_mnkl[3]
-        self.num_epi_threads = gemm.num_epi_warps * cute.arch.WARP_SIZE
+        # the warps running the epilogue: an operator's frame under runs_evt, else this arch's
+        self.num_epi_threads = math.prod(gemm.epi_smem_warp_shape_mnk()) * cute.arch.WARP_SIZE
         self.partition_for_epilogue_fn = partial(
             partition_for_epilogue,
             epi_tile=epi_tile,
@@ -301,7 +318,13 @@ class EpiSmemBytes(NamedTuple):
 
 
 class EpiOp:
-    """Base class for composable epilogue operations."""
+    """Base class for composable epilogue operations.
+
+    Tile frame rule: per-tile device hooks take the tile the epilogue is framed on from
+    ``ctx.tile_M/tile_N`` (begin) or ``tile_shape_mn`` (end_loop/end/store_setup/
+    load_g2s_copy_fn), never from ``gemm.cta_tile_shape_mnk``: callers may run the
+    epilogue on a sub-tile. Host-side sizing (smem_bytes) stays on the CTA tile.
+    """
 
     # --- Value-port protocol (quack.epilogue.frontend fn frontend). fn_port is
     # THE declaration of how an op joins the fn's per-element dataflow (the
@@ -514,6 +537,7 @@ class EpiOp:
         tile_coord_mnkl,
         varlen_manager,
         epi_pipeline,
+        tile_shape_mn=None,
     ):
         """Return a per-subtile gmem->smem copy function, or None."""
         return None
@@ -543,6 +567,7 @@ class EpiOp:
         tiled_copy_t2r,
         tiled_copy_r2s,
         tidx,
+        tile_shape_mn: cutlass.Constexpr = None,
     ):
         """Per-subtile flush, phase 1: intra-warp reduce + smem staging.
 
@@ -551,10 +576,19 @@ class EpiOp:
         issues ONE shared epilogue barrier per subtile covering every op
         that staged — a multi-sink epilogue syncs once per flush, not once
         per sink (each sink stages into its own disjoint smem) — then calls
-        ``end_loop_finish(finish_state)``."""
+        ``end_loop_finish(finish_state)``. ``tile_shape_mn`` is the epilogue's
+        frame (None: the CTA tile)."""
         return None
 
-    def end_loop_finish(self, gemm, param, staged, tile_coord_mnkl, varlen_manager):
+    def end_loop_finish(
+        self,
+        gemm,
+        param,
+        staged,
+        tile_coord_mnkl,
+        varlen_manager,
+        tile_shape_mn: cutlass.Constexpr = None,
+    ):
         """Per-subtile flush, phase 2 (after the driver's shared barrier):
         merge the smem-staged partials + write gmem."""
         pass
@@ -574,6 +608,7 @@ class EpiOp:
         tile_coord_mnkl,
         varlen_manager,
         tidx,
+        tile_shape_mn: cutlass.Constexpr = None,
     ):
         """Cleanup after all subtiles (reductions, direct writes)."""
         pass
@@ -792,11 +827,18 @@ class VecLoad(EpiOp):
         ).get_slice(ctx.tidx)
         tile_dim = self._tile_dim(ctx)
         coord_idx = ctx.tile_coord_mnkl[self._coord_idx()]
+        limit = self._tile_limit(mVec, coord_idx, tile_dim, ctx)
+        if const_expr(self.dim == 1 and ctx.varlen_manager.varlen_n):
+            # a (total_n,) row vector: the block's even-split columns, their origin folded in
+            vm, batch, pid_n = ctx.varlen_manager, ctx.batch_idx, ctx.tile_coord_mnkl[1]
+            b = vm.block_n_rows(batch, tile_dim, gemm.varlen_n_granule)
+            mVec = cute.domain_offset((vm.params.cu_seqlens_n[batch] + pid_n * b,), mVec)
+            coord_idx = Int32(0)
+            limit = vm.block_n_valid(batch, pid_n, tile_dim, gemm.varlen_n_granule)
         gVec = cute.local_tile(mVec, (tile_dim,), (coord_idx,))
         tVgV = thr_copy.partition_S(gVec)
         tVsV = thr_copy.partition_D(smem_tensor)
         tVcV = thr_copy.partition_S(cute.make_identity_tensor(tile_dim))
-        limit = self._tile_limit(mVec, coord_idx, tile_dim, ctx)
         for m in cutlass.range(cute.size(tVsV.shape[1]), unroll_full=True):
             if tVcV[0, m] < tile_dim:  # Guard to avoid writing beyond the smem we've allocated
                 pred = cute.make_rmem_tensor(1, Boolean)
@@ -891,6 +933,13 @@ def _gated_epi_tile_fn(gemm, epi_tile):
     return (epi_tile[0], epi_tile[1] // 2)
 
 
+def _gated_m_epi_tile_fn(gemm, epi_tile):
+    """Halve the M dimension of the epi_tile for gated postact paired over M rows."""
+    if isinstance(epi_tile[0], cute.Layout):
+        return (cute.recast_layout(2, 1, epi_tile[0]), epi_tile[1])
+    return (epi_tile[0] // 2, epi_tile[1])
+
+
 class TileStore(EpiOp):
     """Tile-sized output tensor stored via TMA (e.g. postact).
 
@@ -909,6 +958,10 @@ class TileStore(EpiOp):
         gated: half-of-GEMM-N output paired over adjacent accumulator N lanes
             (implies the halved epi tile; 16-bit n-major only; tile_N % 32 on
             SM90)
+        pair_dim: "n" (above) or "m": half-of-GEMM-M output paired over the
+            rows r / r+8 each thread holds from the 16dp256b accumulator load
+            (swap-AB gated: gate/up weight rows interleaved per 8 rows; SM100,
+            16-bit m-major aux, 32 accumulator rows per epilogue warp)
         rounding: per-op RoundingMode override; None = the kernel-global
             ``gemm.rounding_mode`` (the legacy mixin behavior)
         store_pred_fn: optional ``(gemm, tile_coord_mnkl) -> Boolean``
@@ -932,12 +985,15 @@ class TileStore(EpiOp):
         store_pred_fn=None,
         quant=None,
         optional=False,
+        pair_dim="n",
     ):
         super().__init__(name)
+        assert pair_dim in ("n", "m")
         if gated and epi_tile_fn is None:
-            epi_tile_fn = _gated_epi_tile_fn
+            epi_tile_fn = _gated_epi_tile_fn if pair_dim == "n" else _gated_m_epi_tile_fn
         self.epi_tile_fn = epi_tile_fn
         self.gated = gated
+        self.pair_dim = pair_dim
         self.rounding = rounding
         self.store_pred_fn = store_pred_fn
         if quant is not None:
@@ -962,6 +1018,7 @@ class TileStore(EpiOp):
         base = (
             _callable_config_key(self.epi_tile_fn),
             self.gated,
+            self.pair_dim,
             self.rounding,
             _callable_config_key(self.store_pred_fn),
             self.quant.cache_key() if self.quant is not None else None,
@@ -1006,12 +1063,18 @@ class TileStore(EpiOp):
         # n-major by construction (asserted in to_params). Sub-byte (fp4)
         # tiles also need a fresh sym: their packed contiguous extent must be
         # statically divisible (the FFI packing check).
-        if self.epi_tile_fn is not None or dtype.width < 8:
-            n = cute.sym_int(divisibility=div_for_dtype(dtype))
+        # The M-halved tile (the M-paired gated aux) is the mirror: a fresh M sym, M contiguous.
+        halved_m = self.epi_tile_fn is _gated_m_epi_tile_fn
+        div = div_for_dtype(dtype)
+        m = cute.sym_int(divisibility=div) if halved_m else fctx.m
+        if not halved_m and (self.epi_tile_fn is not None or dtype.width < 8):
+            n = cute.sym_int(divisibility=div)
         else:
             n = fctx.n
-        leading = 1 if (major == "n" or self.epi_tile_fn is not None) else 0
-        batch = fctx.l if (fctx.batched and not fctx.varlen_m) else None
+        leading = 0 if halved_m else (1 if (major == "n" or self.epi_tile_fn is not None) else 0)
+        batch = fctx.l if (fctx.batched and not (fctx.varlen_m or fctx.varlen_n)) else None
+        if halved_m:
+            return fake_batched(dtype, m, n, batch, leading, div)
         if fctx.swapped:
             # Crossing order is caller-oriented (n_k, m_k); the caller-stride
             # major label flips with the shape order, so ``leading`` is
@@ -1044,17 +1107,28 @@ class TileStore(EpiOp):
             assert tensor.element_type.width == 16 or (
                 gemm.arch in (100, 120) and tensor.element_type.width in (4, 8)
             ), "gated aux output must be 16-bit (or fp8/fp4 on SM100/SM120)"
-            assert gemm.d_layout is None or gemm.d_layout.is_n_major_c()
-            assert layout.is_n_major_c()
+            if self.pair_dim == "m":
+                assert gemm.arch == 100 and tensor.element_type.width in (4, 8, 16), (
+                    "M-paired gated aux: SM100, 16-bit or fp8 / fp4 (quantized)"
+                )
+                assert layout.is_m_major_c(), "M-paired gated aux must be m-major"
+            else:
+                assert gemm.d_layout is None or gemm.d_layout.is_n_major_c()
+                assert layout.is_n_major_c()
             if gemm.arch == 90:
                 assert gemm.cta_tile_shape_mnk[1] % 32 == 0, (
                     "gated epilogue on SM90 requires tile_N divisible by 32"
                 )
         setattr(gemm, self._layout_gemm_attr(), layout)
         setattr(gemm, self._dtype_gemm_attr(), tensor.element_type)
-        epi_tile = self.epi_tile_fn(gemm, gemm.epi_tile) if self.epi_tile_fn else None
+        epi_tile = gemm.epi_smem_tile()  # the storing warps' subtile (an operator's under runs_evt)
+        if self.epi_tile_fn:
+            epi_tile = self.epi_tile_fn(gemm, epi_tile)
         tma_atom, tma_tensor, smem_layout, epi_tile_out = setup_epi_tensor(
-            gemm, tensor, epi_tile=epi_tile
+            gemm,
+            tensor,
+            epi_tile=epi_tile,
+            ragged_dim=1 if getattr(gemm, "varlen_n", False) else 0,
         )
         return {
             self._tma_atom_key(): tma_atom,
@@ -1115,6 +1189,10 @@ class TileStore(EpiOp):
             dtype_override if dtype_override is not None else getattr(gemm, self._dtype_gemm_attr())
         )
         layout = getattr(gemm, self._layout_gemm_attr())
+        if gemm.dist_op.runs_evt:
+            # an operator's comm warps re-entering the epilogue on their own thread frame: no MMA
+            # fragment (tmem load, stmatrix) to shape the atom on, the plain store
+            return cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), dtype)
         if gemm.arch == 100:
             return blackwell_helpers.get_smem_store_op(
                 layout, dtype, gemm.acc_dtype, tiled_copy_t2r
@@ -1158,6 +1236,33 @@ class TileStore(EpiOp):
                 copy_atom_postact_c, tiled_mma_gated_postact
             )
             return cute.make_tiled_copy_S(copy_atom_r2s, tiled_copy_c_atom)
+        if self.gated and self.pair_dim == "m" and gemm.arch == 100:
+            # The 16dp256b load's (r, r+8) row pairs collapsed: thread t of epilogue warp w owns
+            # postact row 16w + 8*m2 + t/4 (m2 = its 16-row group) at columns 8g + 2(t%4) + j,
+            # in the pair view's (j, g, m2) register order; one element per copy, m-major tile.
+            cta_m, num_warps = gemm.cta_tile_shape_mnk[0], gemm.num_epi_warps
+            assert cta_m == 32 * num_warps, (
+                "M-paired gated aux needs 32 accumulator rows per epilogue warp"
+            )
+            half_m = cta_m // 2
+            epi_n = cute.size(getattr(params, self._epi_tile_key())[1])
+            dtype = getattr(gemm, self._dtype_gemm_attr())
+            if dtype.width == 4:
+                # fp4 packs the row pair (2p, 2p + 1), held by lanes t and t ^ 4, into one byte: both lanes
+                # form it (store_convert), so the lane parity has stride 0 and the value mode leads with the
+                # pair; one byte per copy
+                layout_tv = cute.make_layout(
+                    ((4, 2, 4, num_warps), (2, (2, epi_n // 8), 2, 1)),
+                    stride=((2 * half_m, 0, 2, 16), (1, (half_m, 8 * half_m), 8, 0)),
+                )
+                atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=8)
+                return cute.make_tiled_copy(atom, layout_tv, (half_m, epi_n))
+            layout_tv = cute.make_layout(
+                ((4, 8, num_warps), ((2, epi_n // 8), 2, 1)),
+                stride=((2 * half_m, 1, 16), ((half_m, 8 * half_m), 8, 0)),
+            )
+            atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), dtype)
+            return cute.make_tiled_copy(atom, layout_tv, (half_m, epi_n))
         if self.gated and gemm.arch == 100:
             # Gated aux is half of D's N, but make_tiled_copy_S inherits D's full-N
             # tiler and over-emits 2x — harmless under (4,1) (stride-0 duplicate),
@@ -1193,25 +1298,41 @@ class TileStore(EpiOp):
         tile_coord_mnkl,
         varlen_manager,
         tidx,
+        tile_shape_mn=None,
     ):
-        """Per-CTA-tile setup. Returns the tail of the driver's store context
+        """Per-tile setup. Returns the tail of the driver's store context
         ``(tiled_copy_r2s, tRS_sAux, copy_fn, store_pred)`` where store_pred
         is None (always store) or a per-tile Boolean (the mixin prepends the
-        op itself and its quantize codec — see gemm_base.epilogue)."""
+        op itself and its quantize codec — see gemm_base.epilogue).
+        ``tile_shape_mn`` is the epilogue's frame (None: the CTA tile)."""
         tiled_copy_aux_r2s = self._make_tiled_copy_r2s(gemm, params, tiled_copy_r2s, tiled_copy_t2r)
         tRS_sAux = tiled_copy_aux_r2s.get_slice(tidx).partition_D(smem_tensor)
         batch_idx = tile_coord_mnkl[3]
-        if self.gated:
-            tile_shape_mn = (gemm.cta_tile_shape_mnk[0], gemm.cta_tile_shape_mnk[1] // 2)
-        else:
+        if tile_shape_mn is None:
             tile_shape_mn = gemm.cta_tile_shape_mnk[:2]
+        if self.gated:
+            m, n = tile_shape_mn
+            tile_shape_mn = (m, n // 2) if self.pair_dim == "n" else (m // 2, n)
+        if const_expr(varlen_manager.varlen_n):
+            # Ragged to the block's rows along N (as the D store); the n coordinate is folded in.
+            mAux = varlen_manager.offset_block_epi(
+                getattr(params, self.name),
+                batch_idx,
+                tile_coord_mnkl[1],
+                gemm.cta_tile_shape_mnk[1],
+                gemm.varlen_n_granule,
+            )
+            aux_coord = (tile_coord_mnkl[0], Int32(0), *tile_coord_mnkl[2:])
+        else:
+            mAux = varlen_manager.offset_batch_epi(getattr(params, self.name), batch_idx)
+            aux_coord = tile_coord_mnkl
         copy_aux, _, _ = gemm.epilog_gmem_copy_and_partition(
             getattr(params, self._tma_atom_key()),
-            varlen_manager.offset_batch_epi(getattr(params, self.name), batch_idx),
+            mAux,
             tile_shape_mn,
             getattr(params, self._epi_tile_key()),
             smem_tensor,
-            tile_coord_mnkl,
+            aux_coord,
         )
         pred = self.store_pred_fn(gemm, tile_coord_mnkl) if self.store_pred_fn else None
         return (tiled_copy_aux_r2s, tRS_sAux, copy_aux, pred)
@@ -1224,7 +1345,23 @@ class TileStore(EpiOp):
         dtype (per-op rounding), plus the gated STSM register permute."""
         dtype = getattr(gemm, self._dtype_gemm_attr())
         rounding = self.rounding if self.rounding is not None else gemm.rounding_mode
-        if const_expr(self.gated and gemm.arch in (90, 120) and dtype.width < 16):
+        if const_expr(self.gated and self.pair_dim == "m" and dtype.width == 4):
+            # M-packed fp4: rows 2p and 2p + 1 live in lanes t and t ^ 4. Exchange the f32 values and let
+            # both lanes convert the (even row, odd row) pair, so each holds the same byte per value.
+            n = cute.size(tRS_rAuxOut)
+            odd = (tidx // 4) % 2 == 1
+            pairs = cute.make_rmem_tensor(cute.make_layout((2, n)), Float32)
+            for i in cutlass.range_constexpr(n):
+                mine = tRS_rAuxOut[i]
+                other = cute.arch.shuffle_sync_bfly(mine, offset=4)
+                lo, hi = mine, other
+                if odd:
+                    lo, hi = other, mine
+                pairs[0, i] = lo
+                pairs[1, i] = hi
+            return pairs.to(dtype)
+        stsm_gated = const_expr(self.gated and self.pair_dim == "n" and gemm.arch in (90, 120))
+        if const_expr(stsm_gated and dtype.width < 16):
             # The store TV follows the 16-bit STSM C-atom contract (see
             # _make_tiled_copy_r2s); narrow (fp8/fp4) quantized postact
             # applies the same register permute at fp32 granularity
@@ -1239,7 +1376,7 @@ class TileStore(EpiOp):
             tRS_rAuxOut_out = convert_f32_frag_sr(tRS_rAuxOut, dtype, seed, tidx)
         else:
             tRS_rAuxOut_out = tRS_rAuxOut.to(dtype)
-        if const_expr(self.gated and gemm.arch in (90, 120) and dtype.width == 16):
+        if const_expr(stsm_gated and dtype.width == 16):
             # The STSM store contract's register permute (16-bit prmt form).
             layout_utils.permute_gated_Cregs_b16(tRS_rAuxOut_out)
         return tRS_rAuxOut_out
@@ -1247,8 +1384,14 @@ class TileStore(EpiOp):
     @cute.jit
     def store_r2s(self, gemm, tiled_copy, frag_out, tRS_s_stage, tidx):
         """Copy one converted subtile from registers to this op's smem stage."""
-        # Need contiguous for Sm80 and Sm120 where acc layout is ((2, 2), MMA_M, MMA_N)
-        cute.copy(tiled_copy, tiled_copy.retile(frag_out).contiguous(), tRS_s_stage)
+        if const_expr(self.gated and self.pair_dim == "m" and gemm.arch == 100):
+            # The pair view's registers already follow the tiled copy's value order; the dtype
+            # convert flattened their nesting, so view them in the store partition's (V, 1, 1) shape
+            src = cute.make_tensor(frag_out.iterator, cute.make_layout(tRS_s_stage.shape))
+            cute.copy(tiled_copy, src, tRS_s_stage)
+        else:
+            # Need contiguous for Sm80 and Sm120 where acc layout is ((2, 2), MMA_M, MMA_N)
+            cute.copy(tiled_copy, tiled_copy.retile(frag_out).contiguous(), tRS_s_stage)
 
 
 class DStore(EpiOp):
@@ -1441,13 +1584,14 @@ class TileLoad(EpiOp):
         tile_coord_mnkl,
         varlen_manager,
         epi_pipeline,
+        tile_shape_mn=None,
     ):
         tensor = getattr(params, self.name)
         batch_idx = tile_coord_mnkl[3]
         copy_tile_fn, _, _ = gemm.epilog_gmem_copy_and_partition(
             getattr(params, self._tma_atom_key()),
             varlen_manager.offset_batch_epi(tensor, batch_idx),
-            gemm.cta_tile_shape_mnk[:2],
+            tile_shape_mn if tile_shape_mn is not None else gemm.cta_tile_shape_mnk[:2],
             getattr(params, self._epi_tile_key()),
             smem_tensor,
             tile_coord_mnkl,
@@ -2083,14 +2227,16 @@ class ColVecReduce(VecReduce):
         tiled_copy_t2r,
         tiled_copy_r2s,
         tidx,
+        tile_shape_mn: cutlass.Constexpr = None,
     ):
         """Stage the current M stripe (intra-warp reduce + smem write) when
         its last N subtile has accumulated; merge/gmem-write run in
         end_loop_finish after the driver's shared barrier."""
         staged = None
-        epi_tile_shape = cute.zipped_divide(
-            cute.make_layout(gemm.cta_tile_shape_mnk[:2]), epi_tile
-        ).shape[1]
+        frame_mn = const_expr(
+            tile_shape_mn if tile_shape_mn is not None else gemm.cta_tile_shape_mnk[:2]
+        )
+        epi_tile_shape = cute.zipped_divide(cute.make_layout(frame_mn), epi_tile).shape[1]
         if const_expr(epi_coord[1] == epi_tile_shape[1] - 1):
             vals_cur = self._end_loop_values(state, epi_coord)
             sExch = self._end_loop_smem(state)
@@ -2108,7 +2254,7 @@ class ColVecReduce(VecReduce):
                 tidx=tidx,
                 reference_src=reference_src,
             )
-            tile_M, tile_N = gemm.cta_tile_shape_mnk[:2]
+            tile_M, tile_N = frame_mn
             tDcD = partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, tile_N)))
             tDcD_cur = tDcD[None, None, None, epi_coord[0], epi_coord[1]]
             ref_layout = vals_cur[0].layout
@@ -2187,7 +2333,15 @@ class ColVecReduce(VecReduce):
         return staged
 
     @cute.jit
-    def end_loop_finish(self, gemm, param, staged, tile_coord_mnkl, varlen_manager):
+    def end_loop_finish(
+        self,
+        gemm,
+        param,
+        staged,
+        tile_coord_mnkl,
+        varlen_manager,
+        tile_shape_mn: cutlass.Constexpr = None,
+    ):
         """Inter-warp merge from smem + gmem write for a stripe staged by
         end_loop_stage (runs after the driver's shared barrier). Under swap
         shuffle each lane merges/writes only its OWNED slice."""
@@ -2220,8 +2374,11 @@ class ColVecReduce(VecReduce):
                             for k in cutlass.range_constexpr(num_vals):
                                 vals_m[k][m] = merged[k]
 
-        # Write to gmem
-        tile_M = gemm.cta_tile_shape_mnk[0]
+        # Write to gmem (limits in the epilogue frame)
+        store_sink = gemm.store_sink  # bound here: the object cannot cross into a dynamic if
+        tile_M = const_expr(
+            tile_shape_mn if tile_shape_mn is not None else gemm.cta_tile_shape_mnk[:2]
+        )[0]
         batch_idx = tile_coord_mnkl[3]
         limit_m = min(varlen_manager.len_m(batch_idx) - tile_coord_mnkl[0] * tile_M, tile_M)
         limit_n_tiles = param.shape[2] if not varlen_manager.varlen_m else param.shape[1]
@@ -2239,7 +2396,7 @@ class ColVecReduce(VecReduce):
                 for j in cutlass.range_constexpr(slice_elems):
                     row_idx = tDcD_m[lane_g * slice_elems + j][0]
                     if row_idx < limit_m:
-                        gColVec[row_idx] = self._finalize(tuple(v[j] for v in vals_m))
+                        store_sink(gColVec, row_idx, self._finalize(tuple(v[j] for v in vals_m)))
         else:
             should_write_gmem = (
                 is_lane_n_leader
@@ -2250,7 +2407,7 @@ class ColVecReduce(VecReduce):
                 for m in cutlass.range(cute.size(tDcD_m, mode=[0])):
                     row_idx = tDcD_m[m][0]
                     if row_idx < limit_m:
-                        gColVec[row_idx] = self._finalize(tuple(v[m] for v in vals_m))
+                        store_sink(gColVec, row_idx, self._finalize(tuple(v[m] for v in vals_m)))
 
 
 def _varlen_segmented_reduce(row_vals, cu_seqlens_m, tile_m_cta, combine="add", identity=0.0):
@@ -2323,14 +2480,16 @@ class RowVecReduce(VecReduce):
         tiled_copy_t2r,
         tiled_copy_r2s,
         tidx,
+        tile_shape_mn: cutlass.Constexpr = None,
     ):
         """Stage the current N stripe (intra-warp reduce + smem write) when
         its last M subtile has accumulated; merge/gmem-write run in
         end_loop_finish after the driver's shared barrier."""
         staged = None
-        epi_tile_shape = cute.zipped_divide(
-            cute.make_layout(gemm.cta_tile_shape_mnk[:2]), epi_tile
-        ).shape[1]
+        frame_mn = const_expr(
+            tile_shape_mn if tile_shape_mn is not None else gemm.cta_tile_shape_mnk[:2]
+        )
+        epi_tile_shape = cute.zipped_divide(cute.make_layout(frame_mn), epi_tile).shape[1]
         if const_expr(epi_coord[0] == epi_tile_shape[0] - 1):
             tDrReduce, sDrReduce = state[0], state[1]
             tDrReduce_cur = tDrReduce[None, None, None, epi_coord[0], epi_coord[1]]
@@ -2364,7 +2523,7 @@ class RowVecReduce(VecReduce):
                 tidx=tidx,
                 reference_src=tiled_copy_t2r is None,
             )
-            tile_M, tile_N = gemm.cta_tile_shape_mnk[:2]
+            tile_M, tile_N = frame_mn
             tDcD = partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, tile_N)))
             tDcD_cur = tDcD[None, None, None, epi_coord[0], epi_coord[1]]
             tDcD_n = layout_utils.convert_layout_zero_stride(tDcD_cur, tDrReduce_cur.layout)[
@@ -2453,7 +2612,15 @@ class RowVecReduce(VecReduce):
         return staged
 
     @cute.jit
-    def end_loop_finish(self, gemm, param, staged, tile_coord_mnkl, varlen_manager):
+    def end_loop_finish(
+        self,
+        gemm,
+        param,
+        staged,
+        tile_coord_mnkl,
+        varlen_manager,
+        tile_shape_mn: cutlass.Constexpr = None,
+    ):
         """Inter-warp merge from smem + gmem write for a stripe staged by
         end_loop_stage (runs after the driver's shared barrier)."""
         tDrReduce_n, tDcD_n, sDrReduce = staged[0], staged[1], staged[2]
@@ -2489,10 +2656,25 @@ class RowVecReduce(VecReduce):
                                 xorsign_abs=xorsign_abs,
                             )
 
-        # Write to gmem
-        tile_N = gemm.cta_tile_shape_mnk[1]
+        # Write to gmem (limits in the epilogue frame)
+        store_sink = gemm.store_sink  # bound here: the object cannot cross into a dynamic if
+        tile_N = const_expr(
+            tile_shape_mn if tile_shape_mn is not None else gemm.cta_tile_shape_mnk[:2]
+        )[1]
         batch_idx = tile_coord_mnkl[3]
-        if const_expr(not varlen_manager.varlen_m):
+        col0 = Int32(0)  # the vector's column origin within the tile's N (varlen_n: the block's)
+        if const_expr(varlen_manager.varlen_n):
+            # (m_tiles, total_n) partials: this tile's row, the block's even-split columns
+            limit_m_tiles = param.shape[0]
+            mRowVec = param[tile_coord_mnkl[0], None]
+            b = varlen_manager.block_n_rows(batch_idx, tile_N, gemm.varlen_n_granule)
+            mRowVec = cute.domain_offset(
+                (varlen_manager.params.cu_seqlens_n[batch_idx] + tile_coord_mnkl[1] * b,), mRowVec
+            )
+            limit_n = varlen_manager.block_n_valid(
+                batch_idx, tile_coord_mnkl[1], tile_N, gemm.varlen_n_granule
+            )
+        elif const_expr(not varlen_manager.varlen_m):
             limit_m_tiles = param.shape[1]
             mRowVec = param[batch_idx, tile_coord_mnkl[0], None]
         else:
@@ -2503,11 +2685,14 @@ class RowVecReduce(VecReduce):
             mRowVec = param[
                 varlen_manager.tile_m_offset(batch_idx, tile_M) + tile_coord_mnkl[0], None
             ]
-        gRowVec = cute.local_tile(mRowVec, (tile_N,), (tile_coord_mnkl[1],))
-        limit_n = min(
-            cute.size(mRowVec, mode=[0]) - tile_coord_mnkl[1] * tile_N,
-            tile_N,
-        )
+        if const_expr(varlen_manager.varlen_n):
+            gRowVec = cute.local_tile(mRowVec, (tile_N,), (col0,))
+        else:
+            gRowVec = cute.local_tile(mRowVec, (tile_N,), (tile_coord_mnkl[1],))
+            limit_n = min(
+                cute.size(mRowVec, mode=[0]) - tile_coord_mnkl[1] * tile_N,
+                tile_N,
+            )
         # Two-input max.xorsign.abs leaves an XOR-derived sign; clear it once
         # after the full reduction.
         if const_expr(use_swap_shuffle):
@@ -2516,10 +2701,12 @@ class RowVecReduce(VecReduce):
                 for j in cutlass.range_constexpr(slice_elems):
                     col_idx = tDcD_n[lane_g * slice_elems + j][1]
                     if col_idx < limit_n:
-                        gRowVec[col_idx] = (
+                        store_sink(
+                            gRowVec,
+                            col_idx,
                             cute.math.abs(tDrReduce_n[j])
                             if const_expr(xorsign_abs)
-                            else tDrReduce_n[j]
+                            else tDrReduce_n[j],
                         )
         else:
             should_write_gmem = (
@@ -2531,10 +2718,12 @@ class RowVecReduce(VecReduce):
                 for n in cutlass.range(cute.size(tDcD_n, mode=[0])):
                     col_idx = tDcD_n[n][1]
                     if col_idx < limit_n:
-                        gRowVec[col_idx] = (
+                        store_sink(
+                            gRowVec,
+                            col_idx,
                             cute.math.abs(tDrReduce_n[n])
                             if const_expr(xorsign_abs)
-                            else tDrReduce_n[n]
+                            else tDrReduce_n[n],
                         )
 
 
@@ -2800,6 +2989,7 @@ class ScalarReduce(EpiOp):
         tile_coord_mnkl,
         varlen_manager,
         tidx,
+        tile_shape_mn: cutlass.Constexpr = None,
     ):
         rAcc, sReduce = state[0], state[1]
         num_warps = const_expr(gemm.num_epi_warps)
@@ -3304,6 +3494,7 @@ class GroupedColStatsOut(EpiOp):
         tiled_copy_t2r,
         tiled_copy_r2s,
         tidx,
+        tile_shape_mn: cutlass.Constexpr = None,
     ):
         """First main-phase subtile: stage this op for the finish phase. No
         barrier request — the sibling's prepass barrier already ordered the
@@ -3313,7 +3504,15 @@ class GroupedColStatsOut(EpiOp):
         return None
 
     @cute.jit
-    def end_loop_finish(self, gemm, param, staged, tile_coord_mnkl, varlen_manager):
+    def end_loop_finish(
+        self,
+        gemm,
+        param,
+        staged,
+        tile_coord_mnkl,
+        varlen_manager,
+        tile_shape_mn: cutlass.Constexpr = None,
+    ):
         """Elect one writer per (row, group), fold the sibling's raw warp_n
         planes, finalize, and write directly to gmem. The value port uses
         rStats and never reads stats smem in the main pass."""

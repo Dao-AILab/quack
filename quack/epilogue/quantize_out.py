@@ -104,6 +104,7 @@ class _SfdRowState(NamedTuple):
     warp_member: Int32  # this warp's index within its exchange group
     sExch: Optional[cute.Tensor]  # (sf slots of the subtile, warp_span, 2) f32 smem
     tDcD: Optional[cute.Tensor]  # partitioned (m, n) coords for smem slot / OOB masking
+    epilogue_barrier: object  # the running warp group's barrier (ctx), for the exchange
     row_limit_m: Optional[Int32] = None  # varlen_m col-direction unpadded M limit
 
 
@@ -139,6 +140,26 @@ class _SfdColLoopState(NamedTuple):
     limit_n: Int32
     norm_const: Optional[Float32]
     row_limit_m: Optional[Int32] = None
+
+
+class _SfdAuxColState(NamedTuple):
+    gSFD: cute.Tensor  # the CTA tile's (tile_M / 2, tile_N) SF view, N at the block's atoms
+    sExch: cute.Tensor  # (vectors, epi_n, warps, 2) f32 cross-warp amax exchange
+    limit_n: Int32
+    norm_const: Optional[Float32]
+    barrier: object
+    warp: Int32  # epilogue warp and lane of this thread
+    lane: Int32
+
+
+class _SfdAuxColLoopState(NamedTuple):
+    gSFD_cur: cute.Tensor
+    sExch_cur: cute.Tensor
+    limit_n: Int32
+    norm_const: Optional[Float32]
+    barrier: object
+    warp: Int32
+    lane: Int32
 
 
 class BlockScaleFactorStore(EpiOp):
@@ -209,9 +230,13 @@ class BlockScaleFactorStore(EpiOp):
         """
         super().__init__(name)
         assert direction in ("row", "col")
-        assert output == "D" or direction == "row", "aux quantization is row-direction only"
         self.direction = direction
         self.quant_output = output
+
+    def _aux_col(self):
+        """Column-direction quantization of a gated aux paired over M (the swap-AB fc1's postact: its
+        rows are the next GEMM's K): SM100 only, see sfd_quantize_subtile_aux_m."""
+        return self.quant_output != "D" and self.direction == "col"
 
     def config_key(self):
         return (self.direction, self.quant_output)
@@ -231,10 +256,47 @@ class BlockScaleFactorStore(EpiOp):
 
     def host_fake_arg(self, key, fctx):
         # Blocked (L, rm, rk, 32, 4, 4) fake; varlen_m SFD is one M-padded
-        # buffer with a static batch dim of 1 (same convention as input SFA).
+        # buffer with a static batch dim of 1 (same convention as input SFA),
+        # varlen_n's is the consumer's per-block atoms (batch 1 as well).
         dtype, ndim = key
         assert ndim == 6, f"SFD expects a 6-D blocked scale tensor, got ndim {ndim}"
-        return make_fake_sf_tensor(dtype, 1 if fctx.varlen_m else fctx.l)
+        return make_fake_sf_tensor(dtype, 1 if (fctx.varlen_m or fctx.varlen_n) else fctx.l)
+
+    def host_validate(self, value, *, varlen_m, epi_args, **_):
+        """The SF buffer is blocked (l, r_other, r_vec, 32, 4, 4) and covers the quantized output's padded
+        extents: 128 rows of the other dim per atom row, 4 vectors per atom column (the kernel clamps its
+        SF stores to the buffer, so an undersized one would drop scale bytes silently)."""
+        import torch
+
+        if self.quant_output == "D":
+            return  # gemm() checks SFD against D itself (gemm.py)
+        name = f"'{self.name}'"
+        if value.dtype not in (torch.float8_e8m0fnu, torch.float8_e4m3fn):
+            raise ValueError(f"{name}: scale dtype must be e8m0 (vec 32) or e4m3 (vec 16)")
+        vec = 32 if value.dtype == torch.float8_e8m0fnu else 16
+        blocked = value.dim() == 6 and tuple(value.shape[-3:]) == (32, 4, 4)
+        if not blocked or value.stride()[-3:] != (16, 4, 1):
+            raise ValueError(
+                f"{name}: must be blocked (l, r, r, 32, 4, 4) with a contiguous atom, got shape "
+                f"{tuple(value.shape)} strides {value.stride()}"
+            )
+        if varlen_m and value.shape[0] != 1:
+            raise ValueError(f"{name}: one M-padded buffer with batch dim 1 under varlen_m")
+        out = epi_args[self.quant_output]
+        rows, cols = out.shape[-2], out.shape[-1]
+        if out.dtype == torch.float4_e2m1fn_x2:  # fp4 pairs packed along the contiguous dim
+            if out.stride(-1) == 1:
+                cols *= 2
+            else:
+                rows *= 2
+        other, along = (rows, cols) if self.direction == "row" else (cols, rows)
+        if value.shape[1] < -(-other // 128) or value.shape[2] < -(-along // (4 * vec)):
+            raise ValueError(
+                f"{name}: (r_other={value.shape[1]}, r_vec={value.shape[2]}) does not cover the "
+                f"({rows}, {cols}) output, direction {self.direction}, vec {vec}"
+            )
+        if self.direction == "col" and value.shape[2] % (128 // (4 * vec)):
+            raise ValueError(f"{name}: col direction pads r_vec to whole 128-row stripes")
 
     def _vec_attr(self):
         return f"_sf_vec_{self.name}"
@@ -247,6 +309,12 @@ class BlockScaleFactorStore(EpiOp):
 
     def _acc_mult_attr(self):
         return f"_sf_acc_mult_{self.name}"
+
+    def _epi_n_attr(self):
+        return f"_sf_epi_n_{self.name}"
+
+    def _xw_shape_attr(self):
+        return f"_sf_xw_shape_{self.name}"
 
     def to_params(self, gemm, args):
         mSFD = getattr(args, self.name)
@@ -273,6 +341,10 @@ class BlockScaleFactorStore(EpiOp):
             assert not getattr(gemm, "_epi_mod_packed_cd", False), (
                 "aux quantization does not support packed_cd mods"
             )
+            pair_m = store.gated and store.pair_dim == "m"
+            assert (self.direction == "row") != pair_m, (
+                "aux quantization: row direction for an N-paired aux, col direction for an M-paired one"
+            )
         # Both directions and aux-output (postact) quantization run on the
         # SM100 tmem epilogue and the SM90-style register epilogue (SM120
         # warp MMA).
@@ -289,20 +361,22 @@ class BlockScaleFactorStore(EpiOp):
         assert not (sf_dtype is cutlass.Float8E4M3FN and val_dtype is not cutlass.Float4E2M1FN), (
             "e4m3 scale factors (nvfp4) require Float4E2M1FN output"
         )
-        assert val_layout.is_n_major_c(), "Quantized output requires row-major (N-major) values"
+        assert val_layout.is_n_major_c() or self._aux_col(), (
+            "Quantized output requires row-major (N-major) values"
+        )
         assert gemm.acc_dtype is Float32, "Quantized output requires fp32 accumulation"
         assert not (gemm.cta_tile_shape_mnk[0] == 64 and getattr(gemm, "use_2cta_instrs", False)), (
             "Quantized output (SFD) requires the (4,1) epilogue warp shape: the 64-row "
             "2-CTA tile splits SF vectors across threads (use tile_m 256 or cluster_m 1)"
         )
         if self.direction == "col":
-            return self._to_params_col(gemm, mSFD, sf_dtype, vec, norm_const)
+            return self._to_params_col(gemm, mSFD, sf_dtype, vec, norm_const, val_dtype)
         # The op works entirely in accumulator-N space: identity for D, and
         # acc_mult * vec consecutive acc columns per SF vector for a gated
         # aux target (postact interleaves gate/up at pair granularity).
         vec_acc = vec * acc_mult
         assert gemm.cta_tile_shape_mnk[1] % vec_acc == 0
-        epi_tile_n = gemm.epi_tile[1]
+        epi_tile_n = gemm.epi_smem_tile()[1]  # the storing warps' subtile
         # Each SF vector must be produced within a single epilogue subtile: the
         # contiguous N run of a subtile must cover whole SF vectors. On SM100,
         # blackwell_helpers.compute_epilogue_tile_shape builds
@@ -335,13 +409,17 @@ class BlockScaleFactorStore(EpiOp):
         sfd_layout = layout_utils.tile_atom_to_shape_SF_strided(sfd_shape, vec_acc, mSFD.stride)
         return {self.name: (cute.make_tensor(mSFD.iterator, sfd_layout), norm_const)}
 
-    def _to_params_col(self, gemm, mSFD, sf_dtype, vec, norm_const):
+    def _to_params_col(self, gemm, mSFD, sf_dtype, vec, norm_const, val_dtype):
         """Column-direction SF: vectors of `vec` rows along M. The blocked
         tensor is (L, rn, rm_k, 32, 4, 4) — 128-column atoms with rm_k
         4-slot groups along M (or (1, rn, total_padded_rm_k, 32, 4, 4) under
         varlen_m with tile-aligned per-batch padding). Build a logical
         (M_pad, N_pad[, L]) view whose M mode broadcasts over the vec rows
-        sharing one SF byte."""
+        sharing one SF byte. For the M-paired aux under varlen_n the N atoms
+        are the consumer's per-block SF atoms (VarlenManager.offset_block_SFB):
+        L = 1 and the device offsets N by the block slot."""
+        if getattr(gemm, "varlen_n", False):
+            assert self._aux_col(), "varlen_n column-direction SFD is the M-paired aux's"
         if gemm.arch == 120:
             # The slot machinery produces each SF vector within one epilogue
             # subtile; its M extent must cover whole vec-row vectors.
@@ -349,9 +427,31 @@ class BlockScaleFactorStore(EpiOp):
             assert epi_m % vec == 0, (
                 f"epi tile M ({epi_m}) must cover whole SF vectors of {vec} rows"
             )
+        if self._aux_col():
+            assert gemm.arch == 100 and vec in (16, 32), (
+                "M-paired aux quantization: SM100, 16/32-row vectors"
+            )
+            # Host-side ints for the device: the epi tile's layouts are host-region values, so
+            # neither cute.size nor .shape on them may run inside the kernel.
+            epi_n = cute.size(gemm.epi_tile[1])
+            assert isinstance(epi_n, int) and epi_n % 8 == 0, epi_n
+            setattr(gemm, self._epi_n_attr(), epi_n)
+            if (
+                vec == 32
+            ):  # a 32-row vector spans a warp pair (16 postact rows per warp); 16 is warp-local
+                setattr(
+                    gemm,
+                    self._xw_shape_attr(),
+                    (
+                        gemm.cta_tile_shape_mnk[0] // 2 // vec,
+                        epi_n,
+                        gemm.epi_smem_warp_shape_mnk()[0],
+                        2,
+                    ),
+                )
         setattr(gemm, self._vec_attr(), vec)
         setattr(gemm, self._sf_dtype_attr(), sf_dtype)
-        setattr(gemm, self._val_dtype_attr(), gemm.d_dtype)
+        setattr(gemm, self._val_dtype_attr(), val_dtype)
         setattr(gemm, self._acc_mult_attr(), 1)
         s = mSFD.stride
         # (N, M[, L]): N = ((32, 4), rn) column atoms; M = ((vec, 4), rm_k)
@@ -404,6 +504,10 @@ class BlockScaleFactorStore(EpiOp):
         # value.
         if warp_shape_mnk is None:
             return False
+        if self._aux_col():
+            # M-paired aux: a 32-row vector spans a warp pair (16 postact rows per warp), a 16-row one
+            # (nvfp4) is warp-local; vec_eff carries the aux doubling
+            return vec_eff > 32
         if self.direction == "col":
             # Slot-machinery col only (SM120 warp MMA: 16-row warp M stripes
             # vs the 32-row vector). SM100's dedicated redux path needs no
@@ -436,12 +540,14 @@ class BlockScaleFactorStore(EpiOp):
         """The exchange smem shape for this compiled config, or None when the
         exchange is not needed — the shared guard of the two smem hooks (the
         exact geometry, unlike smem_bytes' conservative budget)."""
+        if self._aux_col():
+            return getattr(gemm, self._xw_shape_attr(), None)  # host-computed (see _to_params_col)
         vec_acc = getattr(gemm, self._vec_attr())
         run = getattr(gemm, "mma_n_warp_run", 16)
         warp_shape = gemm.epi_smem_warp_shape_mnk()
         if not self._xwarp_smem_needed(vec_acc, warp_shape, run, arch=gemm.arch):
             return None
-        return self._xwarp_smem_shape(gemm.epi_tile, self._xwarp_warps(warp_shape))
+        return self._xwarp_smem_shape(gemm.epi_smem_tile(), self._xwarp_warps(warp_shape))
 
     def smem_struct_field(self, gemm, params):
         shape = self._xwarp_smem_shape_for(gemm)
@@ -543,6 +649,8 @@ class BlockScaleFactorStore(EpiOp):
         norm_const = None
         if const_expr(norm_const_arg is not None):
             norm_const = utils.load_scalar_or_pointer(norm_const_arg)
+        if const_expr(self._aux_col()):
+            return self._begin_aux_col(gemm, param, smem_tensor, ctx, norm_const)
         if const_expr(self._col_redux_path(gemm.arch)):
             return self._begin_col(gemm, param, ctx, norm_const)
         # Slot-machinery path: row direction on both arches, col on SM120.
@@ -658,6 +766,7 @@ class BlockScaleFactorStore(EpiOp):
             warp_member,
             sExch,
             tDcD,
+            ctx.epilogue_barrier,
             row_limit_m,
         )
 
@@ -690,10 +799,58 @@ class BlockScaleFactorStore(EpiOp):
         return _SfdColState(tDgSFD, epi_base, tDcSFD, limit_m, limit_n, norm_const, row_limit_m)
 
     @cute.jit
+    def _begin_aux_col(self, gemm, param, smem_tensor, ctx, norm_const):
+        """M-paired gated aux (SM100, TileStore pair_dim "m"): the postact tile is (tile_M / 2, tile_N),
+        thread t of epilogue warp w holding rows 16w + t/4 and 16w + 8 + t/4, so a 32-row SF vector is a warp
+        pair (see sfd_quantize_subtile_aux_m). The SF view's N origin is the block's atoms under varlen_n (the
+        consumer GEMM's offset_block_SFB), else the tile's columns."""
+        if const_expr(getattr(gemm, self._vec_attr()) == 32):
+            assert smem_tensor is not None, "M-paired aux quantization needs its exchange smem"
+        tile_M_aux, tile_N = ctx.tile_M // 2, ctx.tile_N
+        vm = ctx.varlen_manager
+        if const_expr(vm.varlen_n):
+            atom_rows = ((tile_N + 127) // 128) * 128
+            slot = vm.block_slot_n(ctx.batch_idx, ctx.tile_coord_mnkl[1], tile_N)
+            n0 = slot * atom_rows
+            mSFD_mn = param[None, None, 0]
+            limit_n = Int32(atom_rows)
+        else:
+            n0 = ctx.tile_coord_mnkl[1] * tile_N
+            mSFD_mn = param[None, None, ctx.batch_idx]
+            limit_n = Int32(cute.size(mSFD_mn, mode=[1]) - n0)
+        gSFD = cute.domain_offset((ctx.tile_coord_mnkl[0] * tile_M_aux, n0), mSFD_mn)
+        warp = cute.arch.make_warp_uniform(ctx.tidx // cute.arch.WARP_SIZE)
+        return _SfdAuxColState(
+            gSFD,
+            smem_tensor,
+            limit_n,
+            norm_const,
+            ctx.epilogue_barrier,
+            warp,
+            ctx.tidx % cute.arch.WARP_SIZE,
+        )
+
+    @cute.jit
     def begin_loop(self, gemm, state, epi_coord):
         """Pre-slice the per-subtile quantize state: the driver's store loop
         consumes it via epi_loop_tensors (no epi_coord there) in
         :meth:`quantize`."""
+        if const_expr(self._aux_col()):
+            # The aux subtile is (tile_M / 2, epi_n) at column epi_coord[1] * epi_n of the block; the
+            # exchange buffer alternates with the subtile's parity (one barrier per subtile).
+            epi_n = getattr(gemm, self._epi_n_attr())
+            sExch_cur = None
+            if const_expr(state.sExch is not None):
+                sExch_cur = state.sExch[None, None, None, epi_coord[1] % 2]
+            return _SfdAuxColLoopState(
+                cute.domain_offset((0, epi_coord[1] * epi_n), state.gSFD),
+                sExch_cur,
+                state.limit_n - epi_coord[1] * epi_n,
+                state.norm_const,
+                state.barrier,
+                state.warp,
+                state.lane,
+            )
         if const_expr(self._col_redux_path(gemm.arch)):
             em, en = epi_coord
             if const_expr(state.epi_base is not None):
@@ -725,7 +882,7 @@ class BlockScaleFactorStore(EpiOp):
             # buffers, so one barrier per subtile is WAR-safe — writes to a
             # buffer are separated from the previous reads of that same
             # buffer by the intervening subtile's barrier).
-            epi_tile = gemm.epi_tile
+            epi_tile = gemm.epi_smem_tile()
             epi_m_size = cute.size(epi_tile[0])
             epi_n_size = cute.size(epi_tile[1])
             cnt_m = gemm.cta_tile_shape_mnk[0] // epi_m_size
@@ -746,7 +903,7 @@ class BlockScaleFactorStore(EpiOp):
                 slot_div,
                 state.warp_member,
                 state.warp_span,
-                gemm.epilogue_barrier,
+                state.epilogue_barrier,
             )
         row_mask = (
             (tDcD_cur, state.row_limit_m) if const_expr(state.row_limit_m is not None) else None
@@ -772,7 +929,22 @@ class BlockScaleFactorStore(EpiOp):
         element i maps to acc column acc_stride * i (a gated postact
         interleaves gate/up pairs)."""
         value_dtype = getattr(gemm, self._val_dtype_attr())
-        if const_expr(self._col_redux_path(gemm.arch)):
+        if const_expr(self._aux_col()):
+            sfd_quantize_subtile_aux_m(
+                gemm,
+                loop_state.gSFD_cur,
+                loop_state.sExch_cur,
+                loop_state.limit_n,
+                frag,
+                loop_state.barrier,
+                loop_state.warp,
+                loop_state.lane,
+                getattr(gemm, self._epi_n_attr()),
+                getattr(gemm, self._vec_attr()),
+                norm_const=loop_state.norm_const,
+                value_dtype=value_dtype,
+            )
+        elif const_expr(self._col_redux_path(gemm.arch)):
             sfd_quantize_subtile_col(
                 gemm,
                 loop_state.tDgSFD_cur,
@@ -912,16 +1084,17 @@ class BlockScaleFactorStore(EpiOp):
         tile_coord_mnkl,
         varlen_manager,
         tidx,
+        tile_shape_mn: cutlass.Constexpr = None,
     ):
-        if const_expr(self._col_redux_path(gemm.arch)):
-            # Column-direction SF bytes are stored inline per subtile in
-            # sfd_quantize_subtile_col (per-byte designated-lane stores).
+        if const_expr(self._aux_col() or self._col_redux_path(gemm.arch)):
+            # Column-direction SF bytes are stored inline per subtile
+            # (sfd_quantize_subtile_col / _aux_m: per-byte designated-lane stores).
             return
         tDgSFD, tDrSFD = state.tDgSFD, state.tDrSFD
         limit_m, limit_n = state.limit_m, state.limit_n
         lane_span, lane_stride = state.lane_span, state.lane_stride
         vec = getattr(gemm, self._vec_attr())
-        tile_N = gemm.cta_tile_shape_mnk[1]
+        tile_M, tile_N = tile_shape_mn if tile_shape_mn is not None else gemm.cta_tile_shape_mnk[:2]
         # When SF vectors are lane-split, every lane in the subgroup holds
         # identical SF bytes; only the subgroup leader stores. Warp-split
         # vectors (SM120): every member warp holds identical bytes after the
@@ -954,7 +1127,7 @@ class BlockScaleFactorStore(EpiOp):
         )
         if is_leader and limit_m > 0:
             if const_expr(whole_tile_ok or half_atom_ok):
-                if limit_m >= gemm.cta_tile_shape_mnk[0] and limit_n >= tile_N:
+                if limit_m >= tile_M and limit_n >= tile_N:
                     if const_expr(whole_tile_ok):
                         tDgSFD_flt = cute.filter_zeros(tDgSFD)
                         self._sf_packed_copy(
@@ -1159,3 +1332,83 @@ def sfd_quantize_subtile_col(
         if const_expr(norm_const is not None):
             acc_scale = acc_scale * norm_const
         tRS_rD[i] = tRS_rD[i] * cute.arch.fmin(acc_scale, FLT_MAX)
+
+
+@cute.jit
+def sfd_quantize_subtile_aux_m(
+    gemm,
+    gSFD_cur,
+    sExch_cur,
+    limit_n,
+    frag,
+    barrier,
+    warp,
+    lane,
+    epi_n,
+    vec,
+    norm_const=None,
+    value_dtype=None,
+):
+    """Column-direction quantize of the M-paired gated aux subtile (TileStore pair_dim "m", SM100): thread t of
+    epilogue warp w holds postact rows 16w + 8 m2 + t/4 (m2 = 0, 1) at columns 8g + 2 (t % 4) + j, registers in
+    (j, g, m2) order. A column's SF vector: the thread's two rows' max, a butterfly over the 8 lanes of stride 4
+    (the warp's 16 rows = a 16-row vector, nvfp4), and for 32-row vectors (mx) the pair of warps 2q, 2q + 1 meets
+    through sExch_cur[q, column, warp] (one epilogue barrier); every lane rescales its values in place and the
+    vector's first warp's lanes 0-3 store its byte."""
+    warp_pair = const_expr(vec == 32)
+    if const_expr(value_dtype is None):
+        value_dtype = gemm.d_dtype
+    rcp_dmax = 1.0 / QUANT_DTYPE_MAX[value_dtype]
+    if const_expr(norm_const is not None):
+        norm_scaled = norm_const * rcp_dmax
+    else:
+        norm_scaled = Float32(rcp_dmax)
+    sf_dtype = gSFD_cur.element_type
+    is_e8m0 = const_expr(sf_dtype is cutlass.Float8E8M0FNU)
+    groups = epi_n // 8
+    assert cute.size(frag) == 4 * groups, (
+        f"M-paired aux fragment: {cute.size(frag)} values, {groups} column groups"
+    )
+    tScratchB = cute.make_rmem_tensor(cute.make_layout(1), cutlass.Uint8)
+    tScratch_sf = cute.recast_tensor(tScratchB, sf_dtype)
+    tScratch_e8 = cute.recast_tensor(tScratchB, cutlass.Float8E8M0FNU)
+    t4, c4 = lane // 4, lane % 4
+    q, member = warp // 2, warp % 2
+    amaxes = cute.make_rmem_tensor(
+        cute.make_layout(2 * groups), Float32
+    )  # the warp's 16-row maxima
+    for g in cutlass.range_constexpr(groups):
+        for j in cutlass.range_constexpr(2):
+            i0 = j + 2 * g  # m2 = 0; m2 = 1 at i0 + 2 * groups
+            amax = cute.arch.fmax(cute.math.absf(frag[i0]), cute.math.absf(frag[i0 + 2 * groups]))
+            for off in cutlass.range_constexpr(3):
+                amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, offset=4 << off))
+            amaxes[i0] = amax
+            if const_expr(warp_pair):
+                sExch_cur[q, 8 * g + 2 * c4 + j, warp] = amax
+    if const_expr(warp_pair):
+        barrier.arrive_and_wait()
+    for g in cutlass.range_constexpr(groups):
+        for j in cutlass.range_constexpr(2):
+            i0 = j + 2 * g
+            col = 8 * g + 2 * c4 + j
+            amax = amaxes[i0]
+            owner = t4 == 0
+            row = 16 * warp
+            if const_expr(warp_pair):
+                amax = cute.arch.fmax(sExch_cur[q, col, warp], sExch_cur[q, col, warp ^ 1])
+                owner = owner & (member == 0)
+                row = 32 * q
+            tScratch_sf[0] = sf_dtype(amax * norm_scaled)
+            if owner and (col < limit_n):
+                gSFD_cur[row, col] = tScratch_sf[0]
+            if const_expr(is_e8m0):
+                tScratchB[0] = cutlass.Uint8((254 - tScratchB[0]) & 0xFF)
+                acc_scale = tScratch_e8[0].to(Float32)
+            else:
+                acc_scale = cute.arch.rcp_approx(tScratch_sf[0].to(Float32))
+            if const_expr(norm_const is not None):
+                acc_scale = acc_scale * norm_const
+            acc_scale = cute.arch.fmin(acc_scale, FLT_MAX)
+            frag[i0] = frag[i0] * acc_scale
+            frag[i0 + 2 * groups] = frag[i0 + 2 * groups] * acc_scale
