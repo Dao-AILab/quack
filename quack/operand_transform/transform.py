@@ -557,21 +557,21 @@ class TransformADropout(TransformA):
     (an alpha, or an epi-mod multiply).
 
     Scheme (see quack/operand_transform/rng.py): the mask of element (m, k)
-    is a pure function of (m, k, seed, offset) — one philox4x32 call per
-    canonical group (row-pair x 32-k quad-strided set), which is exactly a
-    lane's fragment ownership, so generation is thread-local (no shuffles,
-    no redundancy) and any kernel (dgrad epilogue, wgrad) regenerates the
-    same mask. Block parity p, row v1 consume philox word v1 + 2p whole; the
-    per-register apply is PRMT (bytes -> constant-exponent b16 lanes) +
-    set.ge.u32.b16x2 (0xFFFF lane mask) + AND: 3 SASS per 2 elements, no
-    float math. The keep threshold int(round(p_drop * 256)) is a host
-    constant baked into the mod's semantic key.
+    is a pure function of (m, k, seed, offset). The quantized drop probability
+    ``threshold / 256`` reduces to lowest dyadic terms ``m / 2^b`` (``b = 0``
+    for ``p = 0`` -> passthrough, ``1 <= b <= 8`` otherwise). Each 32-bit
+    word supplies one bit-plane across 32 elements of a canonical 64-k span
+    (1 Philox call covers 4x64-k for b=1, 2x64-k for b=2, 1x64-k for b=3..4,
+    2 calls per 64-k for b=5..8), combined into a 32-bit keep-bitmask via
+    ``ceil((b - 1) / 2)`` 3-input LOP3s. Per b16x2 register, SASS PRMT
+    sign-bit replication (``0x9988`` / ``0xBBAA``) expands 2 mask bits into
+    ``0xFFFF/0x0000`` lanes in one PRMT + one AND (no HSET2).
 
     Delivery: the (2,) int64 [seed, offset] tensor rides the
     :class:`TransformAOperand` bundle's sf slot RAW (``aux_raw`` — no
-    TMA/smem); per-row coordinates refresh at each work tile via
-    ``on_work_tile``; the mask is split-k invariant because the seam's
-    ``k_tile`` is global (k_tile_start included)."""
+    TMA/smem); per-row coordinates and block cache reset at each work tile via
+    ``on_work_tile``; the mask is split-k invariant because ``k_tile`` is
+    global (k_tile_start included)."""
 
     aux_raw = True
     uses_work_tile = True
@@ -587,83 +587,128 @@ class TransformADropout(TransformA):
 
     @cute.jit
     def on_work_tile(self, tile_coord_mnkl):
-        m_base = tile_coord_mnkl[0] * self.gemm.cta_tile_shape_mnk[0]
-        for ma in cutlass.range_constexpr(self._mma_m):
-            r0 = m_base + self._row0[ma]
-            self._gm[ma] = (r0 // 16) * 8 + r0 % 8
-
-    @cute.jit
-    def _gen_pair(self, xw, span, mma_m):
-        """philox words for global 32-k span ``span``, all m-atoms."""
-        from cutlass import Uint64
-
-        from quack.operand_transform import rng
-
-        kg = (span << 2) | self._q
-        for ma in cutlass.range_constexpr(mma_m):
-            cnt = (Uint64(Int32(kg)) << Uint64(32)) | Uint64(self._gm[ma])
-            x0, x1, x2, x3 = rng.philox(cnt, self._key, n_rounds=self.mod.rounds)
-            xw[0, ma] = Int32(x0)
-            xw[1, ma] = Int32(x1)
-            xw[2, ma] = Int32(x2)
-            xw[3, ma] = Int32(x3)
-
-    @cute.jit
-    def _mask_block(self, frag_i32, xw, b, mma_m):
-        """AND the keep-mask onto k16 block b: block parity p, row v1 consume
-        philox word v1 + 2p; per register one PRMT + SET + AND."""
-        from quack.blockscaled.nvfp4_utils import prmt
-
-        from quack.operand_transform import rng
-
-        p = b % 2
-        for ma in cutlass.range_constexpr(mma_m):
-            for v1 in cutlass.range_constexpr(2):
-                word = xw[v1 + 2 * p, ma]
-                for h in cutlass.range_constexpr(2):
-                    sel = rng.PRMT_SEL_H0 if h == 0 else rng.PRMT_SEL_H1
-                    lanes = prmt(word, self._base_bytes, Int32(sel))
-                    mask = rng.set_ge_u32_b16x2(Int32(lanes), self._thr_pair, self.gemm.mma_a_dtype)
-                    frag_i32[(0, v1, h), ma, b] = frag_i32[(0, v1, h), ma, b] & mask
+        if const_expr(self._b_planes > 0):
+            m_base = tile_coord_mnkl[0] * self.gemm.cta_tile_shape_mnk[0]
+            for ma in cutlass.range_constexpr(self._mma_m):
+                r0 = m_base + self._row0[ma]
+                self._gm[ma] = (r0 // 16) * 8 + r0 % 8
+            if const_expr(self._uses_cache):
+                self._cached_blk[0] = Int32(-1)
 
     @cute.jit
     def make_copy_block(self, tiled_mma, sA, tCrA, tidx, warp_group_idx, sAux=None, mAux=None):
-        from cutlass import Int64, Uint64
-
+        from cutlass import Int64, Uint32, Uint64
+        from quack.blockscaled.nvfp4_utils import prmt
         from quack.operand_transform import rng
 
         gemm = self.gemm
         tile_m, tile_k = gemm.cta_tile_shape_mnk[0], gemm.cta_tile_shape_mnk[2]
-        assert tile_k % 32 == 0, "dropout groups span 32 k"
+        assert tile_k % 32 == 0, "dropout groups span >= 32 k"
         assert mAux is not None, "dropout needs the (2,) int64 [seed, offset] via mA.sf"
         load_block = gemm.canonical_a_load(tiled_mma, sA, tidx, tCrA)
-        base = rng.b16_base_pattern(gemm.mma_a_dtype)
-        t = self.mod.threshold
-        self._thr_pair = Int32((base | t) | ((base | t) << 16))
-        self._base_bytes = Int32((base >> 8) * 0x01010101)
-        # per-THREAD fragment coordinates: logical (m, k) of slot (e, v1, h)
+        b_planes, k_bits = rng.bitplane_params(self.mod.threshold)
+        self._b_planes = b_planes
+        if const_expr(b_planes == 0):
+            # p == 0.0: exact bitwise passthrough (no seed loads, no rmem setup)
+            self._uses_cache = False
+            return load_block
+        rounds = self.mod.rounds
+        tile_k_mult64 = const_expr(tile_k % 64 == 0)
+        # Number of canonical 64-k keep-mask words produced per cache block:
+        #   b=1 -> 4 words (1 Philox / 4x64-k), b=2 -> 2 words.
+        #   b>=3 -> 2 words on SM90 cooperative (2-tile batching: 2x Philox ILP
+        #   under the async WGMMA queue + zero-RNG odd spans, 0 spills), 1 word
+        #   on SM90 pingpong (register-tight single MMA WG) and SM120 (sync warp-MMA).
+        batch2 = const_expr(b_planes >= 3 and gemm.arch == 90 and not gemm.pingpong)
+        blk_shift = const_expr(2 if b_planes == 1 else (1 if (b_planes == 2 or batch2) else 0))
+        words_per_blk = const_expr(1 << blk_shift)
+        uses_cache = const_expr(words_per_blk > 1 or not tile_k_mult64)
+        self._uses_cache = uses_cache
+
         cA = cute.make_identity_tensor((tile_m, tile_k))
         tCcA = tiled_mma.get_slice(tidx).partition_A(cA)
         mma_m = const_expr(cute.size(tCcA.shape[1]))
         self._mma_m = mma_m
-        # tile-relative row of each m-atom's first slot (static per lane) and
-        # the quad class from the k coord of slot (e=0, v1=0, h=0): k = 2q
         self._row0 = [tCcA[(0, 0, 0), ma, 0][0] for ma in range(mma_m)]
-        self._q = (tCcA[(0, 0, 0), 0, 0][1] % 8) // 2
+        q_val = (tCcA[(0, 0, 0), 0, 0][1] % 8) // 2
         self._gm = cute.make_rmem_tensor((mma_m,), Int32)
+        self._cached_blk = cute.make_rmem_tensor((1,), Int32)
+        gm = self._gm
+        cached_blk = self._cached_blk
         seed, offset = Int64(mAux[0]), Int64(mAux[1])
         # offset stream folded into the key (counter words carry coordinates)
-        self._key = (seed + offset * Int64(rng.PHILOX_OFFSET_MIX)).to(Uint64)
-        xw = cute.make_rmem_tensor((4, mma_m), Int32)
+        key_val = (seed + offset * Int64(rng.PHILOX_OFFSET_MIX)).to(Uint64)
+        xw = cute.make_rmem_tensor((words_per_blk, mma_m), Uint32)
+        cur_w = cute.make_rmem_tensor((mma_m,), Uint32)
         frag_i32 = cute.recast_tensor(tCrA, Int32)
-        spans = const_expr(tile_k // 32)
+        zero_i32 = Int32(0)
+        spans32 = const_expr(tile_k // 32)
+        spans64 = const_expr(tile_k // 64)
 
         def copy_block(stage_idx, b, k_tile):
             load_block(stage_idx, b, k_tile)
-            # regenerate at each 32-k span boundary; span s+1 lands in the
-            # WGMMA shadow like every other produce
-            if const_expr(b % 2 == 0):
-                self._gen_pair(xw, k_tile * spans + b // 2, mma_m)
-            self._mask_block(frag_i32, xw, b, mma_m)
+            # Canonical 64-k word index; refresh at each 64-k boundary (or
+            # every 32-k span boundary when tile_k % 64 != 0).
+            if const_expr(tile_k_mult64):
+                need_gen = const_expr(b % 4 == 0)
+                k64 = k_tile * spans64 + const_expr(b // 4)
+            else:
+                need_gen = const_expr(b % 2 == 0)
+                k64 = (k_tile * spans32 + const_expr(b // 2)) >> 1
+
+            if const_expr(need_gen):
+                blk = (k64 >> blk_shift) if const_expr(blk_shift > 0) else k64
+                if const_expr(uses_cache):
+                    prev_blk = cached_blk[0]
+                    for ma in cutlass.range_constexpr(mma_m):
+                        if const_expr(words_per_blk == 4):
+                            w0, w1, w2, w3 = xw[0, ma], xw[1, ma], xw[2, ma], xw[3, ma]
+                            if blk != prev_blk:
+                                w0, w1, w2, w3 = rng.gen_mask_words(
+                                    blk, gm[ma], q_val, key_val, b_planes, k_bits, rounds
+                                )
+                            xw[0, ma], xw[1, ma], xw[2, ma], xw[3, ma] = w0, w1, w2, w3
+                            s0 = (k64 & 1) != 0
+                            w01 = w1 if s0 else w0
+                            w23 = w3 if s0 else w2
+                            cur_w[ma] = w23 if (k64 & 2) != 0 else w01
+                        elif const_expr(words_per_blk == 2):
+                            w0, w1 = xw[0, ma], xw[1, ma]
+                            if blk != prev_blk:
+                                w0, w1 = rng.gen_mask_words(
+                                    blk, gm[ma], q_val, key_val, b_planes, k_bits, rounds, batch2
+                                )
+                            xw[0, ma], xw[1, ma] = w0, w1
+                            cur_w[ma] = w1 if (k64 & 1) != 0 else w0
+                        else:
+                            w0 = xw[0, ma]
+                            if blk != prev_blk:
+                                (w0,) = rng.gen_mask_words(
+                                    blk, gm[ma], q_val, key_val, b_planes, k_bits, rounds
+                                )
+                            xw[0, ma] = w0
+                            cur_w[ma] = w0
+                    cached_blk[0] = blk
+                else:
+                    for ma in cutlass.range_constexpr(mma_m):
+                        cur_w[ma] = rng.gen_mask_words(
+                            blk, gm[ma], q_val, key_val, b_planes, k_bits, rounds
+                        )[0]
+
+            # Unpack 8 bits of cur_w[ma] (2 bits per (v1, h) pair) via PRMT sign-bit
+            # replication: 0x9988 expands bits {7, 15}; 0xBBAA expands bits {23, 31}.
+            b_local = const_expr((b % 4) if tile_k_mult64 else (b & 1))
+            for ma in cutlass.range_constexpr(mma_m):
+                w = cur_w[ma]
+                if const_expr(not tile_k_mult64):
+                    half64 = (k_tile * spans32 + const_expr(b // 2)) & 1
+                    w = (w << Uint32(4)) if half64 != 0 else w
+                for v1 in cutlass.range_constexpr(2):
+                    sh = const_expr(2 * b_local + v1)
+                    ws = Int32(w << Uint32(sh)) if const_expr(sh > 0) else Int32(w)
+                    m0 = prmt(ws, zero_i32, Int32(rng.PRMT_MASK_H0))
+                    m1 = prmt(ws, zero_i32, Int32(rng.PRMT_MASK_H1))
+                    frag_i32[(0, v1, 0), ma, b] = frag_i32[(0, v1, 0), ma, b] & m0
+                    frag_i32[(0, v1, 1), ma, b] = frag_i32[(0, v1, 1), ma, b] & m1
 
         return copy_block

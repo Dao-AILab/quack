@@ -197,3 +197,102 @@ def test_tuned_w4_transform(small_space):
     assert not res.config.pingpong  # config_ok pruned the pingpong candidate
     ref = act.float() @ wd.float().t()
     assert (D.float() - ref).abs().max().item() < 2e-2 * ref.abs().max().item()
+
+
+def test_tuned_mod_tma_gather_space_and_prune():
+    """SM100/SM110 mod autotuning keeps use_tma_gather=True iff gather_A is active."""
+    cap = _cap()
+    if cap not in (10, 11):
+        pytest.skip("TMA gather4 is SM100/SM110 only")
+    from quack.autotuner import AutotuneConfig
+    from quack.epilogue.library import linear_act_mod
+
+    mod = linear_act_mod("swiglu", gated=True)
+    space = epi_autotune._config_space(mod, torch.device("cuda"))
+    assert any(c.use_tma_gather for c in space)
+    assert any(not c.use_tma_gather for c in space)
+
+    confs = [AutotuneConfig(config=c) for c in space]
+    A = torch.empty((128, 256), device="cuda", dtype=torch.bfloat16)
+    B = torch.empty((2, 256, 512), device="cuda", dtype=torch.bfloat16)
+    cu = torch.tensor([0, 128, 256], device="cuda", dtype=torch.int32)
+    A_idx = torch.arange(256, device="cuda", dtype=torch.int32) % 128
+
+    surv_no_gather = epi_autotune._prune_for_mod(
+        mod, None, confs, dict(A=A, B=B, b_kn=True, cu_seqlens_m=cu, A_idx=None)
+    )
+    assert surv_no_gather
+    assert all(not c.kwargs["config"].use_tma_gather for c in surv_no_gather)
+
+    surv_gather = epi_autotune._prune_for_mod(
+        mod, None, confs, dict(A=A, B=B, b_kn=True, cu_seqlens_m=cu, A_idx=A_idx)
+    )
+    assert any(c.kwargs["config"].use_tma_gather for c in surv_gather)
+    assert any(not c.kwargs["config"].use_tma_gather for c in surv_gather)
+
+
+def test_tuned_mod_forwards_use_tma_gather(monkeypatch, tmp_path):
+    """tuned_mod_gemm forwards use_tma_gather=True to mod.gemm and matches fp32 SwiGLU ref."""
+    cap = _cap()
+    if cap not in (10, 11):
+        pytest.skip("TMA gather4 is SM100/SM110 only")
+    import torch.nn.functional as F
+    from quack.epilogue.library import linear_act_mod
+
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    tma_cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=True,
+        device_capacity=cap,
+        use_tma_gather=True,
+    )
+    monkeypatch.setattr(
+        epi_autotune, "_config_space", lambda mod, device, transform_a=None: [tma_cfg]
+    )
+    monkeypatch.setattr(epi_autotune, "_MOD_TUNERS", {})
+
+    mod = linear_act_mod("swiglu", gated=True)
+    seen_tma_gather = []
+    orig_gemm = mod.gemm
+
+    def _spy_gemm(*args, **kwargs):
+        seen_tma_gather.append(kwargs.get("use_tma_gather"))
+        return orig_gemm(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "gemm", _spy_gemm)
+
+    device = "cuda"
+    torch.random.manual_seed(44)
+    lens = [150, 70]
+    total_m, n, k = sum(lens), 256, 256
+    cu = torch.tensor([0, lens[0], total_m], device=device, dtype=torch.int32)
+    A_src = torch.randn((total_m + 1, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    A_src[0] = float("nan")  # poison ungathered row 0 to verify OOB ragged handling
+    A_idx = torch.arange(1, total_m + 1, device=device, dtype=torch.int32)
+    B = (torch.randn((len(lens), 2 * n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)).mT
+    postact = torch.empty((total_m, n), device=device, dtype=torch.bfloat16)
+
+    res = tuned_mod_gemm(
+        mod,
+        A_src,
+        B,
+        None,
+        epi_args=dict(mAuxOut=postact),
+        b_kn=True,
+        cu_seqlens_m=cu,
+        A_idx=A_idx,
+    )
+    assert res.config.use_tma_gather is True
+    assert seen_tma_gather and all(v is True for v in seen_tma_gather)
+
+    refs = []
+    for i in range(len(lens)):
+        s, e = cu[i].item(), cu[i + 1].item()
+        h = A_src[A_idx[s:e]].float() @ B[i].float()
+        refs.append(F.silu(h[:, 0::2]) * h[:, 1::2])
+    ref = torch.cat(refs, dim=0)
+    torch.testing.assert_close(postact.float(), ref, atol=2e-2, rtol=2e-2)

@@ -9,7 +9,7 @@ requires-python = ">=3.11"
 dependencies = [
     "nvidia-cutlass-dsl[cu13]>=4.8.1",
     "numpy",
-    "torch",
+    "torch>=2.10",
     "apache-tvm-ffi>=0.1.6,<0.2",
     "einops",
     "cloudpickle",
@@ -30,6 +30,9 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["quack*"]
+
+[tool.setuptools.package-data]
+"quack.torch_ffi" = ["*.cpp"]
 
 [tool.setuptools.dynamic]
 version = {attr = "quack.__version__"}

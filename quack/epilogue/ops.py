@@ -344,6 +344,28 @@ class EpiOp:
     # tile-divisibility checks (folds_m / folds_n).
     folds_m = False
     folds_n = False
+    # Optional sink / quantized-output capability defaults (subclasses override).
+    check_oob = True
+    sink_alloc_shape = None
+    direction = None
+    quant_output = None
+    # True only for orientation-independent ops (safe in extra_ops without relabeling).
+    swap_ab_invariant = False
+
+    def swapped_op(self):
+        """Return the kernel-coordinate op under ``swap_ab`` (or ``None`` if unsupported).
+
+        Orientation-invariant ops (``Scalar``) and ops that transpose via
+        ``FakeArgCtx.swapped`` (plain ``TileLoad`` / ``TileStore``) return
+        ``self``; ``RowVecLoad`` / ``ColVecLoad`` return their dual. All other
+        ops (including subclasses) fail closed with ``None`` unless they opt in.
+        """
+        return None
+
+    @property
+    def supports_swap_ab(self) -> bool:
+        """True when this op has a valid transpose contract under ``swap_ab``."""
+        return self.swapped_op() is not None
 
     def fn_prepare(self, gemm, state, paired):
         """Per-subtile port state derived from this op's begin_loop result.
@@ -585,6 +607,13 @@ class Scalar(EpiOp):
     """Loads a scalar value or device pointer once per tile. No smem."""
 
     fn_port = "scalar"
+
+    @property
+    def swap_ab_invariant(self) -> bool:
+        return type(self) is Scalar
+
+    def swapped_op(self):
+        return self if type(self) is Scalar else None
 
     def __init__(self, name=None, dtype=None, neutral=None):
         super().__init__(name)
@@ -834,6 +863,9 @@ class RowVecLoad(VecLoad):
     dim = 1
     fn_port = "row"
 
+    def swapped_op(self):
+        return ColVecLoad(self.name) if type(self) is RowVecLoad else None
+
 
 RowVec = RowVecLoad
 
@@ -848,6 +880,9 @@ class ColVecLoad(VecLoad):
 
     dim = 0
     fn_port = "col"
+
+    def swapped_op(self):
+        return RowVecLoad(self.name) if type(self) is ColVecLoad else None
 
     @cute.jit
     def _get_gmem_vec(self, param, ctx):
@@ -935,6 +970,17 @@ class TileStore(EpiOp):
             )
         self.quant = quant
         self.optional = bool(optional)
+
+    def swapped_op(self):
+        if (
+            type(self) is TileStore
+            and self.epi_tile_fn is None
+            and not self.gated
+            and self.store_pred_fn is None
+            and self.quant is None
+        ):
+            return self
+        return None
 
     def config_key(self):
         base = (
@@ -1320,6 +1366,9 @@ class TileLoad(EpiOp):
     def __init__(self, name=None, epi_tile_fn=None):
         super().__init__(name)
         self.epi_tile_fn = epi_tile_fn
+
+    def swapped_op(self):
+        return self if type(self) is TileLoad and self.epi_tile_fn is None else None
 
     def config_key(self):
         return (_callable_config_key(self.epi_tile_fn),)
@@ -3064,16 +3113,33 @@ class GroupedColStatsBase(EpiOp):
         ).shape
         n_e = const_expr(cute.size(epi_shape[0][1]))
         epi_m_cnt = const_expr(cute.size(epi_shape[1][0]))
-        assert max(group_cols, n_e) % min(group_cols, n_e) == 0, (
-            "grouped stats need the epi tile N extent and group width to nest"
+        epi_n_cnt = const_expr(cute.size(epi_shape[1][1]))
+        # Per-thread column step between consecutive N subtiles: equals n_e when
+        # subtiles are contiguous, or n_e // warps_in_N on SM100 2-CTA cta_m=64
+        # where each subtile is split across 2 N-warps.
+        cols = [cute.crd2idx((0, 0, 0, (0, e)), tDcC.layout)[1] for e in range(epi_n_cnt)]
+        step_n = const_expr(cols[1] - cols[0] if epi_n_cnt > 1 else n_e // warps_in_N)
+        assert cols == [cols[0] + e * step_n for e in range(epi_n_cnt)], f"{cols=}"
+        assert max(group_cols, step_n) % min(group_cols, step_n) == 0, (
+            "grouped stats need the per-subtile N step and group width to nest"
         )
         rows_sub = const_expr(
             cute.size(layout_utils.convert_layout_zero_stride(ref_layout, ref_layout), mode=[0])
         )
-        n_ords = const_expr(ctx.tile_N // max(group_cols, n_e))
+        warp_span = const_expr(epi_n_cnt * step_n)
+        # When warp_span and group_cols nest, every warp groups its epi_n
+        # subtiles uniformly by e_per_ord into rStats and stores each
+        # (row, group, warp_n) smem slot once. When a warp boundary bisects a
+        # group (e.g. tile_N=192, warps_in_N=2 -> warp_span=96 with
+        # group_cols=64), warps differ in which epi_n pairs share a group, so
+        # keep one rStats slot per epi_n and combine into smem in fn_prepass_end.
+        warp_nested = const_expr(max(group_cols, warp_span) % min(group_cols, warp_span) == 0)
+        assert warp_nested or warps_in_N > 1, "single N-warp must nest with group_cols"
+        e_per_ord = const_expr(min(epi_n_cnt, max(1, group_cols // step_n)) if warp_nested else 1)
+        n_ords = const_expr(epi_n_cnt // e_per_ord)
         rStats = cute.make_rmem_tensor((rows_sub * epi_m_cnt, n_ords), Float32)
         rStats.fill(self._fold_identity())
-        geom = (rows_sub, n_e, epi_m_cnt, n_ords)
+        geom = (rows_sub, e_per_ord, epi_m_cnt, n_ords, warp_nested)
         return (
             smem_tensor,
             tDcC,
@@ -3089,11 +3155,11 @@ class GroupedColStatsBase(EpiOp):
     @cute.jit
     def stats_slice(self, state, epi_coord):
         smem_tensor, tDcC, ref_layout, group_cols, lane_info, rStats, geom = state[:7]
-        rows_sub, n_e = geom[0], geom[1]
+        rows_sub, e_per_ord = geom[0], geom[1]
         # Static register indices for this subtile: row base from epi_m, and
         # the group's thread-relative visit ordinal from epi_n.
         row_base = const_expr(epi_coord[0] * rows_sub)
-        ord_n = const_expr((epi_coord[1] * n_e) // max(group_cols, n_e))
+        ord_n = const_expr(epi_coord[1] // e_per_ord)
         return (
             smem_tensor,
             tDcC[None, None, None, epi_coord],
@@ -3133,8 +3199,8 @@ class GroupedColStatsBase(EpiOp):
         publishes all raw planes before cross-warp register resolution."""
         smem_tensor, tDcC, ref_layout, group_cols, lane_info, rStats, geom = state[0][:7]
         lanes_in_N, warps_in_N, warp_n_idx, is_lane_n_leader = lane_info
-        rows_sub, n_e, epi_m_cnt, n_ords = geom
-        e_per_ord = const_expr(max(1, group_cols // n_e))
+        rows_sub, e_per_ord, epi_m_cnt, n_ords, warp_nested = geom
+        combine = self._combine_op()
         for em in cutlass.range_constexpr(epi_m_cnt):
             for o in cutlass.range_constexpr(n_ords):
                 c_mn = layout_utils.convert_layout_zero_stride(
@@ -3144,7 +3210,7 @@ class GroupedColStatsBase(EpiOp):
                     partial = rStats[em * rows_sub + r, o]
                     if const_expr(lanes_in_N > 1):
                         partial = cute.arch.warp_reduction(
-                            partial, self._combine_op(), threads_in_group=lanes_in_N
+                            partial, combine, threads_in_group=lanes_in_N
                         )
                     if const_expr(warps_in_N == 1):
                         # The full statistic is in hand. Finalize its replicated
@@ -3155,7 +3221,13 @@ class GroupedColStatsBase(EpiOp):
                         # coord = (tile-M row, first column of the run) —
                         # column // group_cols is the absolute group.
                         coord = c_mn[r, 0]
-                        smem_tensor[coord[0], coord[1] // group_cols, warp_n_idx] = partial
+                        g = coord[1] // group_cols
+                        if const_expr(warp_nested):
+                            smem_tensor[coord[0], g, warp_n_idx] = partial
+                        else:
+                            smem_tensor[coord[0], g, warp_n_idx] = combine(
+                                smem_tensor[coord[0], g, warp_n_idx], partial
+                            )
 
     def prepass_resolve_needed(self, gemm):
         """Cross-warp register resolution is needed exactly when the epilogue
@@ -3172,9 +3244,8 @@ class GroupedColStatsBase(EpiOp):
         stats = state[0]
         smem_tensor, tDcC, ref_layout, group_cols, lane_info, rStats, geom = stats[:7]
         warps_in_N = lane_info[1]
-        rows_sub, n_e, epi_m_cnt, n_ords = geom
+        rows_sub, e_per_ord, epi_m_cnt, n_ords, _ = geom
         combine = self._combine_op()
-        e_per_ord = const_expr(max(1, group_cols // n_e))
         for em in cutlass.range_constexpr(epi_m_cnt):
             for o in cutlass.range_constexpr(n_ords):
                 c_mn = layout_utils.convert_layout_zero_stride(
@@ -3711,7 +3782,17 @@ class ColVecSelect(EpiOp):
             cute.make_layout((ctx.tile_M, ctx.tile_N)), ctx.epi_tile
         ).shape[1]
         n_epi = const_expr(cute.size(epi_shape[1]))
-        etN = const_expr(ctx.tile_N // n_epi)
+        # step_n is how far this thread's columns move from one N subtile to
+        # the next. It equals the subtile width (tile_N // n_epi) when each
+        # subtile is one contiguous range of columns. On SM100 2-CTA with
+        # tile_M=128 (cta_tile_M=64, cluster_M=2) and n_epi > 1, the (2, 2)
+        # epilogue warp layout splits each subtile into two ranges — e.g. for
+        # tile_N=256 without C, subtile 0 is columns 0-31 (warps 0-1) and
+        # 128-159 (warps 2-3), and subtile 1 is 32-63 and 160-191, so step_n
+        # is 32 while the subtile width is 64.
+        cols = [cute.crd2idx((0, 0, 0, 0, e), tDcD.layout)[1] for e in range(n_epi)]
+        step_n = const_expr(cols[1] - cols[0] if n_epi > 1 else ctx.tile_N)
+        assert cols == [cols[0] + e * step_n for e in range(n_epi)], f"{cols=}"
         # Per-stripe state for the subtile bitmask: the rebased target
         # per row-slot and the Uint32 hit mask over epi_n subtiles.
         assert n_epi <= 32, "ColVecSelect: > 32 N subtiles per tile needs mask chunking"
@@ -3721,7 +3802,7 @@ class ColVecSelect(EpiOp):
         )
         tMask = cute.make_rmem_tensor(1, Uint32)
         tRel0 = cute.make_rmem_tensor(n_slots, Int32)
-        return (smem_tensor, tDrRef, tDcD, gVec, limit_m, n_off, tMask, tRel0, etN)
+        return (smem_tensor, tDrRef, tDcD, gVec, limit_m, n_off, tMask, tRel0, n_epi, step_n)
 
     @cute.jit
     def begin_loop(self, gemm, state, epi_coord):
@@ -3731,7 +3812,7 @@ class ColVecSelect(EpiOp):
 
     @cute.jit
     def fn_sink_flush(self, gemm, state, frag):
-        sIdx, ref_frag, coords, gVec, limit_m, n_off, tMask, tRel0, etN, epi_coord = state
+        sIdx, ref_frag, coords, gVec, limit_m, n_off, tMask, tRel0, n_epi, step_n, epi_coord = state
         ref = ref_frag.layout
         frag_g = layout_utils.convert_layout_zero_stride(frag, ref)
         coords_g = layout_utils.convert_layout_zero_stride(coords, ref)
@@ -3756,23 +3837,23 @@ class ColVecSelect(EpiOp):
         # stashed rebased target with one immediate subtract per slot.
         # range_constexpr so si is a Python int: crd2idx then folds to
         # Python ints at trace time (static bounds / shift immediates).
-        n_epi = const_expr(gemm.cta_tile_shape_mnk[1] // etN)
         epi_n = const_expr(epi_coord[1])
         if const_expr(epi_n == 0 or gemm.epi_m_major):
             # First subtile of this row-stripe (epi_m_major visits new
             # rows every subtile, so it recomputes every time and the
             # mask degenerates to a per-subtile test — still correct).
-            n_base0 = coords_g[0, 0][1] + n_off - epi_n * etN
+            n_base0 = coords_g[0, 0][1] + n_off - epi_n * step_n
             mask = Uint32(0)
             for si in cutlass.range_constexpr(n_slots):
                 offs = [cute.crd2idx((si, j), lay_n) for j in range(n_aliased)]
+                assert max(offs) < step_n, f"ColVecSelect: {max(offs)=} >= {step_n=}"
                 row = coords_g[si, 0][0]
                 # OOB rows hold garbage indices (predicated g2s copy):
                 # bake the row bound in as a value nothing can hit.
                 t_rel = Int32(cutlass.select_(row < limit_m, Int32(sIdx[row]) - n_base0, -1))
                 tRel0[si] = t_rel
-                e = t_rel // etN
-                w = t_rel - e * etN
+                e = t_rel // step_n
+                w = t_rel - e * step_n
                 # w/e >= 0 both checked: safe under floor OR trunc
                 # division semantics for negative t_rel.
                 ok = (w >= 0) & (w <= max(offs)) & (e >= 0) & (e < n_epi)
@@ -3792,7 +3873,7 @@ class ColVecSelect(EpiOp):
                 offs_cur = [cute.crd2idx((si, j), lay_n) for j in range(n_aliased)]
                 row_cur = coords_g[si, 0][0]
                 # +1 bias folded into the immediate (see _select_packed16).
-                ir1_cur = Int32(tRel0[si] - (epi_n * etN - 1))
+                ir1_cur = Int32(tRel0[si] - (epi_n * step_n - 1))
                 self._select_packed16(frag_g, gVec, si, row_cur, ir1_cur, offs_cur, n_aliased)
 
     @cute.jit

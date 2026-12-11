@@ -638,17 +638,20 @@ def _lce_scaled_exp_fwd_op(
     records a single graph node instead of tracing the host chunk loop
     (mod.gemm plan machinery, jit-cache probes, Triton launches). Returns
     [loss(M_pad,)] + [dx] if need_dx + [dw] if need_dw (see the fake)."""
-    loss, dx, dw = scaled_exp_linear_cross_entropy_fwd(
-        x,
-        weight,
-        target,
-        chunk_size,
-        ignore_index,
-        need_dx=need_dx,
-        need_dw=need_dw,
-        grad_scale=grad_scale,
-        tile_n1=tile_n1,
-    )
+    from quack.cache.async_compile import wait_pool
+
+    with wait_pool():
+        loss, dx, dw = scaled_exp_linear_cross_entropy_fwd(
+            x,
+            weight,
+            target,
+            chunk_size,
+            ignore_index,
+            need_dx=need_dx,
+            need_dw=need_dw,
+            grad_scale=grad_scale,
+            tile_n1=tile_n1,
+        )
     return [loss] + ([dx] if need_dx else []) + ([dw] if need_dw else [])
 
 

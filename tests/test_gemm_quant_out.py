@@ -1022,3 +1022,47 @@ def test_quant_out_batched_pitched_sf_tile_n_192(direction):
             deq = out[li].float() * scale
             assert ((deq - ref).abs() <= scale * 16.0 * 1.05 + 1e-2).all(), f"batch {li}"
             assert_scales_match(sf_2d, ref.T, fmt)
+
+
+@pytest.mark.long_running
+@pytest.mark.parametrize("mode", ["mxfp8", "dense_fp8_b_n_major"])
+def test_swiglu_quant_mod_gemm_tuned(mode):
+    """Issue #196 regression (M=2000, K=512, H=256):
+    - mxfp8: BlockScaledOperand inputs via swiglu_quant_mod.gemm_tuned.
+    - dense_fp8_b_n_major: dense FP8 with default b_kn=False and square qw.mT
+      (stride=(1, 512) -> N-major B), which previously hit the 64-bit ldmatrix
+      alignment ICE on SM120."""
+    from quack.epilogue.library import swiglu_quant_mod
+
+    M, K, H = 2000, 512, 256
+    fmt = "mxfp8_e4m3"
+    g = torch.Generator(device="cuda").manual_seed(0)
+    a_hp = torch.randn(M, K, device="cuda", dtype=torch.bfloat16, generator=g) * K**-0.25
+    w_hp = torch.randn(2 * H, K, device="cuda", dtype=torch.bfloat16, generator=g) * K**-0.25
+
+    postact = torch.empty(M, H, device="cuda", dtype=torch.float8_e4m3fn)
+    postact_sf = torch.empty(
+        1, ceil_div(M, 128), ceil_div(H, 128), 32, 4, 4, dtype=torch.float8_e8m0fnu, device="cuda"
+    )
+    if mode == "mxfp8":
+        A = BlockScaledOperand.quantize(a_hp, fmt)
+        W = BlockScaledOperand.quantize(w_hp, fmt)
+        swiglu_quant_mod.gemm_tuned(
+            A, W.mT, None, epi_args={"postact": postact, "postact_sf": postact_sf}
+        )
+        pre_ref = A.dequantize(torch.float32) @ W.dequantize(torch.float32).T
+    else:
+        qa = a_hp.to(torch.float8_e4m3fn)
+        qw = w_hp.to(torch.float8_e4m3fn)
+        # b_kn=False with square (512, 512) qw.mT gives stride=(1, 512) -> N-major B.
+        swiglu_quant_mod.gemm_tuned(
+            qa, qw.mT, None, epi_args={"postact": postact, "postact_sf": postact_sf}
+        )
+        pre_ref = qa.float() @ qw.mT.float().T
+
+    post_ref = torch.nn.functional.silu(pre_ref[..., 0::2]) * pre_ref[..., 1::2]
+    sf_2d = unpack_scale_blocked_to_2d(postact_sf, M, H // 32)[0].float()
+    scale = sf_2d.repeat_interleave(32, -1)
+    deq = postact.float() * scale
+    assert ((deq - post_ref).abs() <= scale * 16.0 * 1.05 + 1e-2).all()
+    assert_scales_match(sf_2d, post_ref, fmt)

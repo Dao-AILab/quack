@@ -3797,30 +3797,36 @@ def _colsum_epi_fn(acc):
 _colsum_mod = gemm_epilogue(reduces={"colsum": RowVecReduce("colsum")})(_colsum_epi_fn)
 
 
+@pytest.mark.parametrize("cluster_M", [1, 2])
 @pytest.mark.parametrize("use_tma_gather", [False, True])
-def test_epi_mod_varlen_gather_rowvec_sink(use_tma_gather):
+def test_epi_mod_varlen_gather_rowvec_sink(use_tma_gather, cluster_M):
     """varlen_m + gather_A + M-fold sink: OOB rows of a ragged tile must read
     as zero, not A row 0 (cp.async loaded row 0 / TMA gather used the
     zero-filled index), or the unpredicated fold adds copies of A[0] @ B.
-    Row 0 is scaled 100x and never gathered, so leakage is unmistakable."""
-    if use_tma_gather and get_device_capacity(torch.device("cuda"))[0] not in (10, 11):
+    Row 0 is poisoned with NaN and never gathered, and the last seq has len=4
+    (< cta_m) right at the end of A_idx so 2-CTA CTA 1 sees m_limit < 0."""
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if use_tma_gather and cap not in (10, 11):
         pytest.skip("TMA gather is SM100/SM110 only")
+    if cluster_M > 1 and cap not in (9, 10, 11):
+        pytest.skip("cluster_M > 1 requires SM90/SM100/SM110")
     device = "cuda"
     torch.random.manual_seed(34)
-    lens = [200, 184]
+    lens = [200, 184, 4]
     m, n, k = sum(lens), 1024, 512
-    tile_M, tile_N = 128, 256
-    cu = torch.tensor([0, 200, 384], device=device, dtype=torch.int32)
+    tile_M = 256 if (cluster_M == 2 and cap in (10, 11)) else 128
+    tile_N = 256
+    cu = torch.tensor([0, 200, 384, 388], device=device, dtype=torch.int32)
     A_src = torch.randn((m * 2, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
-    A_src[0] *= 100
+    A_src[0] = float("nan")
     A_idx = torch.arange(1, m + 1, device=device, dtype=torch.int32)
     A = A_src[A_idx]
-    B = torch.randn((2, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    B = torch.randn((len(lens), n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
     D = torch.empty((m, n), device=device, dtype=torch.bfloat16)
     op = _colsum_mod.sinks["colsum"]
-    cta_m = cta_tile_shape_m(tile_M, 1, get_device_capacity(torch.device(device))[0])
+    cta_m = cta_tile_shape_m(tile_M, cluster_M, cap)
     colsum = torch.empty(
-        op.sink_alloc_shape((m,), n, cta_m, tile_N, num_seqs=2),
+        op.sink_alloc_shape((m,), n, cta_m, tile_N, num_seqs=len(lens)),
         device=device,
         dtype=torch.float32,
     )
@@ -3833,15 +3839,18 @@ def test_epi_mod_varlen_gather_rowvec_sink(use_tma_gather):
         A_idx=A_idx,
         tile_M=tile_M,
         tile_N=tile_N,
-        cluster_M=1,
+        cluster_M=cluster_M,
         cluster_N=1,
         use_tma_gather=use_tma_gather,
     )
     seq = op.host_finalize_varlen(colsum, cu, cta_m)
-    refD = torch.cat([A[:200].float() @ B[0].float().mT, A[200:].float() @ B[1].float().mT])
+    refD = torch.cat(
+        [A[cu[i].item() : cu[i + 1].item()].float() @ B[i].float().mT for i in range(len(lens))]
+    )
     _rel_check(D, refD, "D")
-    _rel_check(seq[0], refD[:200].sum(0), "colsum seq0", tol=1e-3)
-    _rel_check(seq[1], refD[200:].sum(0), "colsum seq1", tol=1e-3)
+    for i in range(len(lens)):
+        s, e = cu[i].item(), cu[i + 1].item()
+        _rel_check(seq[i], refD[s:e].sum(0), f"colsum seq{i}", tol=1e-3)
 
 
 def _varlen_tile_load_fn(acc, extra):
