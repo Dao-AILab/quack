@@ -1932,9 +1932,7 @@ def rmsnorm_bwd(
     db_partial = torch.empty(db_shape, device=device, dtype=torch.float32) if has_bias else None
 
     db_dtype = (
-        bias_dtype
-        if bias_dtype is not None
-        else (weight.dtype if weight is not None else x.dtype)
+        bias_dtype if bias_dtype is not None else (weight.dtype if weight is not None else x.dtype)
     )
     if x.numel() > 0:
         _rmsnorm_bwd(
