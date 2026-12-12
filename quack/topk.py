@@ -38,7 +38,7 @@ class TopK:
         self.k = k
         self.softmax = softmax
         assert N == 2 ** int(math.log2(N)), "N must be a power of 2"
-        assert k == 2 ** int(math.log2(k)), "N must be a power of 2"
+        assert k == 2 ** int(math.log2(k)), "k must be a power of 2"
         assert k <= 128
         assert N <= 4096
 
@@ -71,7 +71,6 @@ class TopK:
         stream: cuda.CUstream,
     ):
         assert mX.element_type == self.dtype
-        assert mValues.element_type == self.dtype
         assert mIndices.element_type == Int32
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy()
         num_threads = tiled_copy.size
@@ -222,11 +221,11 @@ class TopK:
 
     @staticmethod
     @jit_cache
-    def compile(dtype, N, k, softmax):
+    def compile(dtype, out_dtype, N, k, softmax):
         batch_sym = cute.sym_int()
         x_cute = fake_tensor(dtype, (batch_sym, N), default_vecsize(N, dtype))
         div = _result_vecsize(N, k)
-        values_cute = fake_tensor(dtype, (batch_sym, k), div)
+        values_cute = fake_tensor(out_dtype, (batch_sym, k), div)
         indices_cute = fake_tensor(Int32, (batch_sym, k), div)
         return cute.compile(
             TopK(dtype, N, k, softmax=softmax),
@@ -251,14 +250,16 @@ def _topk_fwd_resolve(k):
         return BODY
     if not values.same_size(0, x, 0) or values.size(1) != kk:
         return BODY
-    if values.dtype != x.dtype or indices.dtype != torch.int32:
+    if values.dtype not in _TOPK_DTYPES or indices.dtype != torch.int32:
         return BODY
     dtype = torch2cute_dtype_map[x.dtype]
+    out_dtype = torch2cute_dtype_map[values.dtype]
     div = _result_vecsize(N, kk)
     if not (x.fits(default_vecsize(N, dtype)) and values.fits(div) and indices.fits(div)):
         return BODY
     return Launch(
-        TopK.compile(dtype, N, kk, k.softmax), (op_arg("x"), op_arg("values"), op_arg("indices"))
+        TopK.compile(dtype, out_dtype, N, kk, k.softmax),
+        (op_arg("x"), op_arg("values"), op_arg("indices")),
     )
 
 
@@ -282,29 +283,38 @@ def _topk_fwd(
         Tuple of (values tensor of shape (M, k), indices tensor of shape (M, k))
     """
     assert x.dim() == 2, "Input must be 2D"
-    assert x.dtype in [torch.float16, torch.bfloat16, torch.float32], "Unsupported dtype"
+    assert x.dtype in _TOPK_DTYPES, "Unsupported dtype"
+    assert values.dtype in _TOPK_DTYPES, "Unsupported values dtype"
     assert k > 0 and k <= x.shape[1], "k must be positive and <= N"
     if x.numel() == 0:
         return
 
     N = x.size(1)
     dtype = torch2cute_dtype_map[x.dtype]
-    TopK.compile(dtype, N, k, softmax)(x, values, indices)
+    out_dtype = torch2cute_dtype_map[values.dtype]
+    TopK.compile(dtype, out_dtype, N, k, softmax)(x, values, indices)
 
 
-def topk_fwd(x: torch.Tensor, k: int, softmax: bool = False):
+def topk_fwd(
+    x: torch.Tensor, k: int, softmax: bool = False, values_dtype: Optional[torch.dtype] = None
+):
     """Top-k operation.
 
     Args:
         x: Input tensor of shape (M, N)
         k: Number of top elements to return
         softmax: Whether to apply softmax to the top-k values
+        values_dtype: Dtype of the returned values (default: ``x.dtype``). Any of
+            ``float16``, ``bfloat16``, or ``float32`` is supported independently of
+            ``x.dtype``; the kernel computes in FP32 and converts only on the final
+            store. With FP32 inputs, values can differ from the logits by about
+            1e-5 because the index is packed into the low mantissa bits.
 
     Returns:
         Tuple of (values tensor of shape (M, k), indices tensor of shape (M, k))
     """
     M = x.size(0)
-    values = torch.empty((M, k), dtype=x.dtype, device=x.device)
+    values = torch.empty((M, k), dtype=values_dtype or x.dtype, device=x.device)
     indices = torch.empty((M, k), dtype=torch.int32, device=x.device)
     _topk_fwd(x, k, softmax, values, indices)
     return values, indices
@@ -582,6 +592,7 @@ def topk_bwd(
     indices: torch.Tensor,
     N: int,
     softmax: bool = False,
+    dx_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """Top-k backward pass.
 
@@ -591,24 +602,32 @@ def topk_bwd(
         indices: Indices tensor of shape (M, k) from forward pass
         N: Size of the original input dimension
         softmax: Whether softmax was applied in forward
+        dx_dtype: Dtype of the returned input gradient (default: ``dvalues.dtype``)
 
     Returns:
         Input gradients tensor of shape (M, N)
     """
     M, k = dvalues.shape
     allocate = torch.empty if k else torch.zeros
-    dx = allocate((M, N), dtype=dvalues.dtype, device=dvalues.device)
+    dx = allocate((M, N), dtype=dx_dtype or dvalues.dtype, device=dvalues.device)
     _topk_bwd(dvalues, values, indices, k, softmax, dx)
     return dx
 
 
 class TopKFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor, k: int, softmax: bool = False):
-        values, indices = topk_fwd(x, k, softmax=softmax)
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        k: int,
+        softmax: bool = False,
+        values_dtype: Optional[torch.dtype] = None,
+    ):
+        values, indices = topk_fwd(x, k, softmax=softmax, values_dtype=values_dtype)
         ctx.save_for_backward(values if softmax else None, indices)
         ctx.k = k
         ctx.N = x.shape[1]
+        ctx.x_dtype = x.dtype
         ctx.softmax = softmax
         ctx.mark_non_differentiable(indices)
         ctx.set_materialize_grads(False)
@@ -617,19 +636,27 @@ class TopKFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dvalues: torch.Tensor, dindices_: Optional[torch.Tensor] = None):
         values, indices = ctx.saved_tensors
-        dx = topk_bwd(dvalues, values, indices, N=ctx.N, softmax=ctx.softmax)
-        return dx, None, None
+        dx = topk_bwd(dvalues, values, indices, N=ctx.N, softmax=ctx.softmax, dx_dtype=ctx.x_dtype)
+        return dx, None, None, None
 
 
-def topk(x: torch.Tensor, k: int, softmax: bool = False):
+def topk(
+    x: torch.Tensor,
+    k: int,
+    softmax: bool = False,
+    values_dtype: Optional[torch.dtype] = None,
+):
     """Top-k operation.
 
     Args:
         x: Input tensor of shape (M, N)
         k: Number of top elements to return
         softmax: Whether to apply softmax to the top-k values
+        values_dtype: Dtype of the returned values (default: ``x.dtype``). Any of
+            ``float16``, ``bfloat16``, or ``float32`` is supported independently of
+            ``x.dtype``.
 
     Returns:
         Tuple of (values tensor of shape (M, k), indices tensor of shape (M, k))
     """
-    return TopKFunction.apply(x, k, softmax)
+    return TopKFunction.apply(x, k, softmax, values_dtype)

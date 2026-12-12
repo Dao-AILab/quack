@@ -31,9 +31,6 @@ from quack.rmsnorm_config import (
     resolve_rmsnorm_fwd_config,
 )
 
-torch._dynamo.config.cache_size_limit = 1024
-torch._dynamo.config.accumulated_cache_size_limit = 1024
-
 TOLERANCES = {
     torch.bfloat16: 1e-1,
     torch.float16: 1e-2,

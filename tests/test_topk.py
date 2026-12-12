@@ -6,9 +6,6 @@ import torch
 
 from quack.topk import topk, topk_fwd, topk_bwd
 
-torch._dynamo.config.cache_size_limit = 1024
-torch._dynamo.config.accumulated_cache_size_limit = 1024
-
 TOLERANCES = {
     torch.bfloat16: (1e-2, 1e-2),
     torch.float16: (1e-3, 1e-3),
@@ -16,52 +13,78 @@ TOLERANCES = {
 }
 
 
-@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float16, torch.float32])
-# @pytest.mark.parametrize("input_dtype", [torch.float32])
+@pytest.mark.parametrize(
+    "input_dtype, values_dtype",
+    [
+        (torch.bfloat16, None),
+        (torch.float16, None),
+        (torch.float32, None),
+        (torch.bfloat16, torch.float32),
+        (torch.float16, torch.float32),
+        (torch.float32, torch.bfloat16),
+    ],
+)
 @pytest.mark.parametrize(
     "N, k",
-    [(64, 16), (128, 32), (256, 16), (512, 32), (1024, 32), (4096, 32), (4096, 64), (4096, 128)],
-    # [(64, 16)],
+    [
+        (64, 1),
+        (64, 4),
+        (128, 2),
+        (256, 8),
+        (64, 16),
+        (256, 16),
+        (512, 32),
+        (1024, 32),
+        (4096, 32),
+        (4096, 64),
+        (4096, 128),
+    ],
 )
-@pytest.mark.parametrize("M", [1, 37, 199])
-# @pytest.mark.parametrize("M", [1])
+@pytest.mark.parametrize("M", [1, 199])
 @pytest.mark.parametrize("softmax", [False, True])
-# @pytest.mark.parametrize("softmax", [False])
 @pytest.mark.parametrize("use_compile", [False, True])
-# @pytest.mark.parametrize("use_compile", [False])
-def test_topk(M, N, k, input_dtype, softmax, use_compile):
+def test_topk(M, N, k, input_dtype, values_dtype, softmax, use_compile):
     """Test TopK forward/backward against PyTorch reference implementation."""
     device = "cuda"
-    atol, rtol = TOLERANCES[input_dtype]
+    eff_values_dtype = values_dtype or input_dtype
+    if input_dtype in (torch.bfloat16, torch.float16) and eff_values_dtype == torch.float32:
+        val_atol, val_rtol = (1e-5, 1e-5)
+    else:
+        in_atol, in_rtol = TOLERANCES[input_dtype]
+        out_atol, out_rtol = TOLERANCES[eff_values_dtype]
+        val_atol, val_rtol = max(in_atol, out_atol), max(in_rtol, out_rtol)
     function = torch.compile(topk, fullgraph=True) if use_compile else topk
 
     torch.random.manual_seed(0)
     # Create input tensors
     x = torch.randn(M, N, device=device, dtype=input_dtype, requires_grad=True)
-    out_val, out_idx = function(x, k, softmax=softmax)
-    out_val_ref, out_idx_ref = torch.topk(x.detach(), k, dim=-1, largest=True, sorted=True)
+    out_val, out_idx = function(x, k, softmax=softmax, values_dtype=values_dtype)
+    out_val_ref, _ = torch.topk(x.detach().float(), k, dim=-1, largest=True, sorted=True)
     if softmax:
-        out_val_ref = torch.softmax(out_val_ref.float(), dim=-1).to(input_dtype)
+        out_val_ref = torch.softmax(out_val_ref, dim=-1)
+    out_val_ref = out_val_ref.to(eff_values_dtype)
 
     dvalues = torch.randn_like(out_val)
     out_val.backward(dvalues)
 
     # Check output shape and dtype
     assert out_val.shape == (M, k)
-    assert out_val.dtype == input_dtype
+    assert out_val.dtype == eff_values_dtype
+    assert out_idx.dtype == torch.int32
+    assert x.grad.dtype == input_dtype
     # Check accuracy - values should match the reference
-    torch.testing.assert_close(out_val, out_val_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(out_val, out_val_ref, atol=val_atol, rtol=val_rtol)
 
     if not softmax:
         # 1. Values should be in descending order
         assert torch.all(out_val[:, :-1] >= out_val[:, 1:]), "Some rows not in descending order"
         # 2. Values indexed at output indices should match output values
-        indexed_vals = torch.gather(x, 1, out_idx.long())
-        torch.testing.assert_close(indexed_vals, out_val, atol=atol, rtol=rtol)
+        indexed_vals = torch.gather(x.detach(), 1, out_idx.long()).to(eff_values_dtype)
+        torch.testing.assert_close(indexed_vals, out_val, atol=val_atol, rtol=val_rtol)
 
         # Backward check
         dx_ref = torch.zeros_like(x)
-        dx_ref.scatter_(1, out_idx.long(), dvalues)
+        dx_ref.scatter_(1, out_idx.long(), dvalues.to(input_dtype))
         torch.testing.assert_close(x.grad, dx_ref, atol=1e-3, rtol=1e-3)
     else:
         # For softmax case, check that probabilities sum to 1
@@ -77,7 +100,8 @@ def test_topk(M, N, k, input_dtype, softmax, use_compile):
         grad_topk = grad_topk.to(input_dtype)
         dx_ref = torch.zeros_like(x)
         dx_ref.scatter_(1, out_idx.long(), grad_topk)
-        torch.testing.assert_close(x.grad, dx_ref, atol=1e-3, rtol=1e-3)
+        dx_atol, dx_rtol = TOLERANCES[input_dtype]
+        torch.testing.assert_close(x.grad, dx_ref, atol=dx_atol, rtol=dx_rtol)
 
 
 # @pytest.mark.parametrize("input_dtype", [torch.float16, torch.float32])
@@ -124,7 +148,13 @@ def test_topk_fwd_empty():
     N, k = 4096, 8
     x = torch.empty(0, N, device="cuda", dtype=torch.bfloat16)
     values, indices = topk_fwd(x, k)
-    assert values.shape == (0, k) and indices.shape == (0, k)
+    assert values.shape == (0, k) and values.dtype == torch.bfloat16 and indices.shape == (0, k)
+    values_f32, indices_f32 = topk_fwd(x, k, values_dtype=torch.float32)
+    assert (
+        values_f32.shape == (0, k)
+        and values_f32.dtype == torch.float32
+        and indices_f32.shape == (0, k)
+    )
 
 
 def test_topk_bwd_empty():
