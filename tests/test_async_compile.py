@@ -1566,6 +1566,15 @@ def test_scoped_pool_and_suppression_are_thread_local(monkeypatch, tmp_path):
         except CompilePending:
             pytest.fail("a temporary pool deferred unrelated work on another thread")
         assert isinstance(kernel, _FakeKernel)
+
+        # Closing a concurrent scope must not shut down this thread's pool.
+        def concurrent_scope():
+            with ac.pool_scope() as mine:
+                assert ac.get_active_pool() is mine
+                return mine
+
+        assert other.submit(concurrent_scope).result() is not pool
+        assert other.submit(ac.get_active_pool).result() is None
         assert ac.get_active_pool() is pool
     assert ac.get_active_pool() is None
 
