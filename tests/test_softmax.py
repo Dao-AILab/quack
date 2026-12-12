@@ -183,18 +183,25 @@ def test_softmax_strided_and_unaligned(input_dtype, layout):
         torch.testing.assert_close(dx_buf, dx_ref.to(input_dtype), atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize("fill", [-torch.inf, -1e10, "min"])
 @pytest.mark.parametrize("N,dtype", [(4096, torch.float32), (32768, torch.bfloat16)])
-def test_softmax_neginf_mask(N, dtype):
-    # Leave whole warps (and, for the wide row, CTAs) at -inf. Their maxima
-    # must not poison the sum or replace a legitimate negative row maximum.
-    x = torch.full((3, N), -torch.inf, dtype=dtype, device="cuda")
+def test_softmax_mask(N, dtype, fill):
+    # Leave whole warps (and, for the wide row, CTAs) at -inf or a large finite
+    # mask fill (-1e10, finfo.min). Their maxima must not poison the sum or
+    # replace a legitimate negative row maximum. Row 2 is all fill: torch maps
+    # all -inf to NaN and finite fills to uniform.
+    fill_val = torch.finfo(dtype).min if fill == "min" else fill
+    x = torch.full((3, N), fill_val, dtype=dtype, device="cuda")
     kept = -200 - torch.arange(8, device="cuda", dtype=dtype)
     x[0, :8] = kept
     x[1, -8:] = kept
-    # The third row is fully masked: torch returns NaNs only for that row.
     ref = F.softmax(x.float(), dim=-1).to(dtype)
     torch.testing.assert_close(
-        softmax_fwd(x), ref, atol=0, rtol=TOLERANCES[dtype][1], equal_nan=True
+        softmax_fwd(x),
+        ref,
+        atol=0,
+        rtol=TOLERANCES[dtype][1],
+        equal_nan=(fill == -torch.inf),
     )
 
 

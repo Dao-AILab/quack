@@ -201,8 +201,8 @@ class Softmax(ReductionBase):
             )
             log2_e = math.log2(math.e)
             max_x_safe = Float32(0.0) if max_x == -Float32.inf else max_x
-            # Scale before subtracting so the per-element op compiles to a single FFMA.
-            exp_x = cute.math.exp2(x * log2_e - (max_x_safe * log2_e), fastmath=True)
+            # Subtract before scaling (see online_softmax_reduce).
+            exp_x = cute.math.exp2((x - max_x_safe) * log2_e, fastmath=True)
             denom = row_reduce(
                 exp_x,
                 cute.ReductionOp.ADD,

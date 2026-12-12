@@ -372,6 +372,19 @@ def row_reduce(
 
 
 @cute.jit
+def _sum_packed_f32x2(v: cute.TensorSSA) -> Float32:
+    """Pairwise packed FADD2 sum reduction (4-way ILP) for SM100/SM110."""
+    n = const_expr(cute.size(v.shape))
+    acc0 = (v[0], v[1])
+    acc1 = (v[2], v[3])
+    for i in cutlass.range_constexpr(4, n, 4):
+        acc0 = cute.arch.add_packed_f32x2(acc0, (v[i], v[i + 1]))
+        acc1 = cute.arch.add_packed_f32x2(acc1, (v[i + 2], v[i + 3]))
+    acc0 = cute.arch.add_packed_f32x2(acc0, acc1)
+    return acc0[0] + acc0[1]
+
+
+@cute.jit
 def online_softmax_reduce(
     x: cute.TensorSSA,
     threads_per_row: cutlass.Constexpr[int],
@@ -396,11 +409,55 @@ def online_softmax_reduce(
     log2_e = math.log2(math.e)
     # Guard all-masked / empty-CTA warps where max_x == -inf: subtracting -inf
     # from -inf would produce NaN and poison the block/cluster reduction.
-    # Scale before subtracting so the per-element op compiles to a single FFMA.
+    # Subtract before scaling: the FFMA form x * log2_e - max_x * log2_e rounds
+    # max_x * log2_e, an error that grows with |max_x| (up to 2^9 for a -1e10 mask
+    # fill), so exp2 of a masked warp overflows to inf and inf * 0 = NaN.
     max_x_safe = Float32(0.0) if max_x == -Float32.inf else max_x
-    exp_x = cute.math.exp2(x * log2_e - (max_x_safe * log2_e), fastmath=True)
+    arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+    use_f32x2 = const_expr(arch.major in (10, 11))
+    n = const_expr(cute.size(x.shape))
+    if const_expr(not return_exp_x and n >= 4 and n % 4 == 0):
+        # Fuse (x - max) * log2_e -> exp2 -> 4-way ILP accumulation (packed FADD2/FMUL2
+        # on SM100/SM110) so loss-only CE breaks the serial FADD chain and keeps regs low.
+        exp_x = None
+        if const_expr(use_f32x2):
+            neg_max = -max_x_safe
+            for i in cutlass.range_constexpr(0, n, 4):
+                d0 = cute.arch.add_packed_f32x2((x[i], x[i + 1]), (neg_max, neg_max))
+                d1 = cute.arch.add_packed_f32x2((x[i + 2], x[i + 3]), (neg_max, neg_max))
+                s0 = cute.arch.mul_packed_f32x2(d0, (log2_e, log2_e))
+                s1 = cute.arch.mul_packed_f32x2(d1, (log2_e, log2_e))
+                e0 = (cute.math.exp2(s0[0], fastmath=True), cute.math.exp2(s0[1], fastmath=True))
+                e1 = (cute.math.exp2(s1[0], fastmath=True), cute.math.exp2(s1[1], fastmath=True))
+                if const_expr(i == 0):
+                    acc0, acc1 = e0, e1
+                else:
+                    acc0 = cute.arch.add_packed_f32x2(acc0, e0)
+                    acc1 = cute.arch.add_packed_f32x2(acc1, e1)
+            acc0 = cute.arch.add_packed_f32x2(acc0, acc1)
+            local_sum = acc0[0] + acc0[1]
+        else:
+            for i in cutlass.range_constexpr(0, n, 4):
+                e0 = cute.math.exp2((x[i] - max_x_safe) * log2_e, fastmath=True)
+                e1 = cute.math.exp2((x[i + 1] - max_x_safe) * log2_e, fastmath=True)
+                e2 = cute.math.exp2((x[i + 2] - max_x_safe) * log2_e, fastmath=True)
+                e3 = cute.math.exp2((x[i + 3] - max_x_safe) * log2_e, fastmath=True)
+                if const_expr(i == 0):
+                    a0, a1, a2, a3 = e0, e1, e2, e3
+                else:
+                    a0 = a0 + e0
+                    a1 = a1 + e1
+                    a2 = a2 + e2
+                    a3 = a3 + e3
+            local_sum = (a0 + a1) + (a2 + a3)
+    else:
+        exp_x = cute.math.exp2((x - max_x_safe) * log2_e, fastmath=True)
+        if const_expr(use_f32x2 and n >= 4 and n % 4 == 0):
+            local_sum = _sum_packed_f32x2(exp_x)
+        else:
+            local_sum = exp_x.reduce(cute.ReductionOp.ADD, init_val=0.0, reduction_profile=0)
     sum_exp_x = cute.arch.warp_reduction(
-        exp_x.reduce(cute.ReductionOp.ADD, init_val=0.0, reduction_profile=0),
+        local_sum,
         operator.add,
         threads_in_group=min(threads_per_row, cute.arch.WARP_SIZE),
     )
