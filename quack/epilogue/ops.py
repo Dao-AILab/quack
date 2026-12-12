@@ -23,7 +23,7 @@ from typing import NamedTuple, Optional
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as blackwell_helpers
-from cutlass import Boolean, Float32, Int32, Uint32, const_expr
+from cutlass import Boolean, Float32, Int32, Int64, Uint32, Uint64, const_expr
 from cutlass.cute.nvgpu import warp
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
@@ -3704,6 +3704,7 @@ class ColVecSelect(EpiOp):
             ctx.varlen_manager.len_m(ctx.batch_idx) - ctx.tile_coord_mnkl[0] * ctx.tile_M,
             ctx.tile_M,
         )
+        n_total = ctx.varlen_manager.len_n()
         n_off = ctx.tile_coord_mnkl[1] * ctx.tile_N
         epi_shape = cute.zipped_divide(
             cute.make_layout((ctx.tile_M, ctx.tile_N)), ctx.epi_tile
@@ -3729,7 +3730,19 @@ class ColVecSelect(EpiOp):
         )
         tMask = cute.make_rmem_tensor(1, Uint32)
         tRel0 = cute.make_rmem_tensor(n_slots, Int32)
-        return (smem_tensor, tDrRef, tDcD, gVec, limit_m, n_off, tMask, tRel0, n_epi, step_n)
+        return (
+            smem_tensor,
+            tDrRef,
+            tDcD,
+            gVec,
+            limit_m,
+            n_total,
+            n_off,
+            tMask,
+            tRel0,
+            n_epi,
+            step_n,
+        )
 
     @cute.jit
     def begin_loop(self, gemm, state, epi_coord):
@@ -3739,7 +3752,20 @@ class ColVecSelect(EpiOp):
 
     @cute.jit
     def fn_sink_flush(self, gemm, state, frag):
-        sIdx, ref_frag, coords, gVec, limit_m, n_off, tMask, tRel0, n_epi, step_n, epi_coord = state
+        (
+            sIdx,
+            ref_frag,
+            coords,
+            gVec,
+            limit_m,
+            n_total,
+            n_off,
+            tMask,
+            tRel0,
+            n_epi,
+            step_n,
+            epi_coord,
+        ) = state
         ref = ref_frag.layout
         frag_g = layout_utils.convert_layout_zero_stride(frag, ref)
         coords_g = layout_utils.convert_layout_zero_stride(coords, ref)
@@ -3770,14 +3796,21 @@ class ColVecSelect(EpiOp):
             # rows every subtile, so it recomputes every time and the
             # mask degenerates to a per-subtile test — still correct).
             n_base0 = coords_g[0, 0][1] + n_off - epi_n * step_n
+            u_idx_ty = Uint64 if const_expr(sIdx.element_type == Int64) else Uint32
+            u_n_total = u_idx_ty(n_total)
             mask = Uint32(0)
             for si in cutlass.range_constexpr(n_slots):
                 offs = [cute.crd2idx((si, j), lay_n) for j in range(n_aliased)]
                 assert max(offs) < step_n, f"ColVecSelect: {max(offs)=} >= {step_n=}"
                 row = coords_g[si, 0][0]
-                # OOB rows hold garbage indices (predicated g2s copy):
-                # bake the row bound in as a value nothing can hit.
-                t_rel = Int32(cutlass.select_(row < limit_m, Int32(sIdx[row]) - n_base0, -1))
+                idx_raw = sIdx[row]
+                # OOB rows hold garbage indices (predicated g2s copy), and labels
+                # outside [0, N) — including int64 values whose low 32 bits alias
+                # a class, or indices in a ragged last N-tile tail — must not hit.
+                # Unsigned compare in idx_raw's own width catches < 0, >= N, and
+                # >= 2**32 before narrowing to Int32.
+                valid_idx = (row < limit_m) & (u_idx_ty(idx_raw) < u_n_total)
+                t_rel = Int32(cutlass.select_(valid_idx, Int32(idx_raw) - n_base0, -1))
                 tRel0[si] = t_rel
                 e = t_rel // step_n
                 w = t_rel - e * step_n
