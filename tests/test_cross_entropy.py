@@ -158,7 +158,8 @@ def test_cross_entropy_extreme_values(input_dtype, use_compile):
 def test_cross_entropy_fully_masked_row(input_dtype, fill, case):
     """A row where every logit is the mask fill (row 0; row 1 is a normal row).
     ``padding``: its target is ignore_index, so loss and dx must be exactly 0.
-    ``target``: a real target; the fused forward's dx is softmax - onehot.
+    ``target``: a real target; the fused forward's dx is softmax - onehot, and
+    the loss is torch's (log N on the masked row).
     Subtract before scaling by log2_e: the fill times log2_e is rounded (or
     overflows) and made exp2 inf, so these rows came back inf / NaN."""
     fill = torch.finfo(input_dtype).min if fill == "min" else fill
@@ -170,12 +171,20 @@ def test_cross_entropy_fully_masked_row(input_dtype, fill, case):
     dx_ref[torch.arange(2, device="cuda"), tgt.clamp_min(0)] -= 1
     if case == "padding":
         dx_ref[0] = 0
+    loss_ref = F.cross_entropy(x.float(), tgt, reduction="none")
     loss, lse, dx = cross_entropy_fwd(x, tgt, return_lse=True, return_dx=True)
     assert torch.isfinite(loss).all() and torch.isfinite(lse).all(), (loss, lse)
+    torch.testing.assert_close(loss, loss_ref)
     torch.testing.assert_close(dx.double(), dx_ref, atol=1e-2, rtol=1e-2)
     if case == "padding":
         assert (loss[0] == 0).item() and (dx[0] == 0).all(), "fused: loss, dx = 0"
     loss, lse = cross_entropy_fwd(x, tgt, return_lse=True)
+    torch.testing.assert_close(loss, loss_ref)
+    for reduction in ("none", "mean"):
+        torch.testing.assert_close(
+            cross_entropy(x, tgt, reduction=reduction),
+            F.cross_entropy(x.float(), tgt, reduction=reduction),
+        )
     dx = cross_entropy_bwd(x, tgt, torch.ones(2, device="cuda"), lse)
     assert torch.isfinite(dx).all()
     torch.testing.assert_close(dx[1].double(), dx_ref[1], atol=1e-2, rtol=1e-2)

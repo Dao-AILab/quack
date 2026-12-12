@@ -315,8 +315,10 @@ class CrossEntropy(ReductionBase, KernelSpec):
                 if is_owner:
                     if const_expr(mTargetLogit is None):
                         target_logit = Float32(sX[tXsC[0][0], local_col])
-                    lse = max_x + cute.math.log(denom, fastmath=True)
-                    mLoss[row] = mLoss.element_type(target_weight * (lse - target_logit))
+                    # (max - x_t) + log(sum), not lse - x_t: for a row filled with
+                    # -1e10, lse = max + log(sum) rounds back to max and the loss to 0.
+                    loss = (max_x - target_logit) + cute.math.log(denom, fastmath=True)
+                    mLoss[row] = mLoss.element_type(target_weight * loss)
 
         # Compute gradient if mdX is provided
         if const_expr(mdX is not None):
