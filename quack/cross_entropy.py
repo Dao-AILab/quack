@@ -263,8 +263,9 @@ class CrossEntropy(ReductionBase, KernelSpec):
             max_x_safe = Float32(0.0) if max_x == -Float32.inf else max_x
             # Subtract before scaling (see online_softmax_reduce): max_x * log2_e
             # is rounded, and for a row filled with -1e10 or finfo.min that error
-            # (or the overflow to -inf) turns exp2 into inf or NaN.
-            exp_x = cute.math.exp2((x - max_x_safe) * log2_e, fastmath=False)
+            # (or the overflow to -inf) turns exp2 into inf or NaN. Same exp2 mode as
+            # softmax, reduce, topk and the backward: exp terms below 2^-126 flush to 0.
+            exp_x = cute.math.exp2((x - max_x_safe) * log2_e, fastmath=True)
             denom = row_reduce(
                 exp_x,
                 cute.ReductionOp.ADD,

@@ -183,6 +183,21 @@ def test_cross_entropy_fully_masked_row(input_dtype, fill, case):
         assert (loss[0] == 0).item() and (dx[0] == 0).all(), "bwd: loss, dx = 0"
 
 
+def test_cross_entropy_dx_subnormal_exp_matches_backward():
+    """The fused forward's exp2 runs in the same ftz mode as the backward, so an
+    exp term below 2^-126 gives the same fp32 dx on both paths (torch keeps the
+    subnormal; the difference is far inside its tolerance)."""
+    x = torch.zeros(1, 8, device="cuda")
+    x[0, 1], x[0, 2] = -95.0, -80.0  # exp terms ~6e-42 (subnormal) and ~2e-35 (normal)
+    tgt = torch.tensor([0], device="cuda")
+    _, lse, dx = cross_entropy_fwd(x, tgt, return_lse=True, return_dx=True)
+    dx_bwd = cross_entropy_bwd(x, tgt, torch.ones(1, device="cuda"), lse)
+    assert dx[0, 1] == dx_bwd[0, 1], (dx[0, 1].item(), dx_bwd[0, 1].item())
+    dx_ref = torch.softmax(x, dim=-1) - torch.nn.functional.one_hot(tgt, 8)
+    torch.testing.assert_close(dx, dx_ref)
+    torch.testing.assert_close(dx_bwd, dx_ref)
+
+
 @pytest.mark.parametrize("use_compile", [False, True])
 def test_cross_entropy_numerical_stability(use_compile):
     """Test that cross entropy is numerically stable."""
