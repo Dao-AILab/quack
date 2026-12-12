@@ -1,8 +1,11 @@
 # Copyright (c) 2026, Tri Dao.
-"""The single torch custom op pair for all epilogue-GEMM objects.
+"""The torch custom ops for all epilogue-GEMM objects.
 
 * ``quack::gemm_epi(str digest, Tensor[] ins, Tensor(a!)[] outs, float[] float_scalars, int[] int_scalars, str meta)``
 * ``quack::gemm_epi_f(str digest, Tensor[] ins, float[] float_scalars, int[] int_scalars, str meta) -> Tensor[]``
+* ``quack::gemm_epi_n``: ``gemm_epi`` for plain calls, served by ``quack.dispatch`` (the
+  kernel is chosen from the call's key at run time and launched natively; see
+  ``_gemm_epi_n_resolve`` and ``docs/dispatch_design.md``).
 
 Key invariants:
 1. ``_parse_meta(meta)`` is ``@functools.lru_cache``d (~0.03 us vs ~150 us uncached).
@@ -16,11 +19,14 @@ Key invariants:
    full precision. (Upstream PyTorch ATen ``custom_op`` unboxes Python ``SymFloat``
    to ``double`` at the C++ schema boundary; callers needing zero Dynamo guard
    recompiles across varying float scalars pass a 1-element CUDA ``Tensor``.)
-5. With reduce sinks (or explicit ``m_bins`` + ``tuned=True``), ``compile_call``
-   buckets dynamic ``M`` through configurable ``m_bins`` via guarded ``<=`` checks
-   and resolves the ``GemmConfig`` through a positional-primitive
-   ``@torch._dynamo.assume_constant_result`` helper so both static and
-   ``dynamic=True`` shapes get fused TorchInductor finalizers.
+5. With reduce sinks (their partials are graph-allocated and shaped by the config), and
+   for calls ``quack::gemm_epi_n`` does not serve with explicit ``m_bins`` +
+   ``tuned=True``, ``compile_call`` buckets dynamic ``M`` through configurable ``m_bins``
+   via guarded ``<=`` checks and resolves the ``GemmConfig`` through a
+   positional-primitive ``@torch._dynamo.assume_constant_result`` helper so both static
+   and ``dynamic=True`` shapes get fused TorchInductor finalizers. A
+   ``quack::gemm_epi_n`` call without sinks decides nothing at trace time: its M bucket
+   is in the key and its config is resolved when the graph runs.
 """
 
 from __future__ import annotations
@@ -46,6 +52,8 @@ from quack.gemm_config import (
 )
 from quack.gemm_runtime.autotune import _sink_slice, select_valid_config
 from quack.gemm_runtime.host import BoundedPlanCache
+from quack.dispatch.key import MAX_POLICY_INTS, MAX_SLOTS
+from quack.dispatch.spec import policy_str
 from quack.gemm_runtime.identity import MODS_BY_DIGEST
 from quack.rounding import RoundingMode
 
@@ -77,8 +85,21 @@ _DTYPE_TO_STR = {
 }
 
 _CFG_FIELDS = tuple(f.name for f in dataclasses.fields(GemmConfig))
-_COMPILE_TUNE_CACHE = BoundedPlanCache(maxsize=4096)
-_GEMM_CPP_DTYPES = (torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2)
+
+
+class _TunedConfigs(BoundedPlanCache):
+    """Tuned configs, by call bucket. ``quack::gemm_epi_n`` caches launch decisions made
+    from them, so forgetting these forgets those: a config is tuned again, not replayed."""
+
+    def clear(self):
+        super().clear()
+        op = globals().get("_GEMM_EPI_N")
+        if op is not None:
+            op.clear()
+
+
+_COMPILE_TUNE_CACHE = _TunedConfigs(maxsize=4096)
+_GEMM_NATIVE_DTYPES = (torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2)
 
 
 def _alloc_sinks(
@@ -134,8 +155,8 @@ def _build_synthetic_operands(
     *,
     fill_randn: bool = False,
 ) -> dict:
-    """Materialize synthetic epilogue operands from ``op_specs`` (shared by bucketed
-    trace-time autotuning and C++ bridge plan resolution)."""
+    """Materialize synthetic epilogue operands from ``op_specs`` (for bucketed
+    trace-time autotuning)."""
     all_ops = {**mod.ops, **{o.name: o for o in mod.extra_ops}}
     epi_args: dict = {}
 
@@ -181,41 +202,15 @@ def _build_synthetic_operands(
     return epi_args
 
 
-def _gemm_tensor_ld(t: torch.Tensor) -> Optional[int]:
-    """Return concrete leading dim (-1 row-major, -2 col-major) or None if non-standard."""
-    from quack.dsl.cpp_spec import is_static
+def _gemm_launch_slots(plan, field_to_caller: dict) -> Optional[tuple]:
+    """How a plan's epilogue and scheduler arguments are fed by a launcher that binds
+    arguments without the Python host (``quack.dispatch``):
+    ``(epi_slots, sched_static)``, or None for a plan such a launcher cannot serve.
 
-    if t.ndim < 2:
-        s = t.stride(-1) if t.ndim == 1 else 1
-        return -1 if (is_static(s) and s == 1) else None
-    s_last, s_prev = t.stride(-1), t.stride(-2)
-    sz_last, sz_prev = t.size(-1), t.size(-2)
-    if is_static(s_last) and s_last == 1:
-        if is_static(sz_last, sz_prev, s_prev) and sz_last == 1 and sz_prev > 1 and s_prev == 1:
-            return -2
-        return -1
-    if is_static(s_prev) and s_prev == 1:
-        return -2
-    return None
-
-
-@functools.lru_cache(maxsize=4096)
-def _build_gemm_cpp_plan_cached(
-    digest: str,
-    locator,
-    dev_idx: int,
-    cfg_t: tuple,
-    a_spec: tuple,
-    b_spec: tuple,
-    c_spec: Optional[tuple],
-    d_spec: Optional[tuple],
-    out_specs: tuple,
-    sink_names: tuple,
-    op_specs: tuple,
-    varlen_m: bool,
-    dynamic_scheduler: bool,
-):
-    """Build (desc, compiled_fn) on minimal aligned synthetic tensors outside FakeTensorMode."""
+    An epilogue slot is ``("const", value)``, ``("tensor", caller name, divisibility,
+    leading dim)`` -- the layout the plan compiled that argument for -- or ``("float" |
+    "int", caller name, default)``.
+    """
     import cutlass
     from quack.epilogue.ops import (
         Scalar,
@@ -227,492 +222,74 @@ def _build_gemm_cpp_plan_cached(
     )
     from quack.gemm_runtime.host import _ops_by_name
 
-    mod = _resolve(digest, locator)
-    build_plan = getattr(mod, "_build_cpp_plan", None)
-    if build_plan is None:
+    if (
+        plan.alias_clone_pairs
+        or plan.staged_split_k
+        or plan.scheduler_uses_semaphore
+        or plan.scheduler_static is None
+        or plan.split_k != 1
+        or plan.use_d_as_c
+    ):
         return None
-    cfg = _tuple_to_cfg(cfg_t)
-    dev = torch.device("cuda", int(dev_idx))
 
-    with torch.no_grad(), _disable_current_modes(), torch.cuda.device(dev):
-        cap = get_device_capacity(dev)
-        if cap[0] < 9 or (cfg.swap_ab and varlen_m):
-            return None
-        # Keep m_syn != n_syn so unpinned row/col vector inference is never ambiguous.
-        m_syn = max(256, cfg.tile_m * cfg.cluster_m)
-        n_syn = max(256, cfg.tile_n * cfg.cluster_n)
-        if n_syn == m_syn:
-            n_syn += max(128, cfg.tile_n * cfg.cluster_n)
-        k_syn, l_syn = 256, 2
-        lead_syn = (l_syn, m_syn) if (a_spec[0] == 3 and not varlen_m) else (m_syn,)
-        vec_l = l_syn if (a_spec[0] == 3 or varlen_m) else 1
+    def _to_plain_const(v: Any) -> Any:
+        if v is None or isinstance(v, (bool, int, float)):
+            return v
+        inner = getattr(v, "value", None)
+        return _to_plain_const(inner) if (inner is not None and inner is not v) else v
 
-        def _mk_2d3d(ndim: int, r: int, c: int, dt_s: str, ld: int) -> torch.Tensor:
-            dt = getattr(torch, dt_s)
-            lead = (l_syn,) if ndim == 3 else ()
-            if ld == -1:
-                return torch.empty((*lead, r, c), device=dev, dtype=dt)
-            return torch.empty((*lead, c, r), device=dev, dtype=dt).mT
-
-        A_syn = _mk_2d3d(a_spec[0], m_syn, k_syn, a_spec[1], a_spec[2])
-        B_syn = _mk_2d3d(b_spec[0], k_syn, n_syn, b_spec[1], b_spec[2])
-        C_syn = (
-            _mk_2d3d(c_spec[0], m_syn, n_syn, c_spec[1], c_spec[2]) if c_spec is not None else None
-        )
-        D_syn = (
-            _mk_2d3d(d_spec[0], m_syn, n_syn, d_spec[1], d_spec[2]) if d_spec is not None else None
-        )
-        cu_syn = (
-            torch.tensor([0, m_syn // 2, m_syn], device=dev, dtype=torch.int32)
-            if varlen_m
-            else None
-        )
-
-        epi_syn = _build_synthetic_operands(mod, op_specs, m_syn, n_syn, vec_l, lead_syn, dev)
-        tile_meta: dict[str, tuple[str, int]] = {
-            spec[0]: (spec[2], spec[5]) for spec in op_specs if spec[1] == "tile"
-        }
-        for name, ndim, dt_s, ld in out_specs:
-            epi_syn[name] = _mk_2d3d(ndim, m_syn, n_syn, dt_s, ld)
-            tile_meta[name] = (dt_s, ld)
-        if sink_names:
-            cta_tm = cta_tile_shape_m(cfg.tile_m, cfg.cluster_m, cap[0], False)
-            for name in sink_names:
-                sop = mod.sinks[name]
-                shape = sop.sink_alloc_shape(
-                    lead_syn,
-                    n_syn,
-                    cta_tm,
-                    cfg.tile_n,
-                    num_seqs=l_syn if (varlen_m and getattr(sop, "folds_m", False)) else None,
-                )
-                epi_syn[name] = sop.sink_alloc_buffer(shape, dev)
-
-        plan, field_to_caller = build_plan(
-            A_syn,
-            B_syn,
-            D_syn,
-            C_syn,
-            cfg=cfg,
-            epi_args=epi_syn,
-            cu_seqlens_m=cu_syn,
-            dynamic_scheduler=dynamic_scheduler,
-        )
-
-        if (
-            plan.alias_clone_pairs
-            or plan.staged_split_k
-            or plan.scheduler_uses_semaphore
-            or plan.scheduler_static is None
-            or plan.split_k != 1
-            or plan.use_d_as_c
-        ):
-            return None
-
-        def _to_plain_const(v: Any) -> Any:
-            if v is None or isinstance(v, (bool, int, float)):
-                return v
-            inner = getattr(v, "value", None)
-            return _to_plain_const(inner) if (inner is not None and inner is not v) else v
-
-        ops_by_field = _ops_by_name(plan.gemm_cls)
-        call_op_map = {name: (conv, key) for name, conv, key in plan.call_ops}
-        epi_fields = plan.gemm_cls.EpilogueArguments._fields
-        if plan.epi_static is not None:
-            epi_slots = tuple(("const", _to_plain_const(v)) for v in plan.epi_static)
-        else:
-            slots = []
-            for fname in epi_fields:
-                if fname not in call_op_map:
-                    slots.append(("const", _to_plain_const(plan.arg_template[fname])))
-                    continue
-                conv, op_key = call_op_map[fname]
-                op_obj = ops_by_field.get(fname)
-                caller_name = field_to_caller.get(fname, fname)
-                if isinstance(op_obj, Scalar):
-                    mode, s_dt = op_obj._decode_host_key(op_key)
-                    if mode == "absent":
-                        slots.append(("const", None))
-                    elif mode == "immediate":
-                        is_int_dt = s_dt is not None and issubclass(s_dt, cutlass.Integer)
-                        default_val = _to_plain_const(
-                            getattr(op_obj, "neutral", 0 if is_int_dt else 0.0)
-                        )
-                        slots.append(("int" if is_int_dt else "float", caller_name, default_val))
-                    else:
-                        return None
-                elif isinstance(op_obj, (TileLoad, TileStore)) and conv is None:
-                    dt_s, ld = tile_meta[caller_name]
-                    tdiv = max(1, 16 // getattr(torch, dt_s).itemsize)
-                    slots.append(("tensor", caller_name, tdiv, ld))
-                elif isinstance(op_obj, VecLoad) and conv is None:
-                    slots.append(("tensor", caller_name, 4, -1))
-                elif isinstance(op_obj, (VecReduce, ScalarReduce)) and conv is None:
-                    slots.append(("tensor", caller_name, 1, -1))
+    ops_by_field = _ops_by_name(plan.gemm_cls)
+    call_op_map = {name: (conv, key) for name, conv, key in plan.call_ops}
+    epi_fields = plan.gemm_cls.EpilogueArguments._fields
+    if plan.epi_static is not None:
+        epi_slots = tuple(("const", _to_plain_const(v)) for v in plan.epi_static)
+    else:
+        slots = []
+        for fname in epi_fields:
+            if fname not in call_op_map:
+                slots.append(("const", _to_plain_const(plan.arg_template[fname])))
+                continue
+            conv, op_key = call_op_map[fname]
+            op_obj = ops_by_field.get(fname)
+            caller_name = field_to_caller.get(fname, fname)
+            if isinstance(op_obj, Scalar):
+                # Only Scalar's built-in conversion is reproduced by a scalar slot.
+                if type(op_obj).host_call_arg is not Scalar.host_call_arg:
+                    return None
+                mode, s_dt = op_obj._decode_host_key(op_key)
+                if mode == "absent":
+                    slots.append(("const", None))
+                elif mode == "immediate":
+                    is_int_dt = s_dt is not None and issubclass(s_dt, cutlass.Integer)
+                    default_val = _to_plain_const(
+                        getattr(op_obj, "neutral", 0 if is_int_dt else 0.0)
+                    )
+                    slots.append(("int" if is_int_dt else "float", caller_name, default_val))
                 else:
                     return None
-            epi_slots = tuple(slots)
+            elif isinstance(op_obj, (TileLoad, TileStore)) and conv is None:
+                # host_arg_key: (element dtype, "n"- or "m"-major), 16-byte aligned lines.
+                # A reshaped tile (epi_tile_fn) is compiled n-major whatever the key says:
+                # the leading-dim rule of TileStore.host_fake_arg.
+                if not (isinstance(op_key, tuple) and len(op_key) == 2 and op_key[1] in ("n", "m")):
+                    return None
+                tdiv = max(1, 128 // op_key[0].width)
+                n_major = op_key[1] == "n" or getattr(op_obj, "epi_tile_fn", None) is not None
+                slots.append(("tensor", caller_name, tdiv, -1 if n_major else -2))
+            elif isinstance(op_obj, VecLoad) and conv is None:
+                slots.append(("tensor", caller_name, 4, -1))
+            elif isinstance(op_obj, (VecReduce, ScalarReduce)) and conv is None:
+                slots.append(("tensor", caller_name, 1, -1))
+            else:
+                return None
+        epi_slots = tuple(slots)
 
-        sched_static = tuple(_to_plain_const(v) for v in plan.scheduler_static)
-        if not all(v is None or isinstance(v, (bool, int, float)) for v in sched_static) or not all(
-            s[0] != "const" or s[1] is None or isinstance(s[1], (bool, int, float))
-            for s in epi_slots
-        ):
-            return None
-        return (bool(cfg.swap_ab), epi_slots, sched_static), plan.compiled_fn
-
-
-@torch._dynamo.assume_constant_result
-def _resolve_gemm_cpp_plan(*args):
-    from quack.torch_ffi import warn_plan_fallback
-
-    try:
-        res = _build_gemm_cpp_plan_cached(*args)
-    except Exception as exc:
-        warn_plan_fallback(f"gemm_cpp({args[0][:8]})", exc)
-        return None
-    return None if res is None else res[0]
-
-
-def _get_gemm_cpp_compiled_fn(*args):
-    res = _build_gemm_cpp_plan_cached(*args)
-    if res is None:
-        raise RuntimeError("quack: cached GEMM C++ plan unavailable")
-    return res[1]
-
-
-def _try_gemm_epi_cpp(
-    mod,
-    A,
-    B,
-    C,
-    *,
-    out,
-    out_dtype,
-    store_d,
-    cfg,
-    tuned,
-    dynamic_scheduler,
-    cu_seqlens_m,
-    operands,
-    out_names,
-    scratch_sink_names,
-    caller_sink_names,
-    all_ops_by_name,
-    lead,
-    n_gemm,
-    cap,
-    num_seqs,
-    split_k,
-    allow_oversized_sinks: bool,
-):
-    """Try dispatching a compiled GEMM directly through C++ ``quack_c`` (zero Python/GIL).
-
-    Resolves the plan from metadata BEFORE allocating outputs/sinks so declines emit
-    zero dead allocations into the FX graph. Returns ``(out_dict, partials, cta_tile_m)``
-    on success, or ``None`` to fall back to ``quack::gemm_epi`` / ``quack::gemm_epi_f``.
-    """
-    from quack.torch_ffi import _tensor_div_ok, arg, can_launch, is_static, to_static, try_launch
-
-    if not can_launch() or getattr(mod, "_build_cpp_plan", None) is None:
-        return None
-    # Preserve functional gemm_epi_f autograd error when called directly under grad mode
-    # with requires_grad inputs (autograd.Function.forward runs with grad disabled).
-    if torch.is_grad_enabled() and any(
-        t.requires_grad
-        for t in (A, B, C, *(v for v in operands.values() if isinstance(v, torch.Tensor)))
-        if t is not None
+    sched_static = tuple(_to_plain_const(v) for v in plan.scheduler_static)
+    if not all(v is None or isinstance(v, (bool, int, float)) for v in sched_static) or not all(
+        s[0] != "const" or s[1] is None or isinstance(s[1], (bool, int, float)) for s in epi_slots
     ):
         return None
-    if (
-        cap < 9
-        or mod.mode != "element"
-        or A.ndim not in (2, 3)
-        or B.ndim not in (2, 3)
-        or A.dtype not in _GEMM_CPP_DTYPES
-        or B.dtype != A.dtype
-        or (C is not None and C.dtype not in _GEMM_CPP_DTYPES)
-    ):
-        return None
-    varlen_m = cu_seqlens_m is not None
-    if varlen_m:
-        if (
-            cu_seqlens_m.ndim != 1
-            or cu_seqlens_m.dtype != torch.int32
-            or A.ndim != 2
-            or B.ndim != 3
-            or not (is_static(A.stride(-1)) and A.stride(-1) == 1)
-        ):
-            return None
-        if is_static(B.shape[0], num_seqs):
-            if B.shape[0] != num_seqs:
-                return None
-        else:
-            torch._check(B.shape[0] == num_seqs)
-    elif A.ndim != B.ndim or (C is not None and C.ndim != A.ndim):
-        return None
-    if is_static(A.shape[-1]) and A.shape[-1] == 0:
-        return None
-
-    # Only use C++ dispatch when config is already resolved at trace time (explicit
-    # config=, tuned=False, sinks, or m_bins+tuned) — never inject new M-bucket guards.
-    if cfg is None:
-        if tuned:
-            return None
-        default_cfg_fn = getattr(mod, "_default_cpp_config", None)
-        if default_cfg_fn is not None:
-            cfg = default_cfg_fn(A, B, C, operands, varlen_m, cap)
-        else:
-            from quack.gemm_runtime.autotune import has_packed_fp4_out
-
-            packed_out_cpp = out_dtype == torch.float4_e2m1fn_x2 or has_packed_fp4_out(
-                (out or {}).values()
-            )
-            cfg = select_valid_config(
-                mod,
-                A.device,
-                lead[-1],
-                n_gemm,
-                scratch_sink_names + caller_sink_names,
-                A=A,
-                B=B,
-                varlen_m=varlen_m,
-                packed_out=packed_out_cpp,
-                b_kn=cap >= 9,
-                lead=lead,
-                num_seqs=num_seqs,
-                operands=operands,
-                device_capacity=cap,
-            )
-
-    eff_sk = cfg.split_k if split_k is None else split_k
-    if not is_static(eff_sk) or to_static(eff_sk) != 1 or (cfg.swap_ab and varlen_m):
-        return None
-    if not is_static(dynamic_scheduler):
-        return None
-    dynamic_scheduler_b = bool(to_static(dynamic_scheduler))
-    if (dynamic_scheduler_b or cfg.is_dynamic_persistent) and cap <= 9:
-        return None
-
-    a_ld = _gemm_tensor_ld(A)
-    b_ld = _gemm_tensor_ld(B)
-    c_ld = _gemm_tensor_ld(C) if C is not None else None
-    if a_ld is None or b_ld is None or (C is not None and c_ld is None):
-        return None
-    for t, ld in ((A, a_ld), (B, b_ld), (C, c_ld)):
-        if t is not None and not _tensor_div_ok(t, max(1, 16 // t.element_size()), ld):
-            return None
-
-    # Validate caller-provided outputs & sinks and build metadata specs BEFORE allocating
-    eff_dt = out_dtype if out_dtype is not None else A.dtype
-    if eff_dt not in _DTYPE_TO_STR or eff_dt == torch.float4_e2m1fn_x2:
-        return None
-    exp_ndim = len(lead) + 1
-    exp_shape = (*lead, n_gemm)
-
-    def _out_spec(buf: Optional[torch.Tensor]) -> Optional[tuple]:
-        if buf is None:
-            return (exp_ndim, _DTYPE_TO_STR[eff_dt], -1)
-        if buf.ndim != exp_ndim or buf.dtype not in _DTYPE_TO_STR:
-            return None
-        if buf.dtype == torch.float4_e2m1fn_x2:
-            return None
-        for got, exp in zip(buf.shape, exp_shape):
-            if is_static(got, exp):
-                if got != exp:
-                    return None
-            else:
-                torch._check(got == exp)
-        ld = _gemm_tensor_ld(buf)
-        if ld is None or (varlen_m and ld != -1):
-            return None
-        if not _tensor_div_ok(buf, max(1, 16 // buf.element_size()), ld):
-            return None
-        return (buf.ndim, _DTYPE_TO_STR[buf.dtype], ld)
-
-    d_spec = _out_spec(out.get("D") if out else None) if store_d else None
-    if store_d and d_spec is None:
-        return None
-    out_specs = []
-    for name in out_names:
-        ospec = _out_spec(out.get(name) if out else None)
-        if ospec is None:
-            return None
-        out_specs.append((name, *ospec))
-
-    cta_tile_m = cta_tile_shape_m(cfg.tile_m, cfg.cluster_m, cap, False)
-    all_sinks = scratch_sink_names + caller_sink_names
-    for name in caller_sink_names:
-        buf = operands[name]
-        sop = mod.sinks[name]
-        alloc = getattr(sop, "sink_alloc_shape", None)
-        if alloc is None:
-            return None
-        need = alloc(
-            lead,
-            n_gemm,
-            cta_tile_m,
-            cfg.tile_n,
-            num_seqs=num_seqs if getattr(sop, "folds_m", False) else None,
-        )
-        if buf.ndim != len(need):
-            return None
-        for g, e in zip(buf.shape, need):
-            if not is_static(g, e):
-                return None
-            if allow_oversized_sinks:
-                if g < e:
-                    return None
-            elif g != e:
-                return None
-
-    op_specs = []
-    for k, v in sorted(operands.items()):
-        if v is None or k in mod.sinks:
-            continue
-        op_def = all_ops_by_name.get(k)
-        if isinstance(v, torch.Tensor):
-            if op_def is not None:
-                port = op_def.fn_port
-            else:
-                from quack.epilogue.frontend import _infer_kind
-
-                try:
-                    port = _infer_kind(k, v, lead[-1], n_gemm, varlen_m)
-                except Exception:
-                    return None
-            ld = _gemm_tensor_ld(v)
-            if port not in ("row", "col", "tile") or ld is None or v.dtype not in _DTYPE_TO_STR:
-                return None
-            op_specs.append((k, port, _DTYPE_TO_STR[v.dtype], "tensor", v.ndim, ld))
-        elif isinstance(v, (bool, torch.SymBool)):
-            if not is_static(v):
-                return None
-            op_specs.append((k, "const", "", bool(to_static(v)), 0, -1))
-        elif isinstance(v, (int, float, torch.SymInt, torch.SymFloat, numbers.Real)):
-            if is_static(v):
-                v_static = to_static(v)
-                if op_def is not None and op_def.is_inactive_value(v_static):
-                    continue
-                if op_def is not None and op_def.host_arg_form(v_static) == "Const":
-                    return None
-            is_int = isinstance(v, (int, torch.SymInt, numbers.Integral)) and (
-                op_def is None or getattr(op_def, "dtype", None) == Int32
-            )
-            op_specs.append(
-                (
-                    k,
-                    "scalar",
-                    "int32" if is_int else "float32",
-                    "immediate_int" if is_int else "immediate",
-                    0,
-                    -1,
-                )
-            )
-        else:
-            return None
-
-    plan_args = (
-        mod.semantic_digest,
-        mod._module_locator(),
-        A.device.index or 0,
-        _cfg_to_tuple(cfg),
-        (A.ndim, _DTYPE_TO_STR[A.dtype], a_ld),
-        (B.ndim, _DTYPE_TO_STR[B.dtype], b_ld),
-        (C.ndim, _DTYPE_TO_STR[C.dtype], c_ld) if C is not None else None,
-        d_spec,
-        tuple(out_specs),
-        all_sinks,
-        tuple(op_specs),
-        varlen_m,
-        dynamic_scheduler_b,
-    )
-    plan_args = to_static(plan_args)
-    plan_desc = _resolve_gemm_cpp_plan(*plan_args)
-    if plan_desc is None:
-        return None
-    swap_ab, epi_slots, sched_static = plan_desc
-
-    # Plan resolved cleanly: allocate outputs & sinks once and emit C++ launch
-    out_dict = mod._alloc_outputs(
-        out,
-        A,
-        B,
-        C,
-        store_d,
-        out_dtype,
-        cu_seqlens_m,
-        None,
-        active_outputs=out_names,
-    )
-    D = out_dict.get("D") if store_d else None
-    partials, caller_sink_outs = _alloc_sinks(
-        mod,
-        scratch_sink_names,
-        caller_sink_names,
-        operands,
-        lead,
-        n_gemm,
-        cta_tile_m,
-        cfg,
-        num_seqs,
-        A.device,
-        allow_oversized_sinks,
-    )
-
-    # Assemble runtime kernel arguments in exact launch_gemm 9-slot order (SM90+ zero-view)
-    A_slot, A_ld_s = (B, b_ld) if swap_ab else (A, a_ld)
-    B_slot, B_ld_s = (A, a_ld) if swap_ab else (B, b_ld)
-    d_ld = d_spec[2] if d_spec is not None else -1
-
-    epi_lookup: dict = dict(operands)
-    for name in out_names:
-        epi_lookup[name] = out_dict[name]
-    for name in scratch_sink_names:
-        epi_lookup[name] = partials[name]
-    for name in caller_sink_names:
-        epi_lookup[name] = caller_sink_outs[name]
-
-    epi_tuple_items = []
-    for slot in epi_slots:
-        skind = slot[0]
-        if skind == "const":
-            epi_tuple_items.append(slot[1])
-        elif skind == "tensor":
-            tv = epi_lookup.get(slot[1])
-            epi_tuple_items.append(
-                None if tv is None else arg(tv, div=slot[2], leading_dim=slot[3])
-            )
-        elif skind == "float":
-            sv = epi_lookup.get(slot[1], slot[2])
-            epi_tuple_items.append(sv if not is_static(sv) else float(to_static(sv)))
-        elif skind == "int":
-            sv = epi_lookup.get(slot[1], slot[2])
-            epi_tuple_items.append(sv if not is_static(sv) else int(to_static(sv)))
-
-    varlen_arg = (arg(cu_seqlens_m, div=4, leading_dim=0), None, None) if varlen_m else None
-    raw_outs = []
-    if D is not None:
-        raw_outs.append(D)
-    raw_outs.extend(out_dict[name] for name in out_names)
-    raw_outs.extend(
-        partials[name] if name in partials else caller_sink_outs[name] for name in all_sinks
-    )
-
-    kernel_args = (
-        arg(A_slot, div=max(1, 16 // A_slot.element_size()), leading_dim=A_ld_s),
-        arg(B_slot, div=max(1, 16 // B_slot.element_size()), leading_dim=B_ld_s),
-        None if D is None else arg(D, div=max(1, 16 // D.element_size()), leading_dim=d_ld),
-        None if C is None else arg(C, div=max(1, 16 // C.element_size()), leading_dim=c_ld),
-        tuple(epi_tuple_items),
-        sched_static,
-        varlen_arg,
-        None,
-        None,
-    )
-    if not try_launch(_get_gemm_cpp_compiled_fn, plan_args, kernel_args, outs=raw_outs, div=1):
-        return None
-    return out_dict, partials, cta_tile_m
+    return epi_slots, sched_static
 
 
 @functools.lru_cache(maxsize=512)
@@ -743,7 +320,10 @@ def _decode_tensors(tensors: list[torch.Tensor], e8m0_idxs: tuple[int, ...]) -> 
 
 
 def _cfg_to_tuple(cfg: GemmConfig) -> tuple:
-    return tuple(getattr(cfg, name) for name in _CFG_FIELDS)
+    # dynamic=True can symbolize even a closed-over config's integer fields.
+    # They are static launch choices, and repr(meta) needs concrete Python values.
+    fields = (getattr(cfg, name) for name in _CFG_FIELDS)
+    return tuple(v if v is None or isinstance(v, bool) else _realize_int(v) for v in fields)
 
 
 def _tuple_to_cfg(t: tuple) -> GemmConfig:
@@ -979,6 +559,7 @@ def _gemm_epi_impl(
     meta: str,
     *,
     outs_decoded: bool = False,
+    m_bins: Optional[tuple] = None,
 ) -> None:
     m = _parse_meta(meta)
     mod = _resolve(digest, m["locator"])
@@ -1027,6 +608,20 @@ def _gemm_epi_impl(
     from quack.cache.async_compile import wait_pool
 
     with wait_pool():
+        if m_bins is not None and cfg is None and m["tuned"]:
+            aux = {n: out[n] for n in m["out_names"]}
+            cfg, extra_kw["split_k"] = _bucket_config(
+                mod,
+                m,
+                named["A"],
+                named["B"],
+                C,
+                out.get("D"),
+                aux,
+                operands,
+                named.get("cu_seqlens_m"),
+                m_bins,
+            )
         mod(
             named["A"],
             named["B"],
@@ -1290,9 +885,9 @@ def resolve_bucketed_config(
 
     if SFA is not None or not tuned:
         return _fallback()
-    from quack.torch_ffi import _in_strict_bwd_ctx
+    from quack.dsl.dynamo_compat import in_strict_backward_trace
 
-    if _in_strict_bwd_ctx():
+    if in_strict_backward_trace():
         return _fallback()
 
     is_fn_mod = getattr(mod, "swap_at_trace", True)
@@ -1393,6 +988,430 @@ def resolve_bucketed_config(
     return _tuple_to_cfg(res_t[:-1]), int(res_t[-1])
 
 
+# ---------------------------------------------------------------------------
+# Native dispatch (quack.dispatch): the GEMM launch decision as a pure function of the
+# call's key, evaluated at run time. ``compile_call`` only emits the op.
+# ---------------------------------------------------------------------------
+
+
+def _key_ld(t) -> Optional[int]:
+    """Leading dim (-1 row-major, -2 col-major) of a ``TensorKey``, or None."""
+    if t.ndim < 2:
+        return -1 if (t.ndim == 0 or t.stride1(-1)) else None
+    if t.stride1(-1):
+        if not t.is_dynamic(-1) and t.size(-1) == 1 and t.stride1(-2):
+            # (m, 1) with unit stride on dim -2: col-major iff m > 1.
+            if t.is_dynamic(-2):
+                return None
+            return -2 if t.size(-2) > 1 else -1
+        return -1
+    return -2 if t.stride1(-2) else None
+
+
+def _key_stand_in(t, m: int, dev: torch.device) -> torch.Tensor:
+    """A tensor with a ``TensorKey``'s dtype and shape (every dynamic dim read as ``m``)
+    whose strides are 1 exactly where the key's are and 0 elsewhere. Planning reads
+    metadata only -- extents, and which dims have unit stride -- so it classifies the
+    stand-in's layout as it would the real tensor's, at the cost of a line of memory."""
+    shape = [m if t.is_dynamic(d) else t.size(d) for d in range(t.ndim)]
+    strides = [int(t.stride1(d)) for d in range(t.ndim)]
+    line = 1 + sum((n - 1) * s for n, s in zip(shape, strides))
+    return torch.empty(line, device=dev, dtype=t.dtype).as_strided(shape, strides)
+
+
+def _sink_m_dims(sop) -> Optional[tuple]:
+    """The dims (negative indices) of a sink's buffer that are M itself, or None when the
+    sink ties M down otherwise -- per-M-tile partials, ``check_oob=False`` over M, or a
+    sink that does not say -- so that it can only be validated against an exact M."""
+    if getattr(sop, "folds_m", False) and getattr(sop, "check_oob", True) is False:
+        return None
+    return sop.sink_m_dims()
+
+
+def _dyn_m_bins(dyn: str) -> tuple:
+    """M's bin edges from a call's dim policies: every record is M's, and no record (or a
+    FREE one) means no bucketing."""
+    from quack.dispatch.key import parse_policies
+
+    recs = parse_policies(dyn)
+    return recs[0][2] if recs else ()
+
+
+def _bucket_config(mod, m, A, B, C, D, epi_out, operands, cu, m_bins) -> tuple:
+    """``(config, split_k)`` of a tuned ``quack::gemm_epi_n`` call without a config: tuned
+    once per M bucket (N and K exact). resolve() asks with stand-ins and the body with
+    the real tensors; both get the same answer from the tuned-config cache."""
+    return resolve_bucketed_config(
+        mod,
+        A,
+        B,
+        C,
+        out=epi_out if D is None else {"D": D, **epi_out},
+        store_d=m["store_d"],
+        tuned=True,
+        dynamic_scheduler=bool(m.get("dynamic_scheduler", False)),
+        cu_seqlens_m=cu,
+        operands=operands,
+        m_bins=m_bins,
+        active_outputs=tuple(m["out_names"]),
+        split_k=m.get("split_k", 1),
+        split_k_mode=m.get("split_k_mode", SplitKMode.SERIAL),
+        bucket_nk=False,
+    )
+
+
+_NATIVE_INS = ("A", "B", "C", "cu_seqlens_m")  # besides the epilogue operands (op__*)
+
+
+def _gemm_epi_n_resolve(k):
+    """Launch recipe for a GEMM call from its key (see ``quack.dispatch``).
+
+    The key is turned into stand-in tensors of the call's shape and layout and the mod's
+    own planner runs on them, so the call is validated as eager validates it. Checked
+    here is what planning cannot see: aliasing, the layout contract of every bound
+    tensor, and that the only dynamic extent is M. Everything else is BODY: the
+    ordinary Python GEMM (``_gemm_epi_impl``), which also reports errors.
+    """
+    from quack.dispatch import BODY, Launch, arg as op_arg, scalar as op_scalar
+
+    m = _parse_meta(k.meta)
+    mod = _resolve(k.digest, m["locator"])
+    build_plan = getattr(mod, "_build_launch_plan", None)
+    out_names, sink_names = tuple(m["out_names"]), tuple(m["sink_names"])
+    outs_order = (*(("D",) if m["store_d"] else ()), *out_names, *sink_names)
+    if (
+        build_plan is None
+        or mod.mode != "element"
+        or len(k.outs) != len(outs_order)
+        or any(n not in _NATIVE_INS and not n.startswith("op__") for n in m["ins_names"])
+        or m["e8m0_ins"]
+        or m["e8m0_outs"]
+        or m["mut_op_names"]
+        or m["c_aliases_d"]
+        or m["concat_layout"]
+        or m["transform"]
+        or m["add_to_output"]
+        or m["rounding_mode"] != int(RoundingMode.RN)
+    ):
+        return BODY
+    ins = dict(zip(m["ins_names"], k.ins))
+    outs = dict(zip(outs_order, k.outs))
+    ins_idx = {n: i for i, n in enumerate(ins)}
+    A, B, C, cu, D = ins["A"], ins["B"], ins.get("C"), ins.get("cu_seqlens_m"), outs.get("D")
+    operands = {n[4:]: t for n, t in ins.items() if n.startswith("op__")}
+    epi_outs = {n: outs[n] for n in (*out_names, *sink_names)}
+    tensors = (*k.ins, *k.outs)
+    varlen, batched = cu is not None, A.ndim == 3
+    lds = {id(t): _key_ld(t) for t in (A, B, C, D) if t is not None}
+
+    # Layout and aliasing: an output may share storage with nothing, and each of A, B, C
+    # and D is row- or column-major with 16-byte aligned lines (epilogue tensors are
+    # checked against their slots below).
+    core = [t for t in (A, B, C, D) if t is not None]
+    if (
+        any(t.empty for t in tensors)
+        or any(t.alias is not None for t in k.outs)
+        or any(
+            lds[id(t)] is None or not t.fits(max(1, 16 // t.dtype.itemsize), lds[id(t)])
+            for t in core
+        )
+        or A.dtype not in _GEMM_NATIVE_DTYPES
+        or B.dtype != A.dtype
+        or (C is not None and C.dtype not in _GEMM_NATIVE_DTYPES)
+        or any(
+            t.dtype not in _DTYPE_TO_STR or t.dtype == torch.float4_e2m1fn_x2
+            for t in (*k.outs, *operands.values())
+        )
+    ):
+        return BODY
+
+    # Extents: only M -- A's row dim, and the dims equal to it -- may be dynamic.
+    m_dyn = A.is_dynamic(-2)
+    if any(
+        t.is_dynamic(d) and not (m_dyn and t is not B and t is not cu and t.same_size(d, A, -2))
+        for t in tensors
+        for d in range(t.ndim)
+    ) or any(A.is_dynamic(d) for d in range(A.ndim) if d != A.ndim - 2):
+        return BODY
+    if varlen:
+        if (A.ndim, B.ndim, cu.ndim) != (2, 3, 1) or cu.dtype != torch.int32:
+            return BODY
+        if cu.size(0) != B.size(0) + 1 or not cu.fits(4, 0):
+            return BODY  # B is indexed by sequence: the body rejects a wrong count
+        if lds[id(A)] != -1 or (D is not None and lds[id(D)] != -1):
+            return BODY
+    elif A.ndim not in (2, 3) or B.ndim != A.ndim or (batched and A.size(0) != B.size(0)):
+        return BODY
+    if not A.same_size(-1, B, -2) or any(
+        t.ndim != A.ndim
+        or not t.same_size(-2, A, -2)
+        or not t.same_size(-1, B, -1)
+        or (batched and not t.same_size(0, A, 0))
+        for t in (C, D)
+        if t is not None
+    ):
+        return BODY
+    if m_dyn and any(_sink_m_dims(mod.sinks[n]) is None for n in sink_names):
+        return BODY  # this sink's geometry is tied to M: only an exact M can be validated
+
+    dev = torch.device("cuda", A.device)
+    cap = get_device_capacity(dev)[0]
+    cfg = _tuple_to_cfg(m["config"]) if m["config"] is not None else None
+    if cap < 9 or (cfg is None and sink_names):  # partials are shaped by the config
+        return BODY
+    dyn_sched = bool(m.get("dynamic_scheduler", False))
+    const_ops, float_names, int_names = m["const_ops"], m["float_names"], m["int_names"]
+    all_ops = {**mod.ops, **{o.name: o for o in mod.extra_ops}}
+
+    def stand_ins(m_syn: int):
+        """The call with each tensor replaced by its stand-in (M read as ``m_syn``) and
+        each launch-time scalar by a value that keeps its op active."""
+        mk = lambda t: None if t is None else _key_stand_in(t, m_syn, dev)
+        epi = {n: v for n, v in const_ops.items() if v is not None}
+        epi.update({n: mk(t) for n, t in operands.items()})
+        for names, v in ((float_names, 2.0), (int_names, 1)):
+            for n in names:
+                inactive = n in all_ops and all_ops[n].is_inactive_value(v)
+                epi[n] = v + 1 if inactive else v
+        cu_s = None
+        if varlen:
+            cu_s = torch.linspace(0, m_syn, cu.size(0), device=dev).to(torch.int32)
+        return mk(A), mk(B), mk(C), mk(D), cu_s, epi, {n: mk(t) for n, t in epi_outs.items()}
+
+    with torch.no_grad(), _disable_current_modes(), torch.cuda.device(dev):
+        if cfg is None:
+            # Policy is a function of M's class: evaluate it at the class representative.
+            A_s, B_s, C_s, D_s, cu_s, epi, epi_out = stand_ins(A.rep(-2))
+            if m["tuned"]:
+                cfg, eff_sk = _bucket_config(
+                    mod, m, A_s, B_s, C_s, D_s, epi_out, epi, cu_s, _dyn_m_bins(k.dyn)
+                )
+                if eff_sk != 1:
+                    return BODY
+            else:
+                default_cfg_fn = getattr(mod, "_default_launch_config", None)
+                lead = mod._lead_shape(A_s, cu_s, None)
+                cfg = (
+                    default_cfg_fn(A_s, B_s, C_s, epi, varlen, cap)
+                    if default_cfg_fn is not None
+                    else select_valid_config(
+                        mod,
+                        dev,
+                        lead[-1],
+                        B_s.shape[-1],
+                        (),
+                        A=A_s,
+                        B=B_s,
+                        varlen_m=varlen,
+                        lead=lead,
+                        num_seqs=cu.size(0) - 1 if varlen else None,
+                        operands=epi,
+                        device_capacity=cap,
+                    )
+                )
+        split_k = m.get("split_k", 1)
+        if (cfg.split_k if split_k is None else split_k) != 1 or (cfg.swap_ab and varlen):
+            return BODY
+        if (dyn_sched or cfg.is_dynamic_persistent) and cap <= 9:
+            return BODY
+
+        # Plan the stand-in call. A dynamic M is planned at a size no exact extent of the
+        # call equals, so that a dim which should have been M cannot pass for it.
+        if m_dyn:
+            m_plan = A.rep(-2) if m["config"] is None else max(256, cfg.tile_m * cfg.cluster_m)
+            exact = {t.size(d) for t in tensors for d in range(t.ndim) if not t.is_dynamic(d)}
+            while m_plan in exact:
+                m_plan += 1
+        else:
+            m_plan = A.size(-2)
+        A_s, B_s, C_s, D_s, cu_s, epi, epi_out = stand_ins(m_plan)
+        try:
+            plan, field_to_caller = build_plan(
+                A_s,
+                B_s,
+                D_s,
+                C_s,
+                cfg=cfg,
+                epi_args={**epi, **epi_out},
+                cu_seqlens_m=cu_s,
+                dynamic_scheduler=dyn_sched,
+            )
+        except ValueError:
+            return BODY  # not a valid call: the body reports it, with the real tensors
+    epi_keys = {**operands, **epi_outs}
+    slots = _gemm_launch_slots(plan, field_to_caller)
+    if slots is None:
+        return BODY
+    epi_slots, sched_static = slots
+
+    bound = {n: op_arg("ins", ins_idx["op__" + n]) for n in operands}
+    bound.update({n: op_arg("outs", j) for j, n in enumerate(outs_order) if n != "D"})
+    epi_args = []
+    for slot in epi_slots:
+        kind, name = slot[0], slot[1]
+        if kind == "const":
+            epi_args.append(name)
+        elif kind == "tensor":
+            if name in bound and not epi_keys[name].fits(slot[2], slot[3]):
+                return BODY
+            epi_args.append(bound.get(name))
+        else:
+            # A launch-time scalar travels in the list its *value* chose; the kernel's
+            # parameter type is the slot's.
+            want = float if kind == "float" else int
+            if name in float_names:
+                cast = None if want is float else want
+                epi_args.append(op_scalar("float_scalars", float_names.index(name), cast))
+            elif name in int_names:
+                cast = None if want is int else want
+                epi_args.append(op_scalar("int_scalars", int_names.index(name), cast))
+            elif const_ops.get(name) is not None:
+                epi_args.append(want(const_ops[name]))
+            elif slot[2] is not None:
+                epi_args.append(want(slot[2]))
+            else:
+                return BODY
+    a_b, b_b = op_arg("ins", ins_idx["A"]), op_arg("ins", ins_idx["B"])
+    return Launch(
+        plan.compiled_fn,
+        (
+            b_b if cfg.swap_ab else a_b,
+            a_b if cfg.swap_ab else b_b,
+            op_arg("outs", 0) if D is not None else None,
+            op_arg("ins", ins_idx["C"]) if C is not None else None,
+            tuple(epi_args),
+            tuple(sched_static),
+            (op_arg("ins", ins_idx["cu_seqlens_m"]), None, None) if varlen else None,
+            None,
+            None,
+        ),
+    )
+
+
+def _gemm_epi_n_body(digest, ins, outs, float_scalars, int_scalars, meta, dyn):
+    """Body of ``quack::gemm_epi_n`` (``quack::gemm_epi`` plus per-call dim policies): the
+    ordinary Python GEMM, which also reports unsupported layouts (e.g. a base pointer
+    that is not 16-byte aligned) as eager does. A tuned call is tuned per M bucket here
+    too, as in resolve(), not per exact shape."""
+    _gemm_epi_impl(digest, ins, outs, float_scalars, int_scalars, meta, m_bins=_dyn_m_bins(dyn))
+
+
+def _register_gemm_epi_n():
+    from quack.dispatch import Dispatch
+    from quack.dispatch.runtime import DispatchOp
+
+    return DispatchOp(
+        "quack::gemm_epi_n",
+        "(str digest, Tensor[] ins, Tensor(a2!)[] outs, float[] float_scalars, "
+        "SymInt[] int_scalars, str meta, str dyn) -> ()",
+        Dispatch(
+            _gemm_epi_n_resolve,
+            pass_scalars=("float_scalars", "int_scalars"),
+            policy_arg="dyn",
+        ),
+        _gemm_epi_n_body,
+    )
+
+
+_GEMM_EPI_N = _register_gemm_epi_n()
+
+
+def _gemm_native_ports(
+    mod,
+    A,
+    B,
+    C,
+    *,
+    cu_seqlens_m,
+    operands,
+    all_ops_by_name,
+    lead,
+    n_gemm,
+    split_k,
+    dynamic_scheduler,
+) -> Optional[dict]:
+    """The port ("row" / "col" / "tile") of each tensor operand of a call that
+    ``quack::gemm_epi_n`` serves, or None when it does not serve the call.
+
+    Reads only static call structure (ranks, dtypes, which operands exist, what they
+    mean) -- never strides or pointers, which the key captures at run time.
+    """
+    if getattr(mod, "_build_launch_plan", None) is None:
+        return None
+    varlen = cu_seqlens_m is not None
+    if mod.mode != "element" or A.dtype not in _GEMM_NATIVE_DTYPES or B.dtype != A.dtype:
+        return None
+    if (A.ndim, B.ndim) not in (((2, 3),) if varlen else ((2, 2), (3, 3))):
+        return None
+    if C is not None and C.ndim != A.ndim:
+        return None
+    # split_k=None defers to the config, which resolve() reads.
+    if (split_k is not None and (type(split_k) is not int or split_k != 1)) or type(
+        dynamic_scheduler
+    ) is not bool:
+        return None
+    tensors = {k: v for k, v in operands.items() if isinstance(v, torch.Tensor)}
+    if torch.is_grad_enabled() and any(
+        t.requires_grad for t in (A, B, C, *tensors.values()) if t is not None
+    ):
+        return None  # keep the functional op's autograd error
+    ports = {}
+    for name, v in tensors.items():
+        if name in mod.sinks:
+            continue
+        op_def = all_ops_by_name.get(name)
+        if op_def is not None:
+            port = op_def.fn_port
+        else:
+            from quack.epilogue.frontend import _infer_kind
+
+            try:
+                port = _infer_kind(name, v, lead[-1], n_gemm, varlen)
+            except Exception:
+                return None
+        if port not in ("row", "col", "tile") or v.dtype not in _DTYPE_TO_STR:
+            return None
+        ports[name] = port
+    return ports
+
+
+def _gemm_dim_policies(mod, ports, ins_names, n_tile_outs, sink_names, m_policy):
+    """The per-call dim policies of a natively served call (the op's ``dyn`` argument):
+    ``m_policy`` on every dim that is M, across the tensor slots ``ins`` then ``outs``.
+    Empty -- M stays exact -- for no policy, or when a sink or validator ties M down."""
+    # A validator may depend on the actual M (M % 64, say), not just on which operands
+    # share it: unless it says it only compares shapes (ops.shape_only), it is never run
+    # at a stand-in M.
+    for op in (*mod.ops.values(), *mod.extra_ops, *(mod.sinks[n] for n in sink_names)):
+        validate = getattr(type(op), "host_validate", None)
+        if validate is not None and not getattr(validate, "shape_only", False):
+            return ""
+    m_dims = []
+    for n in ins_names:
+        port = ports.get(n[4:]) if n.startswith("op__") else None
+        m_dims.append((-2,) if n in ("A", "C") or port == "tile" else (-1,) * (port == "col"))
+    m_dims += [(-2,)] * n_tile_outs  # D and the aux outputs are (..., M, n)
+    m_dims += [_sink_m_dims(mod.sinks[n]) for n in sink_names]
+    if m_policy is None or None in m_dims:
+        return ""
+    masks: dict = {}
+    for slot, dims in enumerate(m_dims):
+        for d in dims:
+            masks[d] = masks.get(d, 0) | (1 << slot)
+    return policy_str(*((mask, d, m_policy) for d, mask in sorted(masks.items())))
+
+
+def _gemm_m_policy(config, m_bins) -> Optional[tuple]:
+    """How M enters the key of a natively served GEMM call: FREE (``()``) when the config
+    is given, since then no decision depends on M; otherwise bucketed by ``m_bins`` (the
+    default bins when unset), or exact (``None``) for empty bins."""
+    if config is not None:
+        return ()
+    from quack.gemm_config import _validate_m_bins, get_default_m_bins
+
+    return (get_default_m_bins() if m_bins is None else _validate_m_bins(m_bins)) or None
+
+
 def compile_call(
     mod,
     A,
@@ -1473,10 +1492,58 @@ def compile_call(
     caller_sink_map = {k: operands[k] for k in caller_sink_names}
     tuned_requested = bool(tuned)
 
+    c_aliases_d = bool(store_d and out and out.get("D") is not None and C is out.get("D"))
+    # A plain call: what the launchers that bind arguments without the Python host serve.
+    plain = (
+        not concat_layout
+        and transform_a is None
+        and SFA is None
+        and SFB is None
+        and cu_seqlens_k is None
+        and A_idx is None
+        and batch_idx_permute is None
+        and not add_to_output
+        and not c_aliases_d
+        and not mut_op_names
+        and int(rounding_mode) == int(RoundingMode.RN)
+    )
+    native_ports = (
+        _gemm_native_ports(
+            mod,
+            A,
+            B,
+            C,
+            cu_seqlens_m=cu_seqlens_m,
+            operands=operands,
+            all_ops_by_name=all_ops_by_name,
+            lead=lead,
+            n_gemm=n_gemm,
+            split_k=split_k,
+            dynamic_scheduler=dynamic_scheduler,
+        )
+        if plain
+        else None
+    )
+    # M's policy is recorded once per dim that is M (at most two: -1 and -2).
+    # Stay on the ordinary ops when the bins or slot masks cannot be encoded.
+    m_policy = _gemm_m_policy(config, m_bins) or ()
+    n_core = 2 + (C is not None) + (cu_seqlens_m is not None)
+    n_out = store_d + len(out_names) + len(all_active_sinks)
+    # A synthetic M cannot stand in for the actual sequence lengths when tuning.
+    # Without a graph-pinned config, let the ordinary op tune on the real inputs.
+    tune_live = tuned and config is None and not all_active_sinks and m_bins is None
+    native = (
+        native_ports is not None
+        and not (cu_seqlens_m is not None and tune_live)
+        and n_core + len(native_ports) + n_out <= MAX_SLOTS
+        and 2 * (3 + len(m_policy)) <= MAX_POLICY_INTS
+        and (not m_policy or m_policy[-1] < 1 << 62)
+    )
+
     cfg: Optional[GemmConfig] = config
-    if cfg is None and (all_active_sinks or (m_bins is not None and tuned)):
-        # Partials are graph-allocated before the op runs (and m_bins pins
-        # bucketed tuning at trace time), so fix the tiling here.
+    if cfg is None and (all_active_sinks or (not native and m_bins is not None and tuned)):
+        # Partials are graph-allocated before the op runs (and, off the native path,
+        # m_bins pins bucketed tuning at trace time), so fix the tiling here.
         cfg, split_k = resolve_bucketed_config(
             mod,
             A,
@@ -1519,7 +1586,6 @@ def compile_call(
                     torch._check(lead[-1] % cta_tm_chk == 0)
 
     caller_owned = bool(out) or bool(caller_sink_names) or bool(mut_op_names)
-    c_aliases_d = bool(store_d and out and out.get("D") is not None and C is out.get("D"))
     cta_tile_m = (
         cta_tile_shape_m(cfg.tile_m, cfg.cluster_m, cap, SFA is not None)
         if cfg is not None
@@ -1541,195 +1607,164 @@ def compile_call(
             split_k_mode=_realize_int(SplitKMode.SERIAL if sk_meta_val == 1 else split_k_mode),
         )
 
-    cpp_eligible = (
-        not concat_layout
-        and transform_a is None
-        and SFA is None
-        and SFB is None
-        and cu_seqlens_k is None
-        and A_idx is None
-        and batch_idx_permute is None
-        and not add_to_output
-        and not c_aliases_d
-        and not mut_op_names
-        and int(rounding_mode) == int(RoundingMode.RN)
-    )
-    cpp_res = (
-        _try_gemm_epi_cpp(
-            mod,
+    raw_ins_names, raw_ins = [], []
+    mut_set = set(mut_op_names) | set(caller_sink_names)
+    for name, t in (
+        ("A", A),
+        ("B", B),
+        ("C", None if c_aliases_d else C),
+        ("cu_seqlens_m", cu_seqlens_m),
+        ("cu_seqlens_k", cu_seqlens_k),
+        ("A_idx", A_idx),
+        ("batch_idx_permute", batch_idx_permute),
+        ("SFA", SFA),
+        ("SFB", SFB),
+        ("transform_sf", transform_sf),
+        *((f"ta__{k}", v) for k, v in (transform_operands or {}).items()),
+        *(
+            (f"op__{k}", v)
+            for k, v in operands.items()
+            if isinstance(v, torch.Tensor) and k not in mut_set
+        ),
+    ):
+        if t is not None:
+            raw_ins_names.append(name)
+            raw_ins.append(t)
+    ins_enc, e8m0_ins = _encode_tensors(raw_ins)
+
+    const_ops = {}
+    float_names = []
+    float_scalars: list[float] = []
+    int_names = []
+    int_scalars: list[int] = []
+    for k, v in operands.items():
+        if isinstance(v, torch.Tensor) or k in mod.sinks:
+            continue
+        if isinstance(v, (bool, torch.SymBool)):
+            const_ops[k] = True if v else False
+            continue
+        if isinstance(v, torch.SymInt):
+            int_names.append(k)
+            int_scalars.append(v)
+            continue
+        if isinstance(v, torch.SymFloat):
+            float_names.append(k)
+            float_scalars.append(v)
+            continue
+        op = all_ops_by_name.get(k)
+        if v is None:
+            const_ops[k] = None
+        elif op is not None and op.is_inactive_value(v):
+            const_ops[k] = getattr(op, "neutral", None)
+        elif op is not None and op.host_arg_form(v) == "Const":
+            const_ops[k] = _realize_int(v) if isinstance(v, numbers.Integral) else v
+        elif isinstance(v, numbers.Integral) and (
+            op is None or getattr(op, "dtype", None) == Int32
+        ):
+            int_names.append(k)
+            int_scalars.append(v)
+        elif isinstance(v, numbers.Real):
+            float_names.append(k)
+            float_scalars.append(float(v) if type(v) is int else v)
+        else:
+            const_ops[k] = v
+
+    def _make_meta(sink_names_t, mut_names_t, e8m0_outs_t, c_alias: bool) -> str:
+        return repr(
+            dict(
+                ins_names=tuple(raw_ins_names),
+                out_names=out_names,
+                sink_names=sink_names_t,
+                mut_op_names=mut_names_t,
+                e8m0_ins=e8m0_ins,
+                e8m0_outs=e8m0_outs_t,
+                c_aliases_d=True if c_alias else False,
+                store_d=True if store_d else False,
+                tuned=True if tuned else False,
+                dynamic_scheduler=True if dynamic_scheduler else False,
+                concat_layout=None if concat_layout is None else tuple(concat_layout),
+                config=None if cfg is None else _cfg_to_tuple(cfg),
+                cap=_realize_int(cap),
+                rounding_mode=_realize_int(rounding_mode),
+                bs_format_a=bs_format_a,
+                bs_format_b=bs_format_b,
+                const_ops=const_ops,
+                float_names=tuple(float_names),
+                int_names=tuple(int_names),
+                out_dtype=None if out_dtype is None else _DTYPE_TO_STR[out_dtype],
+                locator=mod._module_locator(),
+                transform=transform_meta,
+                add_to_output=True if add_to_output else False,
+                **split_k_meta,
+            )
+        )
+
+    if caller_owned or native:
+        out_dict = mod._alloc_outputs(
+            out,
             A,
             B,
             C,
-            out=out,
-            out_dtype=out_dtype,
-            store_d=store_d,
-            cfg=cfg,
-            tuned=tuned,
-            dynamic_scheduler=dynamic_scheduler,
-            cu_seqlens_m=cu_seqlens_m,
-            operands=operands,
-            out_names=out_names,
-            scratch_sink_names=scratch_sink_names,
-            caller_sink_names=caller_sink_names,
-            all_ops_by_name=all_ops_by_name,
-            lead=lead,
-            n_gemm=n_gemm,
-            cap=cap,
-            num_seqs=num_seqs,
-            split_k=split_k,
-            allow_oversized_sinks=bool(tuned_requested and config is None),
+            store_d,
+            out_dtype,
+            cu_seqlens_m,
+            A_idx,
+            n_override=n_override,
+            active_outputs=out_names,
+            cu_seqlens_k=cu_seqlens_k,
         )
-        if cpp_eligible
-        else None
-    )
-    if cpp_res is not None:
-        out_dict, partials, cta_tile_m = cpp_res
-    else:
-        raw_ins_names, raw_ins = [], []
-        mut_set = set(mut_op_names) | set(caller_sink_names)
-        for name, t in (
-            ("A", A),
-            ("B", B),
-            ("C", None if c_aliases_d else C),
-            ("cu_seqlens_m", cu_seqlens_m),
-            ("cu_seqlens_k", cu_seqlens_k),
-            ("A_idx", A_idx),
-            ("batch_idx_permute", batch_idx_permute),
-            ("SFA", SFA),
-            ("SFB", SFB),
-            ("transform_sf", transform_sf),
-            *((f"ta__{k}", v) for k, v in (transform_operands or {}).items()),
-            *(
-                (f"op__{k}", v)
-                for k, v in operands.items()
-                if isinstance(v, torch.Tensor) and k not in mut_set
-            ),
-        ):
-            if t is not None:
-                raw_ins_names.append(name)
-                raw_ins.append(t)
-        ins_enc, e8m0_ins = _encode_tensors(raw_ins)
-
-        const_ops = {}
-        float_names = []
-        float_scalars: list[float] = []
-        int_names = []
-        int_scalars: list[int] = []
-        for k, v in operands.items():
-            if isinstance(v, torch.Tensor) or k in mod.sinks:
-                continue
-            if isinstance(v, (bool, torch.SymBool)):
-                const_ops[k] = True if v else False
-                continue
-            if isinstance(v, torch.SymInt):
-                int_names.append(k)
-                int_scalars.append(v)
-                continue
-            if isinstance(v, torch.SymFloat):
-                float_names.append(k)
-                float_scalars.append(v)
-                continue
-            op = all_ops_by_name.get(k)
-            if v is None:
-                const_ops[k] = None
-            elif op is not None and op.is_inactive_value(v):
-                const_ops[k] = getattr(op, "neutral", None)
-            elif op is not None and op.host_arg_form(v) == "Const":
-                const_ops[k] = _realize_int(v) if isinstance(v, numbers.Integral) else v
-            elif isinstance(v, numbers.Integral) and (
-                op is None or getattr(op, "dtype", None) == Int32
-            ):
-                int_names.append(k)
-                int_scalars.append(v)
-            elif isinstance(v, numbers.Real):
-                float_names.append(k)
-                float_scalars.append(float(v) if type(v) is int else v)
-            else:
-                const_ops[k] = v
-
-        def _make_meta(sink_names_t, mut_names_t, e8m0_outs_t, c_alias: bool) -> str:
-            return repr(
-                dict(
-                    ins_names=tuple(raw_ins_names),
-                    out_names=out_names,
-                    sink_names=sink_names_t,
-                    mut_op_names=mut_names_t,
-                    e8m0_ins=e8m0_ins,
-                    e8m0_outs=e8m0_outs_t,
-                    c_aliases_d=True if c_alias else False,
-                    store_d=True if store_d else False,
-                    tuned=True if tuned else False,
-                    dynamic_scheduler=True if dynamic_scheduler else False,
-                    concat_layout=None if concat_layout is None else tuple(concat_layout),
-                    config=None if cfg is None else _cfg_to_tuple(cfg),
-                    cap=_realize_int(cap),
-                    rounding_mode=_realize_int(rounding_mode),
-                    bs_format_a=bs_format_a,
-                    bs_format_b=bs_format_b,
-                    const_ops=const_ops,
-                    float_names=tuple(float_names),
-                    int_names=tuple(int_names),
-                    out_dtype=None if out_dtype is None else _DTYPE_TO_STR[out_dtype],
-                    locator=mod._module_locator(),
-                    transform=transform_meta,
-                    add_to_output=True if add_to_output else False,
-                    **split_k_meta,
-                )
-            )
-
-        if caller_owned:
-            out_dict = mod._alloc_outputs(
-                out,
-                A,
-                B,
-                C,
-                store_d,
-                out_dtype,
-                cu_seqlens_m,
-                A_idx,
-                n_override=n_override,
-                active_outputs=out_names,
-                cu_seqlens_k=cu_seqlens_k,
-            )
-            partials, caller_sink_outs = _alloc_sinks(
+        partials, caller_sink_outs = _alloc_sinks(
+            mod,
+            scratch_sink_names,
+            caller_sink_names,
+            operands,
+            lead,
+            n_gemm,
+            cta_tile_m,
+            cfg,
+            num_seqs,
+            A.device,
+            tuned_requested,
+        )
+        all_sink_order = scratch_sink_names + caller_sink_names
+        raw_outs = []
+        if store_d:
+            raw_outs.append(out_dict["D"])
+        raw_outs.extend(out_dict[name] for name in out_names)
+        raw_outs.extend(
+            partials[name] if name in partials else caller_sink_outs[name]
+            for name in all_sink_order
+        )
+        raw_outs.extend(operands[name] for name in mut_op_names)
+        outs_enc, e8m0_outs = _encode_tensors(raw_outs)
+        meta = _make_meta(all_sink_order, mut_op_names, e8m0_outs, c_aliases_d)
+        if native:
+            dyn = _gemm_dim_policies(
                 mod,
-                scratch_sink_names,
-                caller_sink_names,
-                operands,
-                lead,
-                n_gemm,
-                cta_tile_m,
-                cfg,
-                num_seqs,
-                A.device,
-                tuned_requested,
+                native_ports,
+                raw_ins_names,
+                len(raw_outs) - len(all_sink_order),
+                all_sink_order,
+                _gemm_m_policy(cfg, m_bins),
             )
-            all_sink_order = scratch_sink_names + caller_sink_names
-            raw_outs = []
-            if store_d:
-                raw_outs.append(out_dict["D"])
-            raw_outs.extend(out_dict[name] for name in out_names)
-            raw_outs.extend(
-                partials[name] if name in partials else caller_sink_outs[name]
-                for name in all_sink_order
+            _GEMM_EPI_N(
+                mod.semantic_digest, ins_enc, outs_enc, float_scalars, int_scalars, meta, dyn
             )
-            raw_outs.extend(operands[name] for name in mut_op_names)
-            outs_enc, e8m0_outs = _encode_tensors(raw_outs)
-            meta = _make_meta(all_sink_order, mut_op_names, e8m0_outs, c_aliases_d)
+        else:
             torch.ops.quack.gemm_epi(
                 mod.semantic_digest, ins_enc, outs_enc, float_scalars, int_scalars, meta
             )
-        else:
-            meta = _make_meta(scratch_sink_names, (), (), False)
-            outs_res = torch.ops.quack.gemm_epi_f(
-                mod.semantic_digest, ins_enc, float_scalars, int_scalars, meta
-            )
-            i = 1 if store_d else 0
-            out_dict = {"D": outs_res[0]} if store_d else {}
-            for j, name in enumerate(out_names):
-                out_dict[name] = outs_res[i + j]
-            i += len(out_names)
-            partials = {name: outs_res[i + j] for j, name in enumerate(scratch_sink_names)}
+    else:
+        meta = _make_meta(scratch_sink_names, (), (), False)
+        outs_res = torch.ops.quack.gemm_epi_f(
+            mod.semantic_digest, ins_enc, float_scalars, int_scalars, meta
+        )
+        i = 1 if store_d else 0
+        out_dict = {"D": outs_res[0]} if store_d else {}
+        for j, name in enumerate(out_names):
+            out_dict[name] = outs_res[i + j]
+        i += len(out_names)
+        partials = {name: outs_res[i + j] for j, name in enumerate(scratch_sink_names)}
 
     result = dict(out_dict) if store_d else {k: v for k, v in out_dict.items() if k != "D"}
     for name, buf in partials.items():

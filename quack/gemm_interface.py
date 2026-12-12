@@ -1037,16 +1037,10 @@ class _DefaultGemmMod(GemmMod):
         )
         return cfg, sk
 
-    def _default_cpp_config(self, A, B, C, operands, varlen_m: bool, cap: int):
-        from quack.dsl.cpp_spec import is_static
-
+    def _default_launch_config(self, A, B, C, operands, varlen_m: bool, cap: int):
+        """The config of a call that gives none (``tuned=False``), from concrete shapes."""
         cfg = None
-        if (
-            not varlen_m
-            and C is None
-            and operands.get("bias") is None
-            and is_static(A.shape[-2], B.shape[-1], A.shape[-1])
-        ):
+        if not varlen_m and C is None and operands.get("bias") is None:
             cfg = _nvmmh_query_const(
                 int(A.shape[-2]),
                 int(B.shape[-1]),
@@ -1068,7 +1062,7 @@ class _DefaultGemmMod(GemmMod):
             )
         return cfg
 
-    def _build_cpp_plan(
+    def _build_launch_plan(
         self,
         A_syn,
         B_syn,
@@ -1084,6 +1078,13 @@ class _DefaultGemmMod(GemmMod):
 
         cap = get_device_capacity(A_syn.device)[0]
         varlen_m = cu_seqlens_m is not None
+        bias = epi_args.get("bias")
+        if bias is not None:
+            n, batch = B_syn.shape[-1], B_syn.shape[0] if B_syn.ndim == 3 else 1
+            if tuple(bias.shape) not in ((n,), (batch, n)):
+                raise ValueError(
+                    f"bias must have shape ({n},) or ({batch}, {n}), got {tuple(bias.shape)}"
+                )
         if not config_valid(
             cfg,
             device_capacity=cap,
@@ -1907,7 +1908,12 @@ def gemm_add(
     D = alpha * A @ B + beta * C [+ bias].
 
     C and bias are independent epilogue terms (the kernel entry takes both), so
-    a residual add and a bias can fuse into one launch."""
+    a residual add and a bias can fuse into one launch.
+
+    With ``SplitKMode.SEPARATE``, ``bias`` must not overlap ``out``. In-place
+    addition (``C is out``) is supported, but other overlapping views such as
+    ``C=out.mT`` can race with output writes. Clone such views before calling.
+    """
     _reserve_blockscaled_out(out_dtype)
     opA, opB = _unpack_operand(A), _unpack_operand(B)
     A, B = opA.data, opB.data

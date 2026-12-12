@@ -32,7 +32,7 @@ where = ["."]
 include = ["quack*"]
 
 [tool.setuptools.package-data]
-"quack.torch_ffi" = ["*.cpp"]
+"quack.dispatch" = ["*.cpp"]
 
 [tool.setuptools.dynamic]
 version = {attr = "quack.__version__"}

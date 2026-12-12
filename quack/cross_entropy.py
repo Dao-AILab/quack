@@ -18,11 +18,12 @@ import quack.utils as utils
 import quack.copy_utils as copy_utils
 import quack.layout_utils as layout_utils
 from quack.compile_utils import (
-    common_vecsize,
     ensure_last_dim_contiguous,
     make_fake_tensor as fake_tensor,
     validate_writable_output,
 )
+from quack.dispatch import FREE, NOOP, BODY, Dispatch, Launch, key_vecsize
+from quack.dispatch import arg as op_arg, scalar as op_scalar
 from quack.dsl import cute_op
 from quack.reduce import row_reduce, online_softmax_reduce
 from quack.reduction_base import ReductionBase
@@ -398,7 +399,95 @@ class CrossEntropy(ReductionBase):
         )
 
 
-@cute_op("quack::cross_entropy_fwd_out", mutates_args={"loss", "lse", "dx"})
+_CE_FLOAT = (torch.float16, torch.bfloat16, torch.float32)
+_CE_INT = (torch.int32, torch.int64)
+
+
+def _cross_entropy_fwd_resolve(k):
+    """Kernel choice for ``cross_entropy_fwd_out`` from the call's key alone (batch FREE).
+    Anything the fast path does not cover takes the Python body."""
+    x, target, tl, loss, lse, dx, weight = (
+        k.x,
+        k.target,
+        k.target_logit,
+        k.loss,
+        k.lse,
+        k.dx,
+        k.weight,
+    )
+    if x.ndim != 2 or target.ndim != 1 or x.dtype not in _CE_FLOAT or target.dtype not in _CE_INT:
+        return BODY
+    if tl is not None and tl.alias == 0 and tl.same_view:
+        tl = None  # ``target_logit is x``
+    N = x.size(1)
+    if N == 0:
+        return BODY
+    if x.empty:
+        return NOOP  # M == 0
+    batch = lambda t: t.same_size(0, x, 0)
+    if not (batch(target) and target.fits()):
+        return BODY
+    if tl is not None and (tl.dtype not in _CE_FLOAT or tl.ndim not in (1, 2) or not batch(tl)):
+        return BODY
+    for t in (loss, lse):
+        if t is not None and not (
+            t.ndim == 1 and t.dtype == torch.float32 and batch(t) and t.contiguous
+        ):
+            return BODY
+    if dx is not None and not (dx.dtype == x.dtype and dx.same_shape(x)):
+        return BODY
+    if weight is not None:
+        if weight.ndim != 1 or weight.dtype not in _CE_FLOAT or not weight.fits():
+            return BODY
+        want = N if tl is None else (tl.size(1) if tl.ndim == 2 else weight.size(0))
+        if weight.size(0) != want:
+            return BODY
+    if not all(t.rows_contiguous() for t in (x, dx) if t is not None):
+        return BODY
+    dtype = torch2cute_dtype_map[x.dtype]
+    key = (
+        dtype,
+        torch2cute_dtype_map[target.dtype],
+        torch2cute_dtype_map[tl.dtype] if tl is not None else None,
+        N,
+        lse is not None,
+        dx is not None,
+        torch2cute_dtype_map[weight.dtype] if weight is not None else None,
+        tl.ndim if tl is not None else None,
+    )
+    vecsize = key_vecsize(N, x, dx)
+    fn = (
+        CrossEntropy.compile(*key)
+        if vecsize == math.gcd(128 // dtype.width, N)
+        else CrossEntropy.compile(*key, vecsize)
+    )
+    return Launch(
+        fn,
+        (
+            op_arg("x"),
+            op_arg("target"),
+            op_arg("target_logit") if tl is not None else None,
+            op_arg("loss"),
+            op_arg("lse"),
+            op_arg("dx"),
+            op_arg("weight"),
+            op_scalar("ignore_index"),
+        ),
+    )
+
+
+_CE_BATCH = {0: FREE}
+
+
+@cute_op(
+    "quack::cross_entropy_fwd_out",
+    mutates_args={"loss", "lse", "dx"},
+    dispatch=Dispatch(
+        _cross_entropy_fwd_resolve,
+        dims={n: _CE_BATCH for n in ("x", "target", "target_logit", "loss", "lse", "dx")},
+        pass_scalars=("ignore_index",),
+    ),
+)
 def cross_entropy_fwd_out(
     x: Tensor,
     target: Tensor,
@@ -458,44 +547,22 @@ def cross_entropy_fwd_out(
                 f"weight length {weight.size(0)} must match "
                 f"target_logit.size(1)={target_logit.size(1)}"
             )
-    dtype = torch2cute_dtype_map[x.dtype]
-    target_dtype = torch2cute_dtype_map[target.dtype]
-    target_logit_dtype = (
-        torch2cute_dtype_map[target_logit.dtype] if target_logit is not None else None
-    )
-    target_logit_ndim = target_logit.ndim if target_logit is not None else None
-    weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
-    key = (
-        dtype,
-        target_dtype,
-        target_logit_dtype,
-        N,
-        lse is not None,
-        dx is not None,
-        weight_dtype,
-        target_logit_ndim,
-    )
-    if (compiled := CrossEntropy.compile.cache.get(key)) is not None:
-        try:
-            compiled(x, target, target_logit, loss, lse, dx, weight, Int32(ignore_index))
-            return
-        except ValueError:
-            pass
     validate_writable_output(loss, "loss")
     if lse is not None:
         validate_writable_output(lse, "lse")
     if dx is not None:
         validate_writable_output(dx, "dx")
-    x = ensure_last_dim_contiguous(x)
-    target = ensure_last_dim_contiguous(target)
-    weight = ensure_last_dim_contiguous(weight)
-    vecsize = common_vecsize(N, x, dx)
-    compiled = (
-        CrossEntropy.compile(*key)
-        if vecsize == math.gcd(128 // dtype.width, N)
-        else CrossEntropy.compile(*key, vecsize)
+    # What _cross_entropy_fwd_resolve could not launch for want of unit strides.
+    cross_entropy_fwd_out.launch(
+        ensure_last_dim_contiguous(x),
+        ensure_last_dim_contiguous(target),
+        target_logit,
+        loss,
+        lse,
+        dx,
+        ensure_last_dim_contiguous(weight),
+        ignore_index,
     )
-    compiled(x, target, target_logit, loss, lse, dx, weight, Int32(ignore_index))
 
 
 def cross_entropy_fwd(
@@ -763,31 +830,78 @@ def _cross_entropy_backward(
     if weight is not None:
         assert weight.dim() == 1, "weight must be 1D"
         assert weight.size(0) == N, f"weight length {weight.size(0)} must match N={N}"
-    dtype = torch2cute_dtype_map[x.dtype]
-    target_dtype = torch2cute_dtype_map[target.dtype]
-    weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
-    key = (dtype, target_dtype, N, weight_dtype)
-    if (compiled := CrossEntropyBackward.compile.cache.get(key)) is not None:
-        try:
-            compiled(x, target, dloss, dx, lse, weight, Int32(ignore_index))
-            return
-        except ValueError:
-            pass
     validate_writable_output(dx, "dx")
-    x = ensure_last_dim_contiguous(x)
-    target = ensure_last_dim_contiguous(target)
-    lse = ensure_last_dim_contiguous(lse)
-    weight = ensure_last_dim_contiguous(weight)
-    vecsize = common_vecsize(N, x, dx)
-    compiled = (
+    # What _cross_entropy_bwd_resolve could not launch for want of unit strides.
+    cross_entropy_bwd_out.launch(
+        ensure_last_dim_contiguous(x),
+        ensure_last_dim_contiguous(target),
+        dloss,
+        ensure_last_dim_contiguous(lse),
+        dx,
+        ensure_last_dim_contiguous(weight),
+        ignore_index,
+    )
+
+
+def _cross_entropy_bwd_resolve(k):
+    """Kernel choice for ``cross_entropy_bwd_out`` from the call's key alone (batch FREE)."""
+    x, target, dloss, lse, dx, weight = k.x, k.target, k.dloss, k.lse, k.dx, k.weight
+    if x.ndim != 2 or x.dtype not in _CE_FLOAT or target.dtype not in _CE_INT:
+        return BODY
+    N = x.size(1)
+    if N == 0:
+        return BODY
+    batch = lambda t: t.ndim == 1 and t.same_size(0, x, 0)
+    if not (batch(target) and batch(dloss) and batch(lse)):
+        return BODY
+    if x.empty:
+        return NOOP  # M == 0
+    if dloss.dtype != torch.float32 or lse.dtype != torch.float32:
+        return BODY
+    if not (target.fits() and lse.fits() and dx.dtype == x.dtype and dx.same_shape(x)):
+        return BODY
+    if weight is not None and not (
+        weight.ndim == 1 and weight.dtype in _CE_FLOAT and weight.size(0) == N and weight.fits()
+    ):
+        return BODY
+    if not (x.rows_contiguous() and dx.rows_contiguous()):
+        return BODY
+    dtype = torch2cute_dtype_map[x.dtype]
+    key = (
+        dtype,
+        torch2cute_dtype_map[target.dtype],
+        N,
+        torch2cute_dtype_map[weight.dtype] if weight is not None else None,
+    )
+    vecsize = key_vecsize(N, x, dx)
+    fn = (
         CrossEntropyBackward.compile(*key)
         if vecsize == math.gcd(128 // dtype.width, N)
         else CrossEntropyBackward.compile(*key, vecsize)
     )
-    compiled(x, target, dloss, dx, lse, weight, Int32(ignore_index))
+    return Launch(
+        fn,
+        (
+            op_arg("x"),
+            op_arg("target"),
+            op_arg("dloss"),
+            op_arg("dx"),
+            op_arg("lse"),
+            op_arg("weight"),
+            op_scalar("ignore_index"),
+        ),
+    )
 
 
-@cute_op("quack::cross_entropy_bwd_out", mutates_args={"dx"})
+@cute_op(
+    "quack::cross_entropy_bwd_out",
+    mutates_args={"dx"},
+    dispatch=Dispatch(
+        _cross_entropy_bwd_resolve,
+        dims={n: _CE_BATCH for n in ("x", "target", "dloss", "lse", "dx")},
+        pass_scalars=("ignore_index",),
+    ),
+)
 def cross_entropy_bwd_out(
     x: torch.Tensor,
     target: torch.Tensor,
@@ -809,28 +923,12 @@ def cross_entropy_bwd(
     ignore_index: int = -100,
     inplace_backward: bool = False,
 ) -> None:
-    if inplace_backward and not torch.compiler.is_compiling():
-        dx = x
-        _cross_entropy_backward(
-            x=x,
-            target=target,
-            dloss=dloss,
-            lse=lse,
-            dx=x,
-            weight=weight,
-            ignore_index=ignore_index,
-        )
-    else:
-        dx = torch.empty_like(x, memory_format=torch.contiguous_format)
-        cross_entropy_bwd_out(
-            x=x,
-            target=target,
-            dloss=dloss,
-            lse=lse,
-            dx=dx,
-            weight=weight,
-            ignore_index=ignore_index,
-        )
+    dx = (
+        x
+        if inplace_backward and not torch.compiler.is_compiling()
+        else torch.empty_like(x, memory_format=torch.contiguous_format)
+    )
+    cross_entropy_bwd_out(x, target, dloss, lse, dx, weight, ignore_index)
     return dx
 
 

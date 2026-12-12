@@ -34,7 +34,7 @@ flowchart TD
 
     BRANCH{"torch.compiler.is_compiling()?"}
 
-    TC["torch.compile Bridge (gemm_runtime/torch_op.py)<br/>compile_call -> [if sinks or (m_bins & tuned): resolve_bucketed_config]<br/>-> quack::gemm_epi / quack::gemm_epi_f -> traced host_finalize / rsqrt"]
+    TC["torch.compile Bridge (gemm_runtime/torch_op.py)<br/>compile_call -> [if sinks or (m_bins & tuned): resolve_bucketed_config]<br/>-> quack::gemm_epi_n (plain calls: quack.dispatch) | quack::gemm_epi / quack::gemm_epi_f -> traced host_finalize / rsqrt"]
 
     EAGER["Eager Resolution & Outer Cache<br/>BoundedPlanCache (_call_cache) -> warm replay<br/>Cold miss -> config_valid / heuristic / Autotuner (gemm_runtime/autotune.py, gemm_tuned)"]
 
@@ -303,6 +303,13 @@ Four mechanics in [`quack/autotuner.py`](../quack/autotuner.py) and [`quack/gemm
 ## 7. `torch.compile` and TorchInductor Integration
 
 [`quack/gemm_runtime/torch_op.py`](../quack/gemm_runtime/torch_op.py) bridges every `GemmMod` (`EpiMod`, `_DefaultGemmMod`, `_SymmetricGemmMod`) into PyTorch's compiler stack.
+
+A **plain** call (element mode; no operand transform, blockscaled input, `varlen_k`, gather,
+split-K, in-place `C is D` or mutated operand) is recorded as `quack::gemm_epi_n`: the
+`quack::gemm_epi` schema plus a string of per-call dim policies. It is served by
+`quack.dispatch`, which picks the kernel from the call's key when the graph runs and launches
+it natively; see [`dispatch_design.md`](dispatch_design.md). The op pair below serves every
+other call.
 
 ### 7.1 Why One Digest-Addressed Custom-Op Pair (and How Autograd Composes)
 

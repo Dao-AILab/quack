@@ -15,13 +15,13 @@ from cutlass import Int64, Float32, const_expr
 import quack.utils as utils
 import quack.copy_utils as copy_utils
 from quack.compile_utils import (
-    common_vecsize,
     default_vecsize,
     ensure_last_dim_contiguous,
     make_fake_tensor as fake_tensor,
-    validate_writable_output,
 )
-from quack.dsl import Kernel, cute_op, is_static, to_static
+from quack.dispatch import BODY, FREE, NOOP, Dispatch, Launch, key_vecsize
+from quack.dispatch import arg as op_arg
+from quack.dsl import cute_op
 from quack.reduce import row_reduce, online_softmax_reduce
 from quack.reduction_base import ReductionBase
 from quack.cache import jit_cache
@@ -247,57 +247,45 @@ class Softmax(ReductionBase):
 _SOFTMAX_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
-def _softmax_fwd_cpp(x: torch.Tensor, out: torch.Tensor):
-    if x.dim() != 2 or out.dim() != 2 or x.shape != out.shape:
-        return None
-    if (
-        x.device.type != "cuda"
-        or x.dtype not in _SOFTMAX_DTYPES
-        or out.dtype not in _SOFTMAX_DTYPES
-    ):
-        return None
+def _softmax_fwd_resolve(k):
+    """Kernel choice for ``_softmax_fwd`` from the call's key alone (batch size is FREE)."""
+    x, out = k.x, k.out
+    assert x.ndim == 2, "Input must be 2D"
+    assert x.dtype in _SOFTMAX_DTYPES, "Unsupported dtype"
+    assert out.ndim == 2 and out.same_shape(x), "out must match x shape"
+    if x.empty:
+        return NOOP
     N = x.size(1)
-    if not is_static(N) or N <= 0:
-        return None
-    N = to_static(N)
-    dt, odt = torch2cute_dtype_map[x.dtype], torch2cute_dtype_map[out.dtype]
-    div = default_vecsize(N, dt, odt)
-    from quack.torch_ffi import get_target_smem_info
-
-    arch_major, _, smem_cap = get_target_smem_info(x.device.index or 0)
-    if smem_cap <= 0 or Softmax.smem_bytes(dt.width, N, div, arch_major) > smem_cap:
-        return None
-    return Kernel(Softmax.compile, (dt, odt, N), (x, out), div=div)
-
-
-@cute_op("quack::_softmax_fwd", mutates_args={"out"}, cpp=_softmax_fwd_cpp)
-def _softmax_fwd(x: torch.Tensor, out: torch.Tensor) -> None:
-    """Softmax forward pass.
-    Args:
-        x: Input tensor of shape (M, N)
-    Returns:
-        Softmax output tensor of same shape as x
-    """
-    assert x.dim() == 2, "Input must be 2D"
-    assert x.dtype in [torch.float16, torch.bfloat16, torch.float32], "Unsupported dtype"
-    if x.numel() == 0:
-        assert out.dim() == 2 and out.shape == x.shape, "out must match x shape"
-        return
-    N = x.size(1)
+    if not out.rows_contiguous():
+        raise ValueError("out must be contiguous along dim -1")
+    if not x.rows_contiguous():
+        return BODY  # needs a contiguous copy of x
     dtype, out_dtype = torch2cute_dtype_map[x.dtype], torch2cute_dtype_map[out.dtype]
-    key = (dtype, out_dtype, N)
-    if (compiled := Softmax.compile.cache.get(key)) is not None:
-        try:
-            compiled(x, out)
-            return
-        except ValueError:
-            pass
-    assert out.dim() == 2 and out.shape == x.shape, "out must match x shape"
-    validate_writable_output(out, "out")
-    x = ensure_last_dim_contiguous(x)
-    vecsize = common_vecsize(N, x, out)
-    max_vec = math.gcd(128 // max(dtype.width, out_dtype.width), N)
-    (Softmax.compile(*key) if vecsize == max_vec else Softmax.compile(*key, vecsize))(x, out)
+    vecsize = key_vecsize(N, x, out)
+    fn = (
+        Softmax.compile(dtype, out_dtype, N)
+        if vecsize == default_vecsize(N, dtype, out_dtype)
+        else Softmax.compile(dtype, out_dtype, N, vecsize)
+    )
+    return Launch(fn, (op_arg("x"), op_arg("out")))
+
+
+@cute_op(
+    "quack::_softmax_fwd",
+    mutates_args={"out"},
+    dispatch=Dispatch(
+        _softmax_fwd_resolve,
+        dims={"x": {0: FREE}, "out": {0: FREE}},
+    ),
+)
+def _softmax_fwd(x: torch.Tensor, out: torch.Tensor) -> None:
+    """Write the row-wise softmax of ``x`` to ``out``, both shaped (M, N).
+
+    The rows of ``out`` must not overlap. In-place use (``out`` is the same view
+    as ``x``) is supported; any other overlap with ``x`` is unsupported and unchecked.
+    """
+    # The body: for the calls _softmax_fwd_resolve leaves to it, a strided x.
+    _softmax_fwd.launch(ensure_last_dim_contiguous(x), out)
 
 
 def softmax_fwd(x: torch.Tensor) -> torch.Tensor:
@@ -507,87 +495,49 @@ class SoftmaxBackward(ReductionBase):
         )
 
 
-def _softmax_bwd_cpp(dy: torch.Tensor, y: torch.Tensor, dx: torch.Tensor):
-    if (
-        dy.dim() != 2
-        or y.dim() != 2
-        or dx.dim() != 2
-        or dy.shape != y.shape
-        or dy.shape != dx.shape
-    ):
-        return None
-    if (
-        dy.device.type != "cuda"
-        or dy.dtype not in _SOFTMAX_DTYPES
-        or y.dtype != dy.dtype
-        or dx.dtype not in _SOFTMAX_DTYPES
-    ):
-        return None
-    N = dy.size(1)
-    if not is_static(N) or N <= 0:
-        return None
-    N = to_static(N)
-    dt, ydt, dxdt = (
-        torch2cute_dtype_map[dy.dtype],
-        torch2cute_dtype_map[y.dtype],
-        torch2cute_dtype_map[dx.dtype],
-    )
-    div = default_vecsize(N, dt, ydt, dxdt)
-    from quack.torch_ffi import get_target_smem_info
-
-    arch_major, _, smem_cap = get_target_smem_info(dy.device.index or 0)
-    if (
-        smem_cap <= 0
-        or SoftmaxBackward.smem_bytes(dt.width, ydt.width, N, div, arch_major) > smem_cap
-    ):
-        return None
-    return Kernel(
-        SoftmaxBackward.compile,
-        (dt, ydt, dxdt, N),
-        (dy, y, dx),
-        div=div,
-    )
-
-
-@cute_op("quack::_softmax_backward", mutates_args={"dx"}, cpp=_softmax_bwd_cpp)
-def _softmax_backward(dy: torch.Tensor, y: torch.Tensor, dx: torch.Tensor) -> None:
-    """Softmax backward pass.
-    Args:
-        dy: Upstream gradients tensor of shape (M, N)
-        y: Softmax output tensor of shape (M, N)
-    Returns:
-        Input gradients tensor of same shape as dy and y
-    """
-    assert dy.dim() == 2, "dy must be 2D"
-    assert y.dim() == 2, "y must be 2D"
-    assert dy.shape == y.shape, "dy and y must have same shape"
-    assert dy.dtype in [torch.float16, torch.bfloat16, torch.float32], "Unsupported dtype"
+def _softmax_bwd_resolve(k):
+    """Kernel choice for ``_softmax_backward`` from the call's key alone."""
+    dy, y, dx = k.dy, k.y, k.dx
+    assert dy.ndim == 2, "dy must be 2D"
+    assert y.ndim == 2, "y must be 2D"
+    assert dy.same_shape(y), "dy and y must have same shape"
+    assert dy.dtype in _SOFTMAX_DTYPES, "Unsupported dtype"
     assert y.dtype == dy.dtype, "dy and y must have same dtype"
-    if dy.numel() == 0:
-        assert dx.dim() == 2 and dx.shape == dy.shape, "dx must match dy shape"
-        return
+    assert dx.ndim == 2 and dx.same_shape(dy), "dx must match dy shape"
+    if dy.empty:
+        return NOOP
     N = dy.size(1)
-    dtype = torch2cute_dtype_map[dy.dtype]
-    y_dtype = torch2cute_dtype_map[y.dtype]
-    dx_dtype = torch2cute_dtype_map[dx.dtype]
-    key = (dtype, y_dtype, dx_dtype, N)
-    if (compiled := SoftmaxBackward.compile.cache.get(key)) is not None:
-        try:
-            compiled(dy, y, dx)
-            return
-        except ValueError:
-            pass
-    assert dx.dim() == 2 and dx.shape == dy.shape, "dx must match dy shape"
-    validate_writable_output(dx, "dx")
-    dy = ensure_last_dim_contiguous(dy)
-    y = ensure_last_dim_contiguous(y)
-    vecsize = common_vecsize(N, dy, y, dx)
-    max_vec = math.gcd(128 // max(dtype.width, y_dtype.width, dx_dtype.width), N)
-    (
-        SoftmaxBackward.compile(*key)
-        if vecsize == max_vec
-        else SoftmaxBackward.compile(*key, vecsize)
-    )(dy, y, dx)
+    if not dx.rows_contiguous():
+        raise ValueError("dx must be contiguous along dim -1")
+    if not (dy.rows_contiguous() and y.rows_contiguous()):
+        return BODY  # needs contiguous copies of dy / y
+    dtypes = [torch2cute_dtype_map[t.dtype] for t in (dy, y, dx)]
+    vecsize = key_vecsize(N, dy, y, dx)
+    fn = (
+        SoftmaxBackward.compile(*dtypes, N)
+        if vecsize == default_vecsize(N, *dtypes)
+        else SoftmaxBackward.compile(*dtypes, N, vecsize)
+    )
+    return Launch(fn, (op_arg("dy"), op_arg("y"), op_arg("dx")))
+
+
+@cute_op(
+    "quack::_softmax_backward",
+    mutates_args={"dx"},
+    dispatch=Dispatch(
+        _softmax_bwd_resolve,
+        dims={"dy": {0: FREE}, "y": {0: FREE}, "dx": {0: FREE}},
+    ),
+)
+def _softmax_backward(dy: torch.Tensor, y: torch.Tensor, dx: torch.Tensor) -> None:
+    """Write the input gradient to ``dx`` given upstream gradient ``dy`` and softmax
+    output ``y``, all shaped (M, N).
+
+    The rows of ``dx`` must not overlap. ``dx`` may be the same view as an input;
+    any other overlap with ``dy`` or ``y`` is unsupported and unchecked.
+    """
+    # The body: for the calls _softmax_bwd_resolve leaves to it, a strided dy or y.
+    _softmax_backward.launch(ensure_last_dim_contiguous(dy), ensure_last_dim_contiguous(y), dx)
 
 
 def softmax_bwd(dy: torch.Tensor, y: torch.Tensor) -> torch.Tensor:

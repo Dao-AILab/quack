@@ -278,7 +278,9 @@ runs:
         KERNEL_CACHE="${QUACK_CI_KERNEL_CACHE:-$HOME}"
         export TORCHINDUCTOR_COMPILE_THREADS=1
         export TORCHINDUCTOR_CACHE_DIR="$RUN_CACHE/inductor" TRITON_CACHE_DIR="$RUN_CACHE/triton"
-        export TORCH_EXTENSIONS_DIR="$RUN_CACHE/torch_extensions"
+        # quack.dispatch's extension is built per run too (a few seconds): a binary from
+        # another image's toolchain must not be picked up from the shared kernel cache.
+        export QUACK_DISPATCH_BUILD_DIR="$RUN_CACHE/dispatch"
         export QUACK_AUTOTUNE_CACHE_DIR="$RUN_CACHE/autotune"
         if [ -n "${ARCH:-}" ]; then
           export QUACK_ARCH="$ARCH"
@@ -288,7 +290,7 @@ runs:
           unset QUACK_ARCH
           export QUACK_CACHE_DIR="$KERNEL_CACHE/.quack_cache_${CUDA}"
         fi
-        mkdir -p "$QUACK_CACHE_DIR" "$QUACK_AUTOTUNE_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR"
+        mkdir -p "$QUACK_CACHE_DIR" "$QUACK_AUTOTUNE_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR" "$QUACK_DISPATCH_BUILD_DIR"
         # Keep the persistent QuACK .o cache bounded on self-hosted runners.
         # Cache entries live under source-fingerprint directories; once a
         # fingerprint has gone unused for a week (every process that uses one
@@ -324,9 +326,10 @@ runs:
         # kernel it should have.
         # Pin the Triton 3.9 FP fusion behavior for torch.compile reference paths.
         export TRITON_DEFAULT_FP_FUSION=1
-        # Verify the C++ TVM-FFI bridge builds/loads (tests/test_torch_ffi.py skips if
-        # unavailable) and pre-compile it once before xdist workers start.
-        QUACK_TORCH_FFI=1 python3 -c 'import quack.torch_ffi as tf; assert tf.load_bridge() is not None'
+        # Build and load the native dispatch extension before the xdist workers start, and
+        # require it: under QUACK_DISPATCH=native nothing can quietly run the Python runtime.
+        export QUACK_DISPATCH=native
+        python3 -c 'from quack.dispatch.native import load; load()'
         workers=$((NUM_GPUS * ${QUACK_CI_WORKERS_PER_GPU:-1}))
         CUDA_VISIBLE_DEVICES="$FREE_GPUS" pytest tests/ -n "$workers" --dist worksteal --max-worker-restart "$workers" --async-compile="$((8 * workers))" --async-compile-strict
         INNER_EOF

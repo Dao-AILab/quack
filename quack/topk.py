@@ -19,7 +19,9 @@ from quack.reduction_base import ReductionBase
 from quack.reduce import row_reduce
 from quack.cache import jit_cache
 from quack.cute_dsl_utils import torch2cute_dtype_map
-from quack.dsl import Kernel, cute_op, is_static, to_static
+from quack.dispatch import FREE, BODY, Dispatch, Launch
+from quack.dispatch import arg as op_arg
+from quack.dsl import cute_op
 from quack.sort.bitonic_sort import bitonic_topk
 
 
@@ -234,24 +236,35 @@ class TopK:
 _TOPK_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
-def _topk_fwd_cpp(
-    x: torch.Tensor, k: int, softmax: bool, values: torch.Tensor, indices: torch.Tensor
-):
-    if x.dim() != 2 or x.dtype not in _TOPK_DTYPES:
-        return None
-    N = x.size(1)
-    if not is_static(N, k) or not (0 < k <= N <= 4096 and k <= 128):
-        return None
-    if (N & (N - 1)) != 0 or (k & (k - 1)) != 0:
-        return None
-    dt = torch2cute_dtype_map[x.dtype]
-    div = default_vecsize(N, dt)
-    if k % div != 0:
-        return None
-    return Kernel(TopK.compile, (dt, N, k, softmax), (x, values, indices), div=div)
+def _topk_fwd_resolve(k):
+    """Kernel choice for ``_topk_fwd`` from the call's key alone (batch FREE). The kernel
+    has one vector width, so layouts that do not fit it take the Python body."""
+    x, values, indices = k.x, k.values, k.indices
+    if x.ndim != 2 or x.dtype not in _TOPK_DTYPES or x.empty:
+        return BODY
+    N, kk = x.size(1), k.k
+    if not 0 < kk <= N:
+        return BODY
+    dtype = torch2cute_dtype_map[x.dtype]
+    div = default_vecsize(N, dtype)
+    for t, dt in ((values, x.dtype), (indices, torch.int32)):
+        if not (t.ndim == 2 and t.dtype == dt and t.same_size(0, x, 0) and t.size(1) == kk):
+            return BODY
+    if not all(t.fits(div) for t in (x, values, indices)):
+        return BODY
+    return Launch(
+        TopK.compile(dtype, N, kk, k.softmax), (op_arg("x"), op_arg("values"), op_arg("indices"))
+    )
 
 
-@cute_op("quack::_topk_fwd", mutates_args={"values", "indices"}, cpp=_topk_fwd_cpp)
+_TOPK_BATCH = {0: FREE}
+
+
+@cute_op(
+    "quack::_topk_fwd",
+    mutates_args={"values", "indices"},
+    dispatch=Dispatch(_topk_fwd_resolve, dims={n: _TOPK_BATCH for n in ("x", "values", "indices")}),
+)
 def _topk_fwd(
     x: torch.Tensor, k: int, softmax: bool, values: torch.Tensor, indices: torch.Tensor
 ) -> None:
@@ -494,58 +507,44 @@ class TopKBackward(ReductionBase):
         )
 
 
-def _topk_bwd_cpp(
-    dvalues: torch.Tensor,
-    values: Optional[torch.Tensor],
-    indices: torch.Tensor,
-    k: int,
-    softmax: bool,
-    dx: torch.Tensor,
-):
-    if dvalues.dim() != 2 or indices.dim() != 2 or dx.dim() != 2:
-        return None
-    if (
-        dx.device.type != "cuda"
-        or dvalues.dtype not in _TOPK_DTYPES
-        or dx.dtype not in _TOPK_DTYPES
-    ):
-        return None
-    if values is not None and (values.dim() != 2 or values.dtype not in _TOPK_DTYPES):
-        return None
-    N = dx.size(1)
-    if not is_static(N, k) or N <= 0 or k <= 0:
-        return None
-    N, k = to_static(N), to_static(k)
-    if k > N or k > 32768:
-        return None
-    dt = torch2cute_dtype_map[dvalues.dtype]
-    vdt = torch2cute_dtype_map[values.dtype] if values is not None else None
-    dxdt = torch2cute_dtype_map[dx.dtype]
-    div = default_vecsize(N, dt)
-    if k % div != 0:
-        return None
-    # TopKBackward.__call__ computes vecsize from largest dtype across all tensors (incl. Int32 indices).
-    largest_width = max(
-        dt.width,
-        vdt.width if vdt is not None else 0,
-        32,
-        dxdt.width,
+def _topk_bwd_resolve(k):
+    """Kernel choice for ``_topk_bwd`` from the call's key alone (batch FREE)."""
+    dvalues, values, indices, dx = k.dvalues, k.values, k.indices, k.dx
+    if dvalues.ndim != 2 or indices.ndim != 2 or dx.ndim != 2 or dvalues.empty or dx.empty:
+        return BODY
+    if dvalues.dtype not in _TOPK_DTYPES or dx.dtype not in _TOPK_DTYPES:
+        return BODY
+    if values is not None and (values.ndim != 2 or values.dtype not in _TOPK_DTYPES):
+        return BODY
+    N, kk = dx.size(1), k.k
+    if indices.dtype != torch.int32 or not dx.same_size(0, dvalues, 0):
+        return BODY
+    for t in (dvalues, values, indices):
+        if t is not None and not (t.same_size(0, dvalues, 0) and t.size(1) == kk):
+            return BODY
+    dtype = torch2cute_dtype_map[dvalues.dtype]
+    div = default_vecsize(N, dtype)
+    if not all(t.fits(div) for t in (dvalues, values, indices, dx) if t is not None):
+        return BODY
+    fn = TopKBackward.compile(
+        dtype,
+        torch2cute_dtype_map[values.dtype] if values is not None else None,
+        torch2cute_dtype_map[dx.dtype],
+        N,
+        kk,
+        k.softmax,
     )
-    kernel_vecsize = math.gcd(N, 128 // largest_width)
-    from quack.torch_ffi import get_target_smem_info
-
-    _, _, smem_cap = get_target_smem_info(dx.device.index or 0)
-    if smem_cap <= 0 or TopKBackward.smem_bytes(dxdt.width, N, kernel_vecsize) > smem_cap:
-        return None
-    return Kernel(
-        TopKBackward.compile,
-        (dt, vdt, dxdt, N, k, softmax),
-        (dvalues, values, indices, dx),
-        div=div,
-    )
+    return Launch(fn, (op_arg("dvalues"), op_arg("values"), op_arg("indices"), op_arg("dx")))
 
 
-@cute_op("quack::_topk_bwd", mutates_args={"dx"}, cpp=_topk_bwd_cpp)
+@cute_op(
+    "quack::_topk_bwd",
+    mutates_args={"dx"},
+    dispatch=Dispatch(
+        _topk_bwd_resolve,
+        dims={n: _TOPK_BATCH for n in ("dvalues", "values", "indices", "dx")},
+    ),
+)
 def _topk_bwd(
     dvalues: torch.Tensor,
     values: Optional[torch.Tensor],

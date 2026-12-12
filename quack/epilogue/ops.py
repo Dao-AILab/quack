@@ -49,6 +49,15 @@ import quack.copy_utils as copy_utils
 import quack.layout_utils as layout_utils
 
 
+def shape_only(host_validate):
+    """Mark a ``host_validate`` that reads only shapes and dtypes, and M only as a size
+    to compare with. ``quack::gemm_epi_n`` validates a call whose M is not in its key at a
+    stand-in M, which is sound for such a validator and for no other: one without the
+    mark (a subclass's override, say) keeps M exact in the key."""
+    host_validate.shape_only = True
+    return host_validate
+
+
 def assume_stride_divisibility(tensor):
     """Assume all strides are divisible by 32 bits (except static strides).
 
@@ -442,6 +451,13 @@ class EpiOp:
         """Allocate a fresh f32 buffer for an auto-allocated sink."""
         return torch.empty(shape, dtype=torch.float32, device=device)
 
+    def sink_m_dims(self) -> Optional[tuple]:
+        """Which dims of ``sink_alloc_shape`` (negative indices) are M itself, when every
+        other dim is independent of M; None when the shape depends on M any other way
+        (the default: a sink that does not say is checked against an exact M). Lets a
+        launcher that knows M only as "some size" still check the buffer's shape."""
+        return None
+
     def host_fake_arg(self, key, fctx):
         """Fake trace-time argument reconstructed from ``host_arg_key``'s
         descriptor. ``fctx`` is a quack.gemm_runtime.host.FakeArgCtx with the shared
@@ -698,6 +714,7 @@ class VecLoad(EpiOp):
         shape = (fctx.l, vec_dim) if ndim == 2 else (vec_dim,)
         return make_fake_tensor(dtype, shape, leading_dim=ndim - 1, divisibility=4)
 
+    @shape_only
     def host_validate(self, value, *, m, n, batch, varlen_m, **_):
         if type(self) not in (RowVecLoad, ColVecLoad):
             return
@@ -1881,6 +1898,11 @@ class VecReduce(EpiOp):
             return (lead[-1] // tile_m + num_seqs, n)
         return (*lead[:-1], -(-lead[-1] // tile_m), n)
 
+    def sink_m_dims(self):
+        if type(self).sink_alloc_shape is not VecReduce.sink_alloc_shape:
+            return None  # a new shape rule needs its own statement of how it depends on M
+        return (-2,) if self.dim == 0 else None  # (..., m, n_tiles) | per-M-tile rows
+
     def host_finalize(self, partials):
         """Fold the per-tile partial buffer into the user-visible reduce value
         (host side, after the kernel): colvec partials are (..., m, n_tiles),
@@ -2647,11 +2669,17 @@ class ScalarReduce(EpiOp):
             return (lead[-1] // tile_m + num_seqs, n_tiles)
         return (*lead[:-1], -(-lead[-1] // tile_m), n_tiles)
 
+    def sink_m_dims(self):
+        if type(self).sink_alloc_shape is not ScalarReduce.sink_alloc_shape:
+            return None
+        return () if self.atomic else None  # one value per batch | per-M-tile rows
+
     def sink_alloc_buffer(self, shape, device):
         if self.atomic:
             return torch.full(shape, self._identity(), dtype=torch.float32, device=device)
         return torch.empty(shape, dtype=torch.float32, device=device)
 
+    @shape_only
     def host_validate(self, value, *, m, n, tile_M, tile_N, batch, varlen_m, epi_args):
         if value.dtype != torch.float32:
             raise ValueError(f"sink '{self.name}' must be float32, got {value.dtype}")
@@ -2918,6 +2946,7 @@ class GroupedColStatsBase(EpiOp):
         gc = self._group_cols_val(value)
         return True if gc is None else tile_n % gc == 0
 
+    @shape_only
     def host_validate(self, value, *, n, tile_N, **_):
         """Validate the reduction-group geometry independently of optional
         consumers such as GroupedColStatsOut.
@@ -3266,6 +3295,7 @@ class GroupedColStatsOut(EpiOp):
         shape = (fctx.l, fctx.m, groups) if ndim == 3 else (fctx.m, groups)
         return make_fake_tensor(dtype, shape, leading_dim=ndim - 1, divisibility=1)
 
+    @shape_only
     def host_validate(self, value, *, m, n, tile_M, tile_N, batch, varlen_m, epi_args):
         """Buffer shape from the sibling's group width (its 1-D arg length):
         (l?, m, n/width), with the groups nesting in N and in the tile."""
@@ -3662,6 +3692,12 @@ class ColVecSelect(EpiOp):
         # ignored), and there is no host_finalize — the buffer IS the result.
         return tuple(lead)
 
+    def sink_m_dims(self):
+        if type(self).sink_alloc_shape is not ColVecSelect.sink_alloc_shape:
+            return None
+        return (-1,)
+
+    @shape_only
     def host_validate(self, value, *, m, n, tile_M, tile_N, batch, varlen_m, epi_args):
         idx = epi_args.get(self.idx_op.name)
         if idx is None:

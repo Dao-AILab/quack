@@ -380,7 +380,13 @@ def split_k_reduce(
     colvec_bias: Optional[Tensor] = None,  # (L, M)
     add_to_output: bool = False,
 ) -> None:
-    """Deterministically reduce staged split-K partials and apply the linear epilogue."""
+    """Deterministically reduce staged split-K partials and apply the linear epilogue.
+
+    ``ws``, ``rowvec_bias`` and ``colvec_bias`` must not overlap ``out``. ``C`` may
+    overlap ``out`` only if corresponding elements refer to the same location.
+    Views such as ``colvec_bias=out[:, :, 0]`` or ``C=out.mT`` can race with writes
+    from other thread blocks. Clone such inputs before calling.
+    """
     assert ws.ndim == 3 and out.ndim == 3
     assert ws.shape[0] == out.shape[0] * split_k
     assert ws.shape[1:] == out.shape[1:]

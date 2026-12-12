@@ -1569,6 +1569,19 @@ def test_wait_pool_waits_without_raising_and_pool_scope_clears(monkeypatch, tmp_
     assert not should_wait_pool()
     assert len(fake_pool.submitted) == 2
 
+    # An opaque functional op must wait even when its caller isn't in wait_pool().
+    import torch
+    from quack.dsl import functional_op
+
+    @functional_op("quack_test::wait_for_compile", fake=torch.empty_like, device_types="cpu")
+    def add_one(x: torch.Tensor) -> torch.Tensor:
+        assert _dummy_compile(3)[0] == "loaded"
+        return x + 1
+
+    x = torch.arange(5)
+    torch.testing.assert_close(add_one(x), x + 1)
+    assert len(fake_pool.submitted) == 3 and not should_wait_pool()
+
 
 def test_wait_pool_foreign_flock_release_resubmits_locally(monkeypatch, tmp_path):
     """If a foreign xdist compiler releases its flock without writing .o, wait()

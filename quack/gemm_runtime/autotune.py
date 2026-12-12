@@ -53,7 +53,7 @@ import torch
 
 from quack.autotuner import AutotuneConfig, Autotuner
 from quack.cute_dsl_utils import get_device_capacity, get_device_multiprocessor_count
-from quack.dsl.cpp_spec import is_static, to_static
+from quack.dsl.static import is_static, to_static
 from quack.gemm_config import (
     GemmConfig,
     _default_config_for_cap,

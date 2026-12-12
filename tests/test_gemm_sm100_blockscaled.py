@@ -1410,8 +1410,9 @@ def test_select_valid_config_small_m_swap(monkeypatch):
         assert not c_sym.swap_ab
 
 
-def test_default_cpp_config_small_m_fp8_swap(monkeypatch):
-    """Compiled C++ fallback uses the SM100 small-M swap default (incl. bias, batch, meta)."""
+def test_default_launch_config_small_m_fp8_swap(monkeypatch):
+    """A compiled call without a config uses the SM100 small-M swap default (incl. bias,
+    batch, meta)."""
     from torch._subclasses.fake_tensor import FakeTensorMode
     import quack.gemm_interface as gi
     import quack.gemm_runtime.autotune as rt_autotune
@@ -1423,16 +1424,16 @@ def test_default_cpp_config_small_m_fp8_swap(monkeypatch):
         A = torch.empty((64, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
         B = torch.empty((1024, 4096), device="cuda:0", dtype=torch.float8_e4m3fn)
         bias = torch.empty((4096,), device="cuda:0", dtype=torch.bfloat16)
-        cfg = gi._DEFAULT_GEMM_MOD._default_cpp_config(A, B, None, {"bias": bias}, False, 10)
+        cfg = gi._DEFAULT_GEMM_MOD._default_launch_config(A, B, None, {"bias": bias}, False, 10)
         assert cfg.swap_ab and (cfg.tile_m, cfg.tile_n, cfg.cluster_m) == (128, 32, 1)
         A3 = torch.empty((2, 64, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
         B3 = torch.empty((2, 1024, 4096), device="cuda:0", dtype=torch.float8_e4m3fn)
-        cfg3 = gi._DEFAULT_GEMM_MOD._default_cpp_config(A3, B3, None, {}, False, 10)
+        cfg3 = gi._DEFAULT_GEMM_MOD._default_launch_config(A3, B3, None, {}, False, 10)
         assert cfg3.swap_ab and (cfg3.tile_m, cfg3.tile_n, cfg3.cluster_m) == (256, 64, 2)
     # Meta tensors degrade cleanly to non-split tile without a CUDA query.
     Am = torch.empty((64, 1024), device="meta", dtype=torch.float8_e4m3fn)
     Bm = torch.empty((1024, 4096), device="meta", dtype=torch.float8_e4m3fn)
-    cfg_meta = gi._DEFAULT_GEMM_MOD._default_cpp_config(Am, Bm, None, {}, False, 10)
+    cfg_meta = gi._DEFAULT_GEMM_MOD._default_launch_config(Am, Bm, None, {}, False, 10)
     assert cfg_meta.swap_ab and (cfg_meta.tile_m, cfg_meta.tile_n, cfg_meta.cluster_m) == (
         256,
         64,
