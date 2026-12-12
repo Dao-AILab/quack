@@ -1481,7 +1481,7 @@ def compile_call(
             assert isinstance(v, torch.Tensor), f"transform operand {k!r} must be a tensor"
         transform_meta = dict(
             digest=transform_a.semantic_digest,  # registered at construction
-            locator=transform_a._module_locator(),
+            locator=transform_a._module_locator_const(),
             owned=transform_a.owned_fmt is not None,
         )
 
@@ -1692,7 +1692,7 @@ def compile_call(
                 float_names=tuple(float_names),
                 int_names=tuple(int_names),
                 out_dtype=None if out_dtype is None else _DTYPE_TO_STR[out_dtype],
-                locator=mod._module_locator(),
+                locator=mod._module_locator_const(),
                 transform=transform_meta,
                 add_to_output=True if add_to_output else False,
                 **split_k_meta,
