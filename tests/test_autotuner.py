@@ -702,3 +702,44 @@ def test_autotune_and_bench_run_on_the_inputs_device(monkeypatch):
     slow_ms, fast_ms = tuner.configs_timings[slow_cfg][0], tuner.configs_timings[fast_cfg][0]
     assert fast_ms > 1e-3 and slow_ms > 3.0 * fast_ms
     assert ms_from_dev0 > 0.5 * ms_from_dev1
+
+
+def test_pick_l2_rotate_count_scales_down_for_large_inputs(monkeypatch):
+    """One private set is enough once it covers the L2 target."""
+    from quack.bench.bench_utils import pick_l2_rotate_count
+
+    # Use small CPU tensors and a fixed memory budget, independent of GPU load.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr("quack.bench.bench_utils._rotation_budget", lambda _: (1024, 6144))
+    big = torch.empty(3 * 1024, dtype=torch.uint8)
+    assert pick_l2_rotate_count((big,), {}) == 1
+    assert pick_l2_rotate_count((big,), {}, min_buffers=2) == 2
+    assert pick_l2_rotate_count((big,), {}, min_buffers=4) == 2  # limited by memory
+    assert pick_l2_rotate_count((torch.empty(512, dtype=torch.float32),), {}) == 2
+    assert pick_l2_rotate_count((torch.empty(1),), {}, max_buffers=16) == 16
+
+
+@requires_cuda
+def test_bench_cuda_graph_l2_rotate_respects_rep_budget(monkeypatch):
+    """One warmup and one timed replay suffice when a call exceeds the budget."""
+    x = torch.arange(64, device="cuda", dtype=torch.float32)
+    out = torch.empty_like(x)
+    replay = torch.cuda.CUDAGraph.replay
+    replays = []
+
+    def spy(graph):
+        replays.append(True)
+        return replay(graph)
+
+    def elapsed_ms(start, end):
+        # Distinguish probe and replay times without depending on GPU speed.
+        return 3.0 if replays else 4.0
+
+    monkeypatch.setattr(torch.cuda.CUDAGraph, "replay", spy)
+    monkeypatch.setattr(torch.cuda.Event, "elapsed_time", elapsed_ms)
+    ms = bench_cuda_graph_l2_rotate(
+        lambda x, out: torch.add(x, 1, out=out), [(x, out)], [{}], warmup=1.0, rep=1.0
+    )
+    torch.testing.assert_close(out, x + 1)
+    assert len(replays) == 2
+    assert ms == 3.0  # report the timed graph, not the eager probe

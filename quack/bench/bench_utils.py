@@ -278,10 +278,8 @@ def bench_cuda_graph_l2_rotate(
     dev = _first_cuda_device((arg_sets[0], kwarg_sets[0])) if arg_sets else None
 
     with _cuda_device_ctx(dev):
-        # A few eager priming launches so JIT compile / allocator init happen
-        # before probing and CUDA graph capture.
-        for _ in range(3):
-            fn(*arg_sets[0], **kwarg_sets[0], **extra_kwargs)
+        # Prime compilation and the allocator before probing or capturing.
+        fn(*arg_sets[0], **kwarg_sets[0], **extra_kwargs)
         torch.cuda.synchronize()
 
         # Probe one eager launch to size the captured graph body.
@@ -327,15 +325,21 @@ def bench_cuda_graph_l2_rotate(
                 del _slot_outputs
         torch.cuda.synchronize()
 
-        # Run one untimed replay so first-replay graph upload doesn't inflate the
-        # probe duration, then probe one replay to size warmup and timed counts.
-        timed_graph.replay()
-        torch.cuda.synchronize()
-        probe_start.record()
-        timed_graph.replay()
-        probe_end.record()
-        torch.cuda.synchronize()
-        replay_ms = max(probe_start.elapsed_time(probe_end), 1e-3)
+        if est_ms >= 2.0:
+            # For long kernels the eager estimate suffices to size the replay
+            # counts. The first warmup replay uploads the graph. Only timed
+            # graph replays contribute to the reported quantiles.
+            replay_ms = calls_per_graph * est_ms
+        else:
+            # Run one untimed replay so first-replay graph upload doesn't inflate the
+            # probe duration, then probe one replay to size warmup and timed counts.
+            timed_graph.replay()
+            torch.cuda.synchronize()
+            probe_start.record()
+            timed_graph.replay()
+            probe_end.record()
+            torch.cuda.synchronize()
+            replay_ms = max(probe_start.elapsed_time(probe_end), 1e-3)
 
         # Always enqueue at least 1 untimed replay after the sync above so the GPU
         # stream has an active backlog before start_events[0] fires.
@@ -346,8 +350,8 @@ def bench_cuda_graph_l2_rotate(
             n_timed_replays = max(1, round(rep / replay_ms))
             # Ensure enough replay samples for a meaningful median/quantiles when
             # a single rotation is long (e.g. 64 buffers x 1 ms = 64 ms), without
-            # blowing up on huge multi-hundred-ms kernels.
-            if n_timed_replays < 5 and 5 * replay_ms <= max(500.0, 3.0 * rep):
+            # blowing up past the caller's rep budget on multi-ms kernels.
+            if n_timed_replays < 5 and 5 * replay_ms <= min(500.0, 3.0 * rep):
                 n_timed_replays = 5
 
         # Enqueue warmup + timed replays back-to-back without intervening syncs so
@@ -385,32 +389,33 @@ def clone_l2_rotate_inputs(args, kwargs, n_buffers: int, *, refills=None):
     return arg_sets, kwarg_sets
 
 
+def _rotation_budget(device):
+    """L2 size and bytes available for input clones on the inputs' GPU."""
+    with _cuda_device_ctx(device):
+        l2_size = torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size
+        free_bytes, _ = torch.cuda.mem_get_info()
+        # PyTorch can reuse its cached blocks. Leave room for graph outputs and scratch.
+        cached_free = max(0, torch.cuda.memory_reserved() - torch.cuda.memory_allocated())
+        return l2_size, int((free_bytes + cached_free) * 0.35)
+
+
 def pick_l2_rotate_count(
-    args, kwargs, target_ratio: int = 3, min_buffers: int = 4, max_buffers: int = 64
+    args, kwargs, target_ratio: int = 3, min_buffers: int = 1, max_buffers: int = 64
 ) -> int:
-    """Pick ``n_bufs`` so cloned input bytes per round exceed
-    ``target_ratio * L2_size`` (defeats L2 reuse), capped by HBM headroom and
-    ``[min_buffers, max_buffers]``.
+    """Target ``target_ratio * L2_size`` bytes per rotation, capped by HBM headroom.
+
+    A large GEMM can reach that target with one private set. Extra copies
+    cost both memory and a full refill per autotune candidate.
     """
     if not torch.cuda.is_available():
         return min_buffers
     tensor_bytes = _tensor_nbytes((args, kwargs))
-    if tensor_bytes == 0:
+    if not tensor_bytes:
         return min_buffers
-    # Query L2 size and VRAM headroom on the inputs' GPU, not current_device().
-    with _cuda_device_ctx(_first_cuda_device((args, kwargs))):
-        props = torch.cuda.get_device_properties(torch.cuda.current_device())
-        l2_size = props.L2_cache_size
-        n_by_l2 = (target_ratio * l2_size + tensor_bytes - 1) // tensor_bytes
-        free_bytes, _ = torch.cuda.mem_get_info()
-        # Include cached-but-free blocks in PyTorch's caching allocator so buffer
-        # counts don't drift depending on which provider ran first.
-        cached_free = max(0, torch.cuda.memory_reserved() - torch.cuda.memory_allocated())
-        avail_bytes = free_bytes + cached_free
-        # Cap input clones at 35% of available VRAM, leaving headroom for graph-pool
-        # outputs (up to ~1x inputs for allocating ops) + scratch/fragmentation.
-        n_by_mem = max(1, int(avail_bytes * 0.35) // tensor_bytes)
-        return max(1, min(n_by_mem, max(min_buffers, min(max_buffers, n_by_l2))))
+    l2_size, budget = _rotation_budget(_first_cuda_device((args, kwargs)))
+    target = math.ceil(target_ratio * l2_size / tensor_bytes)
+    requested = max(min_buffers, min(max_buffers, target))
+    return max(1, min(budget // tensor_bytes, requested))
 
 
 def do_bench(
@@ -421,7 +426,7 @@ def do_bench(
     l2_cold: bool = True,
     quantiles=None,
     target_l2_ratio: int = 3,
-    min_buffers: int = 4,
+    min_buffers: int = 1,
     max_buffers: int = 64,
     grad_to_none=None,
     return_l2_cold: bool = False,
@@ -540,7 +545,7 @@ def bench_candidates_interleaved(
     warmup: float = 25.0,
     rep: float = 50.0,
     target_l2_ratio: int = 3,
-    min_buffers: int = 4,
+    min_buffers: int = 1,
     max_buffers: int = 64,
     verify_outputs: Optional[Callable[[tuple, dict], Sequence[Tensor]]] = None,
     ref_outputs: Optional[Sequence[Tensor]] = None,
