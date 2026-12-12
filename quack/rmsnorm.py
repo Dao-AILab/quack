@@ -2364,7 +2364,9 @@ class RMSNormFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout, *args):
         x, weight, rstd = ctx.saved_tensors
-        dresidual_out = args[0] if ctx.prenorm and ctx.has_residual else None
+        # With prenorm the second output is residual_out = x (+ residual): its gradient
+        # reaches x whether or not a residual was passed.
+        dresidual_out = args[0] if ctx.prenorm else None
         dx, dw, db, dresidual = rmsnorm_bwd(
             x,
             weight,
@@ -2376,6 +2378,8 @@ class RMSNormFunction(torch.autograd.Function):
             weight_offset=ctx.weight_offset,
             bias_dtype=ctx.bias_dtype,
         )
+        if not ctx.has_residual:
+            dresidual = None  # no residual input to receive it (set when the dtypes differ)
         return dx, dw, db, dresidual, *([None] * 5)
 
 

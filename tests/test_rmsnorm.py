@@ -559,6 +559,52 @@ def test_rmsnorm_with_residual(backward_type, use_compile):
     torch.testing.assert_close(residual.grad, residual_ref.grad, atol=1e-2, rtol=1e-3)
 
 
+@pytest.mark.parametrize("backward_type", ["only_output", "only_residual", "both"])
+@pytest.mark.parametrize("residual_dtype", [None, torch.float32])
+@pytest.mark.parametrize("has_bias", [False, True])
+@pytest.mark.parametrize("use_compile", [False, True])
+def test_rmsnorm_prenorm_without_residual(backward_type, residual_dtype, has_bias, use_compile):
+    """With prenorm=True and no residual, residual_out is x (cast to residual_dtype), so its
+    gradient must reach x. (Regression: backward only used it when a residual was passed.)"""
+    device = "cuda"
+    M, N = 32, 1024
+    eps = 1e-6
+    input_dtype = torch.float16
+
+    torch.random.manual_seed(0)
+    x = torch.randn(M, N, device=device, dtype=input_dtype, requires_grad=True)
+    weight = torch.randn(N, device=device, dtype=torch.float32, requires_grad=True)
+    bias = torch.randn(N, device=device, dtype=torch.float32, requires_grad=has_bias)
+    params = [x, weight, bias] if has_bias else [x, weight]
+    refs = [t.detach().clone().requires_grad_() for t in params]
+
+    function = torch.compile(rmsnorm, fullgraph=True) if use_compile else rmsnorm
+    out, residual_out = function(
+        x,
+        weight,
+        bias=bias if has_bias else None,
+        residual_dtype=residual_dtype,
+        eps=eps,
+        prenorm=True,
+    )
+    out_ref = rmsnorm_ref(refs[0], refs[1], bias=refs[2] if has_bias else None, eps=eps)
+    residual_out_ref = refs[0].to(residual_dtype or input_dtype)
+    assert residual_out.dtype == residual_out_ref.dtype
+    torch.testing.assert_close(out, out_ref, atol=1e-2, rtol=1e-3)
+    torch.testing.assert_close(residual_out, residual_out_ref, atol=0.0, rtol=0.0)
+
+    grad_out, grad_res = torch.randn_like(out), torch.randn_like(residual_out)
+    use = {"only_output": (True, False), "only_residual": (False, True), "both": (True, True)}
+    for outs in ((out, residual_out), (out_ref, residual_out_ref)):
+        pairs = [(o, g) for o, g, u in zip(outs, (grad_out, grad_res), use[backward_type]) if u]
+        torch.autograd.backward([o for o, _ in pairs], [g for _, g in pairs])
+    # A parameter the loss does not reach gets no grad, or zeros from the Function's backward.
+    grad = lambda t: t.grad if t.grad is not None else torch.zeros_like(t)
+    assert x.grad is not None
+    for t, t_ref in zip(params, refs):
+        torch.testing.assert_close(grad(t), grad(t_ref), atol=1e-2, rtol=1e-3)
+
+
 def test_amp_bf16_training():
     """
     Test amp bf16 training works
