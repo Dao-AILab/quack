@@ -152,6 +152,37 @@ def test_cross_entropy_extreme_values(input_dtype, use_compile):
     assert (loss_onehot < 1.0).all()
 
 
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("fill", [-1e10, "min"])
+@pytest.mark.parametrize("case", ["target", "padding"])
+def test_cross_entropy_fully_masked_row(input_dtype, fill, case):
+    """A row where every logit is the mask fill (row 0; row 1 is a normal row).
+    ``padding``: its target is ignore_index, so loss and dx must be exactly 0.
+    ``target``: a real target; the fused forward's dx is softmax - onehot.
+    Subtract before scaling by log2_e: the fill times log2_e is rounded (or
+    overflows) and made exp2 inf, so these rows came back inf / NaN."""
+    fill = torch.finfo(input_dtype).min if fill == "min" else fill
+    N = 8  # dx is 1/8 per element on the masked row, far above the tolerance
+    x = torch.randn(2, N, device="cuda").to(input_dtype)
+    x[0] = fill
+    tgt = torch.tensor([-100 if case == "padding" else 3, 5], device="cuda")
+    dx_ref = torch.softmax(x.double(), dim=-1)
+    dx_ref[torch.arange(2, device="cuda"), tgt.clamp_min(0)] -= 1
+    if case == "padding":
+        dx_ref[0] = 0
+    loss, lse, dx = cross_entropy_fwd(x, tgt, return_lse=True, return_dx=True)
+    assert torch.isfinite(loss).all() and torch.isfinite(lse).all(), (loss, lse)
+    torch.testing.assert_close(dx.double(), dx_ref, atol=1e-2, rtol=1e-2)
+    if case == "padding":
+        assert (loss[0] == 0).item() and (dx[0] == 0).all(), "fused: loss, dx = 0"
+    loss, lse = cross_entropy_fwd(x, tgt, return_lse=True)
+    dx = cross_entropy_bwd(x, tgt, torch.ones(2, device="cuda"), lse)
+    assert torch.isfinite(dx).all()
+    torch.testing.assert_close(dx[1].double(), dx_ref[1], atol=1e-2, rtol=1e-2)
+    if case == "padding":
+        assert (loss[0] == 0).item() and (dx[0] == 0).all(), "bwd: loss, dx = 0"
+
+
 @pytest.mark.parametrize("use_compile", [False, True])
 def test_cross_entropy_numerical_stability(use_compile):
     """Test that cross entropy is numerically stable."""

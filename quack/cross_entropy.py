@@ -261,8 +261,10 @@ class CrossEntropy(ReductionBase, KernelSpec):
                 x = tXrX.load().to(Float32)
             log2_e = math.log2(math.e)
             max_x_safe = Float32(0.0) if max_x == -Float32.inf else max_x
-            # This uses FFMA instead of FADD then FMUL
-            exp_x = cute.math.exp2(x * log2_e - (max_x_safe * log2_e), fastmath=False)
+            # Subtract before scaling (see online_softmax_reduce): max_x * log2_e
+            # is rounded, and for a row filled with -1e10 or finfo.min that error
+            # (or the overflow to -inf) turns exp2 into inf or NaN.
+            exp_x = cute.math.exp2((x - max_x_safe) * log2_e, fastmath=False)
             denom = row_reduce(
                 exp_x,
                 cute.ReductionOp.ADD,
@@ -744,7 +746,8 @@ class CrossEntropyBackward(KernelSpec):
             lse = Float32(mLSE[row])
 
         log2_e = math.log2(math.e)
-        probs = cute.math.exp2(x * log2_e - (lse * log2_e), fastmath=True)
+        # Subtract before scaling, as in the forward: lse * log2_e is rounded.
+        probs = cute.math.exp2((x - lse) * log2_e, fastmath=True)
         prob_shifted = probs - 1.0
         mask = cute.make_rmem_tensor_like(tXrX, Boolean)
         for i in cutlass.range(cute.size(tXcFull), unroll_full=True):
