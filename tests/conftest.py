@@ -34,6 +34,14 @@ from pathlib import Path
 
 import pytest
 
+# PyTorch Inductor (seen on 2.15) can lose a Triton compile job when it restarts its
+# compile-worker pool after quiescing it, which it does after a minute without jobs: the
+# first run of a cpp_wrapper graph then waits forever in run_triton_kernel_with_autotune.
+# Keep the pool up. (CI compiles in-process, TORCHINDUCTOR_COMPILE_THREADS=1, for a hang of
+# the same family; see gpu-test/action.yml.) Set before anything imports
+# torch._inductor.config.
+os.environ.setdefault("TORCHINDUCTOR_QUIESCE_ASYNC_COMPILE_POOL", "0")
+
 
 def _get_gpu_ids():
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
