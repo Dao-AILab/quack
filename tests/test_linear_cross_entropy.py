@@ -296,46 +296,52 @@ def test_chunked_linear_cross_entropy_partial_grad(frozen, chunk_size, use_scale
         assert torch.allclose(x.grad, x_full.grad, atol=1e-5, rtol=1e-3)
 
 
-def _scaled_exp_inputs(M=128, D=192, V=1024):
-    """bf16 x, w and labels for one chunk; skips where scaled-exp LCE is unsupported."""
-    x = torch.empty(M, D, device="cuda", dtype=torch.bfloat16)
-    w = torch.empty(V, D, device="cuda", dtype=torch.bfloat16)
-    _require_scaled_exp(x, w, M, "sum")
-    torch.random.manual_seed(0)
-    x.normal_(0, 0.5)
-    w.normal_(0, D**-0.5)
-    return x, w, torch.randint(0, V, (M,), device="cuda")
-
-
 def test_scaled_exp_lce_out_of_range_target():
-    """Labels -1 and V on two interior rows leave dx and dW as if those rows were ignored and
-    give a NaN loss. The glue used to store its target fix into row i - 1's / i + 1's logits."""
-    x0, w0, t0 = _scaled_exp_inputs()
+    """Out-of-range non-ignored labels (-1, V, int64 low-32-bit alias, boundary rows) give NaN loss
+    and NaN grad on the bad rows / dW while leaving other rows' dx bitwise identical to ignoring
+    them; loss-only gives NaN on out-of-range rows, 0 on ignored rows, and matches fp32 ref."""
+    from quack.linear_cross_entropy import _scaled_exp_lce_loss_only
 
-    def run(labels):
-        x, w, t = x0.clone().requires_grad_(), w0.clone().requires_grad_(), t0.clone()
-        t[[5, 9]] = torch.tensor(labels, device="cuda")
-        loss = chunked_linear_cross_entropy(x, w, t, 128, reduction="sum", use_scaled_exp=True)
+    M, D, V = 128, 192, 1024
+    x0 = torch.empty(M, D, device="cuda", dtype=torch.bfloat16)
+    w0 = torch.empty(V, D, device="cuda", dtype=torch.bfloat16)
+    _require_scaled_exp(x0, w0, M, "sum")
+    torch.random.manual_seed(0)
+    x0.normal_(0, 0.5)
+    w0.normal_(0, D**-0.5)
+    t0 = torch.randint(0, V, (M,), device="cuda", dtype=torch.int64)
+
+    # Grad path: int64 (boundary rows 0 and M-1, interior rows, int64 low-32-bit alias) and int32
+    bad_rows = [0, 5, 9, M - 1]
+    good_mask = torch.ones(M, dtype=torch.bool, device="cuda")
+    good_mask[bad_rows] = False
+
+    def run(t_base, labels):
+        x, w, t = x0.clone().requires_grad_(), w0.clone().requires_grad_(), t_base.clone()
+        t[bad_rows] = torch.tensor(labels, device="cuda", dtype=t.dtype)
+        loss = chunked_linear_cross_entropy(x, w, t, M, reduction="sum", use_scaled_exp=True)
         loss.backward()
         return loss.detach(), x.grad, w.grad
 
-    loss_ref, dx_ref, dw_ref = run([-100, -100])
-    loss, dx, dw = run([-1, w0.shape[0]])
-    torch.testing.assert_close((dx, dw), (dx_ref, dw_ref), atol=0, rtol=0)
-    assert torch.isfinite(loss_ref) and torch.isnan(loss)
+    for dtype, bad_labels in [
+        (torch.int64, [-1, V, 3 + 2**32, V + 17]),
+        (torch.int32, [-1, V, -(1 << 31), V + 17]),
+    ]:
+        t_base = t0.to(dtype)
+        loss_ref, dx_ref, _ = run(t_base, [-100] * len(bad_rows))
+        loss, dx, dw = run(t_base, bad_labels)
+        assert torch.isfinite(loss_ref) and torch.isnan(loss)
+        assert torch.isnan(dx[bad_rows]).all() and torch.isnan(dw).all()
+        torch.testing.assert_close(dx[good_mask], dx_ref[good_mask], atol=0, rtol=0)
 
-
-def test_scaled_exp_lce_loss_only_out_of_range_target():
-    """Loss-only path: -1, V and 3 + 2**32 (low 32 bits a valid class) give a NaN row loss, an
-    ignored row 0, and valid rows match the fp32 reference."""
-    from quack.linear_cross_entropy import _scaled_exp_lce_loss_only
-
-    x, w, t = _scaled_exp_inputs()
-    V = w.shape[0]
-    t[:4] = torch.tensor([-1, V, 3 + 2**32, -100])
+    # Loss-only path: per-row NaN on out-of-range, 0 on ignored, ref match on valid rows
+    t = t0.clone()
+    t[:4] = torch.tensor([-1, V, 3 + 2**32, -100], device="cuda")
     with torch.no_grad():
-        loss = _scaled_exp_lce_loss_only(x, w, t, -100)
-    logits = x[4:].float() @ w.float().T
+        loss_rows = _scaled_exp_lce_loss_only(x0, w0, t, -100)
+        loss_pub = chunked_linear_cross_entropy(x0, w0, t, M, reduction="sum", use_scaled_exp=True)
+    logits = x0[4:].float() @ w0.float().T
     ref = torch.logsumexp(logits, -1) - logits.gather(1, t[4:, None])[:, 0]
-    assert torch.isnan(loss[:3]).all() and loss[3] == 0
-    torch.testing.assert_close(loss[4:], ref, atol=2e-2, rtol=1e-2)
+    assert torch.isnan(loss_rows[:3]).all() and loss_rows[3] == 0
+    assert torch.isnan(loss_pub)
+    torch.testing.assert_close(loss_rows[4:], ref, atol=2e-2, rtol=1e-2)

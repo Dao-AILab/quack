@@ -302,13 +302,13 @@ def _lce_glue_row(
     L = k_r * _LN2 + tl.log(tl.sum(se * tl.exp2(k - k_r), 0))
     y = tl.load(target_ptr + i)
     ignored = y == ignore_index
-    # an out-of-range label is excluded like an ignored one (E[i, y] would land
-    # outside row i) but gets a NaN loss, as in the cross_entropy forward kernel
-    valid = (y >= 0) & (y < V) & (y != ignore_index)
+    # An out-of-range non-ignored label skips the E[i, y] target fix (which would
+    # land outside row i) and gets NaN loss and NaN v (poisoning dx[i] and dw),
+    # matching CrossEntropy / CrossEntropyBackward.
+    valid = (y >= 0) & (y < V) & ~ignored
     # exact target logit emitted by the gemm1 epilogue (ColVecSelect): the
     # same fp32 accumulator value E was computed from. Not written for ignored
-    # rows; never read for ignored or out-of-range rows (an int64 label can
-    # alias a class in its low 32 bits).
+    # or out-of-range rows; never read when not valid.
     Zy = tl.load(zy_ptr + i, mask=valid, other=0.0)
     tl.store(loss_ptr + i, tl.where(valid, L - Zy, tl.where(ignored, 0.0, float("nan"))))
     tl.store(kr_ptr + i, k_r)
@@ -316,7 +316,7 @@ def _lce_glue_row(
     ky = tl.load(max_log2_ptr + i * T + y // TILE_N1, mask=valid, other=0.0)
     fix = (tl.exp(Zy - L) - 1.0) * tl.exp(L - ky * _LN2)
     tl.store(E_ptr + i * V + y, fix.to(tl.bfloat16), mask=valid)
-    v = tl.where(valid, tl.exp(k_r * _LN2 - L), 0.0)
+    v = tl.where(valid, tl.exp(k_r * _LN2 - L), tl.where(ignored, 0.0, float("nan")))
     if HAS_SCALE:
         v = v * tl.load(scale_ptr)
     tl.store(v_ptr + i, v)
@@ -396,7 +396,8 @@ def lce_glue(
     the zero v kills the dx row through the colvec epilogue and the row's dw
     contribution through xs; the target fix is skipped (their Zy was never
     written by ColVecSelect and is never read). A label outside [0, V) that is
-    not ignore_index is excluded the same way but gets a NaN loss. grad_scale (an optional fp32
+    not ignore_index skips the target fix and gets NaN loss and NaN v, poisoning
+    dx[i] and dw while leaving other rows of dx intact. grad_scale (an optional fp32
     scalar TENSOR, e.g. 1/num_valid for mean reduction) is folded into v so
     dx and dw come out pre-scaled; the per-row loss is NOT scaled.
 
@@ -681,8 +682,8 @@ def _lce_scaled_exp_fwd_fake(
 def _scaled_exp_lce_loss_only(x: Tensor, weight: Tensor, target: Tensor, ignore_index: int):
     # D-less eval: the logits are never materialized — lse_target_epi emits
     # online-LSE partials (host-finalized) and the exact target logit only.
-    # target_logit is valid only for a label in [0, V): outside it ColVecSelect either skips
-    # the row or, for an int64 label, matches its low 32 bits. Check the full label here.
+    # ColVecSelect leaves out-of-range rows uninitialized (sink buffer is empty),
+    # so mask out-of-range non-ignored labels to NaN and ignored rows to 0.
     res = lse_target_epi(x, weight.mT, store_d=False, target=target, tuned=False)
     in_range = (target >= 0) & (target < weight.shape[0])
     loss = torch.where(in_range, res["lse"] - res["target_logit"], float("nan"))

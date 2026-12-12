@@ -1962,6 +1962,23 @@ def test_epi_mod_lse_target(n, target_dtype):
     ignore[:, 8:16] = True
     ignore[:, -3:] = True
     target[ignore] = -100
+    # Mix out-of-range labels into ignored rows (negative != -100, exact N, ragged
+    # last-tile tail [N, ceil(N/tile_N)*tile_N), int32 min, and int64 values whose
+    # low 32 bits alias valid classes): ColVecSelect must leave all of them untouched.
+    oob_vals = [
+        -100,
+        -1,
+        n,
+        n + 10,
+        -(1 << 31),
+        (1 << 32) + 3 if target_dtype == torch.int64 else (1 << 31) - 1,
+        (1 << 33) + n - 1 if target_dtype == torch.int64 else -100,
+        -100,
+    ]
+    for offset, val in enumerate(oob_vals):
+        target[:, 8 + offset] = val
+    target[:, -2] = -1
+    target[:, -1] = n
     sentinel = -12345.0
     target_logit = torch.full((l, m), sentinel, device=device, dtype=torch.float32)
 
@@ -1982,7 +1999,7 @@ def test_epi_mod_lse_target(n, target_dtype):
     logits_p = torch.nn.functional.pad(logits, (0, pad), value=-math.inf) if pad else logits
     ref_tiles = torch.logsumexp(logits_p.unflatten(-1, (n_tiles, tile_N)), dim=-1)
     assert (lse - ref_tiles).abs().max().item() < 1e-2
-    ref_tl = logits.gather(-1, target.clamp(min=0).long().unsqueeze(-1)).squeeze(-1)
+    ref_tl = logits.gather(-1, target.clamp(0, n - 1).long().unsqueeze(-1)).squeeze(-1)
     valid = ~ignore
     err = (target_logit[valid] - ref_tl[valid]).abs().max().item()
     assert err < 1e-2, f"target_logit err {err}"
