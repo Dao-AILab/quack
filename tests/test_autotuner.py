@@ -13,6 +13,7 @@ import quack.autotuner as at
 from quack.autotuner import AutotuneConfig
 from quack.bench.bench_utils import bench_cuda_graph_l2_rotate, do_bench
 from quack.cache import async_compile as ac
+from quack.cache.disk import FileLock
 
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -118,6 +119,79 @@ def test_portable_tuning_record_names(two_configs, tmp_path):
             torch.testing.assert_close(tuner(x), x + 1)
             assert len(trials) == expected
     assert len(list(tmp_path.glob("*/kernel.autotune.json"))) == 4
+
+
+def _tune_in_process(rank, barrier, shared_trials):
+    """Two independent tuners sharing only the disk cache, as in data parallel training."""
+    from unittest.mock import patch
+
+    configs = [AutotuneConfig(block=b) for b in (1, 2)]
+    blocks = []
+
+    def kernel(x, block):
+        blocks.append(block)
+        return x + block
+
+    def bench(fn, **kwargs):
+        fn()
+        if x.numel() == 4:
+            shared_trials[rank] += 1
+        else:
+            barrier.wait(timeout=30)  # different keys must be able to sweep concurrently
+        return [float(3 - blocks[-1])] * 3  # block 2 wins
+
+    # Both processes must see a cold key before either takes its lock. Merely
+    # starting them together could pass even without locks on a busy runner.
+    def synchronized_lock(*args, **kwargs):
+        barrier.wait(timeout=60)
+        return FileLock(*args, **kwargs)
+
+    tuner = at.Autotuner(kernel, [], configs, do_bench=bench, cache_results=True)
+    x = torch.arange(4)
+    with patch.object(at, "FileLock", side_effect=synchronized_lock) as lock:
+        torch.testing.assert_close(tuner(x), x + 2)
+        lock.assert_called_once()
+
+    blocks.clear()
+    x = torch.arange(8 + rank)
+    torch.testing.assert_close(tuner(x), x + 2)
+    assert blocks == [1, 2, 2]
+
+
+@pytest.mark.long_running
+def test_processes_share_only_identical_cold_sweeps(tmp_path):
+    ctx = torch.multiprocessing.get_context("spawn")
+    trials = ctx.Array("i", 2)
+    torch.multiprocessing.spawn(_tune_in_process, args=(ctx.Barrier(2), trials), nprocs=2)
+    assert sorted(trials) == [0, 2]  # only one rank measured the shared key
+    assert len(list(tmp_path.rglob("*.autotune.json"))) == 3
+
+
+def test_disk_lock_timeout_and_forced_refresh(two_configs, tmp_path, monkeypatch):
+    calls = []
+
+    def kernel(x, block):
+        calls.append(block)
+        return x + 1
+
+    def run():
+        calls.clear()
+        tuner = at.Autotuner(kernel, [], two_configs, do_bench=_once, cache_results=True)
+        x = torch.arange(5)
+        torch.testing.assert_close(tuner(x), x + 1)
+        return list(calls)
+
+    assert run() == [1, 2, 1]
+    (record,) = tmp_path.rglob("*.autotune.json")
+    monkeypatch.setattr(at, "_AUTOTUNE_LOCK_TIMEOUT_S", 0)
+    with FileLock(record.with_suffix(".json.lock"), exclusive=True):
+        assert run() == [1]  # warm readers don't need the writer's lock
+        record.unlink()
+        with pytest.warns(RuntimeWarning, match="Cannot lock"):
+            assert run() == [1, 2, 1]
+        assert not record.exists()  # a timed-out peer must not overwrite the owner's pick
+        monkeypatch.setenv("QUACK_FORCE_CACHE_UPDATE", "1")
+        assert run() == [1, 2, 1] and record.exists()
 
 
 # Trial failures and memory pressure

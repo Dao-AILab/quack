@@ -7,6 +7,7 @@ duplicate work across processes take a lock around the work itself.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import sys
@@ -70,6 +71,10 @@ def atomic_output(path: Path) -> Iterator[Path]:
             tmp.unlink(missing_ok=True)
 
 
+# A failed nonblocking flock only indicates contention for these errors.
+_LOCK_BUSY = (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES)
+
+
 class FileLock:
     """Advisory file lock using fcntl.flock with timeout."""
 
@@ -84,21 +89,30 @@ class FileLock:
         lock_type = fcntl.LOCK_EX if self.exclusive else fcntl.LOCK_SH
         self._fd = os.open(str(self.lock_path), flags)
         deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
-            try:
-                fcntl.flock(self._fd, lock_type | fcntl.LOCK_NB)
-                return self
-            except OSError:
-                time.sleep(0.1)
-        os.close(self._fd)
-        self._fd = -1
-        raise RuntimeError(f"Timed out waiting for lock: {self.lock_path}")
+        try:
+            while True:
+                try:
+                    fcntl.flock(self._fd, lock_type | fcntl.LOCK_NB)
+                    return self
+                except OSError as exc:
+                    # Unsupported locks won't start working after a long wait.
+                    if exc.errno not in _LOCK_BUSY:
+                        raise
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"Timed out waiting for lock: {self.lock_path}") from exc
+                    time.sleep(0.1)
+        except BaseException:
+            os.close(self._fd)
+            self._fd = -1
+            raise
 
     def __exit__(self, *exc) -> None:
         if self._fd >= 0:
-            fcntl.flock(self._fd, fcntl.LOCK_UN)
-            os.close(self._fd)
-            self._fd = -1
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = -1
 
 
 def flock_held_exclusively(lock_path: str) -> bool:
@@ -109,15 +123,14 @@ def flock_held_exclusively(lock_path: str) -> bool:
     pool (a duplicate would occupy a pool slot blocked on the same flock).
     """
     try:
-        fd = os.open(lock_path, os.O_RDONLY | os.O_CREAT)
+        fd = os.open(lock_path, os.O_RDONLY)
     except OSError:
         return False
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return False
-        except OSError:
-            return True
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError as exc:
+        return exc.errno in _LOCK_BUSY
     finally:
         os.close(fd)

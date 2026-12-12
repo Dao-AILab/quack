@@ -84,6 +84,24 @@ def test_disk_cache_roots(tmp_path, monkeypatch):
     assert cache.get_cache_path().is_dir()
 
 
+def test_file_lock_distinguishes_unsupported_locks_from_contention(tmp_path, monkeypatch):
+    import errno
+    from quack.cache import disk
+
+    path = tmp_path / "key.lock"
+    with disk.FileLock(path, exclusive=True, timeout=0):
+        assert disk.flock_held_exclusively(str(path))
+
+    def unsupported(fd, mode):
+        raise OSError(errno.EINVAL, "no locks available")
+
+    monkeypatch.setattr(disk.fcntl, "flock", unsupported)
+    assert not disk.flock_held_exclusively(str(path))
+    with pytest.raises(OSError, match="no locks available"):
+        with disk.FileLock(path, exclusive=True, timeout=0):
+            pytest.fail("unsupported lock acquired")
+
+
 def test_atomic_output_keeps_complete_files(tmp_path):
     from quack.cache.disk import atomic_output
 

@@ -180,17 +180,30 @@ disk while the tuner still needs to measure which one wins for a new shape.
 | --- | --- | --- |
 | Stored result | JSON timings for a call and candidate set | A compiled object file (`.o`) for one specialization |
 | Identity | Function name, schema and package versions, call key, full pruned candidate list | Compile function and arguments, under a source and runtime ABI fingerprint |
-| Concurrent misses | Processes can measure independently; the last complete write wins | A per-key file lock normally lets one process compile while the others reuse its result |
+| Concurrent misses | One process measures a shared tuning key; waiters load its timings if published | One process compiles a specialization; waiters load the resulting object |
 
 Both caches use [the same disk helpers](../quack/cache/disk.py) for directory
 selection, SHA-256 hex digests, and atomic replacement. A reader never sees a
-partial write, even if the writer dies. Only the JIT cache locks the work itself.
+partial write, even if the writer dies. Both caches lock cold work per key.
 Their invalidation rules differ: adding a candidate should trigger a new
 comparison even if no kernel needs recompiling. A source change can require a
 new binary without changing the set of tiles. In that case the tuning cache can
 still hit, so use `QUACK_FORCE_CACHE_UPDATE=1` in a fresh process to remeasure
 after a performance change. `QUACK_AUTOTUNE_CACHE_DIR` lets jobs keep independent
 measurements while sharing compiled objects through `QUACK_CACHE_DIR`.
+
+For ranks sharing a tuning directory, the first process to acquire the key's
+file lock rechecks the record, measures if needed, and publishes before releasing
+the lock. Peers can skip that entire sweep, reducing skew before the next
+collective. Disk hits need no lock. A timeout (600 s) or unsupported lock permits
+a local sweep without writing. Forced refresh bypasses both reads and locking.
+Only share tuning records across comparable GPUs and workloads: the process
+that gets the lock supplies the benchmark inputs and measurement conditions.
+
+This is not a rank barrier. Different keys or cache roots don't coordinate, and
+if a sweep can't publish (for example after a trial OOM), a waiter may still need
+to tune. Workloads requiring lockstep progress need explicit synchronization at
+a point all ranks reach, independent of their cache histories.
 
 ## Concurrency and ownership
 

@@ -220,8 +220,8 @@ def jit_cache(fn):
                             cache[cache_key] = loaded
                             hits += 1
                             return loaded
-            except RuntimeError:
-                pass  # lock timeout; fall through to slow path
+            except (OSError, RuntimeError):
+                pass  # lock unavailable; fall through to slow path
 
         # 3b. Async-compile pool: on a cold miss with a pool
         #     active, ship the key to a CPU subprocess and raise
@@ -282,8 +282,8 @@ def jit_cache(fn):
                                 cache[cache_key] = loaded
                                 hits += 1
                                 return loaded
-                except RuntimeError:
-                    pass  # lock timeout; fall through to slow path
+                except (OSError, RuntimeError):
+                    pass  # lock unavailable; fall through to slow path
                 fallback = ("missing_object", f"worker reported success but {o_path} did not load")
             elif state == "failed":
                 pool.noticed.add(sha)
@@ -333,12 +333,12 @@ def jit_cache(fn):
             # real compile failures as lock timeouts and re-running the failed
             # compile a second time.
             lock.__enter__()
-        except RuntimeError as e:
-            # Lock acquisition timed out (heavy contention or stuck holder).
+        except (OSError, RuntimeError) as e:
+            # Lock acquisition timed out or the filesystem doesn't support locking.
             # Fall back to in-process compile, no disk write. Better to do
             # the work twice than to fail the test.
             warnings.warn(
-                f"quack cache: lock timeout for key {sha}: {e}; "
+                f"quack cache: lock unavailable for key {sha}: {e}; "
                 f"falling back to in-process compile without disk cache",
                 RuntimeWarning,
                 stacklevel=2,

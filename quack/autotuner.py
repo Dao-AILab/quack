@@ -10,7 +10,9 @@ import re
 import sys
 import threading
 import time
+import warnings
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,7 +28,7 @@ from quack.bench.bench_utils import (
     gpu_thermal_warmup,
     pick_l2_rotate_count,
 )
-from quack.cache.disk import atomic_output, autotune_cache_dir, key_digest
+from quack.cache.disk import FileLock, atomic_output, autotune_cache_dir, key_digest
 from quack.cache.disk import default_cache_dir as default_cache_dir
 from quack.cute_dsl_utils import get_device_capacity
 
@@ -38,6 +40,7 @@ from quack.cute_dsl_utils import get_device_capacity
 #: sha would rotate forever. Tests override this.
 _POOL_WEDGE_TIMEOUT_S = 300.0
 _OOM_RETRY_S = 60.0
+_AUTOTUNE_LOCK_TIMEOUT_S = 600.0
 
 
 def _gpu_warmup(duration_ms=200):
@@ -105,8 +108,6 @@ class _DiskCache:
         self.path = Path(autotune_cache_dir()) / digest / f"{name[:150]}.autotune.json"
 
     def load(self):
-        if os.getenv("QUACK_FORCE_CACHE_UPDATE"):
-            return None
         try:
             records = json.loads(self.path.read_text())["configs_timings"]
             timings = {}
@@ -116,14 +117,48 @@ class _DiskCache:
                     return None
                 timings[config] = times
             return _SweepResult(timings) if timings else None
-        except (FileNotFoundError, ValueError, TypeError, KeyError, OverflowError):
+        except (OSError, ValueError, TypeError, KeyError, OverflowError):
             return None  # incomplete, malformed or stale record
 
     def save(self, result):
         records = [(str(c), times) for c, times in result.timings.items()]
         data = json.dumps({"key": self.key, "configs_timings": records})
-        with atomic_output(self.path) as tmp:
-            tmp.write_text(data)
+        try:
+            with atomic_output(self.path) as tmp:
+                tmp.write_text(data)
+        except OSError as exc:
+            warnings.warn(f"Cannot save {self.path}: {exc}", RuntimeWarning, stacklevel=2)
+
+    def get_or_sweep(self, sweep):
+        """Share a cold sweep across processes with the same cache and tuning key."""
+        force = os.getenv("QUACK_FORCE_CACHE_UPDATE")
+        if not force and (result := self.load()) is not None:
+            return result  # atomic publication makes warm reads lock-free
+
+        with ExitStack() as stack:
+            if not force:
+                # Catch only acquisition errors, never errors from the sweep.
+                lock_path = self.path.with_suffix(".json.lock")
+                try:
+                    lock_path.parent.mkdir(parents=True, exist_ok=True)
+                    stack.enter_context(
+                        FileLock(lock_path, exclusive=True, timeout=_AUTOTUNE_LOCK_TIMEOUT_S)
+                    )
+                except (OSError, RuntimeError) as exc:
+                    warnings.warn(
+                        f"Cannot lock {lock_path}: {exc}; tuning locally without writing",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    return sweep()
+                # Another rank may have published while we waited.
+                if (result := self.load()) is not None:
+                    return result
+
+            result = sweep()
+            if result.persistable:
+                self.save(result)
+            return result
 
 
 def _valid_times(times):
@@ -344,17 +379,19 @@ class Autotuner:
                     configs = self.prune_configs(named, kwargs)
             if not configs:
                 raise ValueError(f"No configs after pruning for {self.fn.__name__}{key}")
-            disk = _DiskCache(self.fn, key, configs) if self.cache_results and key else None
-            result = disk.load() if disk else None
-            if result is None:
+
+            def sweep():
                 try:
                     with _cuda_device_ctx(device):
-                        result = self._sweep(args, kwargs, configs, key, device)
+                        return self._sweep(args, kwargs, configs, key, device)
                 except TuningUnavailable:
                     self._retry_after[key] = time.monotonic() + _OOM_RETRY_S
                     raise
-                if disk and result.persistable:
-                    disk.save(result)
+
+            if self.cache_results and key:
+                result = _DiskCache(self.fn, key, configs).get_or_sweep(sweep)
+            else:
+                result = sweep()
             config = result.winner
             self.cache[key] = config
             self.configs_timings = result.timings
