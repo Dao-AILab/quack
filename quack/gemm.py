@@ -383,6 +383,12 @@ def _build_gemm_plan(
                 f"got {tuple(B.shape)}"
             )
     if varlen_k:
+        # The scheduler gets its problem count from D, not the offsets array.
+        num_seqs = cu_seqlens_k.shape[0] - 1
+        if D.ndim != 3 or D.shape[0] != num_seqs:
+            raise ValueError(
+                f"varlen_k D must have shape (num_seqs={num_seqs}, M, N), got {tuple(D.shape)}"
+            )
         assert (A.stride(-1) == 1) if swap_ab else (A.stride(-2) == 1), (
             "varlen_k requires A to be m-major"
         )

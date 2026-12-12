@@ -93,6 +93,23 @@ def run_lowlevel_varlen_k_gemm(
     )
 
 
+def test_varlen_k_output_batch_count():
+    a = torch.randn(256, 128, dtype=torch.bfloat16, device="cuda").T
+    b = torch.randn_like(a)
+    cu = torch.tensor([0, 128, 256], dtype=torch.int32, device="cuda")
+
+    def run(count):
+        out = a.new_empty((count, 128, 128))
+        run_lowlevel_varlen_k_gemm(a, b, out, cu, None, tile_M=128, tile_N=128, cluster_M=1)
+        return out
+
+    ref = torch.stack([x.float() @ y.float().T for x, y in zip(a.chunk(2, 1), b.chunk(2, 1))])
+    torch.testing.assert_close(run(2), ref.bfloat16(), atol=1e-2, rtol=1e-2)
+    for count in (1, 3):
+        with pytest.raises(ValueError, match="varlen_k D.*num_seqs=2"):
+            run(count)
+
+
 @sm100_tma_gather_only
 @pytest.mark.parametrize("tile_cluster", [(128, 128, 1), (256, 256, 2)])
 @pytest.mark.parametrize("dynamic_persistent", [False, True])
