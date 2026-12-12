@@ -747,44 +747,87 @@ def test_cross_entropy_target_logit_aliasing_and_invalid_targets():
     assert (loss == 0).all() and (x_all_ig == 0).all()
     torch.testing.assert_close(lse_all_ig, torch.logsumexp(x, dim=-1), atol=1e-5, rtol=1e-5)
 
-    # 5. Out-of-range non-ignored targets (negative != ignore_index, >= N, padded tile tail, int64 overflow)
-    # must write deterministic NaN loss without faulting on weight or sX.
-    N_unaligned = 1000  # tiler_mn[1] = 1024 -> [1000, 1024) is filled -inf padding in sX
-    x_oob = 0.1 * torch.randn(6, N_unaligned, device=device, dtype=torch.float32)
-    w_oob = torch.ones(N_unaligned, device=device, dtype=torch.float32)
-    t_oob = torch.tensor(
-        [0, -1, N_unaligned, 1010, (1 << 33) + 5, -100], device=device, dtype=torch.int64
-    )
-    loss_oob = torch.full((6,), -42.0, device=device, dtype=torch.float32)
-    x_oob_work = x_oob.clone()
-    cross_entropy_fwd_out(x_oob_work, t_oob, None, loss_oob, None, x_oob_work, w_oob, -100)
-    assert torch.isfinite(loss_oob[0]) and loss_oob[5] == 0.0
-    assert torch.isnan(loss_oob[1:5]).all()
+    # 5. Out-of-range non-ignored targets (negative != ignore_index, >= N, padded tile tail,
+    # int64 low-32-bit aliases of valid classes and ignore_index) must write deterministic NaN
+    # loss and NaN gradient rows without faulting on weight or sX across fwd, fused dx, bwd,
+    # and weighted mean reduction.
+    N_unaligned, ignore_index = 1000, -100  # tiler_mn[1] = 1024 -> [1000, 1024) is -inf padding
+    w_oob = torch.rand(N_unaligned, device=device, dtype=torch.float32) + 0.5
+    target_cases = [
+        (
+            torch.tensor(
+                [
+                    3,
+                    ignore_index,
+                    -1,
+                    N_unaligned,
+                    1010,
+                    (1 << 32) + 5,
+                    (1 << 32) + ignore_index,
+                    7,
+                ],
+                device=device,
+                dtype=torch.int64,
+            ),
+            torch.tensor([False, False, True, True, True, True, True, False], device=device),
+        ),
+        (
+            torch.tensor(
+                [3, ignore_index, -1, N_unaligned, 1010, 7], device=device, dtype=torch.int32
+            ),
+            torch.tensor([False, False, True, True, True, False], device=device),
+        ),
+    ]
+    for t_oob, invalid in target_cases:
+        M_oob = t_oob.shape[0]
+        x_oob = 0.1 * torch.randn(M_oob, N_unaligned, device=device, dtype=torch.float32)
+        dloss_oob = torch.randn(M_oob, device=device, dtype=torch.float32)
+        lse_oob = torch.logsumexp(x_oob, dim=-1)
+        for weight_oob in (None, w_oob):
+            x_ref = x_oob[~invalid].requires_grad_(True)
+            t_ref = t_oob[~invalid].to(torch.int64)
+            loss_ref = F.cross_entropy(
+                x_ref, t_ref, weight=weight_oob, reduction="none", ignore_index=ignore_index
+            )
+            (dx_unit_ref,) = torch.autograd.grad(
+                loss_ref, x_ref, grad_outputs=torch.ones_like(loss_ref), retain_graph=True
+            )
+            (dx_ref,) = torch.autograd.grad(loss_ref, x_ref, grad_outputs=dloss_oob[~invalid])
 
-    loss_oob_tl = torch.full((6,), -42.0, device=device, dtype=torch.float32)
-    x_oob_work2 = x_oob.clone()
-    cross_entropy_fwd_out(x_oob_work2, t_oob, x_oob, loss_oob_tl, None, x_oob_work2, w_oob, -100)
-    assert torch.isfinite(loss_oob_tl[0]) and loss_oob_tl[5] == 0.0
-    assert torch.isnan(loss_oob_tl[1:5]).all()
+            # Fused fwd + in-place dx (both target_logit=None and explicit target_logit=x_oob).
+            for tl in (None, x_oob):
+                loss_oob = torch.full((M_oob,), -42.0, device=device, dtype=torch.float32)
+                x_work = x_oob.clone()
+                cross_entropy_fwd_out(
+                    x_work, t_oob, tl, loss_oob, None, x_work, weight_oob, ignore_index
+                )
+                assert torch.isnan(loss_oob[invalid]).all()
+                torch.testing.assert_close(loss_oob[~invalid], loss_ref, atol=1e-5, rtol=1e-5)
+                assert torch.isnan(x_work[invalid]).all()
+                torch.testing.assert_close(x_work[~invalid], dx_unit_ref, atol=1e-5, rtol=1e-5)
 
+            # Standalone backward.
+            dx_bwd = cross_entropy_bwd(
+                x_oob, t_oob, dloss_oob, lse_oob, weight=weight_oob, ignore_index=ignore_index
+            )
+            assert torch.isnan(dx_bwd[invalid]).all()
+            torch.testing.assert_close(dx_bwd[~invalid], dx_ref, atol=1e-5, rtol=1e-5)
 
-def test_cross_entropy_bwd_invalid_targets():
-    """The backward classifies labels like the forward: -1, N and an int64 label that aliases a
-    class once truncated get a NaN gradient row; valid and ignored rows are unaffected."""
-    N, ignore_index = 1000, -100
-    torch.random.manual_seed(0)
-    target = torch.tensor([3, ignore_index, -1, N, (1 << 32) + 5, 7], device="cuda")
-    invalid = torch.tensor([False, False, True, True, True, False], device="cuda")
-    x = 0.1 * torch.randn(target.shape[0], N, device="cuda")
-    weight = torch.rand(N, device="cuda") + 0.5
-    dloss = torch.randn(target.shape[0], device="cuda")
-    dx = cross_entropy_bwd(
-        x, target, dloss, torch.logsumexp(x, dim=-1), weight=weight, ignore_index=ignore_index
-    )
-    x_ref = x[~invalid].requires_grad_(True)
-    loss_ref = F.cross_entropy(
-        x_ref, target[~invalid], weight=weight, reduction="none", ignore_index=ignore_index
-    )
-    (dx_ref,) = torch.autograd.grad(loss_ref, x_ref, grad_outputs=dloss[~invalid])
-    assert torch.isnan(dx[invalid]).all()
-    torch.testing.assert_close(dx[~invalid], dx_ref, atol=1e-5, rtol=1e-5)
+        # Weighted reduction="mean" must not OOB-index weight on raw labels.
+        x_mean = x_oob.clone().requires_grad_(True)
+        loss_mean = cross_entropy(
+            x_mean, t_oob, weight=w_oob, ignore_index=ignore_index, reduction="mean"
+        )
+        assert torch.isnan(loss_mean)
+        (dx_mean,) = torch.autograd.grad(loss_mean, x_mean)
+        x_mean_ref = x_oob[~invalid].requires_grad_(True)
+        loss_mean_ref = F.cross_entropy(
+            x_mean_ref,
+            t_oob[~invalid].to(torch.int64),
+            weight=w_oob,
+            ignore_index=ignore_index,
+            reduction="mean",
+        )
+        (dx_mean_ref,) = torch.autograd.grad(loss_mean_ref, x_mean_ref)
+        assert torch.isnan(dx_mean[invalid]).all()
+        torch.testing.assert_close(dx_mean[~invalid], dx_mean_ref, atol=1e-5, rtol=1e-5)
