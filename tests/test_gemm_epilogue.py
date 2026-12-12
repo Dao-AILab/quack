@@ -131,6 +131,28 @@ _cache_max_mod = gemm_epilogue(reduces={"stat": ColVecReduce("stat", combine="ma
 )
 
 
+def test_compile_calls_a_sink_mod_bound_in_the_callers_module():
+    """``torch.compile`` of a function that lives in the module of the sink mod it calls
+    (``_cache_add_mod`` here: bound under a name that is not its fn's, so the mod's import
+    name is found by searching this module's globals). A sink fixes the config while the
+    call is traced, which leaves one of Dynamo's trace constants in those same globals:
+    the search must not run under the trace, where reading them back raised
+    ``NameError: name 'default_config' is not defined``."""
+    torch.manual_seed(0)
+    m, n, k = 96, 256, 128
+    a = (torch.randn(m, k, device="cuda") / math.sqrt(k)).bfloat16()
+    b = torch.randn(k, n, device="cuda").bfloat16()
+    fn = lambda x, y: tuple(_cache_add_mod(x, y, tuned=False)[key] for key in ("D", "stat"))  # noqa: E731
+    assert _cache_add_mod._module_locator() == (__name__, "_cache_add_mod")
+    d_c, stat_c = torch.compile(fn, fullgraph=True)(a, b)
+    d_e, stat_e = fn(a, b)
+    ref = a.float() @ b.float()
+    assert torch.equal(d_c, d_e)
+    torch.testing.assert_close(stat_c, stat_e, atol=1e-4, rtol=1e-5)
+    torch.testing.assert_close(d_c.float(), ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(stat_c, ref.sum(dim=-1), atol=5e-2, rtol=1e-2)
+
+
 @cute.jit
 def _trace_state_probe(x, doubled: bool):
     if cutlass.const_expr(doubled):

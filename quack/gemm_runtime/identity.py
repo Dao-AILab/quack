@@ -655,3 +655,17 @@ class GemmMod:
         notebooks), or never bound to a module global."""
         fn = getattr(self, "fn", None)
         return None if fn is None else module_locator(self, fn)
+
+    def _module_locator_const(self):
+        """:meth:`_module_locator` for code TorchDynamo traces: a constant of the trace.
+
+        The search reads the globals of the mod's module. Traced, Dynamo would wrap and
+        guard every one of them; and when that module is also the module of the function
+        being compiled, they include Dynamo's own trace constants (a config resolved
+        earlier in the trace), which it cannot read back
+        (``NameError: name 'default_config' is not defined``)."""
+        return self._module_locator()
+
+    # What ``torch._dynamo.assume_constant_result`` sets, spelled out to keep this leaf
+    # free of torch.
+    _module_locator_const._dynamo_marked_constant = True
