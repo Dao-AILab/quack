@@ -277,7 +277,7 @@ def _gemm_launch_slots(plan, field_to_caller: dict) -> Optional[tuple]:
                 n_major = op_key[1] == "n" or getattr(op_obj, "epi_tile_fn", None) is not None
                 slots.append(("tensor", caller_name, tdiv, -1 if n_major else -2))
             elif isinstance(op_obj, VecLoad) and conv is None:
-                slots.append(("tensor", caller_name, 4, -1))
+                slots.append(("tensor", caller_name, *op_obj.load_layout(op_key[0])))
             elif isinstance(op_obj, (VecReduce, ScalarReduce)) and conv is None:
                 slots.append(("tensor", caller_name, 1, -1))
             else:
@@ -1136,7 +1136,7 @@ def _gemm_epi_n_resolve(k):
     if varlen:
         if (A.ndim, B.ndim, cu.ndim) != (2, 3, 1) or cu.dtype != torch.int32:
             return BODY
-        if cu.size(0) != B.size(0) + 1 or not cu.fits(4, 0):
+        if cu.size(0) != B.size(0) + 1:
             return BODY  # B is indexed by sequence: the body rejects a wrong count
         if lds[id(A)] != -1 or (D is not None and lds[id(D)] != -1):
             return BODY

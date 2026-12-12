@@ -187,10 +187,13 @@ def _dgelu_dbias_ref(a, b, c):
 
 def _gemm_wide_cases(M=192, N=512, K=384, L=3):
     A, B, bias = _g(M, K), _g(K, N), _g(N)
-    A3, B3, bias3 = _g(L, M, K), _g(L, K, N), _g(L, N)
+    A3, B3 = _g(L, M, K), _g(L, K, N)
+    # VecLoad copies 32 bits: bf16 pairs, but individual fp32 scales.
+    bias3 = _g(L, N + 2)[:, 2:]
+    sa = (torch.rand(1, 2 * M, device="cuda") + 0.5)[:, 1::2]
+    sb = (torch.rand(1, 1, device="cuda") + 0.5).expand(1, N)
     cu = torch.tensor([0, 50, 96, M], device="cuda", dtype=torch.int32)
-    sa = torch.rand(1, M, device="cuda") + 0.5
-    sb = torch.rand(1, N, device="cuda") + 0.5
+    cu = torch.stack((torch.zeros_like(cu), cu), dim=1)[:, 1]
     cfg = default_config(A.device)
     cap = get_device_capacity(A.device)[0]  # quack's arch (QUACK_ARCH-aware), not the GPU's
     swap = GemmConfig(

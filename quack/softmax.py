@@ -261,12 +261,7 @@ def _softmax_fwd_resolve(k):
     if not x.rows_contiguous():
         return BODY  # needs a contiguous copy of x
     dtype, out_dtype = torch2cute_dtype_map[x.dtype], torch2cute_dtype_map[out.dtype]
-    vecsize = key_vecsize(N, x, out)
-    fn = (
-        Softmax.compile(dtype, out_dtype, N)
-        if vecsize == default_vecsize(N, dtype, out_dtype)
-        else Softmax.compile(dtype, out_dtype, N, vecsize)
-    )
+    fn = Softmax.compile(dtype, out_dtype, N, key_vecsize(N, x, out))
     return Launch(fn, (op_arg("x"), op_arg("out")))
 
 
@@ -512,12 +507,7 @@ def _softmax_bwd_resolve(k):
     if not (dy.rows_contiguous() and y.rows_contiguous()):
         return BODY  # needs contiguous copies of dy / y
     dtypes = [torch2cute_dtype_map[t.dtype] for t in (dy, y, dx)]
-    vecsize = key_vecsize(N, dy, y, dx)
-    fn = (
-        SoftmaxBackward.compile(*dtypes, N)
-        if vecsize == default_vecsize(N, *dtypes)
-        else SoftmaxBackward.compile(*dtypes, N, vecsize)
-    )
+    fn = SoftmaxBackward.compile(*dtypes, N, key_vecsize(N, dy, y, dx))
     return Launch(fn, (op_arg("dy"), op_arg("y"), op_arg("dx")))
 
 

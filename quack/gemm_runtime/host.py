@@ -242,11 +242,6 @@ def _reduce_staged_split_k(
         ws_v, out_v = ws_v.transpose(1, 2), out_v.transpose(1, 2)
         c_v = c_v.transpose(1, 2) if c_v is not None else None
         rowvec_v, colvec_v = colvec_v, rowvec_v
-    if c_v is not None and not _last_dim_contiguous(c_v):
-        # The reduce kernel requires C contiguous along out's contiguous dim; a C
-        # whose majorness differs from D's (legal in the GEMM epilogue, which
-        # tracks c_major independently) is materialized once here.
-        c_v = c_v.contiguous()
     split_k_reduce(
         ws_v,
         out_v,

@@ -41,9 +41,9 @@ class SplitKReduce:
 
     mWs has shape (M, N, L * split_k) with the combined (l * split_k + s) batch mode the
     staged split-K GEMM stored to; mOut has shape (M, N, L); mC (M, N, L), mRowVec (N, L)
-    and mColVec (M, L) are the optional epilogue operands. All matrix views must be
-    M-row/N-contiguous (the host wrapper transposes M/N views — and swaps the vector
-    roles — for m-major outputs). With add_to_output, the prior value of D is added once
+    and mColVec (M, L) are the optional epilogue operands. mWs and mOut must be
+    N-contiguous; a strided mC uses scalar copies. The host wrapper transposes M/N
+    and swaps the vector roles for m-major outputs. With add_to_output, D is added once
     (after the epilogue terms, unscaled).
 
     vec_elems must divide N: predicate_k gates whole vectors by their first element's
@@ -271,11 +271,7 @@ def _compile_split_k_reduce(
         if rowvec_dtype is not None
         else None
     )
-    colvec_cute = (
-        fake_tensor(colvec_dtype, (m_sym, l_sym), divisibility=1, leading_dim=0)
-        if colvec_dtype is not None
-        else None
-    )
+    colvec_cute = fake_tensor(colvec_dtype, (m_sym, l_sym), leading_dim=None)
 
     def fake_scalar(mode):
         if mode == 0:
@@ -325,7 +321,6 @@ def _split_k_reduce_out(
     validate_writable_output(out, "out")
     ws = ensure_last_dim_contiguous(ws)
     rowvec_bias = ensure_last_dim_contiguous(rowvec_bias)
-    colvec_bias = ensure_last_dim_contiguous(colvec_bias)
     out_dtype = torch2cute_dtype_map[out.dtype]
     # Vectors must not straddle the N boundary (predicate granularity is per vector) and
     # must divide every vectorized operand's pointer and non-leading stride alignment.
