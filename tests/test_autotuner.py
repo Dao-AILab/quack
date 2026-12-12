@@ -398,49 +398,38 @@ def test_autotune_bench_loop_defers_and_retries(monkeypatch):
     assert best.kwargs["block"] == 0  # timings intact despite the deferral
 
 
-@pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="_gpu_warmup needs a GPU")
-@pytest.mark.parametrize("ready_late", [False, True])
-def test_autotune_wedged_pool_falls_back_in_process(monkeypatch, ready_late):
-    """A sha that never resolves must not hang the sweep: past the attempt
-    cap the config is benched with the pool suppressed (in-process compile),
-    so autotuning always terminates.
-    """
-    import quack.autotuner as at
-    from quack.autotuner import Autotuner, AutotuneConfig
-    from quack.cache import async_compile
-    from quack.cache.async_compile import CompilePending, get_active_pool
+@pytest.mark.parametrize("ready_late", [False, True], ids=["wedged", "ready_late"])
+def test_autotune_wedged_pool_falls_back_in_process(two_configs, monkeypatch, ready_late):
+    """A slow neighbor takes us past the deadline. Only a job still pending
+    when revisited should force the retry (and any further compiles) in-process."""
+    from types import SimpleNamespace
 
-    class _WedgedPool:
-        def poll(self, sha):
-            return ("done" if ready_late else "pending"), None
+    from quack.cache import async_compile as ac
 
-    monkeypatch.setattr(async_compile, "_active_pool", _WedgedPool())
-    # Other candidates finished after this deadline. Only a job that's
-    # actually still pending should force the in-process retry.
-    monkeypatch.setattr(at, "_POOL_WEDGE_TIMEOUT_S", -1.0)
+    now = 0.0
+    pool = SimpleNamespace(ready=False)
+    pool.poll = lambda sha: ("done" if pool.ready else "pending", None)
+    monkeypatch.setattr(ac, "_active_pool", pool)
+    monkeypatch.setattr(at, "time", SimpleNamespace(monotonic=lambda: now))
 
-    benched = []
     attempts = []
 
-    def kernel(x, block: int = 0):
-        if block == 1:
-            attempts.append(get_active_pool() is not None)
-            if len(attempts) == 1:
-                raise CompilePending("e" * 64, "fake._compile_kernel")
-        benched.append(block)
+    def kernel(x, block):
+        nonlocal now
+        attempts.append((block, ac.get_active_pool() is pool))
+        if block == 1 and len(attempts) == 1:
+            raise ac.CompilePending("e" * 64, "fake._compile_kernel")
+        if block == 2:
+            now += at._POOL_WEDGE_TIMEOUT_S + 1
+            pool.ready = ready_late
+        return x + 1
 
-    tuner = Autotuner(
-        kernel,
-        key=[],
-        configs=[AutotuneConfig(block=b) for b in (0, 1)],
-        do_bench=lambda fn, quantiles=None, **kw: (fn(), [1.0, 1.0, 1.0])[1],
-    )
-    import torch
-
-    tuner(torch.empty(4, device="cuda"))
-    assert attempts[:2] == [True, ready_late]
-    assert benched.count(1) == 1
-    assert len(tuner.configs_timings) == 2
+    tuner = at.Autotuner(kernel, [], two_configs, do_bench=_once)
+    x = torch.arange(4)
+    torch.testing.assert_close(tuner(x), x + 1)
+    assert attempts[:-1] == [(1, True), (2, True), (1, ready_late)]
+    assert attempts[-1][1]  # the real call sees the enclosing pool again
+    assert set(tuner.configs_timings) == set(two_configs)
 
 
 @pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="requires CUDA")
