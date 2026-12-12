@@ -75,6 +75,10 @@ Key rules:
 - `cute_dsl_utils.py` — dtype mapping, device capability queries, parameter base classes
 - `tile_scheduler.py` — tile scheduling for persistent kernels
 - `varlen_utils.py` — variable-length sequence support
+- `quack/dispatch/` — picks and launches an op's kernel from a per-call key, natively,
+  in eager, `torch.compile` and `cpp_wrapper` alike (see `docs/dispatch_design.md`). An
+  op opts in with `@cute_op(..., dispatch=Dispatch(resolve, ...))`; `QUACK_DISPATCH`
+  selects the runtime (`auto` default, `native`, `python`)
 
 ### Testing
 

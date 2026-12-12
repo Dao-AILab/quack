@@ -25,7 +25,7 @@ def test_wheel_contents(wheel):
     assert wheel.testzip() is None
     names = wheel.namelist()
     assert "quack/cache/_filelock.py" in names
-    assert "quack/torch_ffi/_torch_ffi.cpp" in names
+    assert "quack/dispatch/_dispatch.cpp" in names
     assert not any("__editable__" in name for name in names)
     for name in names:
         if name.endswith(".py"):

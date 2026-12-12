@@ -17,7 +17,6 @@ from torch import Tensor
 
 import quack.copy_utils as copy_utils
 from quack.compile_utils import (
-    common_vecsize,
     ensure_last_dim_contiguous,
     make_fake_tensor as fake_tensor,
     validate_writable_output,
@@ -26,6 +25,8 @@ from quack.reduce import row_reduce
 from quack.reduction_base import ReductionBase
 from quack.cache import jit_cache
 from quack.cute_dsl_utils import torch2cute_dtype_map
+from quack.dispatch import FREE, BODY, Dispatch, Launch, key_vecsize
+from quack.dispatch import arg as op_arg, scalar as op_scalar
 from quack.dsl import cute_op
 
 
@@ -143,10 +144,35 @@ def _compile_rms_final_reduce(dtype, N, vecsize=None):
 _SUPPORTED_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
+def _rms_final_reduce_resolve(k):
+    """Kernel choice from the call's key alone; anything unusual takes the Python body."""
+    x, rstd = k.x, k.rstd
+    if x.dtype not in _SUPPORTED_DTYPES or x.ndim != 2 or x.empty:
+        return BODY
+    if rstd.ndim != 1 or rstd.dtype != torch.float32 or not rstd.same_size(0, x, 0):
+        return BODY
+    N = x.size(1)
+    if not rstd.contiguous or not x.rows_contiguous():
+        return BODY
+    dtype = torch2cute_dtype_map[x.dtype]
+    vecsize = key_vecsize(N, x)
+    fn = (
+        _compile_rms_final_reduce(dtype, N)
+        if vecsize == math.gcd(128 // dtype.width, N)
+        else _compile_rms_final_reduce(dtype, N, vecsize)
+    )
+    return Launch(fn, (op_arg("x"), op_arg("rstd"), op_scalar("scale"), op_scalar("eps")))
+
+
 @cute_op(
     "quack::rms_final_reduce_out",
     mutates_args=("rstd",),
     device_types="cuda",
+    dispatch=Dispatch(
+        _rms_final_reduce_resolve,
+        dims={"x": {0: FREE}, "rstd": {0: FREE}},
+        pass_scalars=("scale", "eps"),
+    ),
 )
 def _rms_final_reduce_out(
     x: Tensor,
@@ -155,6 +181,10 @@ def _rms_final_reduce_out(
     eps: float,
 ) -> None:
     """Compute rstd[m] = rsqrt(sum_n(x[m, n]) * scale + eps)."""
+    if not x.is_cuda or rstd.device != x.device:
+        raise ValueError(
+            f"x and rstd must be on the same CUDA device, got {x.device} and {rstd.device}"
+        )
     if x.dtype not in _SUPPORTED_DTYPES:
         raise TypeError(f"rms_final_reduce supports {_SUPPORTED_DTYPES}, got {x.dtype}")
     if rstd.ndim != 1 or rstd.shape[0] != x.shape[0]:
@@ -170,27 +200,9 @@ def _rms_final_reduce_out(
         fill_val = float("inf") if eps == 0.0 else (float("nan") if eps < 0.0 else eps**-0.5)
         rstd.fill_(fill_val)
         return
-    x_dtype = torch2cute_dtype_map[x.dtype]
-    # Fast path: let TVM-FFI validate strides and pointer alignment in C++ on cache hit.
-    compiled_fn = _compile_rms_final_reduce.cache.get((x_dtype, N))
-    if compiled_fn is not None:
-        try:
-            compiled_fn(x, rstd, scale, eps)
-            return
-        except ValueError:
-            pass
     validate_writable_output(rstd, "rstd")
-    x = ensure_last_dim_contiguous(x)
-    # Vector width must divide N (predicate_k is per-vector), row stride, base
-    # pointer alignment (e.g. sliced sink views from autotuned gemm_rms where
-    # worst-case allocation is wider than the winning config's n_tiles), and
-    # the 16-byte load width.
-    vecsize = common_vecsize(N, x)
-    if vecsize == math.gcd(128 // x_dtype.width, N):
-        compiled_fn = _compile_rms_final_reduce(x_dtype, N)
-    else:
-        compiled_fn = _compile_rms_final_reduce(x_dtype, N, vecsize)
-    compiled_fn(x, rstd, scale, eps)
+    # What _rms_final_reduce_resolve could not launch for want of unit strides.
+    _rms_final_reduce_out.launch(ensure_last_dim_contiguous(x), rstd, scale, eps)
 
 
 def rms_final_reduce(

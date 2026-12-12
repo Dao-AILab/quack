@@ -1505,7 +1505,7 @@ class EpiMod(GemmMod):
         )
         return res.config, 1
 
-    def _build_cpp_plan(
+    def _build_launch_plan(
         self,
         A_syn,
         B_syn,
@@ -1538,7 +1538,7 @@ class EpiMod(GemmMod):
             active_sinks=active_sinks,
             caller_sinks={},
             operands=epi_args,
-            caller="torch_ffi",
+            caller="dispatch",
         )
         dyn = bool(dynamic_scheduler or cfg.is_dynamic_persistent)
         plan = self.gemm(

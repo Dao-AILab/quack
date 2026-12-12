@@ -161,6 +161,20 @@ class FileLock:
 # ---------------------------------------------------------------------------
 
 
+# Called after any jit cache is cleared, so caches of launch decisions built on top of
+# compiled kernels (quack.dispatch) do not keep replaying a kernel that was dropped.
+CLEAR_HOOKS: list = []
+
+
+class _KernelCache(dict):
+    def clear(self):
+        # Both fn.cache.clear() (e.g. through_pool) and fn.cache_clear() must
+        # invalidate dispatch recipes holding references to these kernels.
+        super().clear()
+        for hook in CLEAR_HOOKS:
+            hook()
+
+
 def jit_cache(fn):
     """Decorator that caches compiled CuTe DSL kernels in-memory and on disk.
 
@@ -187,7 +201,7 @@ def jit_cache(fn):
 
     The lock is per-key, so distinct keys never contend with each other.
     """
-    cache = {}
+    cache = _KernelCache()
     hits = 0
     misses = 0
 

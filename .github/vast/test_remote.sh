@@ -19,9 +19,10 @@ if [[ $REUSE == true ]]; then
 fi
 python3 -m pip install --break-system-packages --no-deps --no-build-isolation -q -e .
 python3 -m pip check
-# Verify the C++ TVM-FFI bridge builds/loads (tests/test_torch_ffi.py skips if
-# unavailable) and pre-compile it once before xdist workers start.
-QUACK_TORCH_FFI=1 python3 -c 'import quack.torch_ffi as tf; assert tf.load_bridge() is not None'
+# Build and load the native dispatch extension before the xdist workers start, and
+# require it: under QUACK_DISPATCH=native nothing can quietly run the Python runtime.
+export QUACK_DISPATCH=native
+python3 -c 'from quack.dispatch.native import load; load()'
 python3 -m pytest tests/ -n "$PYTEST_WORKERS" --dist worksteal --max-worker-restart 2 \
   --async-compile="$COMPILE_JOBS" --async-compile-strict || {
     rc=$?

@@ -375,6 +375,13 @@ def _build_gemm_plan(
     if varlen_m:
         assert A.stride(-1) == 1, "varlen_m requires A to be k-major"
         assert D.stride(-1) == 1, "varlen_m requires D to be n-major"
+        num_seqs = cu_seqlens_m.shape[0] - 1
+        if B.ndim != 3 or B.shape[0] != num_seqs:
+            # The kernel indexes B by sequence and nothing downstream checks its extent.
+            raise ValueError(
+                f"varlen_m B is per-sequence indexed: expected (num_seqs={num_seqs}, ...), "
+                f"got {tuple(B.shape)}"
+            )
     if varlen_k:
         assert (A.stride(-1) == 1) if swap_ab else (A.stride(-2) == 1), (
             "varlen_k requires A to be m-major"

@@ -100,8 +100,8 @@ RUN --mount=type=bind,from=helpers,source=/strip-elf,target=/usr/local/bin/strip
     fi
 
 # Expose a zero-byte CUDA_HOME shim backed by Triton's and nvidia-cu13's wheel
-# headers + libcudart so quack.torch_ffi and TorchInductor cpp_wrapper/AOTI
-# compile without installing the multi-GB CUDA toolkit.
+# headers + libcudart so TorchInductor cpp_wrapper/AOTI (and quack.dispatch's
+# extension) compile without installing the multi-GB CUDA toolkit.
 RUN pkgs=/usr/local/lib/python3.12/dist-packages && \
     mkdir -p /usr/local/cuda/include /usr/local/cuda/lib64 && \
     ln -s "$pkgs"/triton/backends/nvidia/include/* /usr/local/cuda/include/ && \

@@ -1,48 +1,19 @@
 # Copyright (c) 2026, QuACK team.
-"""Dependency-free metadata descriptors for ``@cute_op(..., cpp=...)`` plans.
+"""Is a value concrete while a function is being traced?
 
-Kept separate from :mod:`quack.torch_ffi` so kernel modules that import
-``Kernel``, ``arg``, and ``is_static`` at module import time do not pull in
-``torch._dynamo``, ``sympy``, or ``tvm_ffi``.
+Under ``torch.compile`` a size or scalar may be symbolic. Trace-time code that has to
+branch on one asks here first. Free of ``torch._dynamo`` imports, so any module can
+import it.
 """
 
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any
 
 import torch
 
-__all__ = ["Kernel", "_ArgOverride", "arg", "is_static", "to_static"]
-
-
-class Kernel(NamedTuple):
-    """Metadata-only C++ lowering plan returned by a ``@cute_op(..., cpp=...)`` callback.
-
-    ``div`` is the default vectorization divisibility (in elements, matching
-    ``make_fake_tensor(dtype, shape, div)``) derived from static shape/dtype metadata
-    without runtime ``data_ptr()``.
-    """
-
-    compile_fn: Callable[..., Any]
-    key: tuple[Any, ...]
-    args: tuple[Any, ...]
-    div: int = 1
-
-
-class _ArgOverride(NamedTuple):
-    tensor: torch.Tensor
-    div: int
-    leading_dim: Optional[int] = -1
-
-
-def arg(t: Optional[torch.Tensor], div: int = 1, leading_dim: Optional[int] = -1) -> Any:
-    """Per-tensor element divisibility & leading-dim override for :attr:`Kernel.args`.
-
-    Pass ``leading_dim=-2`` for column-major matrices, or ``leading_dim=None`` for
-    specialized packed layouts.
-    """
-    return None if t is None else _ArgOverride(t, int(div), leading_dim)
+__all__ = ["is_static", "to_static"]
 
 
 def is_static(*vals: Any) -> bool:

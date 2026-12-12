@@ -155,7 +155,8 @@ def _elem_identity_fn(acc):
 
 
 def test_gemm_small_m_default_paths_and_compile(monkeypatch):
-    """Verify small-M swap default across C++ compile, dynamic compile, layouts, epilogues, and vetoes."""
+    """Verify small-M swap default across native dispatch, dynamic compile, layouts, epilogues,
+    and vetoes."""
     from quack.epilogue.frontend import gemm_epilogue
     from quack.epilogue.library import linear_act_mod
     from quack.epilogue.ops import ColVecLoad, TileStore
@@ -163,7 +164,6 @@ def test_gemm_small_m_default_paths_and_compile(monkeypatch):
     from quack.gemm_config import GemmConfig, SplitKMode
     from quack.gemm_interface import _DEFAULT_GEMM_MOD, gemm_act
     import quack.gemm_runtime.torch_op as rt_torch_op
-    from quack.torch_ffi import is_available as torch_ffi_available
 
     if get_device_capacity(torch.device("cuda"))[0] not in (10, 11):
         pytest.skip("SM100/SM110 small-M swap_ab default")
@@ -172,36 +172,42 @@ def test_gemm_small_m_default_paths_and_compile(monkeypatch):
     B = (torch.randn((4096, 1024), device="cuda") / math.sqrt(1024)).to(torch.float8_e4m3fn).mT
     ref = A.float() @ B.float()
 
-    # 1. Public torch.compile(fullgraph=True): static takes C++ path with swap_ab=True when the
-    #    C++ bridge is enabled; dynamic=True compiles once across M=16 and M=192 (no M<=128 guard).
-    if torch_ffi_available():
-        rt_torch_op._build_gemm_cpp_plan_cached.cache_clear()
-        seen_cpp_cfgs = []
-        orig_build = _DEFAULT_GEMM_MOD._build_cpp_plan
+    # 1. Public torch.compile(fullgraph=True): static is served by quack.dispatch with
+    #    swap_ab=True; dynamic=True compiles once across M=16 and M=192 (no M<=128 guard).
+    op = rt_torch_op._GEMM_EPI_N
+    op.clear()
+    seen_cfgs = []
+    orig_build = _DEFAULT_GEMM_MOD._build_launch_plan
 
-        def spy_build(*args, **kwargs):
-            seen_cpp_cfgs.append(kwargs.get("cfg"))
-            return orig_build(*args, **kwargs)
+    def spy_build(*args, **kwargs):
+        plan = orig_build(*args, **kwargs)
+        seen_cfgs.append(kwargs.get("cfg"))
+        return plan
 
-        monkeypatch.setattr(_DEFAULT_GEMM_MOD, "_build_cpp_plan", spy_build)
+    monkeypatch.setattr(_DEFAULT_GEMM_MOD, "_build_launch_plan", spy_build)
 
-        fx_ops = []
+    fx_ops = []
 
-        def capture_backend(gm, example_inputs):
-            fx_ops.extend(str(n.target) for n in gm.graph.nodes if n.op == "call_function")
-            return gm.forward
+    def capture_backend(gm, example_inputs):
+        fx_ops.extend(str(n.target) for n in gm.graph.nodes if n.op == "call_function")
+        return gm.forward
 
-        @torch.compile(fullgraph=True, backend=capture_backend)
-        def compiled_static_probe(a, b):
-            return gemm(a, b, out_dtype=torch.bfloat16, tuned=False)
+    @torch.compile(fullgraph=True, backend=capture_backend)
+    def compiled_static_probe(a, b):
+        return gemm(a, b, out_dtype=torch.bfloat16, tuned=False)
 
-        out_probe = compiled_static_probe(A, B)
-        assert any("quack_c.run_tvm_ffi" in op for op in fx_ops), f"Expected C++ op, got {fx_ops}"
-        assert len(seen_cpp_cfgs) >= 1 and seen_cpp_cfgs[0].swap_ab is True
-        torch.testing.assert_close(
-            out_probe.float(), ref, atol=ref.abs().max().item() * 2**-7, rtol=1e-2
-        )
-        monkeypatch.undo()
+    before = op.stats()
+    out_probe = compiled_static_probe(A, B)
+    replay = compiled_static_probe(A, B)
+    after = op.stats()
+    assert after["body"] == before["body"] and after["hits"] == before["hits"] + 1
+    torch.testing.assert_close(replay, out_probe, rtol=0, atol=0)
+    assert any("gemm_epi_n" in op for op in fx_ops), f"Expected the dispatch op, got {fx_ops}"
+    assert len(seen_cfgs) >= 1 and seen_cfgs[0].swap_ab is True
+    torch.testing.assert_close(
+        out_probe.float(), ref, atol=ref.abs().max().item() * 2**-7, rtol=1e-2
+    )
+    monkeypatch.undo()
 
     @torch.compile(fullgraph=True)
     def compiled_static(a, b):
@@ -1134,6 +1140,13 @@ def test_rms_final_reduce_edge_cases():
 
     from quack.compile_utils import tensor_align_elems
     from quack.rms_final_reduce import _rms_final_reduce_out
+
+    # Check devices before either empty branch, especially the N=0 fill.
+    for m, n in ((0, 2), (3, 0), (3, 2)):
+        cpu_out = torch.full((m,), -1.0, device="cpu")
+        with pytest.raises(ValueError, match="same CUDA device"):
+            _rms_final_reduce_out(torch.ones(m, n, device="cuda"), cpu_out, 1.0, eps)
+        torch.testing.assert_close(cpu_out, torch.full_like(cpu_out, -1.0))
 
     with pytest.raises(ValueError, match="contiguous"):
         _rms_final_reduce_out(
