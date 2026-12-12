@@ -31,6 +31,19 @@ from quack.cute_dsl_utils import max_cluster_size, torch2cute_dtype_map
 from cutlass import Arch
 
 
+def _encode_target(target_raw, elem_ty, ignore_index, limit) -> Int32:
+    """Label state as one Int32: >= 0 a class in [0, limit), -1 ``ignore_index``, -2 any other
+    label. Compares in the label's own width, so an int64 label is not truncated first."""
+    u_ty = Uint64 if const_expr(elem_ty == Int64) else Uint32
+    ignored = target_raw == elem_ty(ignore_index)
+    # Explicit >= 0 guard: in CuTe-DSL, Uint32(Int32) < Uint32(sym_int) can reflect into
+    # IntValue.__gt__ and emit signed sgt; LLVM folds this back to a single ult for static limits.
+    in_range = (target_raw >= elem_ty(0)) & (u_ty(target_raw) < u_ty(limit))
+    return cutlass.select_(
+        ignored, Int32(-1), cutlass.select_(in_range, Int32(target_raw), Int32(-2))
+    )
+
+
 class CrossEntropy(ReductionBase):
     def __init__(
         self,
@@ -188,7 +201,6 @@ class CrossEntropy(ReductionBase):
 
         # Issue mTarget[row] and cp.async(mX -> sX) back-to-back under one row guard so cp.async
         # is never stalled on mTarget[row]'s load scoreboard before commit_group().
-        u_target_ty = Uint64 if const_expr(mTarget.element_type == Int64) else Uint32
         use_async = const_expr(vecsize * mX.element_type.width >= 32)
         row = tXcX[0][0]
         target_raw = mTarget.element_type(ignore_index)
@@ -203,9 +215,7 @@ class CrossEntropy(ReductionBase):
         target = Int32(-1)
         target_weight = Float32.zero
         if row < shape[0]:
-            if target_raw != mTarget.element_type(ignore_index):
-                in_range = Boolean(u_target_ty(target_raw) < u_target_ty(target_limit))
-                target = Int32(target_raw) if in_range else Int32(-2)
+            target = _encode_target(target_raw, mTarget.element_type, ignore_index, target_limit)
             if const_expr(mWeight is not None):
                 if target >= Int32(0):
                     target_weight = Float32(mWeight[target])
@@ -303,22 +313,26 @@ class CrossEntropy(ReductionBase):
         # Compute gradient if mdX is provided
         if const_expr(mdX is not None):
             # Compute probabilities: exp(x) / sum(exp(x))
-            # If ignored, gradient should be zero
+            # Ignored rows get zero grad; out-of-range non-ignored rows get NaN grad.
             denom_inv = (
+                Float32(math.nan)
+                if target == Int32(-2)
                 # 1.0 / denom
-                cute.arch.rcp_approx(denom)
-                if not (denom == 0.0 or denom != denom or should_ignore)
-                else Float32.zero
+                else (
+                    cute.arch.rcp_approx(denom)
+                    if not (denom == 0.0 or denom != denom or should_ignore)
+                    else Float32.zero
+                )
             )
             probs = exp_x * denom_inv
             gdX = cute.local_tile(mdX, tiler_mn, (bidx, cluster_y))
             tXgdX = thr_copy.partition_D(gdX)
             tXcFull = thr_copy.partition_S(cX)
             # Compute gradient: probs for all classes, (probs - 1) for target class
-            # If ignored, gradient is already zero
+            # If ignored, gradient is already zero; if invalid (-2), already NaN.
             tXrdX_f32 = cute.make_rmem_tensor_like(tXrX, Float32)
             tXrdX_f32.store(probs)
-            if not should_ignore:
+            if target >= Int32(0):
                 for i in cutlass.range(cute.size(tXrX), unroll_full=True):
                     tXrdX_f32[i] = tXrdX_f32[i] if tXcFull[i][1] != target else tXrdX_f32[i] - 1.0
             if const_expr(mWeight is not None):
@@ -633,15 +647,15 @@ class CrossEntropyBackward:
         )
         copy = partial(copy_utils.copy, pred=tXpX)
 
+        # The forward's label encoding (-1 / an OOB row: zero grad, -2: NaN grad, matching the
+        # forward's NaN loss); mWeight is only read for a valid class.
         row = tXcX[0][0]
-        target = Int32.zero
+        target = Int32(-1)
         target_weight = Float32.zero
         if row < shape[0]:
-            target = Int32(mTarget[row])
+            target = _encode_target(mTarget[row], mTarget.element_type, ignore_index, shape[1])
             if const_expr(mWeight is not None):
-                # Gate on target != ignore_index: ignore_index may be negative
-                # (PyTorch default -100), and indexing mWeight at that offset is OOB.
-                if target != ignore_index:
+                if target >= Int32(0):
                     target_weight = Float32(mWeight[target])
             else:
                 target_weight = 1.0
@@ -660,10 +674,11 @@ class CrossEntropyBackward:
         dloss = Float32.zero
         lse = Float32.zero
         if row < shape[0]:
-            should_ignore = Boolean(target == ignore_index)
-            # dloss is set to 0 if this index should be ignored
-            if not should_ignore:
+            # dloss stays 0 if this index should be ignored, and poisons the row if it is invalid
+            if target >= Int32(0):
                 dloss = Float32(mDLoss[row])
+            elif target == Int32(-2):
+                dloss = Float32(math.nan)
             lse = Float32(mLSE[row])
 
         log2_e = math.log2(math.e)
@@ -908,8 +923,8 @@ def cross_entropy(
     )
     if reduction == "mean":
         if weight is not None:
-            valid = target != ignore_index
-            denom = (weight[target.clamp(min=0)] * valid).sum()
+            valid = (target != ignore_index) & (target >= 0) & (target < weight.shape[0])
+            denom = (weight[target.clamp(0, max(weight.shape[0] - 1, 0))] * valid).sum()
             return loss.sum() / denom
         return loss.sum() / (target != ignore_index).sum().float()
     elif reduction == "sum":
