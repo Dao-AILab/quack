@@ -21,21 +21,20 @@ TOLERANCES = {
 # @pytest.mark.parametrize("input_dtype", [torch.float32])
 @pytest.mark.parametrize(
     "N",
-    [192, 256, 760, 1024, 1128, 4096, 32768, 131072, 262144],
+    [192, 256, 760, 1024, 1128, 4000, 4096, 32768, 131072, 262144],
 )
 @pytest.mark.parametrize("M", [1, 199])
 @pytest.mark.parametrize("use_compile", [False, True])
 # @pytest.mark.parametrize("M", [1])
 def test_softmax(M, N, input_dtype, use_compile):
     """Test Softmax forward and backward passes against reference implementation."""
-    # The fwd stages the x row in SMEM and the bwd the y and dy rows, split over at most
-    # max_cluster_size CTAs. Shapes that don't fit even at the max cluster size are
-    # skipped: e.g. the bwd for fp32 N > 64K and fp16/bf16 N > 128K on SM12x (99 KB,
-    # cluster <= 8), and for fp32 N > 128K on SM110 (227 KB, cluster <= 8).
+    # The bwd stages the y and dy rows in SMEM, split over at most max_cluster_size
+    # CTAs (the fwd loads directly into registers and only allocates the reduction
+    # buffer in SMEM). Skip bwd when 2 * row_smem_per_cta exceeds opt-in SMEM: e.g.
+    # fp32 N > 64K and fp16/bf16 N > 128K on SM12x (99 KB, cluster <= 8), and fp32
+    # N > 128K on SM110 (227 KB, cluster <= 8).
     props = torch.cuda.get_device_properties()
     row_smem_per_cta = N * input_dtype.itemsize // max_cluster_size(props.major)
-    if row_smem_per_cta > props.shared_memory_per_block_optin:
-        pytest.skip(f"sm_{props.major}x: fwd exceeds SMEM even at the max cluster size")
     skip_bwd = 2 * row_smem_per_cta > props.shared_memory_per_block_optin
     device = "cuda"
     atol, rtol = TOLERANCES[input_dtype]
