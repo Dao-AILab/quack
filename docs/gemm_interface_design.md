@@ -255,7 +255,7 @@ Every PyTorch view (`.mT`, `.unsqueeze(0)`, `.permute()`) crosses the C++ dispat
 
 **Explicit host materializations that remain by necessity:**
 - `C.clone()` in `run_gemm_epi_plan` when `C.data_ptr() == D.data_ptr()` and `concat_layout` marks only one of `"C"` or `"out"` (preventing read-after-write corruption during layout conversion).
-- `SplitKMode.SEPARATE` 16B-padded f32 workspace allocation (and `C.contiguous()` when `C` and `D` have opposite majorness).
+- `SplitKMode.SEPARATE` 16B-padded f32 workspace allocation. When `C` and `D` have opposite majorness, the reduction uses scalar loads instead of copying `C`.
 - `F.pad` on row/tile operands and `out[..., :n_out]` slicing when `PackedWeight` has `n_out < n_full`.
 
 ### 5.3 Deliberate Host Invariants

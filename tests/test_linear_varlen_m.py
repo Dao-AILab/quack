@@ -1046,6 +1046,7 @@ def test_gemm_varlen_m_batch_idx_permute(num_groups, dynamic_scheduler):
         seq_lens = torch.randint(0, 200, (num_groups,), dtype=torch.int32, device=device)
         seq_lens[::7] = 0  # sprinkle empty sequences across multiple 32-lane scan windows
         perm = torch.randperm(num_groups, dtype=torch.int32, device=device)
+        perm = torch.stack((torch.zeros_like(perm), perm), dim=1)[:, 1]
     total_m = int(seq_lens.sum().item())
     n, k = 384, 256
     cu = torch.cat(

@@ -9,7 +9,7 @@ import torch
 from quack.dispatch.runtime import OPS
 from quack.softmax import _softmax_backward, _softmax_fwd, softmax, softmax_fwd
 import torch.nn.functional as F
-from quack.cross_entropy import cross_entropy, cross_entropy_fwd
+from quack.cross_entropy import cross_entropy, cross_entropy_bwd, cross_entropy_fwd
 from quack.rms_final_reduce import rms_final_reduce
 from quack.rmsnorm import (
     _rmsnorm_bwd,
@@ -180,6 +180,32 @@ def test_rmsnorm_layouts_match_reference():
             )
 
 
+@pytest.mark.parametrize("per_head", [False, True])
+def test_norm_backward_strided_stats(per_head):
+    N = 128
+    shape = (17, 3, N) if per_head else (17, N)
+    x = torch.randn(shape, device="cuda", requires_grad=True)
+    dout = torch.randn_like(x)
+    mean = x.detach().mean(-1) if not per_head else None
+    centered = x.detach() - mean[:, None] if mean is not None else x.detach()
+    rstd = torch.rsqrt(centered.square().mean(-1) + 1e-6)
+    # Interleaved scalar statistics, including a non-unit head stride.
+    stats = torch.empty(*shape[:-1], 2, device="cuda")
+    rstd = stats[..., 1].copy_(rstd)
+    if mean is not None:
+        mean = stats[..., 0].copy_(mean)
+    dx = torch.empty_like(x)
+    op = OPS["quack::_rmsnorm_bwd"]
+    s0 = op.stats()
+    _rmsnorm_bwd(
+        x.detach(), None, dout, rstd, dx, None, sm_count=8, mean=mean, is_layernorm=not per_head
+    )
+    ref = F.rms_norm(x, (N,), eps=1e-6) if per_head else F.layer_norm(x, (N,), eps=1e-6)
+    (dx_ref,) = torch.autograd.grad(ref, x, dout)
+    torch.testing.assert_close(dx, dx_ref, atol=1e-5, rtol=1e-4)
+    assert _delta(op, s0).get("body", 0) == 0
+
+
 def test_rmsnorm_batch_is_free_forward_and_bucketed_backward():
     N = 384
     w = torch.randn(N, device="cuda", dtype=torch.bfloat16)
@@ -265,6 +291,32 @@ def test_cross_entropy_matches_reference(dtype):
     assert d.get("body", 0) == 0 and d.get("misses", 0) <= 2, d
 
 
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_cross_entropy_strided_scalar_inputs(broadcast):
+    """Scalar reads should dispatch directly, without a contiguous copy in the Python body."""
+    M, N = 17, 128
+    x = torch.randn(M, N, device="cuda", requires_grad=True)
+    target = torch.randint(N, (M, 2), device="cuda")[:, 1]
+    weight = torch.rand(N, 3, device="cuda")[:, 1]
+    if broadcast:
+        target = target[:1].expand(M)
+        weight = weight[:1].expand(N)
+    dloss = torch.randn(M, device="cuda")
+    ref = F.cross_entropy(x, target, weight=weight, reduction="none")
+    (dx_ref,) = torch.autograd.grad(ref, x, dloss)
+
+    fwd = OPS["quack::cross_entropy_fwd_out"]
+    bwd = OPS["quack::cross_entropy_bwd_out"]
+    s0, s1 = fwd.stats(), bwd.stats()
+    loss, lse = cross_entropy_fwd(x.detach(), target, weight=weight, return_lse=True)
+    strided_lse = torch.empty(M, 2, device="cuda")[:, 1].copy_(lse)
+    dx = cross_entropy_bwd(x.detach(), target, dloss, strided_lse, weight)
+    torch.testing.assert_close(loss, ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(dx, dx_ref, atol=1e-5, rtol=1e-5)
+    assert _delta(fwd, s0).get("body", 0) == 0
+    assert _delta(bwd, s1).get("body", 0) == 0
+
+
 @pytest.mark.parametrize("cpp_wrapper", [False, True])
 def test_cross_entropy_compiled_matches_reference(cpp_wrapper):
     opts = {"cpp_wrapper": True} if cpp_wrapper else {}
@@ -312,6 +364,22 @@ def test_rms_final_reduce_matches_reference():
     torch.testing.assert_close(
         rms_final_reduce(x, 0.25), torch.rsqrt(x.sum(-1) * 0.25 + 1e-6), atol=1e-4, rtol=1e-4
     )
+
+
+@pytest.mark.parametrize("k", [2, 4])
+def test_topk_narrow_rows(k):
+    # A bf16 input vector holds 8 values, but the int32 indices cap result vectors at 4.
+    x = torch.randn(17, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    fwd, bwd = OPS["quack::_topk_fwd"], OPS["quack::_topk_bwd"]
+    s0, s1 = fwd.stats(), bwd.stats()
+    values, indices = topk(x, k)
+    grad = torch.randn_like(values)
+    (dx,) = torch.autograd.grad(values, x, grad)
+    torch.testing.assert_close(values, x.detach().topk(k).values)
+    torch.testing.assert_close(values, x.detach().gather(1, indices.long()))
+    torch.testing.assert_close(dx, torch.zeros_like(x).scatter_(1, indices.long(), grad))
+    assert _delta(fwd, s0).get("body", 0) == 0
+    assert _delta(bwd, s1).get("body", 0) == 0
 
 
 @pytest.mark.parametrize("softmax_", [False, True])

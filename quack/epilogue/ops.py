@@ -708,11 +708,17 @@ class VecLoad(EpiOp):
 
     dim = None  # 0 for col (M), 1 for row (N)
 
+    @staticmethod
+    def load_layout(dtype):
+        # begin() issues 32-bit copies: a single fp32/int32 can be arbitrarily strided.
+        div = max(1, 32 // dtype.width)
+        return div, -1 if div > 1 else None
+
     def host_fake_arg(self, key, fctx):
         dtype, ndim = key
         vec_dim = fctx.n if self.dim == 1 else fctx.m
         shape = (fctx.l, vec_dim) if ndim == 2 else (vec_dim,)
-        return make_fake_tensor(dtype, shape, leading_dim=ndim - 1, divisibility=4)
+        return make_fake_tensor(dtype, shape, *self.load_layout(dtype))
 
     @shape_only
     def host_validate(self, value, *, m, n, batch, varlen_m, **_):

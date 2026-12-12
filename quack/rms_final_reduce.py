@@ -155,12 +155,7 @@ def _rms_final_reduce_resolve(k):
     if not rstd.contiguous or not x.rows_contiguous():
         return BODY
     dtype = torch2cute_dtype_map[x.dtype]
-    vecsize = key_vecsize(N, x)
-    fn = (
-        _compile_rms_final_reduce(dtype, N)
-        if vecsize == math.gcd(128 // dtype.width, N)
-        else _compile_rms_final_reduce(dtype, N, vecsize)
-    )
+    fn = _compile_rms_final_reduce(dtype, N, key_vecsize(N, x))
     return Launch(fn, (op_arg("x"), op_arg("rstd"), op_scalar("scale"), op_scalar("eps")))
 
 
@@ -191,17 +186,14 @@ def _rms_final_reduce_out(
         raise ValueError(
             f"rstd must be a 1D tensor of length {x.shape[0]}, got shape={tuple(rstd.shape)}"
         )
+    validate_writable_output(rstd, "rstd")
     if x.shape[0] == 0:
-        validate_writable_output(rstd, "rstd")
         return
     N = x.shape[1]
     if N == 0:
-        validate_writable_output(rstd, "rstd")
         fill_val = float("inf") if eps == 0.0 else (float("nan") if eps < 0.0 else eps**-0.5)
         rstd.fill_(fill_val)
         return
-    validate_writable_output(rstd, "rstd")
-    # What _rms_final_reduce_resolve could not launch for want of unit strides.
     _rms_final_reduce_out.launch(ensure_last_dim_contiguous(x), rstd, scale, eps)
 
 

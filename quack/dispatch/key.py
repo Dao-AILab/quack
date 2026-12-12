@@ -235,8 +235,9 @@ class TensorKey:
         """Does the key prove the layout contract of ``make_fake_tensor(dtype, shape, div,
         leading_dim)``: unit stride on ``leading_dim``, every other stride a positive
         multiple of ``div`` elements, and a base pointer aligned to ``div`` elements?
-        Strides of dims with an exact size <= 1 are not constrained."""
-        if self.ndim == 0:
+        Strides of dims with an exact size <= 1 are not constrained. A fully dynamic
+        scalar layout (no leading dim, div=1) also accepts broadcasts."""
+        if self.ndim == 0 or (leading_dim is None and div == 1):
             return True
         ld = None if leading_dim is None else self._leading_dim(leading_dim)
         for d in range(self.ndim):

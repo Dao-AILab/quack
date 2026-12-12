@@ -67,15 +67,6 @@ def _bucket_T_hint(T_hint: int) -> int:
     return 1 << (T_hint - 1).bit_length()
 
 
-def _ensure_contiguous(t):
-    """Ensure last-dim stride is 1. Under torch.compile use unconditional .contiguous()
-    (dynamo can't inspect strides on fake tensors); otherwise check first to avoid copies.
-    """
-    if torch.compiler.is_compiling():
-        return t.contiguous()
-    return t if t.stride(-1) == 1 else t.contiguous()
-
-
 class RMSNorm(ReductionBase):
     def __init__(
         self,
@@ -517,7 +508,6 @@ def _key_stats_ok(t, x) -> bool:
         t.dtype == torch.float32
         and t.ndim == x.ndim - 1
         and all(t.same_size(d, x, d) for d in range(t.ndim))
-        and t.fits()
     )
 
 
@@ -542,7 +532,7 @@ def _rmsnorm_fwd_resolve(k):
         return BODY
     if not all(_key_weight_ok(t, x, per_head) for t in vecs):
         return BODY
-    if not all(_key_stats_ok(t, x) for t in (rstd, mean) if t is not None):
+    if not all(_key_stats_ok(t, x) and t.fits() for t in (rstd, mean) if t is not None):
         return BODY
     N = x.size(-1)
     if not all(t.rows_contiguous() for t in (*tiles, *vecs)):
@@ -1653,8 +1643,6 @@ def _launch_rmsnorm_bwd(
     dout = ensure_last_dim_contiguous(dout)
     weight = ensure_last_dim_contiguous(weight)
     dresidual_out = ensure_last_dim_contiguous(dresidual_out)
-    rstd = ensure_last_dim_contiguous(rstd)
-    mean = ensure_last_dim_contiguous(mean)
     vecsize = common_vecsize(N, x, dout, dx, weight, dresidual, dresidual_out)
     for t in (dw_partial, db_partial):
         if t is not None:
@@ -1712,7 +1700,7 @@ def _rmsnorm_bwd_resolve(k):
     if sm_count is None:
         return BODY
     N = x.size(-1)
-    vec_inputs = [t for t in (x, dout, dx, weight, dresidual, dresidual_out) if t is not None]
+    vec_inputs = [*tiles, weight] if weight is not None else tiles
     if not all(t.rows_contiguous() for t in (*vec_inputs, *partials)):
         return BODY
     cute_dt = lambda t: torch2cute_dtype_map[t.dtype] if t is not None else None
@@ -1972,8 +1960,9 @@ def _compile_rmsnorm_bwd_kernel(
     ]
     weight_shape = (head_sym, N) if per_head else (N,)
     weight_cute = fake_tensor(weight_dtype, weight_shape, div)
-    rstd_cute = fake_tensor(Float32, batch_shape)
-    mean_cute = fake_tensor(Float32, batch_shape) if is_layernorm else None
+    # Backward reads one scalar per row (and head), not a vector along N.
+    rstd_cute = fake_tensor(Float32, batch_shape, leading_dim=None)
+    mean_cute = fake_tensor(Float32, batch_shape, leading_dim=None) if is_layernorm else None
     dw_shape = (batch_partial_sym, head_sym, N) if per_head else (batch_partial_sym, N)
     # Partial accumulators are fp32 (16-byte vector = 4 elems); never over-claim 32B alignment
     # when 16-bit operands use vecsize=8.
@@ -2346,10 +2335,10 @@ class RMSNormFunction(torch.autograd.Function):
         prenorm=False,
         weight_offset=0.0,
     ):
-        x = _ensure_contiguous(x)
-        if residual is not None:
-            residual = _ensure_contiguous(residual)
         need_grad = any(ctx.needs_input_grad[:3])
+        # Reuse any required copy of x in backward. Dispatch handles the other inputs.
+        if residual is None and (need_grad or prenorm):
+            x = ensure_last_dim_contiguous(x)
         out, residual_out, rstd = rmsnorm_fwd(
             x,
             weight,
@@ -2375,11 +2364,7 @@ class RMSNormFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout, *args):
         x, weight, rstd = ctx.saved_tensors
-        dout = _ensure_contiguous(dout)
-        if ctx.prenorm and ctx.has_residual:
-            dresidual_out = _ensure_contiguous(args[0])
-        else:
-            dresidual_out = None
+        dresidual_out = args[0] if ctx.prenorm and ctx.has_residual else None
         dx, dw, db, dresidual = rmsnorm_bwd(
             x,
             weight,

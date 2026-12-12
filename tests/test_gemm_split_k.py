@@ -450,7 +450,7 @@ def test_gemm_split_k_full_linear_epilogue(split_k_mode):
 @pytest.mark.parametrize("split_k_mode", list(SplitKMode), ids=lambda m: m.name.lower())
 def test_gemm_split_k_mixed_c_majorness(split_k_mode):
     """C m-major with an n-major output: legal in the GEMM epilogue (c_major is tracked
-    independently); the staged reduce kernel materializes a contiguous C view
+    independently); the staged reduce kernel reads C with scalar loads
     (regression: the staged path used to raise a TVM-FFI stride mismatch)."""
     m, n, k = 192, 512, 6144
     A, B = _make_inputs(m, n, k, None, torch.bfloat16)

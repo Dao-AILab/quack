@@ -4103,6 +4103,7 @@ def test_epi_mod_varlen_k_and_plan(gather_A):
     L = len(seqlens_k)
     cu_k = torch.tensor([0, 100, 100, 284], dtype=torch.int32, device=device)
     if gather_A:
+        cu_k = torch.stack((torch.zeros_like(cu_k), cu_k), dim=1)[:, 1]
         A_src = (
             (
                 torch.randn((m, total_k * 2), device=device, dtype=torch.bfloat16)

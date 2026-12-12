@@ -32,6 +32,7 @@ from quack.gemm_config import (
 )
 
 from quack.autotuner import autotune, AutotuneConfig
+from quack.compile_utils import tensor_align_elems
 from quack.cute_dsl_utils import get_device_capacity
 from quack.epilogue.ops import RowVecLoad, Scalar
 from quack.epilogue.quantize_out import BlockScaleFactorStore
@@ -2086,6 +2087,20 @@ def gemm_add_ref(
 # the autograd Functions (or post-grad graphs, which are already differentiated).
 
 
+def _dense_gemm_operand(t: Tensor) -> Tensor:
+    # Keep column-major views when their base and pitches meet the TMA contract.
+    if t.stride(-1) == 1:
+        return t
+    if (
+        t.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and t.stride(-2) == 1
+        and all(t.stride())
+        and tensor_align_elems(t, leading_dim=-2) * t.element_size() == 16
+    ):
+        return t
+    return t.contiguous()
+
+
 @torch.library.custom_op("quack::gemm_add", mutates_args=(), device_types="cuda")
 def _gemm_add_functional(
     A: Tensor,  # (M, K) or (L, M, K)
@@ -2103,15 +2118,11 @@ def _gemm_add_functional(
     """Functional D = alpha * A @ B + beta * C [+ bias]."""
     from quack.cache.async_compile import wait_pool
 
-    if A.stride(-1) != 1:
-        A = A.contiguous()
-    if C.stride(-1) != 1:
-        C = C.contiguous()
     with wait_pool():
         return gemm_add(
-            A,
+            _dense_gemm_operand(A),
             B,
-            C,
+            _dense_gemm_operand(C),
             bias=bias,
             alpha=_merge_tensor(alpha, alpha_tensor),
             beta=_merge_tensor(beta, beta_tensor),
@@ -2153,11 +2164,9 @@ def _gemm_functional(
     """Functional D = alpha * A @ B [+ bias]."""
     from quack.cache.async_compile import wait_pool
 
-    if A.stride(-1) != 1:
-        A = A.contiguous()
     with wait_pool():
         return gemm(
-            A,
+            _dense_gemm_operand(A),
             B,
             bias=bias,
             alpha=_merge_tensor(alpha, alpha_tensor),
