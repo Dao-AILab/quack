@@ -7,10 +7,6 @@ import torch.nn.functional as F
 from quack.cute_dsl_utils import max_cluster_size
 from quack.softmax import softmax, softmax_fwd, softmax_bwd
 
-
-torch._dynamo.config.cache_size_limit = 1024
-torch._dynamo.config.accumulated_cache_size_limit = 1024
-
 TOLERANCES = {
     torch.bfloat16: (1e-2, 1e-2),
     torch.float16: (1e-3, 1e-3),

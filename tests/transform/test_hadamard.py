@@ -17,10 +17,6 @@ from quack.transform.hadamard import (
     hadamard_transform_ref,
 )
 
-
-torch._dynamo.config.cache_size_limit = 1024
-torch._dynamo.config.accumulated_cache_size_limit = 1024
-
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 
 TOLERANCES = {

@@ -135,6 +135,10 @@ def pytest_configure(config):
                 assigned_gpu,
                 gpu_ids,
             )
+    import torch
+
+    torch._dynamo.config.cache_size_limit = 1024
+    torch._dynamo.config.accumulated_cache_size_limit = 1024
 
 
 @pytest.hookimpl(optionalhook=True)

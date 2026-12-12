@@ -6,9 +6,6 @@ import torch.nn.functional as F
 
 from quack.cross_entropy import cross_entropy_fwd, cross_entropy_bwd, cross_entropy
 
-torch._dynamo.config.cache_size_limit = 1024
-torch._dynamo.config.accumulated_cache_size_limit = 1024
-
 
 # Grid-reduction rationale: N values cover one unaligned-small (192, 668), one
 # aligned-small (1024), one unaligned-medium (1128), interior multi-stage (4096,
