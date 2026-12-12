@@ -153,6 +153,11 @@ def parse_arguments() -> argparse.Namespace:
     )
     parser.add_argument("--varlen_m", action="store_true", help="Variable length M dimension")
     parser.add_argument("--varlen_k", action="store_true", help="Variable length K dimension")
+    parser.add_argument(
+        "--varlen_n",
+        action="store_true",
+        help="Variable length N dimension (swap-AB grouped GEMM, SM100): n rows per group",
+    )
     parser.add_argument("--gather_A", action="store_true", help="Gather A")
     parser.add_argument("--use_tma_gather", action="store_true", help="Use TMA gather4 for A")
     parser.add_argument("--max_swizzle_size", type=int, default=8, help="Max swizzle size")
@@ -290,9 +295,9 @@ def _run_blockscaled(args):
         f"Blockscaled GEMM requires SM100 (B200/B300), SM110, or SM120 (RTX 50); got SM{sm_major}x."
     )
 
-    if args.varlen_k or args.gather_A:
+    if args.varlen_k or args.varlen_n or args.gather_A:
         raise NotImplementedError(
-            "blockscaled + varlen_k/gather is not wired up yet. "
+            "blockscaled + varlen_k/varlen_n/gather is not wired up yet. "
             "Only same-format --varlen_m is currently supported for blockscaled."
         )
 
@@ -698,7 +703,9 @@ def run(args):
     #   A: (l, m, k) or (total_m, k) if varlen_m
     #   B: (l, n, k)
     #   D: (l, m, n) or (total_m, n) if varlen_m — n-major
-    cu_seqlens_m, cu_seqlens_k, A_idx = None, None, None
+    #   varlen_n: A (l, m, k), B (total_n, k), D (m, total_n) m-major
+    varlen_n = args.varlen_n
+    cu_seqlens_m, cu_seqlens_k, cu_seqlens_n, A_idx = None, None, None, None
     tile_count_semaphore = (
         torch.zeros(1, dtype=torch.int32, device=device)
         if args.dynamic_persistent and torch.cuda.get_device_capability()[0] == 9
@@ -731,6 +738,13 @@ def run(args):
             A_idx = torch.randperm(total_m, dtype=torch.int32, device=device)
         B = _make_b_non_varlen(l, n, k, b_major)
         D = torch.empty(total_m, n, dtype=d_dtype, device=device)
+    elif varlen_n:
+        assert not (gather_A or args.c_dtype), "varlen_n: no gather_A or C in this bench"
+        total_n = n * l
+        cu_seqlens_n = torch.arange(0, l + 1, dtype=torch.int32, device=device) * n
+        A = _make_a_non_varlen(l, m, k, "k")
+        B = torch.randn(total_n, k, dtype=ab_dtype, device=device) / (k**0.5)
+        D = torch.empty(total_n, m, dtype=d_dtype, device=device).T
     elif varlen_k:
         total_k = k * l
         cu_seqlens_k = torch.arange(0, l + 1, dtype=torch.int32, device=device) * k
@@ -774,6 +788,7 @@ def run(args):
             max_swizzle_size=args.max_swizzle_size,
             cu_seqlens_m=cu_seqlens_m,
             cu_seqlens_k=cu_seqlens_k,
+            cu_seqlens_n=cu_seqlens_n,
             A_idx=A_idx,
             use_tma_gather=args.use_tma_gather,
             split_k=args.split_k,
@@ -797,6 +812,8 @@ def run(args):
                     for i in range(l)
                 ]
             )
+        elif varlen_n:
+            ref = torch.cat([B[cu_seqlens_n[i] : cu_seqlens_n[i + 1]] @ A[i].T for i in range(l)]).T
         elif varlen_k:
             ref = torch.stack(
                 [
@@ -825,7 +842,7 @@ def run(args):
     total_bytes = bytes_A + bytes_B + bytes_D + bytes_C
 
     fn_cublas = None
-    if not (varlen_m or varlen_k) and not gather_A:
+    if not (varlen_m or varlen_k or varlen_n) and not gather_A:
         fn_cublas = lambda: torch.bmm(A, B.mT)
         _bench_and_report("cuBLAS", fn_cublas, flops, warmup, repeats)
 
