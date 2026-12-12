@@ -182,8 +182,14 @@ def test_two_threads_share_one_decision_not_inputs(two_configs):
 
 
 @pytest.mark.parametrize("graph", [False, True])
-@pytest.mark.parametrize("failure", ["oom", "nonfinite", "reject", "bug"])
+@pytest.mark.parametrize(
+    "failure", ["oom", "runtime_oom", "dialect_oom", "nonfinite", "reject", "bug"]
+)
 def test_trial_outcome_controls_disk_reuse(two_configs, tmp_path, monkeypatch, graph, failure):
+    # CuTe DSL reports some allocation failures outside the torch allocator.
+    class CUDADialectError(Exception):
+        pass
+
     calls = []
     x = torch.arange(4.0)
 
@@ -192,6 +198,12 @@ def test_trial_outcome_controls_disk_reuse(two_configs, tmp_path, monkeypatch, g
         if block == 1:
             if failure == "oom":
                 raise torch.OutOfMemoryError("trial")
+            if failure == "runtime_oom":
+                raise RuntimeError("CUDA error: out of memory")
+            if failure == "dialect_oom":
+                raise CUDADialectError(
+                    "cudaErrorMemoryAllocation (error code: 2)\nCUDA out of memory error."
+                )
             if failure == "reject":
                 raise at.ConfigRejected("unsupported tile")
             if failure == "bug":
@@ -200,7 +212,9 @@ def test_trial_outcome_controls_disk_reuse(two_configs, tmp_path, monkeypatch, g
 
     def timer(fn, **kwargs):
         fn()
-        return [float("nan") if calls[-1] == 1 else 1.0] * 3
+        if failure == "nonfinite" and calls[-1] == 1:
+            return [float("nan")] * 3
+        return [float(calls[-1])] * 3  # block 1 wins when memory is available
 
     def rotate(fn, args, kwargs, extra_kwargs, **kw):
         return timer(lambda: fn(*args[0], **kwargs[0], **extra_kwargs))
@@ -222,14 +236,29 @@ def test_trial_outcome_controls_disk_reuse(two_configs, tmp_path, monkeypatch, g
     torch.testing.assert_close(tuner(x), x * 2)
     assert calls == [1, 2, 2] and tuner.best_config == two_configs[1]
     calls.clear()
-    torch.testing.assert_close(fresh()(x), x * 2)
-    assert calls == ([2] if failure == "reject" else [1, 2, 2])
-    if failure == "reject":
-        record = next(tmp_path.rglob("*.json"))
-        record.write_text('{"configs_timings": [["block: 1", [Infinity, Infinity, Infinity]]]}')
+    if failure != "reject":
+        # A partial sweep is usable locally, but must not pin the slower
+        # config in another process once the transient failure clears.
+        assert not list(tmp_path.rglob("*.json"))
+        failure = None
+        torch.testing.assert_close(tuner(x), x * 2)
+        assert calls == [2]
         calls.clear()
         torch.testing.assert_close(fresh()(x), x * 2)
-        assert calls == [1, 2, 2]
+        assert calls == [1, 2, 1]
+        calls.clear()
+        torch.testing.assert_close(fresh()(x), x * 2)
+        assert calls == [1]
+        return
+
+    # An explicit rejection is permanent. A corrupt record is not a hit.
+    torch.testing.assert_close(fresh()(x), x * 2)
+    assert calls == [2]
+    record = next(tmp_path.rglob("*.json"))
+    record.write_text('{"configs_timings": [["block: 1", [Infinity, Infinity, Infinity]]]}')
+    calls.clear()
+    torch.testing.assert_close(fresh()(x), x * 2)
+    assert calls == [1, 2, 2]
 
 
 def test_total_oom_never_launches_unmeasured_winner(two_configs, tmp_path):
