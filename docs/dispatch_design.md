@@ -31,7 +31,7 @@ call ──► key (from live arguments) ──► table ──► hit:  bind + 
                                          └────► miss: resolve(key) in Python, once
 ```
 
-Four rules follow from wanting that cache to be correct and small.
+Five rules follow from wanting that cache to be correct and small.
 
 1. **`resolve` sees only the key.** A cache is correct only if equal keys mean equal
    decisions. Rather than rely on review to keep it so, the function that decides is
@@ -50,13 +50,18 @@ Four rules follow from wanting that cache to be correct and small.
    * a scalar that only reaches the kernel (`eps`) is declared pass-through and
      forwarded at launch.
 
-3. **What a launch cannot express goes to the op's body.** Some calls need the real
-   tensors: a strided input wants a contiguous copy, a bad call wants an error message,
-   an empty one a fill. For those keys `resolve` returns `BODY` and the op's Python
-   function runs. The body does not choose a kernel either: it repairs the call and
-   hands it back with `op.launch(...)`, so the kernel is chosen in one place.
+3. **The kernel says how it reads its tensors, once.** Which dim must have unit
+   stride and what the pointer must be aligned to is stated where the kernel is
+   compiled, and nowhere else. `resolve` chooses a kernel; the runtime checks the
+   call's tensors against what that kernel says. An input that does not fit is copied
+   and the call served as a call of its own. An output that does not fit is an error.
 
-4. **Nothing is decided at trace time.** The compiled graph contains the op and its
+4. **What is left goes to the op's body.** A bad call wants an error message and an
+   empty one a fill, and those need the real tensors. For such keys `resolve` returns
+   `BODY` and the op's Python function runs. The body does not choose a kernel either:
+   it hands what is left to launch back with `op.launch(...)`.
+
+5. **Nothing is decided at trace time.** The compiled graph contains the op and its
    arguments. There is nothing to guard on, so a new batch size, bucket or alignment
    never recompiles a graph; and nothing process-local is baked into it. (GEMM has one
    exception, for reduce sinks; see below.)
@@ -64,24 +69,36 @@ Four rules follow from wanting that cache to be correct and small.
 ## Declaring an op
 
 ```python
-from quack.dispatch import BODY, FREE, NOOP, Dispatch, Launch, key_vecsize
+from quack.compile_utils import KernelSpec, Layout, compile_kernel
+from quack.dispatch import FREE, NOOP, Dispatch, Launch, key_vecsize
 from quack.dispatch import arg as op_arg
+
+class Softmax(ReductionBase, KernelSpec):
+    @staticmethod
+    def signature(dtype, out_dtype, N, vecsize):      # the kernel's parameters, in order
+        row = Layout(div=vecsize)                     # unit stride along N, vecsize-aligned
+        return row.of(dtype, ("M", N)), row.of(out_dtype, ("M", N))
+
+    @staticmethod
+    @jit_cache
+    def compile(dtype, out_dtype, N, vecsize):
+        params = Softmax.signature(dtype, out_dtype, N, vecsize)
+        return compile_kernel(Softmax(dtype, N, vecsize=vecsize), params)
 
 def _softmax_fwd_resolve(k):                 # k: one TensorKey per tensor argument
     x, out = k.x, k.out
     assert x.ndim == 2 and out.same_shape(x), "out must match x shape"
     if x.empty:
         return NOOP                          # nothing to launch
-    if not x.rows_contiguous():
-        return BODY                          # needs a copy: the body's job
     N = x.size(1)                            # exact, so it is in the key
     ...
-    return Launch(Softmax.compile(dt, odt, N, key_vecsize(N, x, out)), (op_arg("x"), op_arg("out")))
+    kernel = Softmax.handle(dt, odt, N, key_vecsize(N, x, out))   # named, not built yet
+    return Launch(kernel, (op_arg("x"), op_arg("out")))
 
 @cute_op("quack::_softmax_fwd", mutates_args={"out"},
          dispatch=Dispatch(_softmax_fwd_resolve, dims={"x": {0: FREE}, "out": {0: FREE}}))
-def _softmax_fwd(x, out):                    # the body
-    _softmax_fwd.launch(ensure_last_dim_contiguous(x), out)
+def _softmax_fwd(x, out):                    # the body: nothing of softmax's own
+    _softmax_fwd.launch(x, out)
 ```
 
 * **`Dispatch(resolve, dims=, pass_scalars=)`** is the key declaration of rule 2. Reading
@@ -90,13 +107,25 @@ def _softmax_fwd(x, out):                    # the body
   (its upper edge), for decisions made per bucket.
 * **Signatures** may have defaults, and callers may use keyword arguments. Parameters
   must also be passable positionally: the runtime rejects keyword-only schemas.
-* **`resolve(key)`** returns `Launch(fn, args)`, `NOOP` or `BODY`. A `Launch` argument is
-  `arg(name)`, `scalar(name)`, a constant, or a flat tuple of those. It may also raise:
-  an error is the right answer for some keys, and it is not cached, so every such call
-  raises.
+* **`signature`** is the layout statement of rule 3: a `Param` per tensor (`Layout.of`),
+  `None` for an optional tensor the kernel is built without, and a compile-time stand-in
+  for a scalar. A name in a shape is a run-time size; the same name twice says the sizes
+  are equal. `compile` builds the kernel's fake tensors from it, and `handle` pairs it
+  with the kernel before the kernel exists, so that a call that does not fit never pays
+  for a compile.
+* **`resolve(key)`** returns `Launch(kernel, args)`, `NOOP` or `BODY`. A `Launch` argument
+  is `arg(name)`, `scalar(name)`, a constant, or a flat tuple of those. It reads layout
+  only to *choose*: `key_vecsize` picks the widest vector the call's alignment allows,
+  and whether the call fits the kernel it chose is the runtime's check. It may also
+  raise: an error is the right answer for some keys, and it is not cached, so every such
+  call raises.
 * **The body** is the decorated function. `op.launch(...)` resolves and launches the
-  repaired call, and raises if it still is not one to launch. It never re-enters the
-  body, so a repair that does not help cannot loop.
+  call, copying inputs that do not fit, and raises if it still is not one to launch. It
+  never re-enters the body.
+* **An explicit config** is an argument of the op like any other, so it is part of the
+  key. rmsnorm's autotuned entry points (`rmsnorm_fwd_tuned`, ...) sit on top of the
+  op: they pass the config they are trying as a string, `resolve` reads it back, and a
+  tuned call is copied, checked and launched exactly as an untuned one.
 * **Functional ops** (`functional_op`) return fresh tensors instead of filling the
   caller's: their `Launch` lists `outs=(Out(like="x"), ...)`, bound with `out(i)`, and
   the runtime allocates them. `functional_launch` derives this from the mutating op's
@@ -107,10 +136,13 @@ def _softmax_fwd(x, out):                    # the body
 dtype, rank, device, pointer alignment (bytes, capped at 256), whether the tensor is
 empty or contiguous, whether it shares storage with an earlier argument, and per dim a
 size (exact, or reduced as declared) and the stride's divisibility. The helpers are the
-key-side twins of the ones eager code uses on tensors, so a `resolve` reads like the
-code it replaces: `key_vecsize` for `common_vecsize`, `fits(div, leading_dim)` for the
-`make_fake_tensor` contract, `rows_contiguous()` for what `ensure_last_dim_contiguous`
-leaves untouched.
+key-side twins of the ones eager code uses on tensors: `key_vecsize` for
+`common_vecsize`, and `fits(div, leading_dim)` for the `make_fake_tensor` contract, which
+is what `Layout.admits` asks. A contiguous tensor counts as having unit stride on its
+last dim: torch calls a tensor contiguous whatever the stride of a dim that holds one
+element, and the key cannot see that of a `FREE` dim. The other strides are checked as
+they are, because a kernel that hands the tensor to the hardware (TMA) needs the real
+row pitch even for one row.
 
 A kernel still checks its own contract when called. If a recorded launch is ever
 rejected, the runtime raises (`kernel rejected a call its key resolved to`) and does not
@@ -193,6 +225,11 @@ checks only what planning cannot see:
 * the only reduced size is M, planned at a value no exact size of the call equals, so a
   dim that should have been M cannot pass for it.
 
+An epilogue op states the layout of its tensor once, in `host_layout`, next to the fake
+tensor it is compiled for (`host_fake_arg`), which is built from it. The launch binds
+the caller's tensor on that layout. An op whose class overrides one of the two without
+the other has not said how its argument is laid out, and its calls take the body.
+
 A call the planner rejects resolves to `BODY`, and the ordinary Python GEMM reports the
 error against the real tensors. That includes a contiguous but misaligned input, which is
 not copied to an aligned buffer: a slice starting one bf16 element into a buffer fails
@@ -253,21 +290,22 @@ Opting in is incremental, and the op works after each step:
 
 1. Decide the key: which dims are batch-like (`FREE`), which drive a policy (`bins`),
    which scalars only reach the kernel (`pass_scalars`).
-2. Write `resolve(k)`: return `Launch` only when the key proves the kernel's contract,
-   and `BODY` for everything else.
-3. Add `dispatch=Dispatch(resolve, ...)` to `@cute_op`. The decorated function becomes
-   the body as it is: it already picks and launches a kernel, which serves a `BODY` key
-   (rmsnorm and top-k are in this state).
-4. Reduce the body to errors, special results and repairs, ending in `op.launch(...)`,
-   so that the kernel is chosen in one place (softmax, cross-entropy,
-   `rms_final_reduce`).
-5. Test against a float32 reference in eager and compiled modes, and assert on
+2. State the kernel's parameters once, in a `signature`, and build its fake tensors
+   from that in `compile`.
+3. Write `resolve(k)`: return `Launch(handle, args)` for a call the kernel computes, and
+   `BODY` for everything else. Layout is not its business beyond choosing a kernel.
+4. Add `dispatch=Dispatch(resolve, ...)` to `@cute_op`. The decorated function becomes
+   the body as it is: it already picks and launches a kernel, which serves a `BODY` key.
+5. Reduce the body to errors and special results, ending in `op.launch(...)`, so that
+   the kernel is chosen in one place. Every ported op is in this state.
+6. Test against a float32 reference in eager and compiled modes, and assert on
    `stats()` that the common call is a hit.
 
 ## Code map
 
 | File | Role |
 |---|---|
+| `quack/compile_utils.py` | What kernels declare: `Layout`, `Param`, `compile_kernel`, `KernelSpec` / `KernelHandle` |
 | `spec.py` | What ops declare: `Dispatch`, `Launch`, `arg` / `scalar` / `out` / `Out`, `FREE` / `bins`, `NOOP` / `BODY`, `functional_launch` |
 | `key.py` | The key: `KeyLayout.encode` / `decode`, `TensorKey`, `KeyView` |
 | `runtime.py` | `DispatchOp`: registration, misses (`Launch` → recipe), the eager entry point, and the Python runtime |
@@ -280,9 +318,6 @@ constants the two sides share.
 
 ## Limits
 
-* rmsnorm's bodies still choose a kernel, through launch helpers they share with the
-  autotuned entry points (`rmsnorm_fwd_tuned`, ...), which take an explicit config and do
-  not go through an op.
 * `rmsnorm_bwd_f_dual` is not ported: its decision depends on a dtype argument, which
   the key cannot hold yet.
 * Before SM100 a GEMM with the dynamic scheduler needs a semaphore buffer per call, so

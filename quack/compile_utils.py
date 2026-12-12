@@ -1,7 +1,7 @@
 # Copyright (c) 2025, Wentao Guo, Ted Zadouri, Tri Dao.
 
 import math
-from typing import Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 import cutlass.cute as cute
 
@@ -95,6 +95,83 @@ def make_fake_tensor(dtype, shape, divisibility=1, leading_dim=-1) -> Optional[c
     )
     assumed_align = max(divisibility * dtype.width // 8, 1)
     return cute.runtime.make_fake_tensor(dtype, shape, stride=stride, assumed_align=assumed_align)
+
+
+class Layout(NamedTuple):
+    """How a kernel addresses one tensor parameter, stated once: it is what
+    :func:`make_fake_tensor` promises the compiler, and so what a caller's tensor has to
+    meet. ``leading_dim`` has unit stride (None: no dim does, the kernel reads element by
+    element); every other stride and the base pointer are multiples of ``div`` elements."""
+
+    div: int = 1
+    leading_dim: Optional[int] = -1
+
+    def of(self, dtype, shape) -> Optional["Param"]:
+        """A parameter with this layout, or None for an optional tensor the kernel is
+        built without (``dtype`` None). A str in ``shape`` names a run-time size; the same
+        name in two parameters says the sizes are equal."""
+        return None if dtype is None else Param(dtype, tuple(shape), self)
+
+    def admits(self, key) -> bool:
+        """Does a tensor with this :class:`quack.dispatch.TensorKey` meet the layout? Rows
+        that are one row (a stride of 0) do: these kernels address memory themselves, and
+        an output that overlaps itself is the caller's to avoid, as any overlap is."""
+        return key.fits(self.div, self.leading_dim, broadcast=True)
+
+    def requirement(self) -> str:
+        """The layout in words, for an error about a tensor that does not meet it."""
+        parts = []
+        if self.leading_dim is not None:
+            parts.append(f"contiguous along dim {self.leading_dim}")
+        if self.div > 1:
+            parts.append(f"aligned to {self.div} elements (its pointer and other strides)")
+        return " and ".join(parts) or "a strided tensor"
+
+
+class Param(NamedTuple):
+    """One tensor parameter of a kernel: see :meth:`Layout.of`."""
+
+    dtype: Any
+    shape: tuple
+    layout: Layout
+
+
+def compile_kernel(kernel_obj, params):
+    """``cute.compile`` a kernel whose parameters, before the stream, are ``params``: a
+    :class:`Param` per tensor, None for an optional tensor it is built without, and
+    anything else as the compile-time stand-in it is (``Int32(0)`` for a scalar)."""
+    sizes: dict = {}
+    size = lambda d: sizes.setdefault(d, cute.sym_int()) if isinstance(d, str) else d
+    fake = lambda p: make_fake_tensor(
+        p.dtype, tuple(map(size, p.shape)), p.layout.div, p.layout.leading_dim
+    )
+    fakes = [fake(p) if isinstance(p, Param) else p for p in params]
+    return cute.compile(kernel_obj, *fakes, make_fake_stream(), options="--enable-tvm-ffi")
+
+
+class KernelHandle:
+    """A kernel that is named but not built yet: ``fn`` compiles it (or loads it from the
+    jit cache) on first use, and ``params`` describes its parameters in order, a
+    :class:`Param` for each tensor. The dispatch runtime reads them to decide whether a
+    call's tensors can be handed to the kernel as they are, before paying for ``fn``."""
+
+    __slots__ = ("_compile", "_args", "params")
+
+    def __init__(self, compile: Callable, args: tuple, params: tuple):
+        self._compile, self._args, self.params = compile, args, params
+
+    @property
+    def fn(self):
+        return self._compile(*self._args)
+
+
+class KernelSpec:
+    """Mixin for a kernel class that states its parameters in ``signature(*args)`` and
+    builds itself from the same arguments in a jit-cached ``compile(*args)``."""
+
+    @classmethod
+    def handle(cls, *args) -> KernelHandle:
+        return KernelHandle(cls.compile, args, tuple(cls.signature(*args)))
 
 
 def div_for_dtype(dtype):

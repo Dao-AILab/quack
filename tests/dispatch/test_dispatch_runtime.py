@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import pytest
 import torch
+from quack.dispatch import FREE, Dispatch
 from quack.dispatch.runtime import OPS, mode
-from quack.softmax import _softmax_fwd, softmax
+from quack.dsl import cute_op
+from quack.softmax import _softmax_fwd, _softmax_fwd_resolve, softmax
 from quack.gemm_interface import gemm
 from quack.rmsnorm import (
     rmsnorm,
@@ -68,6 +70,108 @@ def test_empty_batch_and_body_calls_are_keys_too():
     for _ in range(3):
         _check_fwd(torch.randn(128, 6, device="cuda", dtype=torch.float32).t())
     assert _delta(op, s0)["body"] == 3  # non-contiguous: the body copies, then launches
+
+
+def test_kernel_layouts_decide_what_is_copied():
+    """A kernel states its layouts once (KernelHandle.params). The runtime checks a call's
+    tensors against them: an input that does not fit is copied and launched as a call of
+    its own, an output that does not fit is an error, and neither builds a kernel."""
+    from quack.compile_utils import KernelHandle, Layout
+    from quack.dispatch import Launch, arg
+    from quack.dispatch.runtime import Recipe, Repair
+    from quack.softmax import _softmax_backward, softmax_bwd
+
+    op = _fwd_op()
+    x = torch.randn(6, 128, device="cuda")
+    wide, tall = torch.randn(6, 256, device="cuda")[:, ::2], torch.randn(128, 6, device="cuda").t()
+    row = Layout(div=4)
+
+    def never_built(*_):
+        raise AssertionError("a kernel was built for a call that does not fit it")
+
+    handle = KernelHandle(never_built, (), (row.of(torch.float32, ("M", 128)),) * 2)
+    launch = Launch(handle, (arg("x"), arg("out")))
+    view = lambda a, o: op.layout.decode(op.py_key(a, o))
+    for strided in (wide, tall):
+        assert op._compile(launch, view(strided, torch.empty_like(x))) == Repair(((0, None),))
+        out = torch.empty(strided.t().shape, device="cuda").t()  # tall: unit stride on dim 0
+        with pytest.raises(ValueError, match="out must be contiguous along dim -1 and aligned"):
+            op._compile(launch, view(x, out))
+    # An aligned call gets the handle's kernel; one whose pointer is off by an element fits
+    # a narrower layout, which is resolve's choice of vector width, not a copy.
+    offset = torch.randn(6 * 128 + 1, device="cuda")[1:].view(6, 128)
+    assert not row.admits(view(offset, torch.empty_like(x)).x)
+    assert Layout(div=1).admits(view(offset, torch.empty_like(x)).x)
+    fits = Launch(KernelHandle(lambda: torch.add, (), handle.params), launch.args)
+    assert isinstance(op._compile(fits, view(x, torch.empty_like(x))), Recipe)
+
+    # End to end, forward and backward: copies are body calls and match the reference.
+    s0 = op.stats()
+    for strided in (wide, tall, offset):
+        _check_fwd(strided)
+    assert _delta(op, s0).get("body", 0) == 2
+    bwd = OPS["quack::_softmax_backward"]
+    y = torch.softmax(x, -1)
+    dy = torch.randn(6, 256, device="cuda")[:, ::2]
+    y_strided = torch.stack((y, y), -1).flatten(-2)[:, ::2]
+    ref = y * (dy - (dy * y).sum(-1, keepdim=True))
+    s0 = bwd.stats()
+    torch.testing.assert_close(softmax_bwd(dy, y_strided), ref, atol=1e-5, rtol=1e-4)
+    assert _delta(bwd, s0).get("body", 0) == 1
+    with pytest.raises(ValueError, match="dx must be contiguous along dim -1"):
+        _softmax_backward(dy, y, torch.empty(128, 6, device="cuda").t())
+
+
+# Softmax's kernel behind a body that must not run. (Defined once: a test may be retried.)
+@cute_op(
+    "quack_test::softmax_with_a_loud_body",
+    mutates_args={"out"},
+    dispatch=Dispatch(_softmax_fwd_resolve, dims={"x": {0: FREE}, "out": {0: FREE}}),
+)
+def _loud_body(x: torch.Tensor, out: torch.Tensor) -> None:
+    raise AssertionError("the body was entered")
+
+
+def test_a_repair_does_not_enter_the_body():
+    """Copying an input that does not fit its kernel is the runtime's work, in either
+    runtime: the op's body is for what only the op can say, and is not run for it."""
+    base = torch.randn(6, 256, device="cuda")
+    wide = lambda base, out: _loud_body(base[:, ::2], out)  # strided inside the graph too
+    s0 = _loud_body.stats()
+    for fn in (wide, torch.compile(wide, fullgraph=True)):
+        out = torch.empty(6, 128, device="cuda")
+        fn(base, out)
+        torch.testing.assert_close(out, _ref(base[:, ::2]), atol=1e-5, rtol=1e-5)
+    assert _delta(_loud_body, s0).get("body") == 2  # body calls: they left the fast path
+    with pytest.raises(AssertionError, match="the body was entered"):
+        _loud_body(base.cpu(), torch.empty(6, 256))  # what a body is for: a call with no key
+
+
+def test_layouts_admit_what_the_kernels_can_address():
+    """Rows that are one row (a stride of 0) are read where they are, as are a one-row
+    view's odd strides on its only dim; but a real row pitch must divide as the kernel
+    needs even for one row, since a kernel may hand it to the hardware as it is."""
+    from quack.compile_utils import Layout
+
+    op = _fwd_op()
+    view = lambda a, o: op.layout.decode(op.py_key(a, o))
+    out = torch.empty(5, 128, device="cuda")
+
+    row = torch.randn(1, 128, device="cuda")
+    s0 = op.stats()
+    _check_fwd(row.expand(5, 128), out)  # stride (0, 1): no copy
+    one = torch.empty(128, device="cuda").as_strided((1, 128), (0, 1))
+    _check_fwd(row, one)  # an output whose only row has stride 0
+    assert _delta(op, s0).get("body", 0) == 0
+
+    # One row, contiguous to torch, 257 elements from a next row that is not there.
+    odd = torch.empty(257, device="cuda", dtype=BF).as_strided((1, 256), (257, 1))
+    key = view(odd, torch.empty(1, 256, device="cuda", dtype=BF)).x
+    assert key.contiguous and Layout(div=1).admits(key) and not Layout(div=8).admits(key)
+    assert not key.fits(8, -1) and key.fits(1, -1)
+    # The stride of 0 is refused only where a caller asks, as GEMM does of its operands.
+    rows = view(row.expand(5, 128), out).x
+    assert Layout(div=4).admits(rows) and not rows.fits(4, -1) and rows.fits(4, -1, broadcast=True)
 
 
 def test_resolve_errors_propagate_and_are_not_cached():

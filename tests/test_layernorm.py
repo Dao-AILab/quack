@@ -189,16 +189,17 @@ def test_layernorm_input_validation():
     x = torch.randn(32, 1024, device=device, dtype=torch.float16)
     weight_wrong = torch.randn(512, device=device, dtype=torch.float32)
 
-    with pytest.raises(ValueError, match="Mismatched mW.shape[0]*"):
+    with pytest.raises(
+        ValueError, match=r"no kernel for x: float16\[32, 1024\].* weight: float32\[512\]"
+    ):
         layernorm_fwd(x, weight_wrong)
 
     # Test CPU tensors (should fail)
     x_cpu = torch.randn(32, 1024, dtype=torch.float16)
     weight_cpu = torch.randn(1024, dtype=torch.float32)
 
-    # Eager calls bypass the torch.library dispatcher, so TVM-FFI performs the
-    # device validation directly.
-    with pytest.raises(ValueError, match="expected device_type=cuda"):
+    # The dispatch key describes CUDA tensors only: there is no kernel for these.
+    with pytest.raises(ValueError, match=r"no kernel for x: float16\[32, 1024\] on cpu"):
         layernorm_fwd(x_cpu, weight_cpu)
 
     # Test unsupported dtype

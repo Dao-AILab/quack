@@ -202,24 +202,25 @@ def _build_synthetic_operands(
     return epi_args
 
 
+def _stated_layout(op, key):
+    """The layout an epilogue op states for its tensor argument (``EpiOp.host_layout``),
+    if the class that states it is the one that builds the fake tensor: a subclass that
+    overrides either without the other has not said how its argument is laid out."""
+    owner = lambda name: next(c for c in type(op).__mro__ if name in vars(c))
+    return op.host_layout(key) if owner("host_layout") is owner("host_fake_arg") else None
+
+
 def _gemm_launch_slots(plan, field_to_caller: dict) -> Optional[tuple]:
     """How a plan's epilogue and scheduler arguments are fed by a launcher that binds
     arguments without the Python host (``quack.dispatch``):
     ``(epi_slots, sched_static)``, or None for a plan such a launcher cannot serve.
 
     An epilogue slot is ``("const", value)``, ``("tensor", caller name, divisibility,
-    leading dim)`` -- the layout the plan compiled that argument for -- or ``("float" |
-    "int", caller name, default)``.
+    leading dim)`` -- the layout the op states and the plan compiled that argument for
+    -- or ``("float" | "int", caller name, default)``.
     """
     import cutlass
-    from quack.epilogue.ops import (
-        Scalar,
-        ScalarReduce,
-        TileLoad,
-        TileStore,
-        VecLoad,
-        VecReduce,
-    )
+    from quack.epilogue.ops import Scalar
     from quack.gemm_runtime.host import _ops_by_name
 
     if (
@@ -267,19 +268,8 @@ def _gemm_launch_slots(plan, field_to_caller: dict) -> Optional[tuple]:
                     slots.append(("int" if is_int_dt else "float", caller_name, default_val))
                 else:
                     return None
-            elif isinstance(op_obj, (TileLoad, TileStore)) and conv is None:
-                # host_arg_key: (element dtype, "n"- or "m"-major), 16-byte aligned lines.
-                # A reshaped tile (epi_tile_fn) is compiled n-major whatever the key says:
-                # the leading-dim rule of TileStore.host_fake_arg.
-                if not (isinstance(op_key, tuple) and len(op_key) == 2 and op_key[1] in ("n", "m")):
-                    return None
-                tdiv = max(1, 128 // op_key[0].width)
-                n_major = op_key[1] == "n" or getattr(op_obj, "epi_tile_fn", None) is not None
-                slots.append(("tensor", caller_name, tdiv, -1 if n_major else -2))
-            elif isinstance(op_obj, VecLoad) and conv is None:
-                slots.append(("tensor", caller_name, *op_obj.load_layout(op_key[0])))
-            elif isinstance(op_obj, (VecReduce, ScalarReduce)) and conv is None:
-                slots.append(("tensor", caller_name, 1, -1))
+            elif conv is None and (layout := _stated_layout(op_obj, op_key)) is not None:
+                slots.append(("tensor", caller_name, *layout))
             else:
                 return None
         epi_slots = tuple(slots)

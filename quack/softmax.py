@@ -14,12 +14,8 @@ from cutlass import Int64, Float32, const_expr
 
 import quack.utils as utils
 import quack.copy_utils as copy_utils
-from quack.compile_utils import (
-    default_vecsize,
-    ensure_last_dim_contiguous,
-    make_fake_tensor as fake_tensor,
-)
-from quack.dispatch import BODY, FREE, NOOP, Dispatch, Launch, key_vecsize
+from quack.compile_utils import KernelSpec, Layout, compile_kernel, default_vecsize
+from quack.dispatch import FREE, NOOP, Dispatch, Launch, key_vecsize
 from quack.dispatch import arg as op_arg
 from quack.dsl import cute_op
 from quack.reduce import row_reduce, online_softmax_reduce
@@ -32,7 +28,7 @@ def _align_up(size: int, alignment: int) -> int:
     return (size + alignment - 1) // alignment * alignment
 
 
-class Softmax(ReductionBase):
+class Softmax(ReductionBase, KernelSpec):
     def __init__(
         self,
         dtype: Type[cutlass.Numeric],
@@ -227,18 +223,17 @@ class Softmax(ReductionBase):
             copy(tXrO, tXgO)
 
     @staticmethod
+    def signature(dtype, out_dtype, N, vecsize):
+        """(x, out): rows of N, read and written ``vecsize`` elements at a time."""
+        row = Layout(div=vecsize)
+        return row.of(dtype, ("M", N)), row.of(out_dtype, ("M", N))
+
+    @staticmethod
     @jit_cache
     def compile(dtype, out_dtype, N, vecsize=None):
-        batch_sym = cute.sym_int()
-        div = default_vecsize(N, dtype, out_dtype) if vecsize is None else vecsize
-        x_cute, out_cute = [fake_tensor(dt, (batch_sym, N), div) for dt in [dtype, out_dtype]]
-        return cute.compile(
-            Softmax(dtype, N, vecsize=div),
-            x_cute,
-            out_cute,
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--enable-tvm-ffi",
-        )
+        vecsize = vecsize or default_vecsize(N, dtype, out_dtype)
+        params = Softmax.signature(dtype, out_dtype, N, vecsize)
+        return compile_kernel(Softmax(dtype, N, vecsize=vecsize), params)
 
 
 _SOFTMAX_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -253,13 +248,9 @@ def _softmax_fwd_resolve(k):
     if x.empty:
         return NOOP
     N = x.size(1)
-    if not out.rows_contiguous():
-        raise ValueError("out must be contiguous along dim -1")
-    if not x.rows_contiguous():
-        return BODY  # needs a contiguous copy of x
     dtype, out_dtype = torch2cute_dtype_map[x.dtype], torch2cute_dtype_map[out.dtype]
-    fn = Softmax.compile(dtype, out_dtype, N, key_vecsize(N, x, out))
-    return Launch(fn, (op_arg("x"), op_arg("out")))
+    kernel = Softmax.handle(dtype, out_dtype, N, key_vecsize(N, x, out))
+    return Launch(kernel, (op_arg("x"), op_arg("out")))
 
 
 @cute_op(
@@ -276,8 +267,8 @@ def _softmax_fwd(x: torch.Tensor, out: torch.Tensor) -> None:
     The rows of ``out`` must not overlap. In-place use (``out`` is the same view
     as ``x``) is supported; any other overlap with ``x`` is unsupported and unchecked.
     """
-    # The body: for the calls _softmax_fwd_resolve leaves to it, a strided x.
-    _softmax_fwd.launch(ensure_last_dim_contiguous(x), out)
+    # Nothing of softmax's own to do: launch() copies an x the kernel cannot read in place.
+    _softmax_fwd.launch(x, out)
 
 
 def softmax_fwd(x: torch.Tensor) -> torch.Tensor:
@@ -286,7 +277,7 @@ def softmax_fwd(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-class SoftmaxBackward(ReductionBase):
+class SoftmaxBackward(ReductionBase, KernelSpec):
     def __init__(self, dtype: Type[cutlass.Numeric], N: int, vecsize: Optional[int] = None):
         # 1 stage for computing dot product
         super().__init__(dtype, N, stage=1, reduction_dtype=Float32)
@@ -470,21 +461,17 @@ class SoftmaxBackward(ReductionBase):
             copy(tdXrdX, tdXgdX)
 
     @staticmethod
+    def signature(dtype, y_dtype, dx_dtype, N, vecsize):
+        """(dy, y, dx): rows of N, read and written ``vecsize`` elements at a time."""
+        row = Layout(div=vecsize)
+        return tuple(row.of(dt, ("M", N)) for dt in (dtype, y_dtype, dx_dtype))
+
+    @staticmethod
     @jit_cache
     def compile(dtype, y_dtype, dx_dtype, N, vecsize=None):
-        batch_sym = cute.sym_int()
-        div = default_vecsize(N, dtype, y_dtype, dx_dtype) if vecsize is None else vecsize
-        dy_cute, y_cute, dx_cute = [
-            fake_tensor(dt, (batch_sym, N), div) for dt in [dtype, y_dtype, dx_dtype]
-        ]
-        return cute.compile(
-            SoftmaxBackward(dtype, N, vecsize=div),
-            dy_cute,
-            y_cute,
-            dx_cute,
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--enable-tvm-ffi",
-        )
+        vecsize = vecsize or default_vecsize(N, dtype, y_dtype, dx_dtype)
+        params = SoftmaxBackward.signature(dtype, y_dtype, dx_dtype, N, vecsize)
+        return compile_kernel(SoftmaxBackward(dtype, N, vecsize=vecsize), params)
 
 
 def _softmax_bwd_resolve(k):
@@ -499,13 +486,9 @@ def _softmax_bwd_resolve(k):
     if dy.empty:
         return NOOP
     N = dy.size(1)
-    if not dx.rows_contiguous():
-        raise ValueError("dx must be contiguous along dim -1")
-    if not (dy.rows_contiguous() and y.rows_contiguous()):
-        return BODY  # needs contiguous copies of dy / y
     dtypes = [torch2cute_dtype_map[t.dtype] for t in (dy, y, dx)]
-    fn = SoftmaxBackward.compile(*dtypes, N, key_vecsize(N, dy, y, dx))
-    return Launch(fn, (op_arg("dy"), op_arg("y"), op_arg("dx")))
+    kernel = SoftmaxBackward.handle(*dtypes, N, key_vecsize(N, dy, y, dx))
+    return Launch(kernel, (op_arg("dy"), op_arg("y"), op_arg("dx")))
 
 
 @cute_op(
@@ -523,8 +506,8 @@ def _softmax_backward(dy: torch.Tensor, y: torch.Tensor, dx: torch.Tensor) -> No
     The rows of ``dx`` must not overlap. ``dx`` may be the same view as an input;
     any other overlap with ``dy`` or ``y`` is unsupported and unchecked.
     """
-    # The body: for the calls _softmax_bwd_resolve leaves to it, a strided dy or y.
-    _softmax_backward.launch(ensure_last_dim_contiguous(dy), ensure_last_dim_contiguous(y), dx)
+    # Nothing of its own to do: launch() copies a dy or y the kernel cannot read in place.
+    _softmax_backward.launch(dy, y, dx)
 
 
 def softmax_bwd(dy: torch.Tensor, y: torch.Tensor) -> torch.Tensor:

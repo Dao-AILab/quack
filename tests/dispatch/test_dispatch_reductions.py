@@ -334,6 +334,38 @@ def test_cross_entropy_strided_scalar_inputs(broadcast):
     assert _delta(bwd, s1).get("body", 0) == 0
 
 
+def test_cross_entropy_layouts_come_from_the_kernel():
+    """The kernel says how it reads each tensor; resolve only chooses it. Logits it cannot
+    read in place are copied (a body call), and an output it cannot write is an error that
+    names the argument."""
+    from quack.cross_entropy import cross_entropy_fwd_out
+
+    M, N = 9, 128
+    x = torch.randn(M, 2 * N, device="cuda")[:, ::2]
+    target = torch.randint(N, (M,), device="cuda")
+    dloss = torch.randn(M, device="cuda")
+    xr = x.clone().requires_grad_()
+    ref = F.cross_entropy(xr, target, reduction="none")
+    (dx_ref,) = torch.autograd.grad(ref, xr, dloss)
+
+    fwd, bwd = OPS["quack::cross_entropy_fwd_out"], OPS["quack::cross_entropy_bwd_out"]
+    s0, s1 = fwd.stats(), bwd.stats()
+    loss, lse = cross_entropy_fwd(x, target, return_lse=True)
+    dx = cross_entropy_bwd(x, target, dloss, lse)
+    torch.testing.assert_close(loss, ref.detach(), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(dx, dx_ref, atol=1e-5, rtol=1e-5)
+    assert _delta(fwd, s0).get("body") == 1 and _delta(bwd, s1).get("body") == 1
+
+    for name in ("loss", "lse"):
+        outs = {"loss": torch.empty(M, device="cuda"), "lse": torch.empty(M, device="cuda")}
+        outs[name] = torch.empty(M, 2, device="cuda")[:, 0]
+        with pytest.raises(ValueError, match=f"{name} must be contiguous along dim -1"):
+            cross_entropy_fwd_out(x, target, None, outs["loss"], outs["lse"], None, None)
+    dx_bad = torch.empty(N, M, device="cuda").t()
+    with pytest.raises(ValueError, match="dx must be contiguous along dim -1"):
+        cross_entropy_fwd_out(x, target, None, outs["loss"], None, dx_bad, None)
+
+
 @pytest.mark.parametrize("cpp_wrapper", [False, True])
 def test_cross_entropy_compiled_matches_reference(cpp_wrapper):
     opts = {"cpp_wrapper": True} if cpp_wrapper else {}
@@ -402,6 +434,28 @@ def test_topk_narrow_rows(k, values_dtype):
     )
     assert _delta(fwd, s0).get("body", 0) == 0
     assert _delta(bwd, s1).get("body", 0) == 0
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_topk_copies_an_input_its_kernel_cannot_read(compiled):
+    """A contiguous view that starts one element into its buffer is not 16-byte aligned.
+    The kernel's layout says so, and the runtime serves the call with a copy."""
+    N, k = 1024, 32
+    buf = torch.randn(32 * N + 1, device="cuda")
+    # The view is made inside the graph: a misaligned graph *input* may reach the op as an
+    # aligned copy, and then there is nothing to repair.
+    fn = lambda buf, k: topk(buf[1:].view(32, N), k)
+    x = buf[1:].view(32, N)
+    assert x.is_contiguous() and x.data_ptr() % 16 != 0
+    fn = torch.compile(fn, fullgraph=True) if compiled else fn
+    op = OPS["quack::_topk_fwd"]
+    s0 = op.stats()
+    values, indices = fn(buf, k)
+    ref = x.topk(k)
+    # The kernel orders values by all but their low log2(N) bits, which hold the index.
+    torch.testing.assert_close(values, ref.values, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(x.gather(1, indices.long()), ref.values, atol=1e-3, rtol=1e-3)
+    assert _delta(op, s0).get("body") == 1
 
 
 @pytest.mark.parametrize("softmax_", [False, True])

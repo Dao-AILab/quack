@@ -231,12 +231,16 @@ class TensorKey:
                 g = math.gcd(g, self.stride_div(d))
         return g
 
-    def fits(self, div: int = 1, leading_dim: Optional[int] = -1) -> bool:
+    def fits(self, div: int = 1, leading_dim: Optional[int] = -1, broadcast: bool = False) -> bool:
         """Does the key prove the layout contract of ``make_fake_tensor(dtype, shape, div,
-        leading_dim)``: unit stride on ``leading_dim``, every other stride a positive
-        multiple of ``div`` elements, and a base pointer aligned to ``div`` elements?
-        Strides of dims with an exact size <= 1 are not constrained. A fully dynamic
-        scalar layout (no leading dim, div=1) also accepts broadcasts."""
+        leading_dim)``: unit stride on ``leading_dim``, every other stride a multiple of
+        ``div`` elements, and a base pointer aligned to ``div`` elements? Strides of dims
+        with an exact size <= 1 are not constrained.
+
+        A stride of 0 on another dim (rows that are one row) is refused unless
+        ``broadcast``: a kernel that reads element by element or row by row does not mind
+        it, one that describes the tensor to the hardware (TMA) does. A fully dynamic
+        scalar layout (no leading dim, div=1) accepts it either way."""
         if self.ndim == 0 or (leading_dim is None and div == 1):
             return True
         ld = None if leading_dim is None else self._leading_dim(leading_dim)
@@ -245,9 +249,12 @@ class TensorKey:
             if dim.size is not None and dim.size <= 1:
                 continue
             if d == ld:
-                if dim.stride != 1:
+                # torch calls a tensor contiguous whatever the stride of a dim that holds
+                # one element. The key cannot see that of a FREE last dim, so it takes
+                # torch's word: contiguous means unit stride there wherever it matters.
+                if dim.stride != 1 and not (self.contiguous and d == self.ndim - 1):
                     return False
-            elif dim.stride == 0 or (div > 1 and abs(dim.stride) % div != 0):
+            elif (dim.stride == 0 and not broadcast) or (div > 1 and abs(dim.stride) % div != 0):
                 return False
         return div <= 1 or self.align % (div * self.dtype.itemsize) == 0
 

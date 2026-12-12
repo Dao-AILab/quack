@@ -16,11 +16,7 @@ import torch
 from torch import Tensor
 
 import quack.copy_utils as copy_utils
-from quack.compile_utils import (
-    ensure_last_dim_contiguous,
-    make_fake_tensor as fake_tensor,
-    validate_writable_output,
-)
+from quack.compile_utils import KernelSpec, Layout, compile_kernel, validate_writable_output
 from quack.reduce import row_reduce
 from quack.reduction_base import ReductionBase
 from quack.cache import jit_cache
@@ -30,7 +26,7 @@ from quack.dispatch import arg as op_arg, scalar as op_scalar
 from quack.dsl import cute_op
 
 
-class RmsFinalReduce(ReductionBase):
+class RmsFinalReduce(ReductionBase, KernelSpec):
     """Reduce partial squared sums and compute rstd: rstd[m] = rsqrt(sum_n(x[m,n]) * scale + eps).
 
     Inherits from ReductionBase for tiled copy, reduction buffer, and cluster support.
@@ -123,40 +119,34 @@ class RmsFinalReduce(ReductionBase):
         if tXcX[0][1] == 0 and row < shape[0]:
             mRstd[row] = rstd
 
+    @staticmethod
+    def signature(dtype, N, vecsize):
+        """(x, rstd, scale, eps): rows of N read ``vecsize`` elements at a time, and one
+        rstd a row."""
+        row = Layout(div=vecsize)
+        return row.of(dtype, ("M", N)), Layout().of(Float32, ("M",)), Float32(0), Float32(0)
 
-@jit_cache
-def _compile_rms_final_reduce(dtype, N, vecsize=None):
-    batch_sym = cute.sym_int()
-    div = math.gcd(128 // dtype.width, N) if vecsize is None else vecsize
-    x_cute = fake_tensor(dtype, (batch_sym, N), div)
-    rstd_cute = fake_tensor(Float32, (batch_sym,))
-    return cute.compile(
-        RmsFinalReduce(dtype, N, vecsize=div),
-        x_cute,
-        rstd_cute,
-        Float32(0),  # scale
-        Float32(0),  # eps
-        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options="--enable-tvm-ffi",
-    )
+    @staticmethod
+    @jit_cache
+    def compile(dtype, N, vecsize):
+        params = RmsFinalReduce.signature(dtype, N, vecsize)
+        return compile_kernel(RmsFinalReduce(dtype, N, vecsize=vecsize), params)
 
 
 _SUPPORTED_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 
 def _rms_final_reduce_resolve(k):
-    """Kernel choice from the call's key alone; anything unusual takes the Python body."""
+    """Kernel choice from the call's key alone; a call that is not one the kernel computes
+    takes the Python body."""
     x, rstd = k.x, k.rstd
     if x.dtype not in _SUPPORTED_DTYPES or x.ndim != 2 or x.empty:
         return BODY
     if rstd.ndim != 1 or rstd.dtype != torch.float32 or not rstd.same_size(0, x, 0):
         return BODY
     N = x.size(1)
-    if not rstd.contiguous or not x.rows_contiguous():
-        return BODY
-    dtype = torch2cute_dtype_map[x.dtype]
-    fn = _compile_rms_final_reduce(dtype, N, key_vecsize(N, x))
-    return Launch(fn, (op_arg("x"), op_arg("rstd"), op_scalar("scale"), op_scalar("eps")))
+    kernel = RmsFinalReduce.handle(torch2cute_dtype_map[x.dtype], N, key_vecsize(N, x))
+    return Launch(kernel, (op_arg("x"), op_arg("rstd"), op_scalar("scale"), op_scalar("eps")))
 
 
 @cute_op(
@@ -194,7 +184,7 @@ def _rms_final_reduce_out(
         fill_val = float("inf") if eps == 0.0 else (float("nan") if eps < 0.0 else eps**-0.5)
         rstd.fill_(fill_val)
         return
-    _rms_final_reduce_out.launch(ensure_last_dim_contiguous(x), rstd, scale, eps)
+    _rms_final_reduce_out.launch(x, rstd, scale, eps)
 
 
 def rms_final_reduce(

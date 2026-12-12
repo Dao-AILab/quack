@@ -32,7 +32,7 @@ from cutlass.tensor_utils import LayoutEnum
 
 import torch
 
-from quack.compile_utils import div_for_dtype, fake_batched, make_fake_tensor
+from quack.compile_utils import Layout, div_for_dtype, make_fake_tensor
 from quack.cute_dsl_utils import torch2cute_dtype_map
 import quack.sm90_utils as sm90_utils
 from quack.rounding import (
@@ -464,6 +464,14 @@ class EpiOp:
         (m, n, k, l) sym ints and the batched/varlen_m flags."""
         return None
 
+    def host_layout(self, key) -> Optional[Layout]:
+        """How the kernel addresses this op's tensor argument, from ``host_arg_key``'s
+        descriptor: what ``host_fake_arg`` compiles it for, and so what a launcher that
+        binds the caller's tensor without the Python host must check of it. None for an
+        argument that is not a tensor. Define it next to ``host_fake_arg``: an op whose
+        class overrides one without the other is not bound that way."""
+        return None
+
     def host_call_arg(self, value, key):
         """Per-call runtime argument matching the compiled signature."""
         return value
@@ -708,17 +716,16 @@ class VecLoad(EpiOp):
 
     dim = None  # 0 for col (M), 1 for row (N)
 
-    @staticmethod
-    def load_layout(dtype):
+    def host_layout(self, key):
         # begin() issues 32-bit copies: a single fp32/int32 can be arbitrarily strided.
-        div = max(1, 32 // dtype.width)
-        return div, -1 if div > 1 else None
+        div = max(1, 32 // key[0].width)
+        return Layout(div, -1 if div > 1 else None)
 
     def host_fake_arg(self, key, fctx):
         dtype, ndim = key
         vec_dim = fctx.n if self.dim == 1 else fctx.m
         shape = (fctx.l, vec_dim) if ndim == 2 else (vec_dim,)
-        return make_fake_tensor(dtype, shape, *self.load_layout(dtype))
+        return make_fake_tensor(dtype, shape, *self.host_layout(key))
 
     @shape_only
     def host_validate(self, value, *, m, n, batch, varlen_m, **_):
@@ -1022,6 +1029,13 @@ class TileStore(EpiOp):
         major = "n" if value.stride(-1) == 1 else "m"
         return (torch2cute_dtype_map[value.dtype], major)
 
+    def host_layout(self, key):
+        # 16-byte aligned lines, along N or along M. A reshaped tile (epi_tile_fn) is
+        # n-major by construction (asserted in to_params), whatever the key says.
+        dtype, major = key
+        n_major = major == "n" or self.epi_tile_fn is not None
+        return Layout(div_for_dtype(dtype), -1 if n_major else -2)
+
     def host_fake_arg(self, key, fctx):
         dtype, major = key
         # A halved/reshaped tile (epi_tile_fn, e.g. gated postact) has an N
@@ -1033,15 +1047,16 @@ class TileStore(EpiOp):
             n = cute.sym_int(divisibility=div_for_dtype(dtype))
         else:
             n = fctx.n
-        leading = 1 if (major == "n" or self.epi_tile_fn is not None) else 0
-        batch = fctx.l if (fctx.batched and not fctx.varlen_m) else None
+        batch = (fctx.l,) if (fctx.batched and not fctx.varlen_m) else ()
         if fctx.swapped:
             # Crossing order is caller-oriented (n_k, m_k); the caller-stride
-            # major label flips with the shape order, so ``leading`` is
+            # major label flips with the shape order, so the layout's leading dim is
             # unchanged (both flips cancel). Transposed at trace time.
             assert self.epi_tile_fn is None, "swap_ab: reshaped tiles unsupported"
-            return fake_batched(dtype, fctx.n, fctx.m, batch, leading, div_for_dtype(dtype))
-        return fake_batched(dtype, fctx.m, n, batch, leading, div_for_dtype(dtype))
+            shape = (*batch, fctx.n, fctx.m)
+        else:
+            shape = (*batch, fctx.m, n)
+        return make_fake_tensor(dtype, shape, *self.host_layout(key))
 
     def param_fields(self):
         # Defaults are None so EpilogueParams can be constructed when this op is
@@ -1388,6 +1403,7 @@ class TileLoad(EpiOp):
 
     # Same host schema as TileStore: an (m, n[, l]) tile keyed by dtype + major.
     host_arg_key = TileStore.host_arg_key
+    host_layout = TileStore.host_layout
     host_fake_arg = TileStore.host_fake_arg
 
     def param_fields(self):
@@ -1960,6 +1976,9 @@ class VecReduce(EpiOp):
                 gemm, state, frag, rScale=scale, combine=self.combine, transform=self.transform
             )
 
+    def host_layout(self, key):
+        return Layout()  # partials: one value a tile, written along the last dim
+
     def host_fake_arg(self, key, fctx):
         dtype, ndim = key
         # Reduce outputs are partial per CTA tile along the reduced dim:
@@ -1968,7 +1987,7 @@ class VecReduce(EpiOp):
         tiles = cute.sym_int()
         inner = (fctx.m, tiles) if self.dim == 0 else (tiles, fctx.n)
         shape = (fctx.l, *inner) if ndim == 3 else inner
-        return make_fake_tensor(dtype, shape, leading_dim=ndim - 1, divisibility=1)
+        return make_fake_tensor(dtype, shape, *self.host_layout(key))
 
     def param_fields(self):
         return [(self.name, object, None)]
@@ -2707,14 +2726,17 @@ class ScalarReduce(EpiOp):
             row_vals, cu_seqlens_m, tile_m_cta, combine=self.combine, identity=self._identity()
         )
 
+    def host_layout(self, key):
+        return Layout()  # one value a batch, or a tile: written along the last dim
+
     def host_fake_arg(self, key, fctx):
         dtype, ndim = key
         if self.atomic:
-            return make_fake_tensor(dtype, (cute.sym_int(),), leading_dim=0, divisibility=1)
+            return make_fake_tensor(dtype, (cute.sym_int(),), *self.host_layout(key))
         m_tiles = cute.sym_int()
         n_tiles = cute.sym_int()
         shape = (fctx.l, m_tiles, n_tiles) if ndim == 3 else (m_tiles, n_tiles)
-        return make_fake_tensor(dtype, shape, leading_dim=ndim - 1, divisibility=1)
+        return make_fake_tensor(dtype, shape, *self.host_layout(key))
 
     def param_fields(self):
         return [(self.name, object, None)]

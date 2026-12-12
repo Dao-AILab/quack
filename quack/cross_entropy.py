@@ -16,11 +16,7 @@ from cutlass import Int32, Int64, Uint32, Uint64, Float32, Boolean, const_expr
 
 import quack.utils as utils
 import quack.copy_utils as copy_utils
-from quack.compile_utils import (
-    ensure_last_dim_contiguous,
-    make_fake_tensor as fake_tensor,
-    validate_writable_output,
-)
+from quack.compile_utils import KernelSpec, Layout, compile_kernel
 from quack.dispatch import FREE, NOOP, BODY, Dispatch, Launch, key_vecsize
 from quack.dispatch import arg as op_arg, scalar as op_scalar
 from quack.dsl import cute_op
@@ -46,7 +42,7 @@ def _encode_target(target_raw, elem_ty, ignore_index, limit) -> Int32:
     )
 
 
-class CrossEntropy(ReductionBase):
+class CrossEntropy(ReductionBase, KernelSpec):
     def __init__(
         self,
         dtype: Type[cutlass.Numeric],
@@ -344,6 +340,35 @@ class CrossEntropy(ReductionBase):
                 copy(tXrdX, tXgdX)
 
     @staticmethod
+    def signature(
+        dtype,
+        target_dtype,
+        target_logit_dtype,
+        N,
+        has_lse,
+        has_dx,
+        weight_dtype,
+        target_logit_ndim,
+        vecsize,
+    ):
+        """(x, target, target_logit, loss, lse, dx, weight, ignore_index)."""
+        row = Layout(div=vecsize)  # x and dx: rows of N, ``vecsize`` elements at a time
+        each = Layout(leading_dim=None)  # read an element at a time: any strides, broadcasts
+        out = Layout()  # loss and lse: one value a row, written along the dim
+        return (
+            row.of(dtype, ("M", N)),
+            each.of(target_dtype, ("M",)),
+            each.of(target_logit_dtype, ("M", "K") if target_logit_ndim == 2 else ("M",)),
+            out.of(Float32, ("M",)),
+            out.of(Float32 if has_lse else None, ("M",)),
+            row.of(dtype if has_dx else None, ("M", N)),
+            # Indexed by class, which may span target_logit's width K != N (partial LSE):
+            # its length is its own.
+            each.of(weight_dtype, ("W",)),
+            Int64(0),  # ignore_index
+        )
+
+    @staticmethod
     @jit_cache
     def compile(
         dtype,
@@ -354,35 +379,22 @@ class CrossEntropy(ReductionBase):
         has_dx,
         weight_dtype,
         target_logit_ndim,
-        vecsize=None,
+        vecsize,
     ):
-        batch_sym = cute.sym_int()
-        div = math.gcd(128 // dtype.width, N) if vecsize is None else vecsize
-        x_cute = fake_tensor(dtype, (batch_sym, N), div)
-        dx_cute = fake_tensor(dtype, (batch_sym, N), div) if has_dx else None
-        # Scalar reads accept arbitrary strides, including broadcasts.
-        target_cute = fake_tensor(target_dtype, (batch_sym,), leading_dim=None)
-        tl_shape = (batch_sym, cute.sym_int()) if target_logit_ndim == 2 else (batch_sym,)
-        target_logit_cute = fake_tensor(target_logit_dtype, tl_shape, leading_dim=None)
-        loss_cute = fake_tensor(Float32, (batch_sym,))
-        lse_cute = fake_tensor(Float32, (batch_sym,)) if has_lse else None
-        # weight is indexed by class target (which may span target_logit's width K != N
-        # in partial-LSE mode), so its length is dynamic rather than tied to N.
-        weight_cute = fake_tensor(weight_dtype, (cute.sym_int(),), leading_dim=None)
-        # If there's dx, it's faster to not use online softmax since we want the exp(x - max)
-        return cute.compile(
-            CrossEntropy(dtype, N, online_softmax=not has_dx, vecsize=div),
-            x_cute,
-            target_cute,
-            target_logit_cute,
-            loss_cute,
-            lse_cute,
-            dx_cute,
-            weight_cute,
-            Int64(0),  # ignore_index, just for compilation
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--enable-tvm-ffi",
+        params = CrossEntropy.signature(
+            dtype,
+            target_dtype,
+            target_logit_dtype,
+            N,
+            has_lse,
+            has_dx,
+            weight_dtype,
+            target_logit_ndim,
+            vecsize,
         )
+        # If there's dx, it's faster to not use online softmax since we want the exp(x - max)
+        kernel = CrossEntropy(dtype, N, online_softmax=not has_dx, vecsize=vecsize)
+        return compile_kernel(kernel, params)
 
 
 _CE_FLOAT = (torch.float16, torch.bfloat16, torch.float32)
@@ -391,7 +403,7 @@ _CE_INT = (torch.int32, torch.int64)
 
 def _cross_entropy_fwd_resolve(k):
     """Kernel choice for ``cross_entropy_fwd_out`` from the call's key alone (batch FREE).
-    Anything the fast path does not cover takes the Python body."""
+    A call that is not one the kernel computes takes the Python body, which says why."""
     x, target, tl, dx, weight = k.x, k.target, k.target_logit, k.dx, k.weight
     if x.ndim != 2 or target.ndim != 1 or x.dtype not in _CE_FLOAT or target.dtype not in _CE_INT:
         return BODY
@@ -400,14 +412,12 @@ def _cross_entropy_fwd_resolve(k):
         return BODY
     if x.empty:
         return NOOP  # M == 0
-    if not x.rows_contiguous() or not target.same_size(0, x, 0):
+    if not target.same_size(0, x, 0):
         return BODY
-    if dx is not None and not (dx.same_shape(x) and dx.dtype == x.dtype and dx.rows_contiguous()):
+    if dx is not None and not (dx.same_shape(x) and dx.dtype == x.dtype):
         return BODY
     for t in (k.loss, k.lse):
-        if t is not None and not (
-            t.same_shape(target) and t.dtype == torch.float32 and t.contiguous
-        ):
+        if t is not None and not (t.same_shape(target) and t.dtype == torch.float32):
             return BODY
 
     if tl is not None and tl.alias == 0 and tl.same_view:
@@ -425,7 +435,7 @@ def _cross_entropy_fwd_resolve(k):
             return BODY
 
     cute_dt = lambda t: torch2cute_dtype_map[t.dtype] if t is not None else None
-    fn = CrossEntropy.compile(
+    kernel = CrossEntropy.handle(
         cute_dt(x),
         cute_dt(target),
         cute_dt(tl),
@@ -437,7 +447,7 @@ def _cross_entropy_fwd_resolve(k):
         key_vecsize(N, x, dx),
     )
     return Launch(
-        fn,
+        kernel,
         (
             op_arg("x"),
             op_arg("target"),
@@ -522,14 +532,7 @@ def cross_entropy_fwd_out(
                 f"weight length {weight.size(0)} must match "
                 f"target_logit.size(1)={target_logit.size(1)}"
             )
-    validate_writable_output(loss, "loss")
-    if lse is not None:
-        validate_writable_output(lse, "lse")
-    if dx is not None:
-        validate_writable_output(dx, "dx")
-    cross_entropy_fwd_out.launch(
-        ensure_last_dim_contiguous(x), target, target_logit, loss, lse, dx, weight, ignore_index
-    )
+    cross_entropy_fwd_out.launch(x, target, target_logit, loss, lse, dx, weight, ignore_index)
 
 
 def cross_entropy_fwd(
@@ -564,7 +567,7 @@ def cross_entropy_fwd(
         return loss
 
 
-class CrossEntropyBackward:
+class CrossEntropyBackward(KernelSpec):
     def __init__(self, dtype: Type[cutlass.Numeric], N: int, vecsize: Optional[int] = None):
         self.dtype = dtype
         self.N = N
@@ -725,28 +728,25 @@ class CrossEntropyBackward:
             copy(tXrdX, tXgdX)
 
     @staticmethod
-    @jit_cache
-    def compile(dtype, target_dtype, N, weight_dtype, vecsize=None):
-        batch_sym = cute.sym_int()
-        div = math.gcd(128 // dtype.width, N) if vecsize is None else vecsize
-        x_cute = fake_tensor(dtype, (batch_sym, N), div)
-        dx_cute = fake_tensor(dtype, (batch_sym, N), div)
-        target_cute = fake_tensor(target_dtype, (batch_sym,), leading_dim=None)
-        dloss_cute = fake_tensor(Float32, (batch_sym,), leading_dim=None)
-        lse_cute = fake_tensor(Float32, (batch_sym,), leading_dim=None)
-        weight_cute = fake_tensor(weight_dtype, (cute.sym_int(),), leading_dim=None)
-        return cute.compile(
-            CrossEntropyBackward(dtype, N, vecsize=div),
-            x_cute,
-            target_cute,
-            dloss_cute,
-            dx_cute,
-            lse_cute,
-            weight_cute,
-            Int64(0),  # ignore_index, just for compilation
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--enable-tvm-ffi",
+    def signature(dtype, target_dtype, N, weight_dtype, vecsize):
+        """(x, target, dloss, dx, lse, weight, ignore_index)."""
+        row = Layout(div=vecsize)  # x and dx: rows of N, ``vecsize`` elements at a time
+        each = Layout(leading_dim=None)  # read an element at a time: any strides, broadcasts
+        return (
+            row.of(dtype, ("M", N)),
+            each.of(target_dtype, ("M",)),
+            each.of(Float32, ("M",)),
+            row.of(dtype, ("M", N)),
+            each.of(Float32, ("M",)),
+            each.of(weight_dtype, ("W",)),
+            Int64(0),  # ignore_index
         )
+
+    @staticmethod
+    @jit_cache
+    def compile(dtype, target_dtype, N, weight_dtype, vecsize):
+        params = CrossEntropyBackward.signature(dtype, target_dtype, N, weight_dtype, vecsize)
+        return compile_kernel(CrossEntropyBackward(dtype, N, vecsize=vecsize), params)
 
 
 def _cross_entropy_backward(
@@ -789,10 +789,7 @@ def _cross_entropy_backward(
     if weight is not None:
         assert weight.dim() == 1, "weight must be 1D"
         assert weight.size(0) == N, f"weight length {weight.size(0)} must match N={N}"
-    validate_writable_output(dx, "dx")
-    cross_entropy_bwd_out.launch(
-        ensure_last_dim_contiguous(x), target, dloss, lse, dx, weight, ignore_index
-    )
+    cross_entropy_bwd_out.launch(x, target, dloss, lse, dx, weight, ignore_index)
 
 
 def _cross_entropy_bwd_resolve(k):
@@ -816,9 +813,7 @@ def _cross_entropy_bwd_resolve(k):
         weight.ndim == 1 and weight.dtype in _CE_FLOAT and weight.size(0) == N
     ):
         return BODY
-    if not (x.rows_contiguous() and dx.rows_contiguous()):
-        return BODY
-    fn = CrossEntropyBackward.compile(
+    kernel = CrossEntropyBackward.handle(
         torch2cute_dtype_map[x.dtype],
         torch2cute_dtype_map[target.dtype],
         N,
@@ -826,7 +821,7 @@ def _cross_entropy_bwd_resolve(k):
         key_vecsize(N, x, dx),
     )
     return Launch(
-        fn,
+        kernel,
         (
             op_arg("x"),
             op_arg("target"),

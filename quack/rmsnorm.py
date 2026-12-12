@@ -2,6 +2,8 @@
 
 import math
 from typing import Optional, Tuple, Type
+import ast
+import dataclasses
 from functools import lru_cache, partial
 
 import cuda.bindings.driver as cuda
@@ -19,12 +21,11 @@ import quack.utils as utils
 import quack.copy_utils as copy_utils
 import quack.layout_utils as layout_utils
 from quack.compile_utils import (
-    common_vecsize,
+    KernelHandle,
+    Layout,
+    compile_kernel,
     default_vecsize,
     ensure_last_dim_contiguous,
-    make_fake_tensor as fake_tensor,
-    tensor_align_elems,
-    validate_writable_output,
 )
 from quack.dispatch import FREE, BODY, Dispatch, Launch, Out, bins, functional_launch, key_vecsize
 from quack.dispatch import arg as op_arg, scalar as op_scalar
@@ -407,99 +408,15 @@ class RMSNorm(ReductionBase):
 _RMSNORM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
-def _rmsnorm_fwd_base_key(
-    x, weight, out, bias, rstd, mean, residual, residual_out, is_layernorm, per_head, weight_offset
-):
-    return (
-        torch2cute_dtype_map[x.dtype],
-        torch2cute_dtype_map[out.dtype],
-        torch2cute_dtype_map[residual.dtype] if residual is not None else None,
-        torch2cute_dtype_map[weight.dtype] if weight is not None else None,
-        torch2cute_dtype_map[bias.dtype] if bias is not None else None,
-        torch2cute_dtype_map[residual_out.dtype] if residual_out is not None else None,
-        x.size(-1),
-        rstd is not None,
-        mean is not None,
-        bool(is_layernorm),
-        bool(per_head),
-        float(weight_offset),
-    )
+def _config_str(config) -> str:
+    """A config as an op argument (and so as part of the key): its fields, or "" for the
+    analytical default."""
+    return "" if config is None else repr(dataclasses.astuple(config))
 
 
-def _launch_rmsnorm_fwd(
-    x: Tensor,
-    weight: Optional[Tensor],
-    out: Tensor,
-    bias: Optional[Tensor],
-    rstd: Optional[Tensor],
-    mean: Optional[Tensor],
-    residual: Optional[Tensor],
-    residual_out: Optional[Tensor],
-    eps: float,
-    is_layernorm: bool,
-    per_head: bool,
-    weight_offset: float,
-    config: Optional[RmsNormFwdConfig] = None,
-) -> None:
-    if x.numel() == 0:
-        if x.size(0) == 0 or (x.ndim == 3 and x.size(1) == 0):
-            return
-        if x.size(-1) == 0:
-            raise ValueError("RMSNorm/LayerNorm requires N > 0 for non-empty batches")
-    N = x.size(-1)
-    base_key = _rmsnorm_fwd_base_key(
-        x,
-        weight,
-        out,
-        bias,
-        rstd,
-        mean,
-        residual,
-        residual_out,
-        is_layernorm,
-        per_head,
-        weight_offset,
-    )
-    dtype, out_dtype, res_dtype, weight_dtype, bias_dtype, res_out_dtype = base_key[:6]
-    # Fast path: let TVM-FFI validate strides and pointer alignment in C++ on cache hit.
-    # Speculative resolution with the default vecsize may raise a smem ValueError on an
-    # explicit/tight config that still fits under the actual tensor's smaller vecsize, so
-    # keep it inside the try block and let the general path below be authoritative.
-    try:
-        default_vec, default_cfg = _resolve_fwd_launch(
-            dtype,
-            out_dtype,
-            res_dtype,
-            weight_dtype,
-            bias_dtype,
-            res_out_dtype,
-            N,
-            base_key[9],
-            config,
-            None,
-        )
-        if (
-            compiled := _compile_rmsnorm_fwd_kernel.cache.get((*base_key, default_vec, default_cfg))
-        ) is not None:
-            compiled(x, weight, bias, residual, out, residual_out, rstd, mean, eps)
-            return
-    except ValueError:
-        pass
-    validate_writable_output(out, "out")
-    if residual_out is not None:
-        validate_writable_output(residual_out, "residual_out")
-    if rstd is not None:
-        validate_writable_output(rstd, "rstd")
-    if mean is not None:
-        validate_writable_output(mean, "mean")
-    x = ensure_last_dim_contiguous(x)
-    weight = ensure_last_dim_contiguous(weight)
-    bias = ensure_last_dim_contiguous(bias)
-    residual = ensure_last_dim_contiguous(residual)
-    vecsize = common_vecsize(N, x, out, weight, bias, residual, residual_out)
-    _compile_rmsnorm_fwd(*base_key, config, vecsize)(
-        x, weight, bias, residual, out, residual_out, rstd, mean, eps
-    )
+@lru_cache(maxsize=None)
+def _config_from(cls, text: str):
+    return cls(*ast.literal_eval(text)) if text else None
 
 
 def _key_stats_ok(t, x) -> bool:
@@ -519,44 +436,33 @@ def _key_weight_ok(t, x, per_head: bool) -> bool:
 
 
 def _rmsnorm_fwd_resolve(k):
-    """Kernel choice for ``_rmsnorm_fwd`` from the call's key alone (batch FREE). Anything
-    the fast path does not cover (empty inputs, copies, errors) takes the Python body."""
+    """Kernel choice for ``_rmsnorm_fwd`` from the call's key alone (batch FREE). A call
+    that is not one the kernel computes (empty inputs, errors) takes the Python body."""
     x, weight, out, bias = k.x, k.weight, k.out, k.bias
     rstd, mean, residual, residual_out = k.rstd, k.mean, k.residual, k.residual_out
-    per_head = (weight is not None and weight.ndim == 2) or (bias is not None and bias.ndim == 2)
+    per_head = x.ndim == 3
     tiles = [t for t in (x, out, residual, residual_out) if t is not None]
     vecs = [t for t in (weight, bias) if t is not None]
-    if x.ndim != (3 if per_head else 2) or any(t.empty for t in (*tiles, *vecs)):
+    if x.ndim not in (2, 3) or any(t.empty for t in (*tiles, *vecs)):
         return BODY
     if any(t.dtype not in _RMSNORM_DTYPES or not t.same_shape(x) for t in tiles):
         return BODY
     if not all(_key_weight_ok(t, x, per_head) for t in vecs):
         return BODY
-    if not all(_key_stats_ok(t, x) and t.fits() for t in (rstd, mean) if t is not None):
+    if not all(_key_stats_ok(t, x) for t in (rstd, mean) if t is not None):
         return BODY
     N = x.size(-1)
-    if not all(t.rows_contiguous() for t in (*tiles, *vecs)):
-        return BODY
     cute_dt = lambda t: torch2cute_dtype_map[t.dtype] if t is not None else None
-    vecsize = key_vecsize(N, *tiles, *vecs)
-    fn = _compile_rmsnorm_fwd(
-        cute_dt(x),
-        cute_dt(out),
-        cute_dt(residual),
-        cute_dt(weight),
-        cute_dt(bias),
-        cute_dt(residual_out),
-        N,
-        rstd is not None,
-        mean is not None,
-        k.is_layernorm,
-        per_head,
-        k.weight_offset,
-        None,
-        vecsize,
+    dtypes = tuple(map(cute_dt, (x, out, residual, weight, bias, residual_out)))
+    config = _config_from(RmsNormFwdConfig, k.config)
+    vecsize, config = _resolve_fwd_launch(
+        *dtypes, N, k.is_layernorm, config, key_vecsize(N, *tiles, *vecs)
     )
+    spec = (*dtypes, N, rstd is not None, mean is not None, k.is_layernorm, per_head)
+    spec = (*spec, k.weight_offset, vecsize, config)
+    kernel = KernelHandle(_compile_rmsnorm_fwd_kernel, spec, _rmsnorm_fwd_params(*spec))
     return Launch(
-        fn,
+        kernel,
         (
             op_arg("x"),
             op_arg("weight"),
@@ -584,7 +490,7 @@ _BATCH = {0: FREE}
     ),
     device_types="cuda",
     # We need to specify the schema manually since we're mutating an optional tensor
-    schema="(Tensor x, Tensor? weight, Tensor(a2!) out, Tensor? bias, Tensor(a4!)? rstd, Tensor(a5!)? mean, Tensor? residual, Tensor(a7!)? residual_out, float eps=1e-6, bool is_layernorm=False, float weight_offset=0.) -> ()",
+    schema='(Tensor x, Tensor? weight, Tensor(a2!) out, Tensor? bias, Tensor(a4!)? rstd, Tensor(a5!)? mean, Tensor? residual, Tensor(a7!)? residual_out, float eps=1e-6, bool is_layernorm=False, float weight_offset=0., str config="") -> ()',
 )
 def _rmsnorm_fwd(
     x: Tensor,
@@ -598,25 +504,30 @@ def _rmsnorm_fwd(
     eps: float = 1e-6,
     is_layernorm: bool = False,
     weight_offset: float = 0.0,
+    config: str = "",
 ) -> None:
     """RMSNorm/LayerNorm forward pass.
     Args:
-        x: Input tensor of shape (M, N)
+        x: Input tensor of shape (M, N), or (M, H, N) with per-head weights
         weight: Optional weight tensor of shape (N,) or (H, N) for per-head weight
         eps: Small value for numerical stability
         is_layernorm: If True, compute LayerNorm instead of RMSNorm
+        config: An explicit RmsNormFwdConfig (``_config_str``), "" for the analytical one
     Returns:
         Normalized output tensor of same shape as x
     """
-    # TVM FFI validates tensor devices at runtime.
     supported_types = {torch.float16, torch.bfloat16, torch.float32}
     assert x.dtype in supported_types, "Unsupported dtype"
     if weight is not None:
         assert weight.dtype in supported_types, "Weight must be float32, float16 or bfloat16"
     if residual is not None:
         assert residual.dtype in supported_types, "Residual must be float16, bfloat16, or float32"
-    per_head = (weight is not None and weight.dim() == 2) or (bias is not None and bias.dim() == 2)
-    _launch_rmsnorm_fwd(
+    if x.numel() == 0:
+        if x.size(0) == 0 or (x.ndim == 3 and x.size(1) == 0):
+            return
+        if x.size(-1) == 0:
+            raise ValueError("RMSNorm/LayerNorm requires N > 0 for non-empty batches")
+    _rmsnorm_fwd.launch(
         x,
         weight,
         out,
@@ -627,8 +538,8 @@ def _rmsnorm_fwd(
         residual_out,
         eps,
         is_layernorm,
-        per_head,
         weight_offset,
+        config,
     )
 
 
@@ -660,7 +571,7 @@ def _resolve_fwd_launch(
     return vecsize, config
 
 
-def _compile_rmsnorm_fwd(
+def _rmsnorm_fwd_params(
     dtype,
     out_dtype,
     res_dtype,
@@ -672,40 +583,27 @@ def _compile_rmsnorm_fwd(
     has_mean,
     is_layernorm,
     per_head,
-    weight_offset=0.0,
-    config: Optional[RmsNormFwdConfig] = None,
-    vecsize: Optional[int] = None,
+    weight_offset,
+    vecsize,
+    config,
 ):
-    # Resolve and validate on the host before jit_cache submits work to the
-    # compile pool. Only resolution is lru-cached; _compile_rmsnorm_fwd_kernel
-    # owns the jit_cache directly so cache_clear() / through_pool work cleanly.
-    vecsize, config = _resolve_fwd_launch(
-        dtype,
-        out_dtype,
-        res_dtype,
-        weight_dtype,
-        bias_dtype,
-        res_out_dtype,
-        N,
-        is_layernorm,
-        config,
-        vecsize,
-    )
-    return _compile_rmsnorm_fwd_kernel(
-        dtype,
-        out_dtype,
-        res_dtype,
-        weight_dtype,
-        bias_dtype,
-        res_out_dtype,
-        N,
-        has_rstd,
-        has_mean,
-        is_layernorm,
-        per_head,
-        weight_offset,
-        vecsize,
-        config,
+    """(x, weight, bias, residual, out, residual_out, rstd, mean, eps), for the arguments
+    of ``_compile_rmsnorm_fwd_kernel``."""
+    batch = ("M", "H") if per_head else ("M",)
+    row = Layout(div=vecsize)  # rows of N, ``vecsize`` elements at a time
+    stat = Layout()  # one value a row (and head), written along the last dim
+    tile = lambda dt: row.of(dt, (*batch, N))
+    vec = lambda dt: row.of(dt, ("H", N) if per_head else (N,))
+    return (
+        tile(dtype),
+        vec(weight_dtype),
+        vec(bias_dtype),
+        tile(res_dtype),
+        tile(out_dtype),
+        tile(res_out_dtype),
+        stat.of(Float32 if has_rstd else None, batch),
+        stat.of(Float32 if has_mean else None, batch),
+        Float32(0),  # eps
     )
 
 
@@ -726,42 +624,32 @@ def _compile_rmsnorm_fwd_kernel(
     vecsize,
     config,
 ):
-    batch_sym = cute.sym_int()
-    head_sym = cute.sym_int() if per_head else None
-    batch_shape = (batch_sym, head_sym) if per_head else (batch_sym,)
-    div = vecsize
-    x_cute, out_cute, res_cute, res_out_cute = [
-        fake_tensor(dt, (*batch_shape, N), div)
-        for dt in [dtype, out_dtype, res_dtype, res_out_dtype]
-    ]
-    weight_shape = (head_sym, N) if per_head else (N,)
-    weight_cute, bias_cute = [
-        fake_tensor(dt, weight_shape, div) for dt in [weight_dtype, bias_dtype]
-    ]
-    rstd_cute = fake_tensor(Float32, batch_shape) if has_rstd else None
-    mean_cute = fake_tensor(Float32, batch_shape) if has_mean else None
-    return cute.compile(
-        RMSNorm(
-            dtype,
-            N,
-            is_layernorm=is_layernorm,
-            weight_offset=weight_offset,
-            config=config,
-            res_dtype=res_dtype,
-            vecsize=vecsize,
-        ),
-        x_cute,
-        weight_cute,
-        bias_cute,
-        res_cute,
-        out_cute,
-        res_out_cute,
-        rstd_cute,
-        mean_cute,
-        Float32(0),  # eps, just for compilation
-        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options="--enable-tvm-ffi",
+    kernel = RMSNorm(
+        dtype,
+        N,
+        is_layernorm=is_layernorm,
+        weight_offset=weight_offset,
+        config=config,
+        res_dtype=res_dtype,
+        vecsize=vecsize,
     )
+    params = _rmsnorm_fwd_params(
+        dtype,
+        out_dtype,
+        res_dtype,
+        weight_dtype,
+        bias_dtype,
+        res_out_dtype,
+        N,
+        has_rstd,
+        has_mean,
+        is_layernorm,
+        per_head,
+        weight_offset,
+        vecsize,
+        config,
+    )
+    return compile_kernel(kernel, params)
 
 
 def rmsnorm_fwd(
@@ -835,7 +723,8 @@ def rmsnorm_fwd_tuned(
             "rmsnorm_fwd_tuned requires a config (provided automatically by "
             "the @autotune decorator). Use rmsnorm_fwd for the un-tuned path."
         )
-    _launch_rmsnorm_fwd(
+    assert per_head == (x.dim() == 3), "per_head inputs are (M, H, N)"
+    _rmsnorm_fwd(
         x,
         weight,
         out,
@@ -846,9 +735,8 @@ def rmsnorm_fwd_tuned(
         residual_out,
         eps,
         is_layernorm,
-        per_head,
         weight_offset,
-        config=config,
+        _config_str(config),
     )
 
 
@@ -1545,126 +1433,6 @@ class RMSNormBackward(ReductionBase):
             pipeline_reduce.producer_tail(prod_state_reduce)
 
 
-def _launch_rmsnorm_bwd(
-    x: Tensor,
-    weight: Optional[Tensor],
-    dout: Tensor,
-    rstd: Tensor,
-    dx: Tensor,
-    dw_partial: Optional[Tensor],
-    db_partial: Optional[Tensor],
-    dresidual_out: Optional[Tensor],
-    dresidual: Optional[Tensor],
-    sm_count: Optional[int],
-    per_head: bool,
-    has_dw_partial: bool,
-    has_db_partial: bool,
-    mean: Optional[Tensor],
-    T_hint: int,
-    is_layernorm: bool,
-    weight_offset: float,
-    config: Optional[RmsNormBwdConfig] = None,
-) -> None:
-    if x.numel() == 0:
-        if dw_partial is not None:
-            dw_partial.zero_()
-        if db_partial is not None:
-            db_partial.zero_()
-        return
-    if dw_partial is None and db_partial is None:
-        assert sm_count is not None
-    else:
-        sm_count = dw_partial.shape[0] if dw_partial is not None else db_partial.shape[0]
-    N = x.size(-1)
-    dtype = torch2cute_dtype_map[x.dtype]
-    dout_dtype = torch2cute_dtype_map[dout.dtype]
-    dx_dtype = torch2cute_dtype_map[dx.dtype]
-    weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
-    dres_dtype = torch2cute_dtype_map[dresidual.dtype] if dresidual is not None else None
-    dres_out_dtype = (
-        torch2cute_dtype_map[dresidual_out.dtype] if dresidual_out is not None else None
-    )
-    # Fast path: let TVM-FFI validate strides and pointer alignment (including 16B TMA alignment)
-    # in C++ on cache hit. Speculative resolution stays inside the try block because a larger
-    # default vecsize can round tile_n over smem capacity even when the real tensor's smaller
-    # vecsize fits. TVM-FFI skips stride checks for extent-1 axes, so guard M == 1 for TMA.
-    base_key = (
-        N,
-        dtype,
-        dout_dtype,
-        dx_dtype,
-        weight_dtype,
-        has_db_partial,
-        dres_dtype,
-        dres_out_dtype,
-        has_dw_partial,
-        per_head,
-    )
-    row_tma_aligned = (
-        not per_head and (N * dtype.width) % 128 == 0 and (N * dout_dtype.width) % 128 == 0
-    )
-    default_tma = row_tma_aligned and (
-        x.size(0) > 1
-        or ((x.stride(0) * x.element_size()) | (dout.stride(0) * dout.element_size())) & 15 == 0
-    )
-    try:
-        default_vec, default_cfg = _resolve_bwd_launch(
-            *base_key, T_hint, is_layernorm, config, None, default_tma
-        )
-        if (
-            compiled := _compile_rmsnorm_bwd_kernel.cache.get(
-                (*base_key, is_layernorm, weight_offset, default_vec, default_cfg, default_tma)
-            )
-        ) is not None:
-            compiled(
-                x,
-                weight,
-                dout,
-                dresidual_out,
-                rstd,
-                mean,
-                dx,
-                dw_partial,
-                dresidual,
-                db_partial,
-                sm_count,
-            )
-            return
-    except ValueError:
-        pass
-    validate_writable_output(dx, "dx")
-    if dresidual is not None:
-        validate_writable_output(dresidual, "dresidual")
-    if dw_partial is not None:
-        validate_writable_output(dw_partial, "dw_partial")
-    if db_partial is not None:
-        validate_writable_output(db_partial, "db_partial")
-    x = ensure_last_dim_contiguous(x)
-    dout = ensure_last_dim_contiguous(dout)
-    weight = ensure_last_dim_contiguous(weight)
-    dresidual_out = ensure_last_dim_contiguous(dresidual_out)
-    vecsize = common_vecsize(N, x, dout, dx, weight, dresidual, dresidual_out)
-    for t in (dw_partial, db_partial):
-        if t is not None:
-            t_align = tensor_align_elems(t)
-            if t_align < 4:
-                vecsize = math.gcd(vecsize, t_align)
-    tma_aligned = (
-        row_tma_aligned
-        and tensor_align_elems(x) * x.element_size() == 16
-        and tensor_align_elems(dout) * dout.element_size() == 16
-    )
-    _compile_rmsnorm_bwd(
-        *base_key,
-        T_hint=T_hint,
-        is_layernorm=is_layernorm,
-        weight_offset=weight_offset,
-        config=config,
-        vecsize=vecsize,
-        tma_aligned=tma_aligned,
-    )(x, weight, dout, dresidual_out, rstd, mean, dx, dw_partial, dresidual, db_partial, sm_count)
-
-
 # The backward config depends on the row count only through ``_bucket_T_hint`` (the next
 # power of two), so the batch dim is bucketed at powers of two: each bucket's
 # representative is exactly its T_hint, and M == 1 is a bucket of its own.
@@ -1672,8 +1440,8 @@ _BWD_BATCH = {0: bins(*(1 << i for i in range(31)))}
 
 
 def _rmsnorm_bwd_resolve(k):
-    """Kernel choice for ``_rmsnorm_bwd`` from the call's key alone. Anything the fast path
-    does not cover (empty inputs, copies, errors) takes the Python body."""
+    """Kernel choice for ``_rmsnorm_bwd`` from the call's key alone. A call that is not
+    one the kernel computes (empty inputs, errors) takes the Python body."""
     x, weight, dout, rstd, dx = k.x, k.weight, k.dout, k.rstd, k.dx
     dw_partial, db_partial, mean = k.dw_partial, k.db_partial, k.mean
     dresidual_out, dresidual = k.dresidual_out, k.dresidual
@@ -1701,8 +1469,6 @@ def _rmsnorm_bwd_resolve(k):
         return BODY
     N = x.size(-1)
     vec_inputs = [*tiles, weight] if weight is not None else tiles
-    if not all(t.rows_contiguous() for t in (*vec_inputs, *partials)):
-        return BODY
     cute_dt = lambda t: torch2cute_dtype_map[t.dtype] if t is not None else None
     dtype, dout_dtype = cute_dt(x), cute_dt(dout)
     vecsize = key_vecsize(N, *vec_inputs)
@@ -1718,26 +1484,16 @@ def _rmsnorm_bwd_resolve(k):
         and x.align_elems() * x.dtype.itemsize == 16
         and dout.align_elems() * dout.dtype.itemsize == 16
     )
-    fn = _compile_rmsnorm_bwd(
-        N,
-        dtype,
-        dout_dtype,
-        cute_dt(dx),
-        cute_dt(weight),
-        db_partial is not None,
-        cute_dt(dresidual),
-        cute_dt(dresidual_out),
-        dw_partial is not None,
-        per_head,
-        T_hint=x.rep(0),
-        is_layernorm=k.is_layernorm,
-        weight_offset=k.weight_offset,
-        config=None,
-        vecsize=vecsize,
-        tma_aligned=tma_aligned,
+    base = (N, dtype, dout_dtype, cute_dt(dx), cute_dt(weight), db_partial is not None)
+    base = (*base, cute_dt(dresidual), cute_dt(dresidual_out), dw_partial is not None, per_head)
+    config = _config_from(RmsNormBwdConfig, k.config)
+    vecsize, config = _resolve_bwd_launch(
+        *base, x.rep(0), k.is_layernorm, config, vecsize, tma_aligned
     )
+    spec = (*base, k.is_layernorm, k.weight_offset, vecsize, config, tma_aligned)
+    kernel = KernelHandle(_compile_rmsnorm_bwd_kernel, spec, _rmsnorm_bwd_params(*spec))
     return Launch(
-        fn,
+        kernel,
         (
             op_arg("x"),
             op_arg("weight"),
@@ -1765,7 +1521,7 @@ def _rmsnorm_bwd_resolve(k):
     ),
     device_types="cuda",
     # We need to specify the schema manually since we're mutating an optional tensor
-    schema="(Tensor x, Tensor? weight, Tensor dout, Tensor rstd, Tensor(a4!) dx, Tensor(a5!)? dw_partial, Tensor(a6!)? db_partial, Tensor? dresidual_out, Tensor(a8!)? dresidual, int? sm_count=None, Tensor? mean=None, bool is_layernorm=False, float weight_offset=0.) -> ()",
+    schema='(Tensor x, Tensor? weight, Tensor dout, Tensor rstd, Tensor(a4!) dx, Tensor(a5!)? dw_partial, Tensor(a6!)? db_partial, Tensor? dresidual_out, Tensor(a8!)? dresidual, int? sm_count=None, Tensor? mean=None, bool is_layernorm=False, float weight_offset=0., str config="") -> ()',
 )
 def _rmsnorm_bwd(
     x: Tensor,
@@ -1781,6 +1537,7 @@ def _rmsnorm_bwd(
     mean: Optional[Tensor] = None,
     is_layernorm: bool = False,
     weight_offset: float = 0.0,
+    config: str = "",
 ) -> None:
     """RMSNorm/LayerNorm backward pass.
     Args:
@@ -1811,8 +1568,13 @@ def _rmsnorm_bwd(
     if dresidual is not None:
         assert dresidual.shape == x.shape
         assert dresidual.dtype in supported_types, "Residual must be float16, bfloat16, or float32"
-    T_hint = _bucket_T_hint(int(x.size(0)) if not isinstance(x.size(0), torch.SymInt) else 0)
-    _launch_rmsnorm_bwd(
+    if x.numel() == 0:
+        if dw_partial is not None:
+            dw_partial.zero_()
+        if db_partial is not None:
+            db_partial.zero_()
+        return
+    _rmsnorm_bwd.launch(
         x,
         weight,
         dout,
@@ -1823,13 +1585,10 @@ def _rmsnorm_bwd(
         dresidual_out,
         dresidual,
         sm_count,
-        per_head,
-        dw_partial is not None,
-        db_partial is not None,
         mean,
-        T_hint,
         is_layernorm,
         weight_offset,
+        config,
     )
 
 
@@ -1869,7 +1628,7 @@ def _resolve_bwd_launch(
     return vecsize, config
 
 
-def _compile_rmsnorm_bwd(
+def _rmsnorm_bwd_params(
     N,
     dtype,
     dout_dtype,
@@ -1879,50 +1638,39 @@ def _compile_rmsnorm_bwd(
     dres_dtype,
     dres_out_dtype,
     has_dw_partial,
-    per_head=False,
-    T_hint=0,
-    is_layernorm=False,
-    weight_offset=0.0,
-    config: Optional[RmsNormBwdConfig] = None,
-    vecsize: Optional[int] = None,
-    tma_aligned: bool = True,
+    per_head,
+    is_layernorm,
+    weight_offset,
+    vecsize,
+    config,
+    tma_aligned=True,
 ):
-    # Resolve and validate on the host before jit_cache submits work to the
-    # compile pool. Only resolution is lru-cached; _compile_rmsnorm_bwd_kernel
-    # owns the jit_cache directly so cache_clear() / through_pool work cleanly.
-    vecsize, config = _resolve_bwd_launch(
-        N,
-        dtype,
-        dout_dtype,
-        dx_dtype,
-        weight_dtype,
-        has_db_partial,
-        dres_dtype,
-        dres_out_dtype,
-        has_dw_partial,
-        per_head,
-        T_hint,
-        is_layernorm,
-        config,
-        vecsize,
-        tma_aligned,
-    )
-    return _compile_rmsnorm_bwd_kernel(
-        N,
-        dtype,
-        dout_dtype,
-        dx_dtype,
-        weight_dtype,
-        has_db_partial,
-        dres_dtype,
-        dres_out_dtype,
-        has_dw_partial,
-        per_head,
-        is_layernorm,
-        weight_offset,
-        vecsize,
-        config,
-        tma_aligned,
+    """(x, weight, dout, dresidual_out, rstd, mean, dx, dw_partial, dresidual, db_partial,
+    sm_count), for the arguments of ``_compile_rmsnorm_bwd_kernel``."""
+    batch = ("M", "H") if per_head else ("M",)
+    row = Layout(div=vecsize)  # rows of N, ``vecsize`` elements at a time
+    each = Layout(leading_dim=None)  # rstd, mean: one scalar read a row (and head)
+    # The fp32 partial accumulators are written 16 bytes (4 elements) at a time at most,
+    # also when the 16-bit operands use a vector of 8.
+    partial = Layout(div=math.gcd(vecsize, 4))
+    use_tma = config.uses_tma(N, dtype.width, dout_dtype.width, per_head, tma_aligned=tma_aligned)
+    # TMA needs 16-byte pointers and row pitches on x and dout, even when a wider operand
+    # (an fp32 weight) holds the vector below that.
+    loaded = lambda dt: Layout(div=max(vecsize, 128 // dt.width)) if use_tma else row
+    tile = lambda dt, layout=row: layout.of(dt, (*batch, N))
+    acc = lambda has: partial.of(Float32 if has else None, ("P", *batch[1:], N))
+    return (
+        tile(dtype, loaded(dtype)),
+        row.of(weight_dtype, ("H", N) if per_head else (N,)),
+        tile(dout_dtype, loaded(dout_dtype)),
+        tile(dres_out_dtype),
+        each.of(Float32, batch),
+        each.of(Float32 if is_layernorm else None, batch),
+        tile(dx_dtype),
+        acc(has_dw_partial),
+        tile(dres_dtype),
+        acc(has_db_partial),
+        0,  # sm_count
     )
 
 
@@ -1944,57 +1692,35 @@ def _compile_rmsnorm_bwd_kernel(
     config,
     tma_aligned=True,
 ):
-    batch_sym, batch_partial_sym = cute.sym_int(), cute.sym_int()
-    head_sym = cute.sym_int() if per_head else None
-    batch_shape = (batch_sym, head_sym) if per_head else (batch_sym,)
-    div = vecsize
-    use_tma = config.uses_tma(N, dtype.width, dout_dtype.width, per_head, tma_aligned=tma_aligned)
-    # TMA requires 16-byte pointer and row-stride alignment on x and dout even when
-    # a wider operand (e.g. fp32 weight) caps vecsize below 128 // dtype.width.
-    div_x = max(div, 128 // dtype.width) if use_tma else div
-    div_dout = max(div, 128 // dout_dtype.width) if use_tma else div
-    x_cute = fake_tensor(dtype, (*batch_shape, N), div_x)
-    dout_cute = fake_tensor(dout_dtype, (*batch_shape, N), div_dout)
-    dx_cute, dres_out_cute, dres_cute = [
-        fake_tensor(dt, (*batch_shape, N), div) for dt in [dx_dtype, dres_out_dtype, dres_dtype]
-    ]
-    weight_shape = (head_sym, N) if per_head else (N,)
-    weight_cute = fake_tensor(weight_dtype, weight_shape, div)
-    # Backward reads one scalar per row (and head), not a vector along N.
-    rstd_cute = fake_tensor(Float32, batch_shape, leading_dim=None)
-    mean_cute = fake_tensor(Float32, batch_shape, leading_dim=None) if is_layernorm else None
-    dw_shape = (batch_partial_sym, head_sym, N) if per_head else (batch_partial_sym, N)
-    # Partial accumulators are fp32 (16-byte vector = 4 elems); never over-claim 32B alignment
-    # when 16-bit operands use vecsize=8.
-    dw_div = math.gcd(div, 4)
-    dw_partial_cute = fake_tensor(Float32, dw_shape, dw_div) if has_dw_partial else None
-    db_partial_cute = fake_tensor(Float32, dw_shape, dw_div) if has_db_partial else None
-    return cute.compile(
-        RMSNormBackward(
-            dtype,
-            N,
-            dout_dtype=dout_dtype,
-            per_head=per_head,
-            is_layernorm=is_layernorm,
-            weight_offset=weight_offset,
-            vecsize=vecsize,
-            config=config,
-            tma_aligned=tma_aligned,
-        ),
-        x_cute,
-        weight_cute,
-        dout_cute,
-        dres_out_cute,
-        rstd_cute,
-        mean_cute,
-        dx_cute,
-        dw_partial_cute,
-        dres_cute,
-        db_partial_cute,
-        0,  # sm_count, just for compilation
-        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options="--enable-tvm-ffi",
+    kernel = RMSNormBackward(
+        dtype,
+        N,
+        dout_dtype=dout_dtype,
+        per_head=per_head,
+        is_layernorm=is_layernorm,
+        weight_offset=weight_offset,
+        vecsize=vecsize,
+        config=config,
+        tma_aligned=tma_aligned,
     )
+    params = _rmsnorm_bwd_params(
+        N,
+        dtype,
+        dout_dtype,
+        dx_dtype,
+        weight_dtype,
+        has_db_partial,
+        dres_dtype,
+        dres_out_dtype,
+        has_dw_partial,
+        per_head,
+        is_layernorm,
+        weight_offset,
+        vecsize,
+        config,
+        tma_aligned,
+    )
+    return compile_kernel(kernel, params)
 
 
 def rmsnorm_bwd(
@@ -2109,6 +1835,7 @@ _RMSNORM_BWD_ARGS = (
     "mean",
     "is_layernorm",
     "weight_offset",
+    "config",
 )
 
 
@@ -2124,7 +1851,7 @@ def _rmsnorm_bwd_f_resolve(k):
             "dx": Out(like="x"),
             "dw_partial": Out(shape=(k.sm_count, k.x.size(-1)), dtype=torch.float32),
         },
-        consts={"db_partial": None, "dresidual": None, "mean": None},
+        consts={"db_partial": None, "dresidual": None, "mean": None, "config": ""},
     )
 
 
@@ -2291,7 +2018,10 @@ def rmsnorm_bwd_tuned(
             "rmsnorm_bwd_tuned: sm_count is required when neither dw_partial "
             "nor db_partial is provided."
         )
-    _launch_rmsnorm_bwd(
+    assert per_head == (x.dim() == 3), "per_head inputs are (M, H, N)"
+    assert has_dw_partial == (dw_partial is not None), "has_dw_partial without the buffer"
+    assert has_db_partial == (db_partial is not None), "has_db_partial without the buffer"
+    _rmsnorm_bwd(
         x,
         weight,
         dout,
@@ -2302,14 +2032,10 @@ def rmsnorm_bwd_tuned(
         dresidual_out,
         dresidual,
         sm_count,
-        per_head,
-        has_dw_partial,
-        has_db_partial,
         mean,
-        0,
         is_layernorm,
         weight_offset,
-        config=config,
+        _config_str(config),
     )
 
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 import pytest
 import torch
 from quack.cute_dsl_utils import get_device_capacity
+from cutlass import BFloat16 as cutlass_bf16
 import torch.nn.functional as F
 from quack.gemm_config import default_config
 from quack.gemm_interface import gemm, gemm_act, gemm_add
@@ -505,6 +506,38 @@ def test_gemm_custom_scalar_conversion():
         lambda a, b: _scale_percent(a, b, percent=50.0, tuned=False)["D"], fullgraph=True
     )
     _close(fn(a, b), 0.5 * _mm(a, b))
+
+
+class _OwnFake(RowVecLoad):
+    def host_fake_arg(self, key, fctx):  # how it is compiled, without saying how it is laid out
+        return super().host_fake_arg(key, fctx)
+
+
+@gemm_epilogue(ops={"bias": _OwnFake("bias")})
+def _own_fake_bias(acc, bias):
+    return {"D": acc + bias}
+
+
+def test_gemm_binds_a_tensor_only_on_the_layout_its_op_states():
+    """An epilogue op's tensor reaches the kernel without the Python host on the layout the
+    op states next to its fake tensor (EpiOp.host_layout), and on nothing else: a subclass
+    that builds its own fake tensor without stating a layout is served by the body."""
+    op = _gemm_op()
+    a, b, bias = _g(192, 256), _g(256, 384), _g(384)
+    assert RowVecLoad("bias").host_layout((cutlass_bf16, 1)) == (2, -1)  # 32-bit copies
+    fn = torch.compile(
+        lambda a, b, bias: _own_fake_bias(a, b, bias=bias, tuned=False)["D"], fullgraph=True
+    )
+    s0 = op.stats()
+    for _ in range(2):
+        _close(fn(a, b, bias), _mm(a, b) + bias.float())
+    # It is a gemm_epi_n call still, whose key resolves to the body: both calls ran there.
+    assert _delta(op, s0) == {"misses": 1, "body": 2, "entries": 1}
+    stated = torch.compile(lambda a, b, bias: gemm(a, b, bias=bias, tuned=False), fullgraph=True)
+    s0 = op.stats()
+    for _ in range(2):
+        _close(stated(a, b, bias), _mm(a, b) + bias.float())
+    _check_dispatch(_delta(op, s0), 2)
 
 
 def test_gemm_integer_scalar_reaches_a_float_parameter():

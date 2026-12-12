@@ -136,8 +136,8 @@ def _on_miss(op_id: int, key: tuple) -> int:
             with _BIND_LOCK:
                 op = _BY_ID[op_id]
         res = op._resolve(key)
-        if res is BODY:
-            return wire.A_BODY
+        if res is BODY or type(res) is Repair:
+            return wire.A_BODY  # a repair is the Python runtime's too: see _body_impl
         if res is NOOP:
             return wire.A_NOOP
         import tvm_ffi
@@ -220,6 +220,24 @@ class Recipe(NamedTuple):
     children: list  # the same, for tuple elements
     outs: list  # per output: (dtype code, [(D_CONST, size, 0) | (D_LIKE, slot, dim)])
     getters: list  # the nodes as ``(args, outs) -> kernel argument`` (Python runtime)
+
+
+class Repair(NamedTuple):
+    """What resolve() chose would launch, if these inputs met their kernel parameter's
+    layout: ``(argument position, list element or None)`` each. The call is served with
+    contiguous copies of them, as a call of its own."""
+
+    inputs: tuple
+
+    def apply(self, args: tuple) -> tuple:
+        copy = lambda t: t.clone(memory_format=torch.contiguous_format)
+        args = list(args)
+        for pos, idx in self.inputs:
+            if idx is None:
+                args[pos] = copy(args[pos])
+            else:
+                args[pos] = [copy(t) if j == idx else t for j, t in enumerate(args[pos])]
+        return tuple(args)
 
 
 class DispatchOp:
@@ -454,11 +472,13 @@ class DispatchOp:
             raise
 
     def _body_impl(self, *args, **kwargs):
-        """Implementation of ``<name>__body``: the body as the native runtime calls it."""
+        """Implementation of ``<name>__body``: what the native runtime calls for a key it
+        does not launch. That is the Python runtime's call to make: it copies inputs that
+        do not fit their kernel (a :class:`Repair`), or runs the op's body."""
         if kwargs or len(args) != len(self._schema_defaults):
             args = self._complete(args, kwargs, self._schema_defaults)
         try:
-            return self._run_body(args)
+            return self._py_call(args)
         except BaseException as exc:
             _stash(exc)
             raise
@@ -470,21 +490,48 @@ class DispatchOp:
 
     # ------------------------------------------------------------- miss handling
     def _resolve(self, key: tuple) -> Any:
-        """One new key -> BODY, NOOP, or the :class:`Recipe` to launch."""
+        """One new key -> BODY, NOOP, the :class:`Recipe` to launch, or the
+        :class:`Repair` after which there is one."""
         view = self.layout.decode(key)
         devices = {t.device for t in KeyView.tensors(view)}
         if len(devices) > 1:
             return BODY  # no kernel spans devices: the body says so, as eager does
         dev = next(iter(devices), None)
+        # resolve() or _compile() builds the kernel: on the call's device, and waiting for a
+        # pending compile when nothing above can retry.
         with torch.cuda.device(dev) if dev is not None else nullcontext(), _cold_kernel_scope():
             res = self.dispatch.resolve(view)
-        if res is NOOP and self._n_ret:
-            return BODY  # the outputs must still be allocated
-        return res if res is BODY or res is NOOP else self._compile(res, view)
+            if res is NOOP and self._n_ret:
+                return BODY  # the outputs must still be allocated
+            return res if res is BODY or res is NOOP else self._compile(res, view)
 
-    def _compile(self, launch: Launch, view: KeyView) -> Recipe:
+    def _misfits(self, launch: Launch, params: tuple, view: KeyView) -> tuple:
+        """The call's tensors that do not meet the layout of the kernel parameter they are
+        bound to. An input can be copied; a tensor the op writes cannot, so it is an error."""
+        inputs = []
+        for b, param in zip(launch.args, params):
+            if not isinstance(b, arg) or getattr(param, "layout", None) is None:
+                continue  # not a tensor of the call, or not a tensor parameter
+            key = view[b.name] if b.index is None else view[b.name][b.index]
+            if key is None or param.layout.admits(key):
+                continue
+            if self.names.index(b.name) in self._mutated:
+                raise ValueError(
+                    f"{self.qualname}: {b.name} must be {param.layout.requirement()}, got {key}"
+                )
+            inputs.append((self.names.index(b.name), b.index))
+        return tuple(inputs)
+
+    def _compile(self, launch: Launch, view: KeyView):
         if len(launch.outs) != self._n_ret:
             raise ValueError(f"{self.qualname}: recipe declares {len(launch.outs)} outputs")
+        fn = launch.fn
+        params = getattr(fn, "params", None)  # a KernelHandle states its layouts
+        if params is not None:
+            misfits = self._misfits(launch, params, view)
+            if misfits:
+                return Repair(misfits)  # before the kernel is built: it may never be used
+            fn = fn.fn
         slots = KeyView.slots(view, self.layout.tensor_arg)
 
         def leaf(b):
@@ -580,7 +627,7 @@ class DispatchOp:
             const = None if value is None else value(bits)
             return lambda a, o: const
 
-        return Recipe(launch.fn, nodes, children, outs, [getter(n) for n in nodes])
+        return Recipe(fn, nodes, children, outs, [getter(n) for n in nodes])
 
     # ------------------------------------------------------------ Python runtime
     def _py_impl(self, *args, **kwargs):
@@ -605,7 +652,13 @@ class DispatchOp:
             args = self._complete(args, kwargs, self._schema_defaults)
         return self._py_call(args)
 
-    def _py_call(self, args: tuple, st: Optional[dict] = None, from_body: bool = False) -> Any:
+    def _py_call(
+        self,
+        args: tuple,
+        st: Optional[dict] = None,
+        from_body: bool = False,
+        repaired: bool = False,
+    ) -> Any:
         # The key, through a memo of the raw metadata it is a function of.
         fp = self.layout.fingerprint(args)
         if fp is None and st is not None:
@@ -638,6 +691,11 @@ class DispatchOp:
                 pass
         if hit is NOOP:
             return None
+        if type(hit) is Repair:
+            if repaired:  # a copy is contiguous and aligned: the layout asks for more
+                raise ValueError(f"{self.qualname}: no kernel for {self._describe(args)}")
+            self.py_stats["body"] += not from_body
+            return self._py_call(hit.apply(args), from_body=True, repaired=True)
         if hit is BODY:
             if from_body:
                 raise ValueError(f"{self.qualname}: no kernel for {self._describe(args)}")
