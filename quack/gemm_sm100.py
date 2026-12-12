@@ -2140,6 +2140,8 @@ class GemmSm100(GemmTmaBase):
             epi_read_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.epi_c_stage
             )
+            # Per-kernel epilogue state (e.g. device-pointer scalars), loaded once before the tile loop.
+            epi_kernel_state = self.epi_begin_kernel(epilogue_params)
             while work_tile.is_valid_tile:
                 # Prefetch the next work tile before the epilogue: the response is
                 # already in smem (3-stage sched pipeline), and consuming it here
@@ -2237,6 +2239,7 @@ class GemmSm100(GemmTmaBase):
                     epilogue_barrier=self.epilogue_barrier,
                     tile_scheduler=tile_scheduler,
                     tidx=epi_tidx,
+                    epi_kernel_state=epi_kernel_state,
                     is_tma_warp=is_tma_warp,
                 )
                 epi_read_state, _ = self.epilogue_split_k(

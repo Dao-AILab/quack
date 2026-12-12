@@ -257,6 +257,7 @@ class ComposableEpiMixin:
         epilogue_barrier,
         tidx,
         tRS_rD_layout=None,
+        kernel_state=None,
     ):
         ctx = EpiContext(
             self,
@@ -269,8 +270,12 @@ class ComposableEpiMixin:
             tidx,
             tRS_rD_layout,
         )
+        # Ops with per-kernel state (epi_begin_kernel) reuse it instead of a per-tile begin.
+        kernel_state = kernel_state if const_expr(kernel_state is not None) else {}
         results = {
-            op.name: op.begin(
+            op.name: kernel_state[op.name]
+            if const_expr(op.name in kernel_state)
+            else op.begin(
                 self,
                 getattr(params, op.name),
                 epi_smem_tensors.get(op.name),
@@ -286,6 +291,16 @@ class ComposableEpiMixin:
             cute.arch.cp_async_wait_group(0)
             epilogue_barrier.arrive_and_wait()
         return results
+
+    def epi_begin_kernel(self, params):
+        """Values loaded once per kernel by the epilogue warps (before the tile loop), keyed by op
+        name: ops whose begin_kernel returns something (device-pointer scalars)."""
+        state = {}
+        for op in self._epi_ops:
+            v = op.begin_kernel(self, getattr(params, op.name))
+            if const_expr(v is not None):
+                state[op.name] = v
+        return state
 
     def epi_begin_loop(self, params, epi_tensors, epi_coord):
         return {

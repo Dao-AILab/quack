@@ -1317,6 +1317,8 @@ class GemmSm90(GemmTmaBase):
                             epi_producer_state.advance(c_cnt)
                             tile_scheduler.advance_to_next_work()
                             work_tile = tile_scheduler.get_current_work()
+            # Per-kernel epilogue state (e.g. device-pointer scalars), loaded once before the tile loop.
+            epi_kernel_state = self.epi_begin_kernel(epilogue_params)
             while work_tile.is_valid_tile:
                 # (pid_m, pid_n, split_idx | None, batch_idx), decoded by the scheduler
                 tile_coord_mnkl = work_tile.tile_idx
@@ -1455,6 +1457,7 @@ class GemmSm90(GemmTmaBase):
                     epilogue_barrier=self.epilogue_barrier,
                     tile_scheduler=tile_scheduler,
                     tidx=tidx,
+                    epi_kernel_state=epi_kernel_state,
                     is_tma_warp=is_tma_warp,
                 )
                 epi_read_state, epi_producer_state = self.epilogue_split_k(
