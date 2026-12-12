@@ -546,6 +546,46 @@ def test_direct_quantized_generator_rejects_packed_fp6():
             256,
             1,
         ),
+        # Problem smaller than a CTA-pair/cluster tile or a single scale-factor block:
+        # 2-CTA pair's second half (rows 128..255) is entirely past M (rm=1).
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (256, 256),
+            (2, 1),
+            64,
+            512,
+            1280,
+            1,
+        ),
+        # cluster_n peer's N tile is entirely past N (rn=1).
+        (
+            cutlass.Float4E2M1FN,
+            cutlass.Float8E4M3FN,
+            16,
+            cutlass.Float32,
+            (128, 256),
+            (1, 2),
+            128,
+            64,
+            512,
+            1,
+        ),
+        # K is a single scale block (K=32 < tile_K, rk=1).
+        (
+            cutlass.Float4E2M1FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.Float32,
+            (128, 128),
+            (1, 1),
+            128,
+            576,
+            32,
+            1,
+        ),
     ],
 )
 def test_blockscaled_correctness(
