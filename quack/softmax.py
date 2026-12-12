@@ -96,13 +96,9 @@ class Softmax(ReductionBase):
         num_threads = 128 if N <= 16384 else 256
         cluster_n = cls._compute_cluster_n(arch_major, dtype_width, N)
         cluster_n = min(cluster_n, max(1, (N // vecsize) // tpr))
-        num_blocks_N = (N // vecsize + tpr * cluster_n - 1) // (tpr * cluster_n)
-        tiler_m = num_threads // tpr
-        tiler_n = vecsize * num_blocks_N * tpr
         stage = 1 if online_softmax else 2
         red_bytes = 8 if online_softmax else 4
-        smem = tiler_m * tiler_n * (dtype_width // 8)
-        smem = _align_up(smem, 8) + (num_threads // 32) * cluster_n * stage * red_bytes
+        smem = (num_threads // 32) * cluster_n * stage * red_bytes
         if cluster_n > 1:
             smem = _align_up(smem, 8) + 8 * stage
         return smem
@@ -125,12 +121,25 @@ class Softmax(ReductionBase):
         self._cap_cluster_n(vecsize)
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
         num_threads = tiled_copy.size
-        self.kernel(mX, mO, tiler_mn, tiled_copy, threads_per_row, vecsize).launch(
+        launch_kwargs = dict(
             grid=[cute.ceil_div(mX.shape[0], tiler_mn[0]), self.cluster_n, 1],
             block=[num_threads, 1, 1],
             cluster=[1, self.cluster_n, 1] if const_expr(self.cluster_n > 1) else None,
             stream=stream,
         )
+        # Without cp.async acting as a scheduling barrier, SM90 ptxas lets register
+        # count drift from 80 to 96/128 on clustered 256-thread 16-bit kernels,
+        # dropping occupancy from 3 to 2 CTAs/SM (-6% at N=256K). Hinting 3 CTAs/SM
+        # holds it at 80 regs with zero spills.
+        if const_expr(
+            num_threads == 256
+            and self.dtype.width == 16
+            and tiler_mn[1] <= 16384
+            and self.cluster_n > 1
+            and self.online_softmax
+        ):
+            launch_kwargs["min_blocks_per_mp"] = 3
+        self.kernel(mX, mO, tiler_mn, tiled_copy, threads_per_row).launch(**launch_kwargs)
 
     @cute.kernel
     def kernel(
@@ -140,7 +149,6 @@ class Softmax(ReductionBase):
         tiler_mn: cute.Shape,
         tiled_copy: cute.TiledCopy,
         threads_per_row: cutlass.Constexpr[int],
-        vecsize: cutlass.Constexpr[int],
     ):
         tv_layout = tiled_copy.layout_tv_tiled
 
@@ -154,15 +162,11 @@ class Softmax(ReductionBase):
         gX, gO, cX = [cute.local_tile(mT, tiler_mn, (bidx, cluster_y)) for mT in (mX, mO, idX)]
 
         smem = cutlass.memory.SmemAllocator()
-        sX = smem.allocate_tensor(
-            mX.element_type, cute.make_ordered_layout(tiler_mn, order=(1, 0)), byte_alignment=16
-        )
         reduction_buffer, mbar_ptr = self._allocate_reduction_buffer_and_mbar(smem, tv_layout)
 
         thr_copy_X = tiled_copy.get_slice(tidx)
 
         tXgX = thr_copy_X.partition_S(gX)
-        tXsX = thr_copy_X.partition_D(sX)
         tXgO = thr_copy_X.partition_D(gO)
         tXcX = thr_copy_X.partition_S(cX)[(0, None), None, None]
         tXrX, tXrO = [cute.make_rmem_tensor_like(thr) for thr in (tXgX, tXgO)]
@@ -179,18 +183,11 @@ class Softmax(ReductionBase):
         num_warps = cute.size(tiled_copy) // cute.arch.WARP_SIZE
         self._initialize_cluster(tidx, mbar_ptr, num_warps)
 
-        # cp.async requires >= 4 bytes (32 bits) per copy transaction.
-        use_async = const_expr(vecsize * mX.element_type.width >= 32)
         if tXcX[0][0] < shape[0]:
-            copy(tXgX, tXsX, is_async=use_async)
-        if const_expr(use_async):
-            cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_wait_group(0)
+            copy(tXgX, tXrX)
         # Fill OOB values with -inf
         if const_expr(not is_even_N):
-            utils.fill_oob(tXsX, tXpX, -tXsX.element_type.inf)
-
-        cute.autovec_copy(tXsX, tXrX)
+            utils.fill_oob(tXrX, tXpX, -tXrX.element_type.inf)
         x = tXrX.load().to(cute.Float32)
         if const_expr(not self.online_softmax):
             max_x = row_reduce(
