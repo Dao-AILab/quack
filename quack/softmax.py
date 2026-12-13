@@ -135,6 +135,20 @@ class Softmax(ReductionBase, KernelSpec):
             and self.online_softmax
         ):
             launch_kwargs["min_blocks_per_mp"] = 3
+        # The same on SM90 for unclustered 128-thread 16-bit tiles of <= 64
+        # elements per thread (N 1-2048, 3073-4096, 6145-8192): the
+        # subtract-before-scale exp2 argument (NaN-row fix) costs ptxas ~3
+        # registers, 80 -> 83, which rounds up to 88 and drops occupancy from 6
+        # to 5 CTAs/SM (+9 % at 1024 x 8192 on H100). Hinting 6 CTAs/SM holds 80
+        # regs with zero spills. On SM100 the hint gains nothing and costs ~1 %.
+        elif const_expr(
+            cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum().major == 9
+            and num_threads == 128
+            and self.dtype.width == 16
+            and self.cluster_n == 1
+            and tiler_mn[0] * tiler_mn[1] <= 64 * num_threads
+        ):
+            launch_kwargs["min_blocks_per_mp"] = 6
         self.kernel(mX, mO, tiler_mn, tiled_copy, threads_per_row).launch(**launch_kwargs)
 
     @cute.kernel
