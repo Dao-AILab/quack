@@ -15,9 +15,11 @@ FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 
+# gpubox skips apt when sshd is present and generates fresh host keys per rental.
 RUN apt-get update -y && apt-get install -y --no-install-recommends \
         python3 python3.12 python3.12-dev python3-pip \
-        git ca-certificates gcc g++ ninja-build && \
+        git ca-certificates gcc g++ ninja-build openssh-server && \
+    rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub && \
     rm -rf /var/lib/apt/lists/*
 
 ARG TORCH_VERSION=2.15.0
