@@ -208,7 +208,9 @@ def _pin_dsl_arch(cute_dsl_arch: Optional[str]) -> None:
         pass
 
 
-def _pool_initializer(quack_arch: Optional[str], cute_dsl_arch: Optional[str]):
+def _pool_initializer(
+    quack_arch: Optional[str], cute_dsl_arch: Optional[str], pkg_dir: Optional[str] = None
+):
     # GPU-blind compilation: hide devices and pin the target arch via the
     # same overrides the CPU-only compile workflow uses. Forked workers must
     # never initialize CUDA (fork-safety), and spawned workers save the
@@ -222,14 +224,94 @@ def _pool_initializer(quack_arch: Optional[str], cute_dsl_arch: Optional[str]):
     # forkserver: the preload already imported it before the fork).
     import quack.cache  # noqa: F401
 
+    if pkg_dir is not None:
+        # A worker compiling a different ``quack`` than the submitter can only
+        # produce a .o under a different source fingerprint (or for different
+        # code): say so once per key instead of compiling it for nothing.
+        got = _submitter_pkg_dir()
+        if got != pkg_dir:
+            global _IMPORT_MISMATCH
+            _IMPORT_MISMATCH = (
+                f"pool worker imported quack from {got} but the submitter uses {pkg_dir} "
+                "(the forkserver sidecar resolved a different package on its path)"
+            )
+
     # The import above may have constructed the DSL singleton before the env
     # pinning (spawn: no; forkserver: yes, in the sidecar) — re-latch either
     # way, it is idempotent.
     _pin_dsl_arch(cute_dsl_arch)
 
 
+# Set by _pool_initializer when the worker's ``quack`` is not the submitter's
+# (see _sidecar_import_env); every _pool_worker call then fails fast with it.
+_IMPORT_MISMATCH: Optional[str] = None
+
+
+def _submitter_pkg_dir() -> str:
+    """Directory of the ``quack`` package the submitting process imported."""
+    import quack
+
+    return os.path.realpath(os.path.dirname(quack.__file__))
+
+
+@contextlib.contextmanager
+def _sidecar_import_env():
+    """Make the forkserver sidecar import the ``quack`` this process imported.
+
+    The sidecar is a fresh ``python -c`` interpreter, spawned by
+    :meth:`CompilePool.prewarm` or the first submit, whose ``sys.path`` starts
+    with the cwd. CPython before 3.12.8 / 3.13.1 (gh-117378; all of 3.11) also
+    drops the ``sys_path`` the parent hands ``forkserver.main``, so a cwd that
+    holds another ``quack`` (a checkout, a second worktree) is what the sidecar
+    preloads: every worker compiles that source under its own fingerprint and
+    every key falls back to an in-process recompile.
+
+    For the window that spawns it, PYTHONPATH is the parent's ``sys.path``
+    (relative entries resolved against the cwd at multiprocessing import, so
+    a later chdir does not move them; the imported package's parent directory
+    prepended only if missing, so the standard library is never shadowed);
+    PYTHONSAFEPATH drops the implicit cwd entry. The sidecar keeps both for
+    its lifetime and forked workers inherit them. A sidecar someone else
+    started earlier is not repaired: ``_pool_initializer`` reports the
+    mismatch instead.
+    """
+    import sys
+    from multiprocessing.process import ORIGINAL_DIR
+
+    saved = {k: os.environ.get(k) for k in ("PYTHONPATH", "PYTHONSAFEPATH")}
+    # The parent's sys.path in order. CPython's fix (gh-117378) replaces the ''
+    # entry with ORIGINAL_DIR, the cwd saved when multiprocessing was imported;
+    # we resolve every relative entry against it, not against the cwd at submit
+    # time, which may have moved. ORIGINAL_DIR is None if getcwd() failed then:
+    # relative entries are skipped.
+    entries = []
+    for entry in sys.path:
+        if not os.path.isabs(entry):
+            if ORIGINAL_DIR is None:
+                continue
+            entry = os.path.join(ORIGINAL_DIR, entry)
+        entry = os.path.abspath(entry)
+        if entry not in entries:
+            entries.append(entry)
+    pkg_parent = os.path.dirname(_submitter_pkg_dir())
+    if pkg_parent not in entries:  # e.g. quack imported through a .pth or a loader
+        entries.insert(0, pkg_parent)
+    os.environ["PYTHONPATH"] = os.pathsep.join(entries)
+    os.environ["PYTHONSAFEPATH"] = "1"
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def _pool_worker(mod_name: str, qualname: str, key_b64: str, o_path: str) -> Optional[str]:
     """Compile one key. Returns None on success, error string on failure."""
+    if _IMPORT_MISMATCH is not None:
+        return _IMPORT_MISMATCH
     try:
         # Honor the submitter's cache root: the jit_cache wrapper recomputes
         # its export path from the live CACHE_DIR, and this worker (forked
@@ -289,7 +371,7 @@ def _make_executor(jobs: int, start_method: Optional[str] = None) -> ProcessPool
         max_workers=jobs,
         mp_context=ctx,
         initializer=_pool_initializer,
-        initargs=_detect_arch_env(),
+        initargs=(*_detect_arch_env(), _submitter_pkg_dir()),
     )
 
 
@@ -333,8 +415,9 @@ def _neutral_main():
     forked subprocess". Executor workers are spawned synchronously inside
     ``executor.submit`` (``_adjust_process_count``), so masking ``__main__``
     with an empty stub for the duration of the submit is sufficient and
-    scoped. Single-threaded callers only (pytest defer loop, autotune bench
-    loop).
+    scoped. The same window spawns the forkserver sidecar, so it also
+    carries :func:`_sidecar_import_env`. Single-threaded callers only
+    (pytest defer loop, autotune bench loop).
     """
     import sys
     import types
@@ -342,7 +425,8 @@ def _neutral_main():
     real_main = sys.modules.get("__main__")
     sys.modules["__main__"] = types.ModuleType("__main__")  # no __file__/__spec__
     try:
-        yield
+        with _sidecar_import_env():
+            yield
     finally:
         if real_main is not None:
             sys.modules["__main__"] = real_main

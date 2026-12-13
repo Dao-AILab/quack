@@ -6,6 +6,7 @@ feature — see quack/cache/async_compile.py and the defer-and-retry loop in
 quack/testing/pytest_plugin.py.
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -1667,3 +1668,81 @@ def test_cute_op_postponed_annotations_external_alias(tmp_path, monkeypatch):
     t = torch.zeros(4)
     mod._op(t)
     assert torch.equal(t, torch.ones(4))
+
+
+_SIDECAR_PROBE = """
+import functools, json, os, sys
+import quack
+from quack.cache import async_compile as ac
+
+mode = sys.argv[1] if len(sys.argv) > 1 else ""
+if mode == "chdir":  # quack is already imported; the cwd changes before the submit
+    os.chdir(os.environ["DECOY"])
+if mode == "started":  # someone else started the forkserver sidecar first
+    import multiprocessing
+    import multiprocessing.forkserver
+
+    multiprocessing.get_context("forkserver").set_forkserver_preload(["quack"])
+    multiprocessing.forkserver.ensure_running()
+pool = ac.CompilePool(jobs=1)
+try:
+    with ac._neutral_main():
+        fut = pool._executor.submit(functools.partial(eval, "__import__('quack').__file__"))
+        worker = fut.result(timeout=300)
+        res = None
+        if mode == "started":  # the initializer's mismatch report, before any compile
+            res = pool._executor.submit(ac._pool_worker, "m", "q", "k", "o").result(timeout=300)
+finally:
+    pool.shutdown()
+print(json.dumps({
+    "parent": os.path.dirname(os.path.realpath(quack.__file__)),
+    "worker": os.path.dirname(os.path.realpath(worker)),
+    "pool_worker": res,
+}))
+"""
+
+
+def _run_sidecar_probe(tmp_path, mode):
+    import quack
+
+    real_pkg = Path(quack.__file__).resolve().parent
+    decoy_root = tmp_path / "decoy"
+    if not decoy_root.exists():
+        shutil.copytree(
+            real_pkg, decoy_root / "quack", ignore=shutil.ignore_patterns("__pycache__")
+        )
+    env = dict(os.environ, QUACK_CACHE_DIR=str(tmp_path / "cache"), DECOY=str(decoy_root))
+    # cwd/started: a probe file, run from the decoy cwd (sys.path[0] is the
+    # probe's dir, so the parent itself imports the real quack). chdir: -c
+    # from a neutral cwd, so sys.path[0] is '' and the cwd moves later.
+    if mode == "chdir":
+        cmd, cwd = [sys.executable, "-c", _SIDECAR_PROBE, mode], tmp_path
+    else:
+        probe = tmp_path / "probe.py"
+        probe.write_text(_SIDECAR_PROBE)
+        cmd, cwd = [sys.executable, str(probe), mode], decoy_root
+    result = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=600, cwd=cwd)
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    assert report["parent"] == str(real_pkg), report
+    return report
+
+
+@pytest.mark.parametrize("mode", ["cwd", "chdir"])
+def test_pool_sidecar_imports_the_submitters_quack(tmp_path, mode):
+    """The forkserver sidecar must import the ``quack`` the parent imported,
+    also when the cwd holds another copy (``cwd``) or changes after the import
+    (``chdir``). Fails before the fix on CPython < 3.12.8 / 3.13.1, which drop
+    the parent's ``sys_path`` (gh-117378); on a fixed CPython the ``cwd`` case
+    passes before the fix too. Uses only pre-fix APIs."""
+    report = _run_sidecar_probe(tmp_path, mode)
+    assert report["worker"] == report["parent"], report
+
+
+def test_pool_worker_reports_foreign_quack(tmp_path):
+    """A sidecar started by someone else from the decoy cwd is not repaired:
+    the worker initializer reports the mismatch instead of compiling."""
+    report = _run_sidecar_probe(tmp_path, "started")
+    if report["worker"] == report["parent"]:
+        pytest.skip("this CPython hands the sidecar the parent's sys.path (gh-117378)")
+    assert "pool worker imported quack from" in (report["pool_worker"] or ""), report
