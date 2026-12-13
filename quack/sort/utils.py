@@ -1,5 +1,44 @@
 import cutlass.cute as cute
-from cutlass import Float32, const_expr
+from cutlass import Float32, Int32, const_expr
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
+
+
+@dsl_user_op
+def imin(a: Int32, b: Int32, *, loc=None, ip=None) -> Int32:
+    # Emit PTX min.s32 directly (one IMNMX) rather than arith.minsi: the latter
+    # lowers to icmp + select, which triggers exponential LLVM value-propagation
+    # compile time across 128-lane bitonic sorting networks.
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(a).ir_value(loc=loc, ip=ip), Int32(b).ir_value(loc=loc, ip=ip)],
+            "min.s32 $0, $1, $2;",
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def imax(a: Int32, b: Int32, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(a).ir_value(loc=loc, ip=ip), Int32(b).ir_value(loc=loc, ip=ip)],
+            "max.s32 $0, $1, $2;",
+            "=r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @cute.jit
@@ -12,17 +51,13 @@ def compare_and_swap(
         if (a > b) ^ (not ascending):
             arr[i] = b
             arr[j] = a
-        # if const_expr(ascending):
-        #     if a > b:
-        #         arr[i] = b
-        #         arr[j] = a
-        # else:
-        #     if a < b:
-        #         arr[i] = b
-        #         arr[j] = a
     else:
-        min_fn = min if const_expr(arr.element_type != Float32) else cute.arch.fmin
-        max_fn = max if const_expr(arr.element_type != Float32) else cute.arch.fmax
+        if const_expr(arr.element_type == Float32):
+            min_fn, max_fn = cute.arch.fmin, cute.arch.fmax
+        elif const_expr(arr.element_type == Int32):
+            min_fn, max_fn = imin, imax
+        else:
+            min_fn, max_fn = min, max
         if const_expr(ascending):
             arr[i], arr[j] = min_fn(arr[i], arr[j]), max_fn(arr[i], arr[j])
         else:

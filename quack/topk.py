@@ -115,30 +115,31 @@ class TopK(KernelSpec):
             copy(tXgX, tXrX)
         tXrX_f32 = tXrX.to(Float32)
 
-        # Encode the indices into the bottom bits of values.
-        log_N = int(math.log2(self.N))
-        idx_mask = (1 << log_N) - 1
-        vecsize = const_expr(cute.size(tv_layout.shape[1]))
-        tXrX_i32 = cute.recast_tensor(tXrX_f32, Int32)
-        # Encode indices into the last log_N bits of tXrX_i32
-        for i in cutlass.range(cute.size(tXrX_i32), unroll_full=True):
-            # tXcX only keeps track of the indices for every @vecsize elements
-            col_idx = Int32(tXcX[i // vecsize][1] + i % vecsize)
-            # If positive, invert the bits of the index, so that if there's a tie,
-            # indices coming from a earlier column will win.
-            encoded_idx = ~col_idx if tXrX_f32[i] >= 0 else col_idx
-            # Mask to keep only the last log_N bits of the encoded index
-            encoded_idx = encoded_idx & idx_mask
-            # Clear the last log_N bits and set them to our encoded index
-            tXrX_i32[i] = (tXrX_i32[i] & ~idx_mask) | encoded_idx
-
-        # Fill OOB values with -inf for top-k
+        # Fill OOB values with -inf before key encoding.
         if const_expr(not is_even_N):
             utils.fill_oob(tXrX_f32, tXpX, -tXrX_f32.element_type.inf)
 
-        topk_vals = bitonic_topk(tXrX_f32, self.k, warp_width=threads_per_row)
+        # Encode (Float32 value, column index) into an order-preserving signed Int32 key:
+        # NaN (canonicalized to +qNaN 0x7FC00000) > +inf > finite > -inf, with earlier
+        # column indices winning ties on every value class without fmin/fmax dropping NaN.
+        log_N = int(math.log2(self.N))
+        idx_mask = Int32((1 << log_N) - 1)
+        vecsize = const_expr(cute.size(tv_layout.shape[1]))
+        tXrX_i32 = cute.recast_tensor(tXrX_f32, Int32)
+        for i in cutlass.range(cute.size(tXrX_i32), unroll_full=True):
+            col_idx = Int32(tXcX[i // vecsize][1] + i % vecsize)
+            raw_bits = tXrX_i32[i]
+            abs_bits = raw_bits & Int32(0x7FFFFFFF)
+            nan_mask = (Int32(0x7F800000) - abs_bits) >> Int32(31)
+            bits = (raw_bits & ~nan_mask) | (Int32(0x7FC00000) & nan_mask)
+            sign_mask = bits >> Int32(31)
+            encoded_idx = (col_idx ^ ~sign_mask) & idx_mask
+            packed = (bits & ~idx_mask) | encoded_idx
+            tXrX_i32[i] = packed ^ (sign_mask & Int32(0x7FFFFFFF))
 
-        # Thread 0 in each row contains all the top-k values, so we split those into multiple threads
+        topk_keys = bitonic_topk(tXrX_i32, self.k, warp_width=threads_per_row)
+
+        # Thread 0 in each row contains all the top-k keys, so we split those into multiple threads
         vecsize_out = const_expr(_result_vecsize(self.N, self.k))
         assert self.k % vecsize_out == 0
         nvec_per_thread = const_expr(cute.ceil_div(self.k, vecsize_out * threads_per_row))
@@ -146,30 +147,29 @@ class TopK(KernelSpec):
         mask = cute.arch.WARP_SIZE - threads_per_row
         mask_and_clamp = mask << 8 | (cute.arch.WARP_SIZE - 1)
         topk_vals_split = cute.make_rmem_tensor((vecsize_out, nvec_per_thread), Float32)
+        topk_vals_i32 = cute.recast_tensor(topk_vals_split, Int32)
         for i in cutlass.range(cute.ceil_div(self.k, vecsize_out), unroll_full=True):
             should_receive = tidx % threads_per_row == i % threads_per_row
             for v in cutlass.range(vecsize_out, unroll_full=True):
                 if const_expr(threads_per_row > 1):
                     if i * vecsize_out + v < self.k:
                         val = cute.arch.shuffle_sync(
-                            topk_vals[i * vecsize_out + v], offset=0, mask_and_clamp=mask_and_clamp
+                            topk_keys[i * vecsize_out + v], offset=0, mask_and_clamp=mask_and_clamp
                         )
                         if should_receive:
-                            topk_vals_split[v, i // threads_per_row] = val
+                            topk_vals_i32[v, i // threads_per_row] = val
                 else:
-                    topk_vals_split[v, i // threads_per_row] = topk_vals[i * vecsize_out + v]
+                    topk_vals_i32[v, i // threads_per_row] = topk_keys[i * vecsize_out + v]
 
-        # Extract indices and clean values
-        topk_vals_i32 = cute.recast_tensor(topk_vals_split, Int32)
+        # Decode ordered Int32 keys back into cleaned Float32 values and original indices
         topk_indices = cute.make_rmem_tensor(topk_vals_i32.shape, Int32)
         for i in cutlass.range(cute.size(topk_vals_i32), unroll_full=True):
-            # Extract the encoded index from the last log_N bits
-            encoded_idx = topk_vals_i32[i] & idx_mask
-            # Check if original value was positive by looking at the cleaned value
-            topk_vals_i32[i] = topk_vals_i32[i] & ~idx_mask  # Clear last log_N bits
-            # If positive, we need to invert the bits back to get original index
-            col_idx = ~encoded_idx if topk_vals_split[i] >= 0 else encoded_idx
-            topk_indices[i] = Int32(col_idx & idx_mask)
+            key = topk_vals_i32[i]
+            sign_mask = key >> Int32(31)
+            packed = key ^ (sign_mask & Int32(0x7FFFFFFF))
+            encoded_idx = packed & idx_mask
+            topk_vals_i32[i] = packed & ~idx_mask
+            topk_indices[i] = Int32((encoded_idx ^ ~sign_mask) & idx_mask)
 
         # Compute softmax if requested
         if const_expr(self.softmax):
@@ -179,8 +179,10 @@ class TopK(KernelSpec):
                 if col >= self.k // vecsize_out:
                     for v in cutlass.range(vecsize_out, unroll_full=True):
                         topk_vals_split[v, i] = -Float32.inf
-            # Get max from thread 0 (topk_vals[0] is the max since sorted descending)
-            max_val = cute.arch.shuffle_sync(topk_vals[0], offset=0, mask_and_clamp=mask_and_clamp)
+            # Get max from thread 0 (topk_vals_split[0, 0] on lane 0 holds the maximum since sorted descending)
+            max_val = cute.arch.shuffle_sync(
+                topk_vals_split[0, 0], offset=0, mask_and_clamp=mask_and_clamp
+            )
             log2_e = math.log2(math.e)
             exp_x = cute.math.exp2(
                 topk_vals_split.load() * log2_e - (max_val * log2_e), fastmath=True

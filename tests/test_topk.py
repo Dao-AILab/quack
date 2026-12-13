@@ -229,3 +229,47 @@ def test_topk_bwd_dirty_output_memory(M, N, k, input_dtype, softmax):
     assert torch.equal(dx[unselected], torch.zeros_like(dx[unselected]))
     atol, rtol = TOLERANCES[input_dtype]
     torch.testing.assert_close(dx, dx_ref, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("input_dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("N, k", [(64, 8), (512, 32), (4096, 32)])
+@pytest.mark.parametrize("softmax", [False, True])
+def test_topk_nan_and_inf_propagation(input_dtype, N, k, softmax):
+    """topk must propagate NaNs, keep +/-inf ordered, and emit unique in-bounds indices."""
+    torch.random.manual_seed(42)
+    M = 6
+    x = torch.randn(M, N, device="cuda", dtype=input_dtype)
+    # Row 0: single NaN at col 0; Row 1: two NaNs at interior/tail cols;
+    # Row 2: negative sNaN/qNaN payload + +inf + -inf; Row 3: first half -inf (saturation check);
+    # Row 4: all -inf; Row 5: clean finite control.
+    x[0, 0] = float("nan")
+    x[1, k // 2] = float("nan")
+    x[1, N - 1] = float("nan")
+    if input_dtype == torch.float32:
+        x.view(torch.int32)[2, 3] = -0x7FFFFF  # negative sNaN 0xFF800001
+    else:
+        x[2, 3] = -float("nan")
+    x[2, 7] = float("inf")
+    x[2, 11] = float("-inf")
+    x[3, : N // 2] = float("-inf")
+    x[4, :] = float("-inf")
+
+    vals, idx = topk(x, k, softmax=softmax)
+    ref_vals, _ = torch.topk(x.float(), k, dim=-1, largest=True, sorted=True)
+
+    assert ((idx >= 0) & (idx < N)).all()
+    for r in range(M):
+        assert torch.unique(idx[r]).numel() == k, f"duplicate indices in row {r}: {idx[r].tolist()}"
+
+    if not softmax:
+        assert torch.equal(torch.isnan(vals), torch.isnan(ref_vals))
+        assert torch.equal(torch.isposinf(vals), torch.isposinf(ref_vals))
+        assert torch.equal(torch.isneginf(vals), torch.isneginf(ref_vals))
+        gathered = torch.gather(x, 1, idx.long())
+        tol = TOLERANCES[input_dtype]
+        torch.testing.assert_close(vals, gathered, atol=tol[0], rtol=tol[1], equal_nan=True)
+    else:
+        ref_probs = torch.softmax(ref_vals, dim=-1).to(input_dtype)
+        assert torch.equal(torch.isnan(vals), torch.isnan(ref_probs))
+        tol = TOLERANCES[input_dtype]
+        torch.testing.assert_close(vals[5], ref_probs[5], atol=tol[0], rtol=tol[1])
