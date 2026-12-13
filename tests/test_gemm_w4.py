@@ -255,6 +255,20 @@ def test_gemm_w4_split_k_buffers_reuse(kind, m, split_k):
         assert int(sem.abs().sum()) == 0
 
 
+def test_gemm_w4_split_k_buffers_too_few_slices():
+    """A sliced workspace made for split_k=3 (2 slices) passed to split_k=4
+    (3 slices) must be rejected, not read past its end."""
+    torch.manual_seed(16)
+    n, k, tile_m, tile_n = 4096, 4096, 64, 16
+    fmt = W4_FORMATS["qtip2s"]
+    blob, _ = fmt.prepare(_random_qtip_stream(fmt, n, k), None)
+    act = torch.randn(1, k, device="cuda", dtype=torch.bfloat16)
+    sem, ws = gemm_w4_split_k_buffers(1, n, k, tile_m, tile_n, 3)
+    assert ws.shape[0] == 2 * tile_m * tile_n  # sliced: one slice per non-final split
+    with pytest.raises(ValueError, match="slices"):
+        gemm_w4a16(act, blob, tile_m=tile_m, tile_n=tile_n, split_k=4, split_k_buffers=(sem, ws))
+
+
 def test_gemm_w4a16_split_k_auto():
     """The auto heuristic picks split_k=2 for a starved grid (N=4096 -> 64
     CTAs) and must match the split_k=1 result within accumulation tolerance."""

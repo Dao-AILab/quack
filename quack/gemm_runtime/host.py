@@ -1065,6 +1065,19 @@ def run_gemm_epi_plan(
                         f"{tuple(ws.stride())} incompatible with required >= "
                         f"({tile_elems}, {need_m}, {need_n}, {num_l}) (stride[0]==1)"
                     )
+                # More than one slice selects the sliced SERIAL commits, which read
+                # split_k - 1 slices: a workspace sized for a smaller split_k would be
+                # read past its end.
+                if (
+                    plan.split_k_mode == SplitKMode.SERIAL
+                    and plan.split_k > 2
+                    and tile_elems < ws.shape[0] < tile_elems * (plan.split_k - 1)
+                ):
+                    raise ValueError(
+                        f"split_k_buffers workspace has {ws.shape[0] // tile_elems} slices "
+                        f"(shape[0]={ws.shape[0]}): split_k={plan.split_k} needs 1 "
+                        f"(turnstile) or {plan.split_k - 1} (sliced, >= {tile_elems * (plan.split_k - 1)})"
+                    )
             fields["split_k_semaphore"] = sem
             fields["split_k_workspace"] = ws
         epi_args = plan.gemm_cls.EpilogueArguments._make(fields.values())
