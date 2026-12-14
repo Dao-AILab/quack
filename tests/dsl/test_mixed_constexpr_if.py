@@ -18,6 +18,7 @@ import ast
 import importlib.util
 import inspect
 import sys
+from types import ModuleType
 
 import pytest
 import torch
@@ -237,8 +238,8 @@ def test_preprocessed_elif_is_rewritten_despite_create_if_function_recursion():
 
 # ---------------------------------------------------------------------------
 # 2b. Scope (#217): importing quack must not change how other libraries'
-#     kernels are lowered.  The rewrite applies to quack's own modules and to
-#     modules that opt in with ``__quack_mixed_constexpr_if__ = True``.
+#     kernels are lowered. Only explicitly opted-in modules and packages
+#     (including quack itself) use the rewrite.
 # ---------------------------------------------------------------------------
 
 _SCOPE_SRC = """
@@ -346,6 +347,22 @@ def test_rewrite_applies_to_quack_modules(tmp_path, monkeypatch):
     then_src, else_src = constexpr_branches(preprocess(module.mixed_and))
     assert "if_selector" in then_src
     assert else_src == "val = Int32(3)"
+
+
+def test_vendored_package_opt_in(tmp_path, monkeypatch):
+    # A vendored package opts in after quack installed the shared hook.
+    package = ModuleType("vendor._quack")
+    package.__quack_mixed_constexpr_if__ = True
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    module = load_scope_module(tmp_path, monkeypatch, "vendor._quack.nested.kernels")
+    then_src, else_src = constexpr_branches(preprocess(module.mixed_and))
+    assert "if_selector" in then_src
+    assert else_src == "val = Int32(3)"
+
+    module.__quack_mixed_constexpr_if__ = False
+    assert num_constexpr_flag_ifs(preprocess(module.mixed_and)) == 0
+    sibling = load_scope_module(tmp_path, monkeypatch, "vendor._quack_extra.kernels")
+    assert num_constexpr_flag_ifs(preprocess(sibling.mixed_and)) == 0
 
 
 # ---------------------------------------------------------------------------
