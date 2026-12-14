@@ -277,16 +277,16 @@ class _EpiModMixinBase(ComposableEpiMixin):
             aux_shape = cute.recast_layout(2, 1, tRS_rD.layout).shape
             # Preserve declaration order for stores, collecting full-width Pairs like D.
             outs = []
-            half_width_outs = []
-            full_width_outs = []
+            scalar_outs = []
+            paired_outs = []
             for name in self._epi_mod_outputs:
-                if const_expr(ops_by_name[name].gated):
-                    frag = cute.make_rmem_tensor(aux_shape, self.acc_dtype)
-                    half_width_outs.append((name, frag))
-                else:
+                if const_expr(ops_by_name[name].paired):
                     frag = cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype)
                     pair = cute.flat_divide(frag, cute.make_layout(2))
-                    full_width_outs.append((name, (pair[0, ...], pair[1, ...])))
+                    paired_outs.append((name, (pair[0, ...], pair[1, ...])))
+                else:
+                    frag = cute.make_rmem_tensor(aux_shape, self.acc_dtype)
+                    scalar_outs.append((name, frag))
                 outs.append(frag)
             outs = tuple(outs)
             # Sink values in acc_pair mode: gated sinks collect half-width
@@ -360,10 +360,12 @@ class _EpiModMixinBase(ComposableEpiMixin):
                     for name, kind in self._epi_mod_operands
                 }
                 res = fn(Pair(acc0[i], acc1[i]), **base_kw, **kw)
-                for oname, ofrag in half_width_outs:
+                for oname, ofrag in scalar_outs:
+                    assert not isinstance(res[oname], Pair), f"output {oname!r} needs paired=True"
                     ofrag[i] = res[oname]
-                for oname, (o0, o1) in full_width_outs:
+                for oname, (o0, o1) in paired_outs:
                     v = res[oname]
+                    assert isinstance(v, Pair), f"paired output {oname!r} requires a Pair"
                     o0[i], o1[i] = v[0], v[1]
                 for sview, sname, is_g in zip(sink_views, self._epi_mod_sinks, sink_is_gated):
                     v = res[sname]

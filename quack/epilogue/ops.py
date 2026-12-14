@@ -936,9 +936,10 @@ class TileStore(EpiOp):
     Args:
         name: field name in EpilogueArguments/Params (e.g. "postact")
         epi_tile_fn: optional (gemm, epi_tile) -> epi_tile override
-        gated: half-of-GEMM-N output paired over adjacent accumulator N lanes
-            (implies the halved epi tile; 16-bit n-major only; tile_N % 32 on
-            SM90)
+        paired: in ``mode="acc_pair"``, store a Pair per invocation (full N)
+            instead of a scalar (half N). The two lanes are interleaved like D.
+        gated: low-level half-N store for hand-written epilogues. The function
+            frontend selects this automatically for scalar acc_pair outputs.
         rounding: per-op RoundingMode override; None = the kernel-global
             ``gemm.rounding_mode`` (the legacy mixin behavior)
         store_pred_fn: optional ``(gemm, tile_coord_mnkl) -> Boolean``
@@ -962,8 +963,13 @@ class TileStore(EpiOp):
         store_pred_fn=None,
         quant=None,
         optional=False,
+        *,
+        paired=False,
     ):
         super().__init__(name)
+        if paired and gated:
+            raise ValueError(f"output {name!r}: paired=True conflicts with gated=True")
+        self.paired = paired
         if gated and epi_tile_fn is None:
             epi_tile_fn = _gated_epi_tile_fn
         self.epi_tile_fn = epi_tile_fn
@@ -976,6 +982,24 @@ class TileStore(EpiOp):
             )
         self.quant = quant
         self.optional = bool(optional)
+
+    def bind_mode(self, mode):
+        """Lower scalar acc_pair outputs to half-N stores without mutating the declaration."""
+        if mode != "acc_pair":
+            if self.paired or self.gated:
+                raise ValueError(
+                    f"output {self.name!r}: paired or gated stores require mode='acc_pair'"
+                )
+            return self
+        if self.paired or self.gated:
+            return self
+        import copy
+
+        store = copy.copy(self)
+        store.gated = True
+        if store.epi_tile_fn is None:
+            store.epi_tile_fn = _gated_epi_tile_fn
+        return store
 
     def swapped_op(self):
         if (
@@ -992,6 +1016,7 @@ class TileStore(EpiOp):
         base = (
             _callable_config_key(self.epi_tile_fn),
             self.gated,
+            self.paired,
             self.rounding,
             _callable_config_key(self.store_pred_fn),
             self.quant.cache_key() if self.quant is not None else None,

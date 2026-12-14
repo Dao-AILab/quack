@@ -979,7 +979,7 @@ def _colsum(acc):
     return {"D": acc, "colsum": acc}
 
 
-@gemm_epilogue(outputs=("postact", TileStore("preact", gated=False)), mode="acc_pair")
+@gemm_epilogue(outputs=("postact", TileStore("preact", paired=True)), mode="acc_pair")
 def _swiglu_preact(acc):
     gate, up = unpack(acc)
     return {"postact": swiglu(gate, up), "preact": acc}

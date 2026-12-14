@@ -141,11 +141,8 @@ def active_sfd_flags(mod, operands=None, mut_op_names=None) -> tuple[bool, bool,
                 if (val is not None and getattr(val, "dtype", None) == torch.float8_e4m3fn)
                 else 32
             )
-            acc_mult = (
-                2
-                if getattr(mod, "mode", None) == "acc_pair" and (op.quant_output or "D") != "D"
-                else 1
-            )
+            store = getattr(mod, "output_ops", {}).get(op.quant_output)
+            acc_mult = 2 if store is not None and store.gated else 1
             min_tile_n = max(min_tile_n, vec * acc_mult)
     if mut_set and not extra_ops:
         sfd = sfd or ("mSFD" in mut_set)
@@ -348,7 +345,11 @@ def config_valid(
         if mod.mode == "acc_pair":
             if c.tile_n % 2 != 0:
                 return False
-            if device_capacity == 9 and bool(mod.outputs) and c.tile_n % 32 != 0:
+            if (
+                device_capacity == 9
+                and c.tile_n % 32
+                and any(op.gated for op in mod.output_ops.values())
+            ):
                 return False
         if operands:
             all_ops = {**mod.ops, **{o.name: o for o in mod.extra_ops}}

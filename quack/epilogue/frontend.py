@@ -44,14 +44,11 @@ guesses about vectorization.
   python scalar or 1-element tensor -> Scalar. ``c`` is reserved for the GEMM
   C operand. ``ops={name: EpiOp(...)}`` pins a name to an explicit op when
   inference is ambiguous (m == n) or the op is custom.
-* PAIRING (gated / dgated) is also inferred — aux buffer at half GEMM-N pairs
-  the accumulator over adjacent N columns; 16-bit C at twice GEMM-N packs C
-  and D two lanes per f32 element — and expressed in the body via
-  ``unpack``/``pack`` (see :class:`Pair`, whose arithmetic is lane-wise).
-  ``paired=("acc",)`` declares pairing when tensors give no signal (RoPE:
-  full-width D, no aux). Paired outputs are half of GEMM-N; declare one as
-  ``TileStore(name, gated=False)`` to keep it full width: the fn returns a
-  Pair for it (e.g. the raw ``acc``), stored interleaved like D.
+* PAIRING is explicit. ``mode="acc_pair"`` groups adjacent N columns into a
+  :class:`Pair` per invocation. Aux outputs default to one scalar per pair
+  (half N); ``TileStore(name, paired=True)`` takes a Pair (full N, like D).
+  ``mode="packed_cd_b16x2"`` instead packs two 16-bit C/D lanes per f32
+  element. Use ``unpack``/``pack`` to access or construct the lanes.
 * SINKS: ``outputs=(names,)`` declares aux tile stores (each TileStore owns
   its own dtype/rounding, so multiple mixed-dtype outputs compose); ``reduces={name:
   ColVecReduce/RowVecReduce/ScalarReduce(name, combine="add"|"max"|"min", transform=None|"sq"|"abs")}`` declares reduce
@@ -363,23 +360,32 @@ class EpiMod(GemmMod):
         vectorize=None,
     ):
         self.fn = fn
-        # ``outputs`` entries are names or TileStore instances (per-op config:
-        # rounding, predicate, quantize codec); a bare name gets a default
-        # TileStore.
+        paired = tuple(paired)
+        if paired:
+            if set(paired) != {"acc"}:
+                raise ValueError("paired= only supports ('acc',)")
+            if mode not in (None, "acc_pair"):
+                raise ValueError("paired=('acc',) conflicts with the requested mode")
+            mode = "acc_pair"
+        self.mode = "element" if mode is None else mode
+        if self.mode not in _EPI_MODES:
+            raise ValueError(f"unsupported epilogue mode {self.mode!r}; choose one of {_EPI_MODES}")
+        self.paired = ("acc",) if self.mode == "acc_pair" else ()
+
+        # Resolve width once for allocation, validation, autotuning and device stores.
         self.output_ops = {}
-        out_names = []
         quant_ops = []
         self._quant_op_owner = {}
         for out in outputs:
-            if isinstance(out, TileStore):
-                out_names.append(out.name)
-                self.output_ops[out.name] = out
-                if out.quant is not None:
-                    quant_ops.append(out.quant)
-                    self._quant_op_owner[out.quant.name] = out.name
-            else:
-                out_names.append(out)
-        self.outputs = tuple(out_names)
+            if not isinstance(out, TileStore):
+                out = TileStore(out)
+            if out.name in self.output_ops:
+                raise ValueError("duplicate output names")
+            self.output_ops[out.name] = out.bind_mode(self.mode)
+            if out.quant is not None:
+                quant_ops.append(out.quant)
+                self._quant_op_owner[out.quant.name] = out.name
+        self.outputs = tuple(self.output_ops)
         self.optional_outputs = frozenset(
             name for name, op in self.output_ops.items() if getattr(op, "optional", False)
         )
@@ -398,17 +404,6 @@ class EpiMod(GemmMod):
         self.optional_sinks = frozenset(
             name for name, op in self.sinks.items() if getattr(op, "optional", False)
         )
-        paired = tuple(paired)
-        if paired:
-            if set(paired) != {"acc"}:
-                raise ValueError("paired= only supports ('acc',)")
-            if mode not in (None, "acc_pair"):
-                raise ValueError("paired=('acc',) conflicts with the requested mode")
-            mode = "acc_pair"
-        self.mode = "element" if mode is None else mode
-        if self.mode not in _EPI_MODES:
-            raise ValueError(f"unsupported epilogue mode {self.mode!r}; choose one of {_EPI_MODES}")
-        self.paired = ("acc",) if self.mode == "acc_pair" else ()
         # None = vectorize the fn loop where supported (SM100). False = escape
         # hatch for DSL vectorizer bugs (fused sincos, arith values reused
         # across pack lanes); free when mainloop-hidden, ~20pp when epilogue-
@@ -494,8 +489,6 @@ class EpiMod(GemmMod):
         all_names = set(self.operand_names) | set(self.outputs) | set(self.sinks)
         if all_names & reserved - {"D"}:
             raise ValueError(f"operand/output names may not use reserved names {reserved}")
-        if len(set(self.outputs)) != len(self.outputs):
-            raise ValueError("duplicate output names")
         for op in self.extra_ops:
             if not isinstance(op, EpiOp) or op.name in all_names:
                 raise ValueError(f"extra op {op!r} must be an EpiOp with a fresh name")
@@ -593,11 +586,7 @@ class EpiMod(GemmMod):
             elif kind != "c":
                 epi_ops.append(_KIND_TO_OP[kind](name))
         eff_out_set = set(eff_outputs)
-        for out_name in eff_outputs:
-            op = self.output_ops.get(out_name)
-            if op is None:
-                op = TileStore(out_name, gated=paired_acc)
-            epi_ops.append(op)
+        epi_ops.extend(self.output_ops[name] for name in eff_outputs)
         for sink_name in eff_sinks:
             epi_ops.append(self.sinks[sink_name])
         for op in self.extra_ops:
@@ -1258,8 +1247,12 @@ class EpiMod(GemmMod):
         device_capacity = get_device_capacity(A.device)
         if is_dynamic_persistent and device_capacity[0] == 9 and tile_count_semaphore is None:
             raise ValueError("SM90 dynamic persistent scheduling requires tile_count_semaphore")
-        if paired_acc and active_outputs and device_capacity[0] == 9 and tile_N % 32:
-            raise ValueError("SM90 acc_pair auxiliary output requires tile_N divisible by 32")
+        if (
+            device_capacity[0] == 9
+            and tile_N % 32
+            and any(self.output_ops[name].gated for name in active_outputs)
+        ):
+            raise ValueError("SM90 half-width auxiliary output requires tile_N divisible by 32")
         sf_dtype = sf_vec_size = None
         a_mma_dtype = b_mma_dtype = None
         if blockscaled:
@@ -1428,9 +1421,7 @@ class EpiMod(GemmMod):
         return default_config(A.device)
 
     def _aux_n(self, name, n, dtype):
-        # Plain names default to one value per pair; an explicit TileStore can keep both.
-        op = self.output_ops.get(name)
-        if self.mode == "acc_pair" and (op is None or op.gated):
+        if self.output_ops[name].gated:
             n = n // 2
         return n // 2 if dtype == torch.float4_e2m1fn_x2 else n
 
@@ -2538,12 +2529,11 @@ def gemm_epilogue(
     ``epi_args`` shaped (l, m, n_tiles) for col / (l, m_tiles, n) for row.
 
     ``mode='acc_pair'`` is expressed in the fn body with ``unpack``/``pack``
-    (see :class:`Pair`): gated is ``gate, up = unpack(acc)`` with a
-    half-of-GEMM-N aux buffer (declare ``TileStore(name, gated=False)`` for a
-    full-width one that takes a Pair, like D)
-    (per-pair aux is 16-bit n-major; interleave gate/up along N in B exactly
-    as with the hand-written kernels; row/tile/c operands arrive paired, col
-    operands as one scalar since they broadcast along N). Use
+    (see :class:`Pair`). For SwiGLU, interleave gate/up along N in B and
+    use ``gate, up = unpack(acc)``. Each aux output takes one scalar per
+    invocation (half N) unless declared ``TileStore(name, paired=True)``,
+    which takes a Pair (full N, like D). Row/tile/c operands arrive paired,
+    col operands as one scalar since they broadcast along N. Use
     ``mode='packed_cd_b16x2'`` for dgated:
     ``x, y = unpack(c)`` + ``"D": pack(dx, dy)`` with C/D passed as their
     natural 16-bit n-major tensors at twice GEMM-N.

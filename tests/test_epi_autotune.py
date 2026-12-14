@@ -163,7 +163,7 @@ def test_tuned_mod_gemm_cache_hit(small_space, monkeypatch):
 
 
 def test_prune_rules(small_space):
-    """acc_pair mods on SM90 with aux outputs only keep tile_N % 32 == 0; a
+    """acc_pair mods on SM90 with half-width outputs only keep tile_N % 32 == 0; a
     too-small caller sink buffer prunes the finer-tile configs."""
     if _cap() != 9:
         pytest.skip("prune-rule assertions are written for SM90")

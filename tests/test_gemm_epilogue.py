@@ -1320,11 +1320,12 @@ def test_epi_mod_gated_operands_and_d(cluster_M):
 
 @pytest.mark.parametrize("cluster_M", [1, pytest.param(2, marks=_needs_multicast)])
 def test_epi_mod_gated_full_width_output(cluster_M):
-    """GemmGated as a mod plus a full-width TileStore(gated=False) output: the fn
-    returns the raw acc Pair, stored interleaved like D, and postact is unchanged."""
+    """A paired store keeps both lanes; a plain TileStore takes one scalar per pair."""
 
     # preact first: outputs keep declaration order, not grouped by width
-    @gemm_epilogue(outputs=(TileStore("preact", gated=False), "postact"), mode="acc_pair")
+    @gemm_epilogue(
+        outputs=(TileStore("preact", paired=True), TileStore("postact")), mode="acc_pair"
+    )
     def swiglu_preact_mod(acc):
         gate, up = unpack(acc)
         return {"D": acc * 2.0, "postact": swiglu(gate, up), "preact": acc}
@@ -2692,9 +2693,9 @@ def test_epi_mod_scaled_exp_target(n):
     assert target_logit[4] == sentinel, "ignore row must stay untouched"
 
 
-@pytest.mark.parametrize("tma", [True, False])  # TMA-staged (default) vs gmem->rmem table
+@pytest.mark.parametrize("tma,save_preact", [(True, False), (True, True), (False, False)])
 @pytest.mark.parametrize("pingpong", [False, True])
-def test_epi_mod_qknorm_rope_prepass(pingpong, tma):
+def test_epi_mod_qknorm_rope_prepass(pingpong, tma, save_preact):
     _skip_unless_acc_prepass()
     if pingpong and _quack_capability() not in (9, 12):
         pytest.skip("pingpong is an SM90/SM120 schedule")
@@ -2714,11 +2715,14 @@ def test_epi_mod_qknorm_rope_prepass(pingpong, tma):
     table = torch.stack([ang.cos(), ang.sin()], dim=-1).reshape(m, head_dim).contiguous()
 
     mod = qk_rope_epi if tma else qk_rope_ldg_epi
+    epi_args = dict(cs=table, qk=w, w=w.repeat(heads))
+    if save_preact:
+        epi_args["preact"] = torch.empty_like(D)
     mod.gemm(
         A,
         B,
         D,
-        epi_args=dict(cs=table, qk=w, w=w.repeat(heads)),
+        epi_args=epi_args,
         tile_M=128,
         tile_N=128,
         cluster_M=1,
@@ -2727,6 +2731,8 @@ def test_epi_mod_qknorm_rope_prepass(pingpong, tma):
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
+    if save_preact:
+        _rel_check(epi_args["preact"], x, "raw Q/K projection")
     y = _qknorm_ref(x, w, 1e-6)
     yp = y.unflatten(-1, (heads, head_dim // 2, 2))
     c = ang.cos()[None, :, None, :]
