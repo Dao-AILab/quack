@@ -415,3 +415,39 @@ def test_scaled_exp_lce_out_of_range_target():
     assert torch.isnan(loss_rows[:3]).all() and loss_rows[3] == 0
     assert torch.isnan(loss_pub)
     torch.testing.assert_close(loss_rows[4:], ref, atol=2e-2, rtol=1e-2)
+
+
+def test_lce_glue_int64_row_offsets():
+    """chunk * V > 2^31 (issue #305): the glue's E[i, y] target-fix store must use 64-bit row
+    offsets. Rows past 2^31 / V must match a run on a short tail slice of the same chunk (whose
+    offsets fit in int32), and the target fix must be the only write into E."""
+    from quack.linear_cross_entropy import lce_glue
+
+    M, D, V = 16384, 64, 131200  # (M - 1) * V + V - 1 > 2^31 - 1
+    tile_n1 = 128
+    T = V // tile_n1
+    torch.random.manual_seed(0)
+    kk = torch.randint(-3, 4, (M, T), device="cuda").float()
+    sum_exp = torch.rand(M, T, device="cuda") + 0.5
+    zy = torch.randn(M, device="cuda")
+    x = torch.randn(M, D, device="cuda", dtype=torch.bfloat16)
+    target = torch.randint(0, V, (M,), device="cuda")
+    target[-1] = V - 1
+
+    def run(rows):
+        m = len(range(M)[rows])
+        E = torch.zeros(m, V, device="cuda", dtype=torch.bfloat16)
+        loss, v = torch.empty(m, device="cuda"), torch.empty(m, device="cuda")
+        xs = torch.empty(m, D, device="cuda", dtype=torch.bfloat16)
+        args = (kk[rows], sum_exp[rows], x[rows], target[rows], zy[rows], E, loss, None, v, xs)
+        lce_glue(*args, tile_n1)
+        return E, loss, v, xs
+
+    E, loss, v, xs = run(slice(None))
+    tail = M - 128
+    E_t, loss_t, v_t, xs_t = run(slice(tail, None))
+    assert torch.isfinite(E_t[torch.arange(128), target[tail:]]).all()
+    assert torch.equal(E[tail:], E_t)
+    assert torch.equal(loss[tail:], loss_t) and torch.equal(v[tail:], v_t)
+    assert torch.equal(xs[tail:], xs_t)
+    assert E.count_nonzero() == (E[torch.arange(M), target] != 0).sum()

@@ -315,7 +315,7 @@ def _lce_glue_row(
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    i = tl.program_id(0)
+    i = tl.program_id(0).to(tl.int64)  # i * V can exceed 2^31 (e.g. 16K rows x 128K vocab)
     offs_t = tl.arange(0, BLOCK_T)
     mt = offs_t < T
     se = tl.load(sum_exp_ptr + i * T + offs_t, mask=mt, other=0.0)
