@@ -64,7 +64,9 @@ def _prepare_loss_weight(
         torch.float32,
     ):
         raise ValueError("loss_weight must be an fp16/bf16/fp32 tensor on the input device")
-    return loss_weight.detach().reshape(-1).contiguous()
+    if loss_weight.requires_grad:
+        raise ValueError("loss_weight must not require gradients")
+    return loss_weight.reshape(-1)
 
 
 def chunked_linear_cross_entropy_fwd(
@@ -186,7 +188,7 @@ class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
             tuned=tuned,
             need_dx=need_dx,
             need_dw=need_dw,
-            loss_weight=loss_weight.reshape(-1) if loss_weight is not None else None,
+            loss_weight=loss_weight,
         )
         loss_sum = loss.sum()
         loss_scale = None if reduction == "sum" else 1.0 / (target != ignore_index).sum().float()
@@ -331,6 +333,7 @@ def _lce_glue_row(
     D,
     V,
     stride_xm,
+    stride_loss_weight,
     ignore_index,
     TILE_N1: tl.constexpr,
     HAS_SCALE: tl.constexpr,
@@ -356,7 +359,8 @@ def _lce_glue_row(
     valid = (y >= 0) & (y < V) & ~ignored
     row_weight = 1.0
     if HAS_LOSS_WEIGHT:
-        row_weight = tl.load(loss_weight_ptr + i, mask=valid, other=0.0).to(tl.float32)
+        ptr = loss_weight_ptr + i * stride_loss_weight
+        row_weight = tl.load(ptr, mask=valid, other=0.0).to(tl.float32)
     # exact target logit emitted by the gemm1 epilogue (ColVecSelect): the
     # same fp32 accumulator value E was computed from. Not written for ignored
     # or out-of-range rows; never read when not valid.
@@ -466,12 +470,11 @@ def lce_glue(
     scalar TENSOR, e.g. 1/num_valid for mean reduction) is folded into v so
     dx and dw come out pre-scaled; the per-row loss is NOT scaled.
 
-    All row-indexed tensors cover the same M rows (one chunk); strip is a
+    The strided loss_weight vector need not cover trailing padded rows. The other
+    row-indexed tensors cover the same M rows (one chunk); strip is a
     contiguous (V // 64, M) bf16 tensor (REP = tile_n1 // 64 repeats per
     n-tile — one strip serves both grad GEMMs); strip / xs may be None when
     the corresponding grad GEMM is skipped."""
-    if loss_weight is not None:
-        assert loss_weight.is_contiguous()
     M, T = max_log2.shape
     D = x.shape[1]
     V = E.shape[1]
@@ -493,6 +496,7 @@ def lce_glue(
         D,
         V,
         x.stride(0),
+        loss_weight.stride(0) if loss_weight is not None else 0,
         ignore_index,
         TILE_N1=tile_n1,
         HAS_SCALE=grad_scale is not None,
@@ -593,7 +597,7 @@ def scaled_exp_linear_cross_entropy_fwd(
     if strips and num_chunks > 1 and r_pad != chunk_size:
         strip_last = torch.empty(rk, r_pad, device=device, dtype=x.dtype)
     xs = torch.empty(cs, d, device=device, dtype=x.dtype) if need_dw else None
-    x_last, target_last, loss_weight_last = None, None, None
+    x_last, target_last = None, None
     if r_pad != r:
         # Pad rows are exact by construction: x = 0 keeps gemm1/E/strip finite
         # (acc 0 -> k 0, E 1, strip 1) and target = ignore_index zeroes their
@@ -602,9 +606,6 @@ def scaled_exp_linear_cross_entropy_fwd(
         x_last[:r].copy_(x[M - r :])
         target_last = torch.full((r_pad,), ignore_index, device=device, dtype=target.dtype)
         target_last[:r].copy_(target[M - r :])
-        if loss_weight is not None:
-            loss_weight_last = torch.zeros(r_pad, device=device, dtype=loss_weight.dtype)
-            loss_weight_last[:r].copy_(loss_weight[M - r :])
 
     # Specialize on the host: full tiles compile out both MaxLog2 tail masks.
     epi = scaled_exp_nontarget_epi if V % tile_n1 else scaled_exp_nontarget_full_epi
@@ -616,11 +617,11 @@ def scaled_exp_linear_cross_entropy_fwd(
         n_rows = r_pad if last else chunk_size
         if last and x_last is not None:
             x_c, target_c = x_last, target_last
-            loss_weight_c = loss_weight_last
         else:
             x_c = x[start : start + n_rows]
             target_c = target[start : start + n_rows]
-            loss_weight_c = loss_weight[start : start + n_rows] if loss_weight is not None else None
+        # No weight padding: the glue masks the load for ignored (including padded) rows.
+        loss_weight_c = loss_weight[start : start + n_rows] if loss_weight is not None else None
         mE = E[:n_rows]
         sum_exp_c, kk_c, zy_c, v_c = sum_exp[:n_rows], kk[:n_rows], zy[:n_rows], v_row[:n_rows]
         strip_c = strip_last if last else strip
@@ -851,7 +852,7 @@ def scaled_exp_linear_cross_entropy(
     """Linear cross entropy through the scaled-exp fused-backward pipeline
     (see the section comment above). Same contract as
     chunked_linear_cross_entropy; eligibility via scaled_exp_lce_supported.
-    loss_weight is nondifferentiated and has the target shape. It multiplies
+    loss_weight must match the target shape and must not require gradients. It multiplies
     each entry's loss and gradient; mean divides by the nonignored count."""
     loss_weight = _prepare_loss_weight(loss_weight, target, x.device)
     if reduction not in ["mean", "sum"]:
@@ -898,7 +899,7 @@ def chunked_linear_cross_entropy(
             V % 128 == 0, ...; see scaled_exp_lce_supported); True forces the
             scaled-exp pipeline; False forces the base pipeline.
         loss_weight: Optional fp16/bf16/fp32 tensor with the target shape.
-            Multiplies each entry's loss and gradient without being differentiated.
+            Multiplies each entry's loss and gradient. Must not require gradients.
             Mean divides by the nonignored count, not the sum of weights.
 
     Returns:

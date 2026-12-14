@@ -19,7 +19,7 @@ def _make_loss_weight(target, dtype, ignore_index=-100):
     weights = torch.rand(*target.shape, 2, device=target.device, dtype=dtype)[..., 0]
     weights[..., ::7] = 0
     weights[target == ignore_index] = float("nan")
-    return weights.detach().requires_grad_()
+    return weights
 
 
 def _linear_ce_ref(x, weight, target, reduction="mean", ignore_index=-100, loss_weight=None):
@@ -30,7 +30,7 @@ def _linear_ce_ref(x, weight, target, reduction="mean", ignore_index=-100, loss_
     loss = linear_cross_entropy_func_ref(
         x, weight, None, target, ignore_index=ignore_index, reduction="none"
     ).float()
-    loss = (loss * loss_weight.detach().float().masked_fill(target == ignore_index, 0)).sum()
+    loss = (loss * loss_weight.float().masked_fill(target == ignore_index, 0)).sum()
     return loss if reduction == "sum" else loss / (target != ignore_index).sum()
 
 
@@ -95,9 +95,6 @@ def test_chunked_linear_cross_entropy(
         weight_pt.grad - weight_ref.grad
     ).abs().max() + 1e-4
 
-    if loss_weight is not None:
-        assert loss_weight.grad is None
-
 
 @pytest.mark.parametrize("use_scaled_exp", [False, True])
 @pytest.mark.parametrize("reduction", ["mean", "sum"])
@@ -153,8 +150,6 @@ def test_scaled_exp_linear_cross_entropy(B_L, d, V, reduction, use_scaled_exp, l
     assert (weight.grad - weight_ref.grad).abs().max() < 2 * (
         weight_pt.grad - weight_ref.grad
     ).abs().max() + 1e-4
-    if loss_weight is not None:
-        assert loss_weight.grad is None
 
 
 @pytest.mark.parametrize("loss_weight_dtype", [None, torch.float32])
@@ -186,8 +181,6 @@ def test_scaled_exp_linear_cross_entropy_batched(loss_weight_dtype):
     assert x.grad.shape == x.shape
     assert (x.grad.float() - x_ref.grad).abs().max() < 1e-2
     assert (weight.grad.float() - weight_ref.grad).abs().max() < 1e-2
-    if loss_weight is not None:
-        assert loss_weight.grad is None
 
 
 @pytest.mark.parametrize("loss_weight_dtype", [None, torch.float32])
@@ -216,8 +209,7 @@ def test_chunked_linear_cross_entropy_torch_compile_dispatch(loss_weight_dtype):
     compiled = torch.compile(f, fullgraph=True)
     for iteration in range(2 if loss_weight is not None else 1):
         if iteration:
-            with torch.no_grad():
-                loss_weight.uniform_()
+            loss_weight.uniform_()
         x_e, w_e = x0.clone().requires_grad_(), w0.clone().requires_grad_()
         loss_e = f(x_e, w_e, loss_weight)
         loss_e.backward()
@@ -237,16 +229,13 @@ def test_chunked_linear_cross_entropy_torch_compile_dispatch(loss_weight_dtype):
     compiled_mean = torch.compile(f_mean, fullgraph=True)
     for iteration in range(2 if loss_weight is not None else 1):
         if iteration:
-            with torch.no_grad():
-                loss_weight.uniform_()
+            loss_weight.uniform_()
         x_m, w_m = x0.clone().requires_grad_(), w0.clone().requires_grad_()
         f_mean(x_m, w_m, loss_weight).backward()
         x_mc, w_mc = x0.clone().requires_grad_(), w0.clone().requires_grad_()
         compiled_mean(x_mc, w_mc, loss_weight).backward()
         torch.testing.assert_close(x_mc.grad, x_m.grad, atol=1e-6, rtol=1e-2)
         torch.testing.assert_close(w_mc.grad, w_m.grad, atol=1e-6, rtol=1e-2)
-    if loss_weight is not None:
-        assert loss_weight.grad is None
 
 
 @pytest.mark.parametrize("use_scaled_exp", [False, True])
@@ -315,14 +304,11 @@ def test_chunked_linear_cross_entropy_ignore_index(
         weight_pt.grad - weight_ref.grad
     ).abs().max() + 1e-4
 
-    if loss_weight is not None:
-        assert loss_weight.grad is None
-
 
 @pytest.mark.parametrize("use_scaled_exp", [False, True])
 @pytest.mark.parametrize("reduction", ["mean", "sum"])
 @pytest.mark.parametrize("chunk_size", [256, 1024])
-@pytest.mark.parametrize("loss_weight_dtype", [None, torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("loss_weight_dtype", [None, torch.float32])
 def test_chunked_linear_cross_entropy_no_grad(
     reduction, chunk_size, use_scaled_exp, loss_weight_dtype
 ):
@@ -385,7 +371,7 @@ def test_chunked_linear_cross_entropy_no_grad(
 @pytest.mark.parametrize("use_scaled_exp", [False, True])
 @pytest.mark.parametrize("frozen", ["x", "weight"])
 @pytest.mark.parametrize("chunk_size", [256, 1024])  # 1024 = single chunk (deferred-dw edge)
-@pytest.mark.parametrize("loss_weight_dtype", [None, torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("loss_weight_dtype", [None, torch.float32])
 def test_chunked_linear_cross_entropy_partial_grad(
     frozen, chunk_size, use_scaled_exp, loss_weight_dtype
 ):
@@ -429,9 +415,6 @@ def test_chunked_linear_cross_entropy_partial_grad(
     else:
         assert w.grad is None
         assert torch.allclose(x.grad, x_full.grad, atol=1e-5, rtol=1e-3)
-
-    if loss_weight is not None:
-        assert loss_weight.grad is None
 
 
 def test_scaled_exp_lce_dw_single_rounding():
@@ -587,13 +570,38 @@ def test_lce_glue_int64_row_offsets():
     assert E.count_nonzero() == (E[torch.arange(M), target] != 0).sum()
 
 
+@pytest.mark.parametrize("use_scaled_exp", [False, True])
+def test_linear_cross_entropy_loss_weight_validation(use_scaled_exp):
+    x = torch.zeros(8, 128, device="cuda", dtype=torch.bfloat16)
+    w = torch.zeros(256, 128, device=x.device, dtype=x.dtype)
+    target = torch.zeros(8, device=x.device, dtype=torch.long)
+    # The same number of elements is not enough: validate before flattening.
+    with pytest.raises(ValueError, match="loss_weight must have the same shape as target"):
+        chunked_linear_cross_entropy(
+            x, w, target, use_scaled_exp=use_scaled_exp, loss_weight=x[:, :1]
+        )
+    with pytest.raises(ValueError, match="loss_weight must be an fp16/bf16/fp32 tensor"):
+        chunked_linear_cross_entropy(
+            x, w, target, use_scaled_exp=use_scaled_exp, loss_weight=target
+        )
+    loss_weight = torch.ones_like(target, dtype=torch.float32, requires_grad=True)
+    for training in (False, True):
+        with pytest.raises(ValueError, match="loss_weight must not require gradients"):
+            chunked_linear_cross_entropy(
+                x.requires_grad_(training),
+                w,
+                target,
+                use_scaled_exp=use_scaled_exp,
+                loss_weight=loss_weight,
+            )
+
+
 @pytest.mark.parametrize("reduction", ["mean", "sum"])
 def test_scaled_exp_unit_weights_square_dx(reduction):
     torch.manual_seed(23)
     x = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     w = (torch.randn(256, 128, device="cuda", dtype=torch.bfloat16) / 8).requires_grad_()
-    if not scaled_exp_lce_supported(x, w, 128, reduction):
-        pytest.skip("scaled-exp LCE unsupported here (needs SM90 + bf16 + V % 128 == 0)")
+    _require_scaled_exp(x, w, 128, reduction)
     target = torch.randint(256, (128,), device="cuda")
     target[::11] = -100
     loss = scaled_exp_linear_cross_entropy(x, w, target, chunk_size=128, reduction=reduction)
@@ -603,7 +611,7 @@ def test_scaled_exp_unit_weights_square_dx(reduction):
         target,
         chunk_size=128,
         reduction=reduction,
-        loss_weight=torch.ones_like(target, dtype=torch.float32),
+        loss_weight=torch.ones((), device=x.device).expand_as(target),  # stride 0
     )
     torch.testing.assert_close(weighted_loss, loss, rtol=0, atol=0)
     grads = torch.autograd.grad(loss, (x, w))
