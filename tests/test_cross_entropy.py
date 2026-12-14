@@ -535,6 +535,25 @@ def test_cross_entropy_weighted_lse_partial(use_compile):
     torch.testing.assert_close(dx, dx_ref.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
 
 
+def test_cross_entropy_class_and_token_weights():
+    from quack.cross_entropy import cross_entropy_fwd_out
+
+    torch.manual_seed(42)
+    x = torch.randn(5, 128, device="cuda", requires_grad=True)
+    target = torch.tensor([7, 7, -100, 23, 0], device=x.device)
+    weight = torch.rand(x.size(1), device=x.device)
+    # Repeated labels have different token weights; ignored rows must not read NaN.
+    loss_weight = torch.tensor([0.25, 2.0, float("nan"), 0.0, 1.0], device=x.device)
+    loss_ref = F.cross_entropy(x, target, weight=weight, reduction="none")
+    loss_ref = loss_ref * loss_weight.masked_fill(target == -100, 0)
+    (dx_ref,) = torch.autograd.grad(loss_ref.sum(), x)
+
+    loss, dx = torch.empty_like(loss_weight), torch.empty_like(x)
+    cross_entropy_fwd_out(x.detach(), target, None, loss, None, dx, weight, loss_weight=loss_weight)
+    torch.testing.assert_close(loss, loss_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(dx, dx_ref, atol=1e-6, rtol=1e-5)
+
+
 def test_cross_entropy_weight_length_validation():
     # Reject mismatched weight lengths on host instead of indexing OOB in kernel.
     device = "cuda"
@@ -632,6 +651,7 @@ def test_cross_entropy_inplace_no_gmem_target_logit_load():
             fake_tensor(Float32, (batch_sym,)),
             None,
             fake_tensor(Float32, (batch_sym, N), div),
+            None,
             None,
             Int32(0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
