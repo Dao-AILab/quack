@@ -152,6 +152,49 @@ def test_cross_entropy_extreme_values(input_dtype, use_compile):
     assert (loss_onehot < 1.0).all()
 
 
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("fill", [-torch.inf, -1e10, "min"])
+@pytest.mark.parametrize("case", ["target", "padding"])
+def test_cross_entropy_fully_masked_row(input_dtype, fill, case):
+    """Row 0 is all mask fill, row 1 a normal row. A finite fill (-1e10, finfo.min)
+    must give torch's loss (log N with a target, 0 as ignore_index padding) and
+    fused dx, on both forward paths; the backward must stay finite (exactly 0 for
+    padding). An -inf fill gives an -inf LSE and no NaN dx (torch's dx is NaN)."""
+    fill = torch.finfo(input_dtype).min if fill == "min" else fill
+    finite = fill != -torch.inf
+    N = 8  # dx is 1/8 per element on the masked row, far above the tolerance
+    x = torch.randn(2, N, device="cuda").to(input_dtype)
+    x[0] = fill
+    tgt = torch.tensor([-100 if case == "padding" else 3, 5], device="cuda")
+    dx_ref = torch.softmax(x.double(), dim=-1)
+    dx_ref[torch.arange(2, device="cuda"), tgt.clamp_min(0)] -= 1
+    if case == "padding":
+        dx_ref[0] = 0
+    loss_ref = F.cross_entropy(x.float(), tgt, reduction="none")
+    lse_ref = torch.logsumexp(x.float(), dim=-1)
+    for return_dx in (True, False):  # two-pass and online-softmax forward
+        loss, lse, *dx = cross_entropy_fwd(x, tgt, return_lse=True, return_dx=return_dx)
+        torch.testing.assert_close(loss, loss_ref, equal_nan=not finite)
+        torch.testing.assert_close(lse, lse_ref)
+        if return_dx:
+            assert not dx[0].isnan().any()
+            if finite or case == "padding":
+                torch.testing.assert_close(dx[0].double(), dx_ref, atol=1e-2, rtol=1e-2)
+    if not finite:
+        return
+    for reduction in ("none", "mean"):
+        torch.testing.assert_close(
+            cross_entropy(x, tgt, reduction=reduction),
+            F.cross_entropy(x.float(), tgt, reduction=reduction),
+        )
+    # The backward rebuilds probs from lse, which has lost log N next to the fill:
+    # only finiteness on a masked row with a target, exact zeros for padding.
+    dx = cross_entropy_bwd(x, tgt, torch.ones(2, device="cuda"), lse)
+    assert torch.isfinite(dx).all()
+    rows = slice(None) if case == "padding" else slice(1, 2)
+    torch.testing.assert_close(dx[rows].double(), dx_ref[rows], atol=1e-2, rtol=1e-2)
+
+
 @pytest.mark.parametrize("use_compile", [False, True])
 def test_cross_entropy_numerical_stability(use_compile):
     """Test that cross entropy is numerically stable."""
@@ -581,18 +624,6 @@ def test_cross_entropy_weight_length_validation():
             torch.zeros(4, device=device, dtype=torch.float32),
             weight=torch.ones(3, device=device, dtype=torch.float32),
         )
-
-
-def test_cross_entropy_neginf_lse():
-    # Non-online path (return_dx=True) with all -inf row must produce -inf LSE, not NaN.
-    device = "cuda"
-    x_neginf = torch.full((2, 8), float("-inf"), device=device, dtype=torch.float32)
-    t_neginf = torch.zeros(2, device=device, dtype=torch.int64)
-    _, lse_neginf, dx_neginf = cross_entropy_fwd(
-        x_neginf, t_neginf, return_lse=True, return_dx=True
-    )
-    assert torch.isneginf(lse_neginf).all() and not torch.isnan(lse_neginf).any()
-    assert not torch.isnan(dx_neginf).any()
 
 
 @pytest.mark.parametrize("N", [131076, 150000])
