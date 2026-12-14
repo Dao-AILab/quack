@@ -7,6 +7,21 @@ import torch.nn.functional as F
 from quack.cross_entropy import cross_entropy_fwd, cross_entropy_bwd, cross_entropy
 
 
+def _assert_dx_row_sums(dx, dx_ref, dloss, target, weight, ignore_index=-100):
+    """Ignored rows of dx are 0 and every row sums to dloss * w[t] * (sum(softmax) - 1) = 0.
+    The non-target terms are ~1/N, below atol at large N, so the elementwise check misses them
+    dropped or leaked; the row sums don't. Tolerance: rounding dx to its dtype (subnormal floor
+    included, for fp16) plus 1e-5 relative for the kernels' fast exp / log."""
+    valid = target != ignore_index
+    assert (dx[~valid] == 0).all(), "dx must be 0 on ignored rows"
+    w_t = weight[target.clamp(min=0)] if weight is not None else 1.0
+    scale = torch.where(valid, dloss.abs() * w_t, 0.0)
+    fi = torch.finfo(dx.dtype)
+    tol = (2 * fi.eps + 1e-5) * scale + 2 * fi.eps * fi.tiny * dx.shape[1] + 1e-6
+    err = (dx.float().sum(-1) - dx_ref.float().sum(-1)).abs()
+    assert (err <= tol).all(), f"dx row sums off by {err.max().item():.3g}"
+
+
 # Grid-reduction rationale: N values cover one unaligned-small (192, 668), one
 # aligned-small (1024), one unaligned-medium (1128), interior multi-stage (4096,
 # 32768), and the SMEM-edge / realistic-vocab band (128256 = Llama 3 vocab, 262144).
@@ -75,6 +90,7 @@ def test_cross_entropy(M, N, input_dtype, has_weight, use_compile):
     assert not torch.isnan(loss).any()
     assert not torch.isinf(loss).any()
     torch.testing.assert_close(dx, dx_ref.to(input_dtype), atol=atol, rtol=rtol)
+    _assert_dx_row_sums(dx, dx_ref, dloss, target, weight)
     # --- Assertions: with ignore_index ---
     assert dx_ig.shape == x.shape
     assert (loss_ig[ignore_mask] == 0).all(), "Loss should be 0 for ignored indices"
@@ -83,6 +99,7 @@ def test_cross_entropy(M, N, input_dtype, has_weight, use_compile):
             loss_ig[~ignore_mask], loss_ref_ig[~ignore_mask], atol=atol, rtol=rtol
         )
     torch.testing.assert_close(dx_ig, dx_ref_ig.to(input_dtype), atol=atol, rtol=rtol)
+    _assert_dx_row_sums(dx_ig, dx_ref_ig, dloss_ig, target_ig, weight)
 
 
 @pytest.mark.parametrize("input_dtype", [torch.bfloat16])
@@ -387,6 +404,7 @@ def test_cross_entropy_fwd_with_grad(M, N, input_dtype, has_weight, inplace_back
     torch.testing.assert_close(loss, loss_ref, atol=atol, rtol=rtol)
     torch.testing.assert_close(lse, lse_ref, atol=atol, rtol=rtol)
     torch.testing.assert_close(dx, dx_ref.to(input_dtype), atol=atol, rtol=rtol)
+    _assert_dx_row_sums(dx, dx_ref, dloss, target_ref, weight)
     # Check that losses are zero for ignored indices
     assert (loss_ig[ignore_mask] == 0).all(), "Loss should be 0 for ignored indices"
     # Check accuracy for non-ignored indices
@@ -395,6 +413,7 @@ def test_cross_entropy_fwd_with_grad(M, N, input_dtype, has_weight, inplace_back
             loss_ig[~ignore_mask], loss_ref_ig[~ignore_mask], atol=atol, rtol=rtol
         )
     torch.testing.assert_close(dx_ig, dx_ref_ig.to(input_dtype), atol=atol, rtol=rtol)
+    _assert_dx_row_sums(dx_ig, dx_ref_ig, dloss, target, weight)
 
 
 def test_cross_entropy_fwd_empty():

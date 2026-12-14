@@ -34,6 +34,16 @@ def _linear_ce_ref(x, weight, target, reduction="mean", ignore_index=-100, loss_
     return loss if reduction == "sum" else loss / (target != ignore_index).sum()
 
 
+def _assert_grad_sums(x, weight, weight_pt, target, ignore_index=-100):
+    """Ignored rows of dx are 0, and sum_v dW[v] = sum_i (sum_v dlogits[i, v]) x_i is exactly 0.
+    The non-target softmax terms are ~1/V: at mean-reduction scale or large V the elementwise
+    bounds miss them leaked or dropped, but the vocab sum of dW doesn't. Tolerance: 4x the
+    same-dtype baseline's deviation from 0."""
+    assert (x.grad[target == ignore_index] == 0).all(), "dx must be 0 on ignored rows"
+    vsum = weight.grad.float().sum(0).abs().max()
+    assert vsum < 4 * weight_pt.grad.float().sum(0).abs().max() + 1e-5
+
+
 def _require_scaled_exp(x, weight, chunk_size, reduction="mean"):
     arch = torch.cuda.get_device_capability(x.device)
     if arch not in ((9, 0), (12, 0)) or get_device_capacity(x.device) != arch:
@@ -94,6 +104,7 @@ def test_chunked_linear_cross_entropy(
     assert (weight.grad - weight_ref.grad).abs().max() < 2 * (
         weight_pt.grad - weight_ref.grad
     ).abs().max() + 1e-4
+    _assert_grad_sums(x, weight, weight_pt, target)
 
 
 @pytest.mark.parametrize("use_scaled_exp", [False, True])
@@ -150,6 +161,7 @@ def test_scaled_exp_linear_cross_entropy(B_L, d, V, reduction, use_scaled_exp, l
     assert (weight.grad - weight_ref.grad).abs().max() < 2 * (
         weight_pt.grad - weight_ref.grad
     ).abs().max() + 1e-4
+    _assert_grad_sums(x, weight, weight_pt, target)
 
 
 @pytest.mark.parametrize("loss_weight_dtype", [None, torch.float32])
@@ -303,6 +315,7 @@ def test_chunked_linear_cross_entropy_ignore_index(
     assert (weight.grad - weight_ref.grad).abs().max() < 2 * (
         weight_pt.grad - weight_ref.grad
     ).abs().max() + 1e-4
+    _assert_grad_sums(x, weight, weight_pt, target, ignore_index)
 
 
 @pytest.mark.parametrize("use_scaled_exp", [False, True])
