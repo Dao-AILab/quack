@@ -26,7 +26,7 @@ else:
 
 
 def get_cache_path() -> Path:
-    """Kernel cache root. Workers can override CACHE_DIR after import."""
+    """Kernel cache root. Consumers may change CACHE_DIR after import."""
     from quack.cache import CACHE_DIR
 
     if CACHE_DIR is not None:

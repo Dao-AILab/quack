@@ -202,8 +202,7 @@ def get_compile_target_capacity() -> Tuple[int, int]:
     and honors ``QUACK_ARCH``. This helper answers "which instructions may the
     traced code emit" — a property of the actual compile target, and the two
     diverge on the CI proxy legs (``QUACK_ARCH=120`` on an H100 still compiles
-    the SM120-dispatched code for sm_90a). Same derivation order as the
-    async-compile pool's ``_detect_arch_env``: ``CUTE_DSL_ARCH`` if set (pool
+    the SM120-dispatched code for sm_90a). Use ``CUTE_DSL_ARCH`` if set (pool
     workers are GPU-blind and get it pinned), else the physical GPU, else
     ``QUACK_ARCH`` (CPU-only cross-compile box, where dispatch arch is the
     only target there is).

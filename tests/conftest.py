@@ -244,13 +244,23 @@ def through_pool(tmp_path, monkeypatch):
                     # them, which on a cold, loaded run outlasts any fixed
                     # budget.
                     done, stalled_since = pool.stats()["done"], time.monotonic()
+                    replay = async_compile.Replay()
                     while True:
                         try:
-                            result = call()
+                            with replay.attempt():
+                                result = call()
                             break
-                        except async_compile.CompilePending:
+                        except async_compile.CompilePending as exc:
+                            replay.defer(exc.job)
+                        while True:
                             if (now_done := pool.stats()["done"]) != done:
                                 done, stalled_since = now_done, time.monotonic()
+                            # This fixture owns an isolated cache root. Keep its
+                            # job alive while the pool is draining the queue.
+                            job = replay.pending
+                            job.deadline = max(job.deadline, stalled_since + timeout)
+                            if replay.ready(pool):
+                                break
                             assert time.monotonic() - stalled_since < timeout, (
                                 f"the pool finished no compile in {timeout} s"
                             )
@@ -310,13 +320,13 @@ def pytest_runtest_call(item):
       compile pending in pool: _compile_rmsnorm_bwd [...]``), and
     * the defer machinery in ``quack.testing.pytest_plugin`` (whose own
       ``pytest_runtest_call`` wrapper had already run, or was skipped by the
-      teardown abort) never saw it, so ``item._quack_pending_sha`` stayed
+      teardown abort) never saw it, so ``item._quack_pending_job`` stayed
       unset and the test was reported from this half-run attempt instead of
       being deferred and retried once its ``.o`` landed.
 
     Hence the shape below: ``CompilePending`` is handed to the defer
     machinery exactly the way the plugin's ``pytest_runtest_call`` does
-    (``_quack_pending_sha`` + force-pass; the defer loop discards this
+    (``_quack_pending_job`` + force-pass; the defer loop discards this
     attempt's reports and re-runs the test later), and any other retry
     exception — including a second OOM — becomes the recorded outcome via
     ``force_exception`` so it is reported as an ordinary failure.

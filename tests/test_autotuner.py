@@ -1,6 +1,6 @@
 """Autotuner policy tests run on CPU; the final section exercises real CUDA behavior."""
 
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from functools import partial
 from threading import Event, Thread
@@ -99,6 +99,71 @@ def test_tuning_results_go_to_their_own_cache_dir(two_configs, monkeypatch, tmp_
     tune()
     (second,) = tuning.glob("*/torch_add.autotune.json")
     assert first.read_text() == second.read_text()
+
+
+def test_optional_scalar_keys_and_module_identity(two_configs, tmp_path):
+    trials = []
+
+    def timer(call, **kwargs):
+        trials.append(1)
+        return _once(call)
+
+    def make(module, reverse):
+        def kernel(x, mode=False, extra=False, *, block):
+            if (block == 2) != (mode ^ reverse):
+                raise at.ConfigRejected("wrong block for this mode")
+            return x * block + int(extra)
+
+        kernel.__module__ = module
+        return at.Autotuner(
+            kernel, ["mode", "extra"], two_configs, do_bench=timer, cache_results=True
+        )
+
+    x = torch.arange(5)
+    for expected in (6, 0):
+        trials.clear()
+        f = make("a", False)
+        torch.testing.assert_close(f(x, extra=True), x + 1)
+        torch.testing.assert_close(f(x, mode=True), x * 2)
+        torch.testing.assert_close(f(x, True), x * 2)
+        assert len(f.cache) == 2
+        torch.testing.assert_close(make("b", True)(x, mode=True), x)
+        assert len(trials) == expected
+    assert len(list(tmp_path.glob("*/kernel.autotune.json"))) == 3
+
+
+@pytest.mark.parametrize("failure", ["read", "save", "kernel"])
+def test_tuning_filesystem_errors(two_configs, tmp_path, monkeypatch, failure):
+    calls = []
+
+    def kernel(x, block):
+        calls.append(block)
+        if failure == "kernel":
+            raise OSError("kernel error")
+        return x + 3
+
+    def failed_publish(*args, **kwargs):
+        raise PermissionError("read-only cache")
+
+    if failure == "read":
+        root = tmp_path / "not-a-directory"
+        root.touch()
+        monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(root))
+    elif failure == "save":
+        monkeypatch.setattr(at, "atomic_output", failed_publish)
+
+    tuner = at.Autotuner(kernel, [], two_configs, do_bench=_once, cache_results=True)
+    x = torch.arange(5)
+    if failure == "kernel":
+        with pytest.raises(OSError, match="kernel error"):
+            tuner(x)
+        assert not tuner.cache and calls == [1]
+    else:
+        with pytest.warns(RuntimeWarning, match=f"cannot {failure}") as caught:
+            torch.testing.assert_close(tuner(x), x + 3)
+            torch.testing.assert_close(tuner(x), x + 3)
+        assert len(caught) == 1 and calls == [1, 2, 1, 1]
+    assert not list(tmp_path.rglob("*.json"))
 
 
 def test_portable_tuning_record_names(two_configs, tmp_path):
@@ -401,14 +466,14 @@ def test_total_oom_never_launches_unmeasured_winner(two_configs, tmp_path):
     with pytest.raises(at.TuningUnavailable):
         tuner(x)
     torch.testing.assert_close(x, torch.arange(5.0))
+    assert not tuner.cache
     tuner.fallback = AutotuneConfig(block=0)
     torch.testing.assert_close(tuner(x), torch.arange(5.0) + 1)
-    assert not tuner.cache and not list(tmp_path.rglob("*.json"))
+    assert list(tuner.cache.values()) == [tuner.fallback]
+    assert not list(tmp_path.rglob("*.json"))
 
 
-def test_clone_oom_backs_off_before_warmup(two_configs, monkeypatch, tmp_path):
-    now = 100.0
-    monkeypatch.setattr(at, "time", SimpleNamespace(monotonic=lambda: now))
+def test_clone_oom_fallback_is_process_local(two_configs, monkeypatch, tmp_path):
     events = []
     clone = at.clone_l2_rotate_inputs
 
@@ -420,23 +485,29 @@ def test_clone_oom_backs_off_before_warmup(two_configs, monkeypatch, tmp_path):
 
     monkeypatch.setattr(at, "clone_l2_rotate_inputs", limited)
     monkeypatch.setattr(at, "_gpu_warmup", lambda: events.append("warmup"))
-    tuner = at.Autotuner(
-        lambda x, block: x.add_(1),
-        [],
-        two_configs,
-        do_bench=_once,
-        cache_results=True,
-        fallback=AutotuneConfig(block=0),
-    )
-    # The OOM is injected, so CPU-only builds can exercise the same retry path.
+
+    def fresh():
+        return at.Autotuner(
+            lambda x, block: x.add_(1),
+            [],
+            two_configs,
+            do_bench=_once,
+            cache_results=True,
+            fallback=AutotuneConfig(block=0),
+        )
+
+    tuner = fresh()
     x = torch.zeros(4, device="cuda" if torch.cuda.is_available() else "cpu")
     for i in (1, 2):
         torch.testing.assert_close(tuner(x), torch.full_like(x, i))
-    assert events == ["clone"] and not tuner.cache and not list(tmp_path.rglob("*.json"))
-    now += at._OOM_RETRY_S + 1
-    torch.testing.assert_close(tuner(x), torch.full_like(x, 3))
+    assert events == ["clone"] and not list(tmp_path.rglob("*.json"))
+    assert tuner.resolve((x,), {}) is tuner.fallback
+    # A fresh tuner sharing the same disk cache must measure, not inherit the fallback.
+    other = fresh()
+    torch.testing.assert_close(other(x), torch.full_like(x, 3))
     assert events == ["clone", "clone"] + (["warmup"] if x.is_cuda else [])
-    assert tuner.cache
+    assert other.best_config in two_configs and list(tmp_path.rglob("*.json"))
+    assert tuner.resolve((x,), {}) is tuner.fallback
 
 
 def test_reduced_rotation_clones_once_without_persisting(two_configs, monkeypatch, tmp_path):
@@ -469,7 +540,7 @@ def test_reduced_rotation_clones_once_without_persisting(two_configs, monkeypatc
 def test_private_trials_preserve_aliases_and_reset_after_deferral(
     two_configs, monkeypatch, restore
 ):
-    monkeypatch.setattr(ac, "_active_pool", SimpleNamespace(poll=lambda sha: ("done", None)))
+    monkeypatch.setattr(ac, "_active_pool", SimpleNamespace(poll=lambda job: ("retry", None)))
     original = torch.arange(24.0).reshape(4, 6)
     view = original[:, 1::2]
     initial = original.clone()
@@ -568,9 +639,9 @@ def test_autotune_bench_loop_defers_and_retries(two_configs, monkeypatch):
     polls = []
     order = []
 
-    def poll(sha):
-        polls.append(sha)
-        return ("pending" if len(polls) == 1 else "done"), None
+    def poll(job):
+        polls.append(job.sha)
+        return ("pending" if len(polls) == 1 else "retry"), None
 
     monkeypatch.setattr(ac, "_active_pool", SimpleNamespace(poll=poll))
 
@@ -595,34 +666,42 @@ def test_autotune_bench_loop_defers_and_retries(two_configs, monkeypatch):
 
 
 @pytest.mark.parametrize("ready_late", [False, True], ids=["wedged", "ready_late"])
-def test_autotune_wedged_pool_falls_back_in_process(two_configs, monkeypatch, ready_late):
-    """A slow neighbor takes us past the deadline. Only a job still pending
-    when revisited should force the retry (and any further compiles) in-process."""
-
+def test_autotune_wedged_pool_falls_back_in_process(two_configs, monkeypatch, tmp_path, ready_late):
+    """A slow neighbor crosses the deadline. Only a still-pending job goes
+    local, and only for that artifact, not for the whole candidate."""
     now = 0.0
-    pool = SimpleNamespace(ready=False)
-    pool.poll = lambda sha: ("done" if pool.ready else "pending", None)
+    pool = ac.CompilePool(executor=object())
     monkeypatch.setattr(ac, "_active_pool", pool)
-    monkeypatch.setattr(at, "time", SimpleNamespace(monotonic=lambda: now))
-
+    monkeypatch.setattr(ac, "time", SimpleNamespace(monotonic=lambda: now))
+    path = tmp_path / "late.o"
     attempts = []
 
     def kernel(x, block):
         nonlocal now
-        attempts.append((block, ac.get_active_pool() is pool))
-        if block == 1 and len(attempts) == 1:
-            raise ac.CompilePending("e" * 64, "fake._compile_kernel")
+        assert ac.get_active_pool() is pool
+        attempts.append(block)
+        if len(attempts) == 1:
+            job = ac.Job(path, "fake._compile_kernel", future=Future())
+            raise ac.CompilePending(job.sha, job.qualname, job=job)
         if block == 2:
-            now += at._POOL_WEDGE_TIMEOUT_S + 1
-            pool.ready = ready_late
+            now += ac._JOB_TIMEOUT + 1
+            if ready_late:
+                path.write_bytes(b"ready")
+        elif len(attempts) == 3:
+            fallback = ac.offload(path, kernel, (), {})
+            assert (fallback is None) == ready_late
         return x + 1
 
-    tuner = at.Autotuner(kernel, [], two_configs, do_bench=_once)
+    def bench(fn, **kwargs):
+        fn()
+        # The deferred candidate wins, independent of completion order.
+        return [float(attempts[-1])] * 3
+
+    tuner = at.Autotuner(kernel, [], two_configs, do_bench=bench)
     x = torch.arange(4)
     with _no_compile_pending():
         torch.testing.assert_close(tuner(x), x + 1)
-    assert attempts[:-1] == [(1, True), (2, True), (1, ready_late)]
-    assert attempts[-1][1]  # the real call sees the enclosing pool again
+    assert attempts == [1, 2, 1, 1]
     assert set(tuner.configs_timings) == set(two_configs)
 
 
