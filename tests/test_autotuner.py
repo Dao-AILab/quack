@@ -132,7 +132,7 @@ def test_optional_scalar_keys_and_module_identity(two_configs, tmp_path):
     assert len(list(tmp_path.glob("*/kernel.autotune.json"))) == 3
 
 
-@pytest.mark.parametrize("failure", ["read", "save", "kernel"])
+@pytest.mark.parametrize("failure", ["read", "save", "invalid_root", "kernel"])
 def test_tuning_filesystem_errors(two_configs, tmp_path, monkeypatch, failure):
     calls = []
 
@@ -142,15 +142,21 @@ def test_tuning_filesystem_errors(two_configs, tmp_path, monkeypatch, failure):
             raise OSError("kernel error")
         return x + 3
 
-    def failed_publish(*args, **kwargs):
-        raise PermissionError("read-only cache")
+    def denied(*args, **kwargs):
+        raise PermissionError("cache access denied")
 
-    if failure == "read":
+    warning = f"cannot {failure}"
+    if failure == "invalid_root":
+        # POSIX reports ENOTDIR on read. Windows treats the record as missing
+        # and reports the invalid directory when creating the lock instead.
+        warning = "(?i)cannot (read|lock).*not-a-directory"
         root = tmp_path / "not-a-directory"
         root.touch()
         monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(root))
+    elif failure == "read":
+        monkeypatch.setattr(at.Path, "read_text", denied)
     elif failure == "save":
-        monkeypatch.setattr(at, "atomic_output", failed_publish)
+        monkeypatch.setattr(at, "atomic_output", denied)
 
     tuner = at.Autotuner(kernel, [], two_configs, do_bench=_once, cache_results=True)
     x = torch.arange(5)
@@ -159,7 +165,7 @@ def test_tuning_filesystem_errors(two_configs, tmp_path, monkeypatch, failure):
             tuner(x)
         assert not tuner.cache and calls == [1]
     else:
-        with pytest.warns(RuntimeWarning, match=f"cannot {failure}") as caught:
+        with pytest.warns(RuntimeWarning, match=warning) as caught:
             torch.testing.assert_close(tuner(x), x + 3)
             torch.testing.assert_close(tuner(x), x + 3)
         assert len(caught) == 1 and calls == [1, 2, 1, 1]
