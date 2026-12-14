@@ -23,7 +23,7 @@ The `[cu13]` extra is accepted for backward compatibility but adds no dependenci
 
 - H100, B200/B300, or RTX 50 GPU
 - CUDA toolkit 13.x
-- Python 3.12
+- Python 3.11+
 
 ## Kernels 🐥
 

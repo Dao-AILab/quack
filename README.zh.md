@@ -7,15 +7,7 @@
 ## 安装
 
 ```bash
-# 适用于 CUDA 12.9：
 pip install quack-kernels
-
-# 适用于 CUDA 13.x：
-pip install 'quack-kernels[cu13]' --extra-index-url https://download.pytorch.org/whl/cu132
-
-# 暂请勿使用 uv 安装 CUDA 13.x 版本：它可能会发生竞态，
-# 并以错误顺序安装 nvidia-cutlass-dsl[cu13] (NVIDIA/cutlass#3259)：
-# https://github.com/NVIDIA/cutlass/issues/3259
 
 # 可选：安装 NVIDIA 矩阵乘法启发式算法库以获取更优的未调优 GEMM 配置
 pip install 'quack-kernels[heuristics]'
@@ -24,11 +16,14 @@ pip install 'quack-kernels[heuristics]'
 pip install 'quack-kernels[jax]'
 ```
 
+QuACK **仅支持 CUDA 13**，不支持 CUDA 12。
+为保持向后兼容，仍可使用 `[cu13]` 额外依赖项（extra），但它不会安装任何额外依赖。
+
 ## 环境要求
 
 - H100、B200/B300 或 RTX 50 系列 GPU
-- CUDA Toolkit 12.9+
-- Python 3.12
+- CUDA Toolkit 13.x
+- Python 3.11+
 
 ## 算子列表 🐥
 
@@ -56,7 +51,7 @@ from quack.softmax_jax import softmax
 
 - [JAX 接口](docs/jax.md) —— 可选的 `jax` + `jax-tvm-ffi` 绑定，示例请参阅 `quack/softmax_jax.py`。
 
-[2025-07-10] 我们撰写了一篇详尽的[技术博客](media/2025-07-10-membound-sol.md)，介绍如何借助 [CuTe-DSL](https://docs.nvidia.com/cutlass/media/docs/pythonDSL/cute_dsl_general/dsl_introduction.html) 直接在 Python 的舒适体验中将受限于内存带宽（memory-bound）的算子性能优化至极致（speed-of-light）。
+[2025-07-10] 我们撰写了一篇详尽的[技术博客](media/2025-07-10-membound-sol.md)，介绍如何借助 [CuTe-DSL](https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/cute_dsl_general/dsl_introduction.html) 直接在 Python 的舒适体验中将受限于内存带宽（memory-bound）的算子性能优化至极致（speed-of-light）。
 
 ## 性能表现
 
@@ -77,12 +72,6 @@ from quack.softmax_jax import softmax
 ```bash
 pip install -e '.[dev]'
 pre-commit install
-
-# 适用于 CUDA 13.x：
-pip install 'quack-kernels[dev,cu13]' --extra-index-url https://download.pytorch.org/whl/cu132
-
-# 暂请勿使用 uv 安装 CUDA 13.x 版本；请改用 pip。
-# 详见 https://github.com/NVIDIA/cutlass/issues/3259
 ```
 
 ---
