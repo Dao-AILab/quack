@@ -2300,6 +2300,101 @@ class ColVecReduce(VecReduce):
                         gColVec[row_idx] = self._finalize(tuple(v[m] for v in vals_m))
 
 
+def _validate_column_index(sink_name, idx_op, epi_args):
+    idx = epi_args.get(idx_op.name)
+    if idx is None:
+        raise ValueError(f"sink '{sink_name}' requires the '{idx_op.name}' index operand")
+    if idx.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"'{idx_op.name}' must be int32 or int64, got {idx.dtype}")
+
+
+class ColVecReduceExclude(ColVecReduce):
+    """Reduce across N, skipping column idx[m] in each row without changing D.
+
+    Declare the integer ColVecLoad idx_op in extra_ops. ColVecSelect can share
+    the same staged indices. Out-of-range indices exclude nothing.
+    """
+
+    def __init__(self, name, idx_op: ColVecLoad, **kwargs):
+        super().__init__(name, **kwargs)
+        if not isinstance(idx_op, ColVecLoad):
+            raise ValueError("idx_op must be a ColVecLoad staging per-row column indices")
+        self.idx_op = idx_op
+
+    def config_key(self):
+        return (*super().config_key(), self.idx_op.cache_key())
+
+    @shape_only
+    def host_validate(self, value, *, epi_args, **_):
+        _validate_column_index(self.name, self.idx_op, epi_args)
+
+    def get_smem_tensor(self, gemm, params, storage_epi):
+        # We own the inter-warp reduction scratch (None if one warp spans N).
+        # ColVecLoad stages idx once; we and ColVecSelect read the same smem view.
+        scratch = super().get_smem_tensor(gemm, params, storage_epi)
+        return scratch, self.idx_op.get_smem_tensor(gemm, params, storage_epi)
+
+    @cute.jit
+    def begin(self, gemm, param, smem_tensor, ctx):
+        scratch, idx = smem_tensor
+        base = super().begin(gemm, param, scratch, ctx)
+        # Map each thread's fragment to CTA-local (row, col). idx[row] is a global
+        # column, so also keep the CTA's starting column for the comparison.
+        coord = ctx.partition_for_epilogue_fn(cute.make_identity_tensor((ctx.tile_M, ctx.tile_N)))
+        return (*base, coord, idx, ctx.tile_coord_mnkl[1] * ctx.tile_N)
+
+    @cute.jit
+    def begin_loop(self, gemm, state, epi_coord):
+        acc = super().begin_loop(gemm, state, epi_coord)
+        # Slice coord to the current (epi_m, epi_n) subtile; idx and offset stay CTA-wide.
+        coord, idx, offset = state[-3:]
+        return acc, coord[None, None, None, epi_coord[0], epi_coord[1]], idx, offset
+
+    @cute.jit
+    def _fold_excluding(self, gemm, state, frag, scale):
+        reduction, coord, idx, offset = state
+        if const_expr(self._mask_oob_active(gemm)):
+            acc, _, limit = reduction
+        else:
+            acc = reduction
+        for i in cutlass.range(cute.size(frag), unroll_full=True):
+            row, col = coord[i]
+            # Compare at full index width. Predicate the update (@P FADD for
+            # sums) rather than selecting the identity into a copy of frag.
+            keep = idx[row] != idx.element_type(offset + col)
+            if const_expr(self._mask_oob_active(gemm)):
+                keep = keep & (col < limit)
+            if keep:
+                s = scale[i] if const_expr(scale is not None) else None
+                acc[i] = self._op.fold_scalar(acc[i], frag[i], s, gemm.arch)
+
+    @cute.jit
+    def fn_sink_flush(self, gemm, state, frag, scale=None):
+        # On H100, both 128x192 pingpong and 256x192 cooperative hold 192
+        # accumulators per thread and spill with unconditional predication.
+        guard = (
+            gemm.acc_regs >= 192
+            if const_expr(hasattr(gemm, "acc_regs"))
+            else getattr(gemm, "pingpong", False)
+        )
+        if const_expr(guard):
+            # Check the few distinct row labels against the CTA's column range
+            # first, and keep the common no-hit fold free of index dependencies.
+            reduction, coord, idx, offset = state
+            hit = Boolean(False)
+            for i in cutlass.range(cute.size(frag), unroll_full=True):
+                row = coord[i][0]
+                hit = hit | (Uint32(Int32(idx[row]) - offset) < Uint32(gemm.cta_tile_shape_mnk[1]))
+            if hit:
+                self._fold_excluding(gemm, state, frag, scale)
+            else:
+                super().fn_sink_flush(gemm, reduction, frag, scale)
+        else:
+            # Smaller accumulator tiles have headroom: avoid a divergent branch and
+            # let the compiler schedule exponentials ahead of the index load.
+            self._fold_excluding(gemm, state, frag, scale)
+
+
 def _varlen_segmented_reduce(row_vals, cu_seqlens_m, tile_m_cta, combine="add", identity=0.0):
     """Graph-safe per-sequence fold of tile-row partials laid out at
     ``start[b] = cu_seqlens_m[b] // tile_m_cta + b`` (length ``tiles[b]``).
@@ -2898,12 +2993,8 @@ class GroupedColStatsBase(EpiOp):
     (row, group of ``group_cols`` N columns) with NO float atomics and NO
     per-subtile smem traffic. ``combine`` (class attribute) selects the fold:
     "add" (default, identity 0.0) or "max" (identity -inf: a TRUE max, never
-    clamped). "max" caveat: the prepass folds the raw accumulator fragment
-    with no OOB masking, so a ragged last N tile's OOB zeros (predicated
-    loads) would contaminate the max — keep the group span tile-divisible
-    (scaled_exp enforces this via its writer's host_validate).
-    The sweep folds each
-    thread's run into REGISTER accumulators — the register index is static:
+    clamped). The sweep folds each thread's run into REGISTER accumulators —
+    the register index is static:
     rows from the (compile-time) epi_m coordinate, groups by their
     thread-relative visit ORDINAL, which is compile-time per epi_n because
     each thread's per-subtile run lies in exactly one group. At prepass end
@@ -2932,6 +3023,10 @@ class GroupedColStatsBase(EpiOp):
 
     fn_port = "value"
     combine = "add"  # class attribute; "max" folds with fmax from a -inf identity
+    # May the last group contain fewer than group_cols valid columns? Opt in
+    # only if the op masks padding and can finalize a short group (e.g. max,
+    # unlike RMS over a fixed-width head). Groups still cannot cross CTA tiles.
+    allow_partial_group = False
 
     def _combine_op(self):
         return {"add": operator.add, "max": cute.arch.fmax}[self.combine]
@@ -2979,10 +3074,8 @@ class GroupedColStatsBase(EpiOp):
         """Validate the reduction-group geometry independently of optional
         consumers such as GroupedColStatsOut.
 
-        A group is a complete, globally aligned N interval. Both the CTA tile
-        and GEMM N must therefore contain an integer number of groups; silently
-        flooring either would merge a partial group into the wrong statistic
-        or finalize it with the wrong denominator.
+        Groups cannot straddle CTA tiles. A partial final group is only
+        valid if the op knows how to mask and finalize it.
         """
         if isinstance(value, int):
             group_cols = value
@@ -2995,11 +3088,9 @@ class GroupedColStatsBase(EpiOp):
             group_cols = value.shape[0]
         if group_cols <= 0:
             raise ValueError(f"'{self.name}': grouped-stats width must be positive")
-        if n % group_cols or tile_N % group_cols:
-            raise ValueError(
-                f"'{self.name}': stats group width {group_cols} must divide "
-                f"N={n} and tile_N={tile_N}"
-            )
+        if tile_N % group_cols or (not self.allow_partial_group and n % group_cols):
+            dims = f"tile_N={tile_N}" if self.allow_partial_group else f"N={n} and tile_N={tile_N}"
+            raise ValueError(f"'{self.name}': stats group width {group_cols} must divide {dims}")
 
     def param_fields(self):
         return [(self.name, object, None)]
@@ -3295,7 +3386,7 @@ class GroupedColStatsBase(EpiOp):
 class GroupedColStatsOut(EpiOp):
     """Companion gmem writer for a GroupedColStatsBase op: write the sibling's
     finalized per-(row, group) values (``stat_value``) to a
-    (l?, m, N/group_cols) buffer.
+    (l?, m, ceil(N/group_cols)) buffer.
 
     The sibling's smem contains raw per-warp_n partial planes after the prepass
     barrier. At the first main-phase subtile this op elects one flat writer per
@@ -3330,7 +3421,7 @@ class GroupedColStatsOut(EpiOp):
         descriptor = epi_args[self.stats_op.name]
         self.stats_op.host_validate(descriptor, n=n, tile_N=tile_N)
         width = self.stats_op._group_cols(descriptor)
-        inner = (m, n // width)
+        inner = (m, -(-n // width))
         expected = inner if varlen_m or batch is None else (batch, *inner)
         if tuple(value.shape) != expected:
             raise ValueError(f"'{self.name}': expected shape {expected}, got {tuple(value.shape)}")
@@ -3727,11 +3818,7 @@ class ColVecSelect(EpiOp):
 
     @shape_only
     def host_validate(self, value, *, m, n, tile_M, tile_N, batch, varlen_m, epi_args):
-        idx = epi_args.get(self.idx_op.name)
-        if idx is None:
-            raise ValueError(f"sink '{self.name}' requires the '{self.idx_op.name}' index operand")
-        if idx.dtype not in (torch.int32, torch.int64):
-            raise ValueError(f"'{self.idx_op.name}' must be int32 or int64, got {idx.dtype}")
+        _validate_column_index(self.name, self.idx_op, epi_args)
         expected = (m,) if varlen_m or batch is None else (batch, m)
         if tuple(value.shape) != expected:
             raise ValueError(
@@ -3741,11 +3828,7 @@ class ColVecSelect(EpiOp):
             raise ValueError(f"sink '{self.name}' must be float32, got {value.dtype}")
 
     def get_smem_tensor(self, gemm, params, storage_epi):
-        # The COMPANION's staged index vector (the smem field is declared by
-        # the companion; this is the same view its get_smem_tensor returns).
-        return getattr(storage_epi, f"s_{self.idx_op.name}").get_tensor(
-            cute.make_layout(gemm.cta_tile_shape_mnk[0])
-        )
+        return self.idx_op.get_smem_tensor(gemm, params, storage_epi)
 
     @cute.jit
     def begin(self, gemm, param, smem_tensor, ctx):

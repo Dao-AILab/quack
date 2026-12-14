@@ -57,6 +57,9 @@ guesses about vectorization.
   partials). Use ``transform="sq"`` for sum-of-squares (one fused FMA from a
   single fragment) or ``scaled=True`` for a binary product ``(val, scale)``
   so the fold is one fused ``fma(val, scale, acc)`` (never rounded on its own).
+  ``ColVecReduceExclude(name, idx_op=idx)`` skips one column per row. Declare
+  ``idx = ColVecLoad(...)`` in ``extra_ops`` and share it with ``ColVecSelect``
+  if you also need the selected values.
   ``outs={name: sink_op}`` is the general form for any sink op
   (e.g. OnlineLSEReduce's coupled (max, sum) accumulator).
 * PREPASS: ``prepass=fn2, prepass_outs=(names,)`` runs fn2 over the RAW

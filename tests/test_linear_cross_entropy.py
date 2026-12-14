@@ -8,6 +8,7 @@ from quack.linear_cross_entropy import (
     linear_cross_entropy_func_ref,
     scaled_exp_lce_supported,
     scaled_exp_linear_cross_entropy,
+    scaled_exp_linear_cross_entropy_fwd,
 )
 
 
@@ -56,7 +57,7 @@ def test_chunked_linear_cross_entropy(B_L, d, V, chunk_size, reduction, input_dt
 
 @pytest.mark.parametrize("use_scaled_exp", [False, True])
 @pytest.mark.parametrize("reduction", ["mean", "sum"])
-@pytest.mark.parametrize("V", [1536, 2048])  # tile_n1 192 / 256
+@pytest.mark.parametrize("V", [1536, 2048])  # full / partial final 192-column tile
 @pytest.mark.parametrize("d", [512, 768])  # dx/dw tile_N 256 / 192
 @pytest.mark.parametrize("B_L", [128, 600, 1024])  # single chunk / ragged padded / multi-chunk
 def test_scaled_exp_linear_cross_entropy(B_L, d, V, reduction, use_scaled_exp):
@@ -306,6 +307,60 @@ def test_scaled_exp_lce_dw_single_rounding():
     scaled_exp_linear_cross_entropy(x, w, target, chunk_size=128, reduction="sum").backward()
     expected = (x.float() / len(w)).to(w.dtype)
     torch.testing.assert_close(w.grad[1:], expected.expand_as(w.grad[1:]), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("tile_n,n", [(128, 256), (192, 384), (256, 512), (192, 128), (192, 256)])
+def test_scaled_exp_nontarget_guard(tile_n, n):
+    # Each target dominates its row. Including even one target in the sum
+    # destroys the tiny loss. Exercise every column, including partial tiles.
+    torch.manual_seed(42)
+    x = torch.eye(n, dtype=torch.bfloat16, device="cuda")
+    y = torch.randperm(n, device=x.device)
+    w = 24 * x[y.argsort()]
+    _require_scaled_exp(x, w, 128, "sum")
+    loss, dx, dw = scaled_exp_linear_cross_entropy_fwd(x, w, y, 128, tile_n1=tile_n)
+    # X is the identity, so dW is dZ.T and every entry is known analytically.
+    other = torch.exp(torch.tensor(-24.0, device=x.device, dtype=torch.float64))
+    mass = (n - 1) * other
+    dz = torch.ones_like(x, dtype=torch.float64) * (other / (1 + mass))
+    dz[torch.arange(n, device=x.device), y] = -mass / (1 + mass)
+    torch.testing.assert_close(loss.double(), mass.log1p().expand(n), atol=0, rtol=1e-5)
+    torch.testing.assert_close(dw.double(), dz.T, atol=0, rtol=1e-2)
+    torch.testing.assert_close(dx.double(), dz @ w.double(), atol=0, rtol=1e-2)
+
+
+@pytest.mark.parametrize("vocab,gap", [(256, 100), (384, 100), (512, 100), (256, 75)])
+def test_scaled_exp_target_tile_rebase(vocab, gap):
+    # At gap=100 the unrebased target overflows. At 75 the other entries
+    # in the target tile remain representable, so we check their rescaling too.
+    x = torch.ones(1, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.zeros(vocab, 256, device=x.device, dtype=x.dtype)
+    w[0, 0] = gap
+    w.requires_grad_()
+    _require_scaled_exp(x, w, 128, "sum")
+    y = torch.full((1,), vocab - 1, device=x.device, dtype=torch.long)
+    loss = scaled_exp_linear_cross_entropy(x, w, y, chunk_size=128, reduction="sum")
+    ref = linear_cross_entropy_func_ref(x.double(), w.double(), None, y, reduction="sum")
+    torch.testing.assert_close(loss.double(), ref, atol=1e-5, rtol=0)
+    for grad, expected in zip(torch.autograd.grad(loss, (x, w)), torch.autograd.grad(ref, (x, w))):
+        torch.testing.assert_close(grad, expected, atol=1e-36, rtol=1e-2)
+
+
+def test_scaled_exp_negative_ragged_vocab():
+    # Three N tiles (last partial), four lanes in the glue reduction. A zero
+    # padding logit would dominate the max; a zero padding exponent makes 0*inf.
+    x = torch.ones(1, 256, device="cuda", dtype=torch.bfloat16)
+    w = torch.zeros(512, 256, device=x.device, dtype=x.dtype)
+    w[:, 0] = -128
+    w.requires_grad_()
+    _require_scaled_exp(x, w, 128, "sum")
+    y = torch.full((1,), len(w) - 1, device=x.device, dtype=torch.long)
+    loss = scaled_exp_linear_cross_entropy(x, w, y, chunk_size=128, reduction="sum")
+    ref = linear_cross_entropy_func_ref(x.double(), w.double(), None, y, reduction="sum")
+    torch.testing.assert_close(loss.double(), ref, atol=1e-5, rtol=0)
+    (dw,) = torch.autograd.grad(loss, w)
+    (dw_ref,) = torch.autograd.grad(ref, w)
+    torch.testing.assert_close(dw, dw_ref, atol=0, rtol=1e-2)
 
 
 def test_scaled_exp_lce_out_of_range_target():

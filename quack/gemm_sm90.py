@@ -298,9 +298,10 @@ class GemmSm90(GemmTmaBase):
         self.num_ab_load_warps = 1 if not self.gather_A else 4
         self.ab_load_warp_id = self.mma_warp_groups * 4
 
-        regs_per_thread = math.prod(self.cta_tile_shape_mnk[:2]) // (
+        self.acc_regs = math.prod(self.cta_tile_shape_mnk[:2]) // (
             math.prod(self.atom_layout_mnk) * self.num_threads_per_warp_group
         )
+        regs_per_thread = self.acc_regs
         if self.fp8_slow_accum:
             regs_per_thread *= 2
         if self.mma_is_rs:

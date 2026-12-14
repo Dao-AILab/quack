@@ -11,7 +11,9 @@ import functools
 
 import pytest
 from quack.epilogue.ops import (
+    ColVecLoad,
     ColVecReduce,
+    ColVecReduceExclude,
     OnlineLSEReduce,
     RowVecReduce,
     Scalar,
@@ -1696,6 +1698,50 @@ _rawmax_row_nooob_mod = gemm_epilogue(
 )(_cache_config_epi_fn)
 
 
+_omit = ColVecLoad("omit")
+
+
+@gemm_epilogue(
+    reduces={
+        "lo": ColVecReduceExclude("lo", idx_op=_omit, combine="min"),
+        "hi": ColVecReduceExclude("hi", idx_op=_omit, combine="max"),
+        "ss": ColVecReduceExclude("ss", idx_op=_omit, scaled=True),
+    },
+    extra_ops=(_omit,),
+)
+def _exclude_epi(acc):
+    return {"D": acc, "lo": acc, "hi": acc, "ss": (acc, acc)}
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_epi_mod_colvec_exclude(dtype):
+    # Exact negative integer logits: both extrema can change, and zero is not
+    # a valid replacement for the excluded column in either min or max.
+    m, n, k = 128, 240, 64
+    a = torch.ones(m, k, device="cuda", dtype=torch.bfloat16) / k
+    b = -torch.arange(1, n + 1, device="cuda", dtype=a.dtype)[:, None].expand(n, k).contiguous()
+    idx = torch.arange(m, device="cuda", dtype=dtype)
+    idx[:6] = torch.tensor([0, 127, 128, n - 1, n, -1], device=a.device, dtype=dtype)
+    if dtype == torch.int64:
+        idx[6] = 2**32 + 127  # low 32 bits alone would exclude the first tile's min
+    d = torch.empty(m, n, device=a.device, dtype=a.dtype)
+    out = {name: torch.empty(m, 2, device=a.device) for name in ("lo", "hi", "ss")}
+    _exclude_epi.gemm(
+        a, b, d, epi_args=dict(omit=idx, **out), tile_M=128, tile_N=128, cluster_M=1, cluster_N=1
+    )
+    ref = a.float() @ b.float().T
+    torch.testing.assert_close(d.float(), ref, atol=0, rtol=0)
+    masked = idx[:, None] == torch.arange(n, device=a.device)[None, :]
+    for name, identity, reduce in [
+        ("lo", math.inf, torch.amin),
+        ("hi", -math.inf, torch.amax),
+        ("ss", 0.0, torch.sum),
+    ]:
+        vals = (ref.square() if name == "ss" else ref).masked_fill(masked, identity)
+        expected = torch.stack([reduce(t, dim=1) for t in vals.split(128, dim=1)], dim=1)
+        torch.testing.assert_close(out[name], expected, atol=0, rtol=0)
+
+
 def test_epi_mod_max_reduce_ragged_oob():
     """Raw (signed) max reduces on ragged tiles: the OOB accumulator zeros
     (predicated loads) must be masked to the -inf fold identity — an
@@ -2532,7 +2578,8 @@ def test_epi_mod_scaled_exp_prepass_stats_out():
     _rel_check(D.unflatten(-1, (-1, tile_N)), e_ref, "D")
 
 
-def test_epi_mod_scaled_exp_target():
+@pytest.mark.parametrize("n", [512, 456])
+def test_epi_mod_scaled_exp_target(n):
     """scaled_exp_target_epi: the two-phase stable-exp epilogue composed with
     the target-logit ColVecSelect — the raw f32 accumulator at each row's
     target column (the linear-CE glue's exact Zy, no per-row dot recompute)
@@ -2542,11 +2589,14 @@ def test_epi_mod_scaled_exp_target():
     _skip_unless_acc_prepass()
     device = "cuda"
     torch.random.manual_seed(42)
-    m, n, k, tile_N = 256, 512, 96, 128
+    m, k, tile_N = 256, 96, 128
     A = torch.randn((m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
     B = torch.randn((n, k), device=device, dtype=torch.bfloat16)
+    if n % tile_N:
+        # A zero-filled OOB logit must neither win the max nor enter the sum.
+        A[:, 0], B[:, 0] = 1, -128
     D = torch.empty((m, n), device=device, dtype=torch.bfloat16)
-    n_tiles = n // tile_N
+    n_tiles = -(-n // tile_N)
     sum_exp = torch.empty((m, n_tiles), device=device, dtype=torch.float32)
     max_log2_out = torch.empty_like(sum_exp)
     target = torch.randint(0, n, (m,), device=device, dtype=torch.int64)
@@ -2573,12 +2623,13 @@ def test_epi_mod_scaled_exp_target():
     )
 
     x = torch.einsum("mk,nk->mn", A.float(), B.float())
-    xt = x.unflatten(-1, (-1, tile_N))
+    xt = torch.nn.functional.pad(x, (0, n_tiles * tile_N - n), value=-math.inf)
+    xt = xt.unflatten(-1, (-1, tile_N))
     max_log2_ref = torch.round(xt.amax(-1) * LOG2E)
     e_ref = torch.exp2(xt * LOG2E - max_log2_ref[..., None])
     assert torch.equal(max_log2_out, max_log2_ref)
     _rel_check(sum_exp, e_ref.sum(-1), "sum_exp", tol=2e-3)
-    _rel_check(D.unflatten(-1, (-1, tile_N)), e_ref, "D")
+    _rel_check(D, e_ref.flatten(1)[:, :n], "D")
     zy_ref = x.gather(-1, target.clamp(min=0).unsqueeze(-1)).squeeze(-1)
     valid = target >= 0
     err = (target_logit[valid] - zy_ref[valid]).abs().max().item()

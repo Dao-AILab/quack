@@ -10,12 +10,14 @@ from torch.amp import custom_fwd, custom_bwd
 
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 from quack.cross_entropy import cross_entropy, cross_entropy_fwd_out
 from quack.cute_dsl_utils import get_device_capacity
-from quack.epilogue.scaled_exp import scaled_exp_target_epi
+from quack.epilogue.scaled_exp import LOG2E, scaled_exp_nontarget_epi, scaled_exp_nontarget_full_epi
 from quack.epilogue.library import identity_epi, lse_target_epi
 from quack.epilogue.frontend import gemm_epilogue
+from quack.epilogue.ops import ColVecLoad
 from quack.gemm_interface import gemm, gemm_add, gemm_add_inplace
 from quack.linear import linear_fwd_convert_type
 from quack.operand_transform import a_transform
@@ -228,9 +230,9 @@ class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
 # replaces the row kernel's dlogits materialization with per-(row, n-tile)
 # pow2 offsets carried OUTSIDE the E matrix:
 #
-#   gemm1  scaled_exp_target_epi: E = bf16(2^(z*log2e - k)) with
+#   gemm1  scaled_exp_nontarget_epi: E = bf16(2^(z*log2e - k)) with
 #          k = rne(rowtilemax*log2e) per (row, tile_n1 n-tile), plus the
-#          sum_exp partials, the k offsets themselves, and the exact fp32
+#          non-target sum_exp partials, the k offsets themselves, and the exact fp32
 #          target logit Zy (ColVecSelect) — logits never stored.
 #   glue   (Triton): loss, the in-place target fix of E, ONE
 #          (V/64, M) strip u = 2^(k - k_r), v = 2^{k_r} e^{-L} (per row),
@@ -258,14 +260,35 @@ def _lce_dw_scale(x, u):
     return x * u
 
 
-@gemm_epilogue()
+@gemm_epilogue(ops={"v": ColVecLoad("v")})
 def _lce_vscale_epi(acc, v):
     """Per-row fp32 v = grad_scale * 2^{k_r} e^{-L}, fused into the dx store."""
     return {"D": acc * v}
 
 
-LN2 = math.log(2.0)
-_LN2 = tl.constexpr(LN2)
+_LN2 = tl.constexpr(math.log(2.0))
+_LOG2E = tl.constexpr(LOG2E)
+
+
+@triton.jit
+def _lce_fix_target(E_row, k_row, y, valid, V, k_r, other_sum, TILE_N: tl.constexpr):
+    tile = y // TILE_N
+    ky = tl.load(k_row + tile, mask=valid, other=0.0)
+    # All warps must read the old ky before any warp overwrites it below.
+    tl.debug_barrier()
+    # E_y = -other_sum / u_y can overflow even though p_y - 1 is bounded.
+    # If 1/u_y > 2^100, fold u_y into this tile's other entries and set
+    # k_y = k_r. The strip then uses u_y = 1: u*E is unchanged off target
+    # and the target correction is simply -other_sum.
+    if valid & (k_r - ky > 100.0):
+        offs = tl.arange(0, triton.next_power_of_2(TILE_N))
+        cols = tile * TILE_N + offs
+        other = (offs < TILE_N) & (cols < V) & (cols != y)
+        frag = tl.load(E_row + cols, mask=other, other=0.0).to(tl.float32)
+        tl.store(E_row + cols, frag * tl.exp2(ky - k_r), mask=other)
+        tl.store(k_row + tile, k_r)
+        ky = k_r
+    tl.store(E_row + y, -other_sum * tl.exp2(k_r - ky), mask=valid)
 
 
 @triton.jit
@@ -281,7 +304,6 @@ def _lce_glue_row(
     v_ptr,
     xs_ptr,
     scale_ptr,
-    M,
     T,
     D,
     V,
@@ -297,10 +319,11 @@ def _lce_glue_row(
     offs_t = tl.arange(0, BLOCK_T)
     mt = offs_t < T
     se = tl.load(sum_exp_ptr + i * T + offs_t, mask=mt, other=0.0)
-    k = tl.load(max_log2_ptr + i * T + offs_t, mask=mt, other=0.0)
-    k_r = tl.max(tl.where(mt, k, float("-inf")), 0)  # k can be negative (true max)
-    denom = tl.sum(se * tl.exp2(k - k_r), 0)
-    L = k_r * _LN2 + tl.log(denom)
+    # Padding must also have zero scale: if k_r is very negative, a padded
+    # k=0 would contribute 0 * exp2(-k_r) = 0 * inf to the sum below.
+    k = tl.load(max_log2_ptr + i * T + offs_t, mask=mt, other=float("-inf"))
+    k_r = tl.max(k, 0)
+    other_sum = tl.sum(se * tl.exp2(k - k_r), 0)
     y = tl.load(target_ptr + i)
     ignored = y == ignore_index
     # An out-of-range non-ignored label skips the E[i, y] target fix (which would
@@ -311,12 +334,15 @@ def _lce_glue_row(
     # same fp32 accumulator value E was computed from. Not written for ignored
     # or out-of-range rows; never read when not valid.
     Zy = tl.load(zy_ptr + i, mask=valid, other=0.0)
-    tl.store(loss_ptr + i, tl.where(valid, L - Zy, tl.where(ignored, 0.0, float("nan"))))
+    # Keep the non-target mass separate: both L - Zy and p_y - 1 can round to
+    # zero for confident predictions. For tiny p_y use L - Zy to avoid overflow.
+    target_exp = tl.exp2(Zy * _LOG2E - k_r)
+    denom = other_sum + target_exp
+    L = k_r * _LN2 + tl.log(denom)
+    ce = tl.where(target_exp >= other_sum, libdevice.log1p(other_sum / target_exp), L - Zy)
+    tl.store(loss_ptr + i, tl.where(valid, ce, tl.where(ignored, 0.0, float("nan"))))
     tl.store(kr_ptr + i, k_r)
-    # target fix: E[i, y] = (p_y - 1) / s, cancellation in fp32
-    ky = tl.load(max_log2_ptr + i * T + y // TILE_N1, mask=valid, other=0.0)
-    fix = (tl.exp(Zy - L) - 1.0) * tl.exp(L - ky * _LN2)
-    tl.store(E_ptr + i * V + y, fix.to(tl.bfloat16), mask=valid)
+    _lce_fix_target(E_ptr + i * V, max_log2_ptr + i * T, y, valid, V, k_r, other_sum, TILE_N1)
     # Use the shifted sum directly instead of undoing the log and row shift in L.
     v = tl.where(valid, 1.0 / denom, tl.where(ignored, 0.0, float("nan")))
     if HAS_SCALE:
@@ -337,6 +363,7 @@ def _lce_glue_strip(
     strip_ptr,
     M,
     T,
+    num_strips,
     REP: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_T: tl.constexpr,
@@ -356,9 +383,12 @@ def _lce_glue_strip(
     k_r = tl.load(kr_ptr + offs_m, mask=mm, other=0.0)
     u2 = tl.exp2(k - k_r[:, None]).to(tl.bfloat16)  # exact pow2
     u2t = tl.trans(u2)  # (BLOCK_T, BLOCK_M)
-    smask = mt[:, None] & mm[None, :]
+    # A partial last N tile has fewer than REP valid 64-column strips.
     for r in tl.static_range(REP):
-        tl.store(strip_ptr + (offs_t[:, None] * REP + r) * M + offs_m[None, :], u2t, mask=smask)
+        rows = offs_t[:, None] * REP + r
+        tl.store(
+            strip_ptr + rows * M + offs_m[None, :], u2t, mask=(rows < num_strips) & mm[None, :]
+        )
 
 
 def lce_glue(
@@ -378,20 +408,23 @@ def lce_glue(
 ):
     """Fused Triton glue between gemm1 and the two strip-transform grad GEMMs.
     Per chunk of M rows it turns the epilogue's raw emissions — the k offsets
-    (max_log2_out, integer-valued in log2 units), the sum_exp partials, and
+    (max_log2_out, integer-valued in log2 units), the non-target sum_exp partials, and
     the exact fp32 target logits Zy (ColVecSelect) — into everything the grad
     GEMMs consume:
 
-      loss[i] = L_i - Zy_i                       (0 for ignored rows)
-      E[i, y_i] = (e^{Zy-L} - 1) * e^{L - k_y ln2}   (the target fix, in place)
+      a_i = exp(Zy_i) / 2^k_r
+      b_i = sum_{j != y_i} exp(z_ij) / 2^k_r
+      loss[i] = log1p(b_i / a_i)                      (0 for ignored rows)
+      E[i, y_i] = -b_i * 2^(k_r - k_y)               (the target fix, in place)
       strip[v64, i] = 2^(k[i, v64 // REP] - k_r[i])  (exact pow2)
-      v[i] = grad_scale * 2^{k_r} * e^{-L}       (0 for ignored rows)
-      xs = bf16(v * x)                           (the dw GEMM's B operand)
+      v[i] = grad_scale / (a_i + b_i)                 (0 for ignored rows)
+      xs = bf16(v * x)                               (the dw GEMM's B operand)
 
     Exactness: k and Zy are READ from the epilogue, not re-derived — there is
     no rounding convention to match, and the target-fix term uses the same
     accumulation E came from. exp2 of the integer-valued (k - k_r) is an
-    exact power of two. The glue never touches W.
+    exact power of two. For very small target-tile scales the glue rebases
+    that tile of E and its max_log2 entry in place. It never touches W.
 
     ignore_index: rows with target == ignore_index get loss = 0 and v = 0 —
     the zero v kills the dx row through the colvec epilogue and the row's dw
@@ -422,7 +455,6 @@ def lce_glue(
         v_row,
         xs if xs is not None else v_row,
         grad_scale if grad_scale is not None else v_row,
-        M,
         T,
         D,
         V,
@@ -443,6 +475,7 @@ def lce_glue(
             strip,
             M,
             T,
+            V // 64,
             REP=tile_n1 // 64,
             BLOCK_M=BM,
             BLOCK_T=BT,
@@ -450,24 +483,12 @@ def lce_glue(
         )
 
 
-def _pick_tile_n1(V: int) -> Optional[int]:
-    # gemm1's tile_N is the k-offset granularity: it must divide V (the
-    # sum_exp/k partials are per full tile) and be a multiple of 64 (the
-    # strip is m64-resolved). 192 measured best at Llama vocab/d; 256 covers
-    # V % 192 != 0 (e.g. 32000), 128 the rest (e.g. 151936).
-    for tile_n1 in (192, 256, 128, 64):
-        if V % tile_n1 == 0:
-            return tile_n1
-    return None
-
-
 def scaled_exp_lce_supported(
     x: Tensor, weight: Tensor, chunk_size: Optional[int], reduction: str
 ) -> bool:
     """Eligibility for the scaled-exp pipeline: SM90 hardware and SM90 dispatch
-    (the A-transform RS mainloop), bf16 compute, V % 128 (the dw strip GEMM's tile_M over the
-    vocab dim), a tile_n1 divisor of V, and 128-divisible chunks (the dx
-    strip GEMM's tile_M over rows; a ragged last chunk is padded)."""
+    (the A-transform RS mainloop), bf16 compute, and 128-divisible vocab and
+    chunk sizes for the dW and dX strip GEMMs. A short last chunk is padded."""
     if not (x.is_cuda and weight.is_cuda) or reduction not in ("mean", "sum"):
         return False
     if chunk_size is None or chunk_size % 128 != 0:
@@ -479,7 +500,7 @@ def scaled_exp_lce_supported(
     V, d = weight.shape
     if x.shape[-1] != d or x.stride(-1) != 1 or weight.stride(-1) != 1:
         return False
-    if V % 128 != 0 or d % 8 != 0 or _pick_tile_n1(V) is None:
+    if V % 128 != 0 or d % 8 != 0:
         return False
     # The dispatch arch (QUACK_ARCH-aware) must be SM90 too: under QUACK_ARCH=120 on
     # an H100 the GEMMs below would build SM120 kernels, which reject the clusters
@@ -510,10 +531,10 @@ def scaled_exp_linear_cross_entropy_fwd(
     V = weight.shape[0]
     device = x.device
     if tile_n1 is None:
-        tile_n1 = _pick_tile_n1(V)
-    assert tile_n1 is not None and V % tile_n1 == 0 and tile_n1 % 64 == 0
+        tile_n1 = 192
+    assert tile_n1 > 0 and tile_n1 % 64 == 0  # one scale per 64 vocabulary columns
     assert V % 128 == 0 and chunk_size % 128 == 0 and M > 0
-    T = V // tile_n1
+    T = -(-V // tile_n1)
     rk = V // 64
     num_chunks = -(-M // chunk_size)
     r = M - (num_chunks - 1) * chunk_size  # last chunk rows, in (0, chunk_size]
@@ -548,6 +569,8 @@ def scaled_exp_linear_cross_entropy_fwd(
         target_last = torch.full((r_pad,), ignore_index, device=device, dtype=target.dtype)
         target_last[:r].copy_(target[M - r :])
 
+    # Specialize on the host: full tiles compile out both MaxLog2 tail masks.
+    epi = scaled_exp_nontarget_epi if V % tile_n1 else scaled_exp_nontarget_full_epi
     g1_pingpong = tile_n1 <= 208  # pingpong hides the two-phase epilogue
     tile_n2 = 192 if d % 192 == 0 else 256  # dx/dw strip GEMM tile_N over d
     for i in range(num_chunks):
@@ -563,7 +586,7 @@ def scaled_exp_linear_cross_entropy_fwd(
         sum_exp_c, kk_c, zy_c, v_c = sum_exp[:n_rows], kk[:n_rows], zy[:n_rows], v_row[:n_rows]
         strip_c = strip_last if last else strip
         xs_c = xs[:n_rows] if need_dw else None
-        scaled_exp_target_epi.gemm(
+        epi.gemm(
             x_c,
             weight,
             mE,
