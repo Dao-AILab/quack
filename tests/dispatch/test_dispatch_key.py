@@ -4,6 +4,8 @@ native and Python encoders agree token for token."""
 
 from __future__ import annotations
 
+import warnings
+
 import pytest
 import torch
 from quack.dispatch.runtime import OPS
@@ -158,7 +160,11 @@ def test_key_is_stable_within_a_class_and_changes_across_classes():
     assert fingerprint(_key_args(ins=[g(48, 32).to_sparse(), g(32, 96), g(96)])) is None
     assert fingerprint(_key_args(ins=[g(48, 32).as_subclass(_Odd), g(32, 96), g(96)])) is None
     assert fingerprint(_key_args(eps=torch.tensor(0.5, device="cuda"))) is None
-    nested = torch.nested.nested_tensor([torch.zeros(2), torch.zeros(3)])  # no shape to ask
+    # A strided nested tensor is a plain torch.Tensor with layout torch.strided that raises on
+    # .shape/.stride() (no shape to ask); a jagged one is a subclass and would not test this.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "The PyTorch API of nested tensors", UserWarning)
+        nested = torch.nested.nested_tensor([torch.zeros(2), torch.zeros(3)])
     assert fingerprint(_key_args(opt=nested)) is None and op.py_key(*_key_args(opt=nested)) is None
     assert fingerprint(_key_args(ins=[torch.nn.Parameter(g(48, 32)), g(32, 96), g(96)]))
     # Exact values: True is not 1, -0.0 is not 0.0, and nan is itself.
