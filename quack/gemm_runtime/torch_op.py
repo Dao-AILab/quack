@@ -41,6 +41,7 @@ import torch
 from cutlass import Int32
 from torch.utils._python_dispatch import _disable_current_modes
 
+from quack.autotuner import TuningUnavailable
 from quack.cute_dsl_utils import get_device_capacity
 from quack.gemm_config import (
     GemmConfig,
@@ -459,7 +460,7 @@ def _cold_resolve_config(
                 split_k_mode=split_k_mode_i,
             )
             return (*_cfg_to_tuple(cfg_win), int(sk_win)), True
-        except Exception as exc:
+        except (TuningUnavailable, torch.OutOfMemoryError, MemoryError) as exc:
             warnings.warn(
                 f"quack: trace-time autotuning fell back to default config ({exc})",
                 RuntimeWarning,

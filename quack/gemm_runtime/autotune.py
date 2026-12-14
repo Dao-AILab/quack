@@ -10,11 +10,8 @@ gets tuning for free; ``mod.gemm_tuned(...)`` is the method form.
 
 Mechanics that make the generic path work with the Autotuner:
 
-* One ``Autotuner`` per (mod semantic digest, epi-arg name set, has-C): the
-  Autotuner derives its cache key and its L2-rotate clone sets from TOP-LEVEL
-  named tensor kwargs, so ``epi_args`` is flattened into explicit kwargs and
-  the wrapper carries a synthetic ``__signature__`` naming them (a dict value
-  would neither key nor clone — every bench replay would share one buffer).
+* Flatten epi and transform operands into top-level keyword arguments so
+  the tuner keys on each tensor's metadata. Host operands supply epi_host_key.
 * ``mod_digest`` rides ``key=`` so editing the epilogue fn body invalidates
   in-memory AND disk tuning caches; the wrapper ``__name__`` embeds it so the
   ``<fn>.autotune.json`` files stay human-attributable.
@@ -22,12 +19,8 @@ Mechanics that make the generic path work with the Autotuner:
   callers allocate them at the sweep's worst case (``sink_arg_shapes``) and
   the wrapper slices per config, so one buffer serves every tile size. The
   winning slice is returned in ``TunedModGemm.sinks``.
-* mod.gemm validation errors (ValueError/TypeError) are rewrapped into
-  RuntimeError: the bench loop only converts RuntimeError/MemoryError into an
-  inf timing, and a config a prune rule missed must not abort the sweep.
-* Scalar epi args do not enter the tuning key (only tensor metadata does):
-  tile choice is insensitive to scalar VALUES, and mod.gemm re-plans per
-  metadata on the real call anyway.
+* Reject only known tile/operand mismatches. Other validation errors
+  propagate instead of silently excluding a candidate.
 
 varlen_m/gather_A tune through this path (cu_seqlens_m/A_idx are top-level
 tensor kwargs, so they key and clone like any operand); swap_ab rides
@@ -45,13 +38,12 @@ candidate tiles). Not supported (yet): split_k.
 from __future__ import annotations
 
 from dataclasses import replace
-import inspect
 from functools import partial
 from typing import NamedTuple, Optional
 
 import torch
 
-from quack.autotuner import AutotuneConfig, Autotuner
+from quack.autotuner import AutotuneConfig, Autotuner, ConfigRejected, TuningUnavailable
 from quack.cute_dsl_utils import get_device_capacity, get_device_multiprocessor_count
 from quack.dsl.static import is_static, to_static
 from quack.gemm_config import (
@@ -647,18 +639,16 @@ def select_valid_config(
     raise ValueError(f"No valid GemmConfig found for m={m_chk}, n={n_chk} on device capacity {cap}")
 
 
-def _gemm_mn(A, B, b_kn):
-    n = B.shape[-1] if b_kn else B.shape[-2]
-    m = A.shape[-2] if A.ndim == 3 else A.shape[0]
-    return m, n
-
-
-def _lead(A, A_idx, m_gemm, cu_seqlens_k=None):
-    """(batch?, m) lead shape matching EpiMod._lead_shape (m_gemm already
-    accounts for gather)."""
+def _gemm_shape(A, B, b_kn, A_idx, cu_seqlens_k, transform_a):
+    """Output leading dimensions and N, before epilogue-specific packing."""
+    # For packed weights B is a blob. Its trailing dims describe a cell, not N.
+    n = transform_a.padded_n(B) if transform_a is not None else None
+    if n is None:
+        n = B.shape[-1] if b_kn else B.shape[-2]
+    m = A_idx.shape[0] if A_idx is not None and cu_seqlens_k is None else A.shape[-2]
     if cu_seqlens_k is not None:
-        return (cu_seqlens_k.shape[0] - 1, m_gemm)
-    return (A.shape[0], m_gemm) if A.ndim == 3 else (m_gemm,)
+        return (cu_seqlens_k.shape[0] - 1, m), n
+    return ((A.shape[0], m) if A.ndim == 3 else (m,)), n
 
 
 def _sink_slice(buf, shape):
@@ -718,66 +708,68 @@ def _slice_sinks(mod, epi_args, config, lead, n_gemm, blockscaled=False, num_seq
     return views
 
 
-def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
-    kwargs = named_args | kwargs
+def _mod_constraints(mod, transform_a, kwargs):
+    """Use the same operand, sink and layout constraints for pruning and fallback."""
     A, B = kwargs["A"], kwargs["B"]
-    n_full = transform_a.padded_n(B) if transform_a is not None else None
     cap = get_device_capacity(A.device)[0]
     A_idx = kwargs.get("A_idx")
     cu_seqlens_m = kwargs.get("cu_seqlens_m")
     cu_seqlens_k = kwargs.get("cu_seqlens_k")
     varlen_m = cu_seqlens_m is not None
     varlen_k = cu_seqlens_k is not None
-    m_gemm, n_gemm = _gemm_mn(A, B, kwargs.get("b_kn", False))
-    if A_idx is not None and not varlen_k:
-        m_gemm = A_idx.shape[0]
+    b_kn = kwargs.get("b_kn", False)
+    lead, n_gemm = _gemm_shape(A, B, b_kn, A_idx, cu_seqlens_k, transform_a)
     num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
-    lead = _lead(A, A_idx, m_gemm, cu_seqlens_k=cu_seqlens_k)
     active_sinks = tuple(
         name
         for name, op in mod.sinks.items()
         if not getattr(op, "optional", False) or kwargs.get(name) is not None
     )
     caller_sinks = {name: kwargs[name] for name in active_sinks if kwargs.get(name) is not None}
-    b_kn_call = kwargs.get("b_kn", False)
     blockscaled = kwargs.get("SFA") is not None
     sfd, sfd_col, sfd_min_tile_n = active_sfd_flags(mod, kwargs)
+    constraints = dict(
+        device_capacity=cap,
+        lead=lead,
+        num_seqs=num_seqs,
+        gather_A=A_idx is not None,
+        varlen_m=varlen_m,
+        varlen_k=varlen_k,
+        blockscaled=blockscaled,
+        packed_out=has_packed_fp4_out(kwargs.get(name) for name in ("D", *mod.outputs)),
+        b_kn=b_kn,
+        sfd=sfd,
+        sfd_col=sfd_col,
+        sfd_min_tile_n=sfd_min_tile_n,
+        active_sinks=active_sinks,
+        caller_sinks=caller_sinks,
+        operands=kwargs,
+    )
+    return lead[-1], n_gemm, constraints
+
+
+def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
+    kwargs = named_args | kwargs
+    m, n, constraints = _mod_constraints(mod, transform_a, kwargs)
+    n_full = n if transform_a is not None and transform_a.owned_fmt is not None else None
     return [
         conf
         for conf in configs
         if config_valid(
             conf.kwargs["config"],
-            device_capacity=cap,
             match_device_capacity=True,
             mod=mod,
             transform_a=transform_a,
             n_full=n_full,
-            m=m_gemm,
-            n=n_gemm,
-            lead=lead,
-            num_seqs=num_seqs,
-            gather_A=A_idx is not None,
-            varlen_m=varlen_m,
-            varlen_k=varlen_k,
-            blockscaled=blockscaled,
-            packed_out=has_packed_fp4_out(kwargs.get(name) for name in ("D", *mod.outputs)),
-            b_kn=b_kn_call,
-            sfd=sfd,
-            sfd_col=sfd_col,
-            sfd_min_tile_n=sfd_min_tile_n,
+            m=m,
+            n=n,
             allow_tma_gather=True,
-            active_sinks=active_sinks,
-            caller_sinks=caller_sinks,
-            operands=kwargs,
+            **constraints,
         )
     ]
 
 
 def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
-    sink_allocs = {
-        n: op.sink_alloc_shape for n, op in mod.sinks.items() if hasattr(op, "sink_alloc_shape")
-    }
-
     def fn(
         A=None,
         B=None,
@@ -801,33 +793,20 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
         **epi_flat,  # epi args by name + transform operands as ta__<name>
     ):
         c = config
-        m_gemm, n_gemm = _gemm_mn(A, B, b_kn)
-        if transform_a is not None and transform_a.padded_n(B) is not None:
-            n_gemm = transform_a.padded_n(B)  # B is the repacked blob
-        if A_idx is not None and cu_seqlens_k is None:
-            m_gemm = A_idx.shape[0]
-        lead = _lead(A, A_idx, m_gemm, cu_seqlens_k=cu_seqlens_k)
-        num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
-        epi_args = {}
-        for name in epi_names:
-            v = epi_flat[name]
-            alloc = sink_allocs.get(name)
-            if alloc is not None and isinstance(v, torch.Tensor):
-                folds_m = getattr(mod.sinks.get(name), "folds_m", False)
-                cta_tile_m = cta_tile_shape_m(
-                    c.tile_m, c.cluster_m, c.device_capacity, SFA is not None
-                )
-                v = _sink_slice(
-                    v,
-                    alloc(
-                        lead,
-                        n_gemm,
-                        cta_tile_m,
-                        c.tile_n,
-                        num_seqs=num_seqs if folds_m else None,
-                    ),
-                )
-            epi_args[name] = v
+        epi_args = {name: epi_flat[name] for name in epi_names}
+        sinks = {}
+        if mod.sinks:
+            lead, n = _gemm_shape(A, B, b_kn, A_idx, cu_seqlens_k, transform_a)
+            sinks = _slice_sinks(
+                mod,
+                epi_args,
+                c,
+                lead,
+                n,
+                blockscaled=SFA is not None,
+                num_seqs=None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1,
+            )
+            epi_args.update(sinks)
         dyn = c.is_dynamic_persistent or dynamic_scheduler
         # SM90 dynamic-persistent scheduling consumes a semaphore; a fresh
         # zeros(1) per call is the gemm_interface pattern (under the CUDA-graph
@@ -838,80 +817,49 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
         B_pass, bkn_pass = B, b_kn
         if c.swap_ab and not b_kn:
             B_pass, bkn_pass = B.mT, True  # swap_ab requires B given (k, n)
-        try:
-            A_pass = A
-            if transform_a is not None and transform_a.needs_operands:
-                # per-config bundle: the strip views bake this config's tiles
-                # (a geometry mismatch with the caller's strips raises here —
-                # pre-compile — and benches as inf)
+        A_pass = A
+        if transform_a is not None and transform_a.needs_operands:
+            from quack.operand_transform.kinds import StripGeometryError
+
+            try:
                 A_pass = transform_a.bundle(
                     A, {n: epi_flat[f"ta__{n}"] for n in ta_names}, c.tile_m, c.tile_k
                 )
-            plan = mod.gemm(
-                A_pass,
-                B_pass,
-                D,
-                C,
-                epi_args=epi_args,
-                tile_M=c.tile_m,
-                tile_N=c.tile_n,
-                tile_K=None if SFA is not None else c.tile_k,
-                cluster_M=c.cluster_m,
-                cluster_N=c.cluster_n,
-                pingpong=c.pingpong,
-                is_dynamic_persistent=dyn,
-                max_swizzle_size=c.max_swizzle_size,
-                num_warps=c.num_warps,
-                tile_count_semaphore=sem,
-                cu_seqlens_m=cu_seqlens_m,
-                cu_seqlens_k=cu_seqlens_k,
-                A_idx=A_idx,
-                SFA=SFA,
-                SFB=SFB,
-                bs_format_a=bs_format_a,
-                bs_format_b=bs_format_b,
-                concat_layout=concat_layout,
-                b_kn=bkn_pass,
-                swap_ab=c.swap_ab,
-                use_tma_gather=c.use_tma_gather,
-                transform_a=transform_a,
-                transform_sf=transform_sf,
-            )
-            return plan, c
-        except (ValueError, TypeError, AssertionError) as e:
-            # The bench loop only maps RuntimeError/MemoryError to an inf
-            # timing; a config the prune missed must not abort the sweep.
-            raise RuntimeError(f"config {c} rejected: {e}") from e
+            except StripGeometryError as exc:
+                raise ConfigRejected(str(exc)) from exc
+        plan = mod.gemm(
+            A_pass,
+            B_pass,
+            D,
+            C,
+            epi_args=epi_args,
+            tile_M=c.tile_m,
+            tile_N=c.tile_n,
+            tile_K=None if SFA is not None else c.tile_k,
+            cluster_M=c.cluster_m,
+            cluster_N=c.cluster_n,
+            pingpong=c.pingpong,
+            is_dynamic_persistent=dyn,
+            max_swizzle_size=c.max_swizzle_size,
+            num_warps=c.num_warps,
+            tile_count_semaphore=sem,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=A_idx,
+            SFA=SFA,
+            SFB=SFB,
+            bs_format_a=bs_format_a,
+            bs_format_b=bs_format_b,
+            concat_layout=concat_layout,
+            b_kn=bkn_pass,
+            swap_ab=c.swap_ab,
+            use_tma_gather=c.use_tma_gather,
+            transform_a=transform_a,
+            transform_sf=transform_sf,
+        )
+        return TunedModGemm(plan, c, sinks)
 
     fn.__name__ = f"mod_{mod._ident}"
-    kw = inspect.Parameter.KEYWORD_ONLY
-    params = [
-        inspect.Parameter(n, kw, default=None)
-        for n in (
-            "A",
-            "B",
-            "D",
-            "C",
-            "mod_digest",
-            "cu_seqlens_m",
-            "cu_seqlens_k",
-            "A_idx",
-            "SFA",
-            "SFB",
-            "bs_format_a",
-            "bs_format_b",
-            "config",
-        )
-    ]
-    params.append(inspect.Parameter("b_kn", kw, default=False))
-    params.append(inspect.Parameter("dynamic_scheduler", kw, default=False))
-    params.append(inspect.Parameter("concat_layout", kw, default=None))
-    params.append(inspect.Parameter("transform_digest", kw, default=None))
-    params.append(inspect.Parameter("transform_sf", kw, default=None))
-    params.append(inspect.Parameter("epi_host_key", kw, default=None))
-    params.extend(inspect.Parameter(f"ta__{n}", kw, default=None) for n in ta_names)
-    params.extend(inspect.Parameter(n, kw, default=None) for n in epi_names)
-    fn.__signature__ = inspect.Signature(params)
     return fn
 
 
@@ -975,12 +923,14 @@ def tuned_mod_gemm(
     transform_a=None,
     transform_sf=None,
     transform_operands=None,
+    resolve_only=False,
 ):
     """Autotuned ``mod.gemm``: sweep the arch's config space on the first call
     per (mod, tensor metadata), then run the winner (warm calls replay through
     mod.gemm's own plan cache). Reduce-sink buffers in ``epi_args`` must be
     allocated at the sweep's worst case — see ``sink_arg_shapes``. Returns
-    TunedModGemm(plan, config, sinks) with the winning config's sink views."""
+    TunedModGemm(plan, config, sinks) with the winning config's sink views.
+    Synthetic trace-time callers request only the config via resolve_only."""
     if transform_a is not None:
         from quack.operand_transform.host import as_transform_mod
 
@@ -997,7 +947,7 @@ def tuned_mod_gemm(
     tuner = _get_tuner(
         mod, epi_names, C is not None, A.device, transform_a, ta_names, non_tensor_epi_key
     )
-    plan, best = tuner(
+    kwargs = dict(
         A=A,
         B=B,
         D=D,
@@ -1019,21 +969,23 @@ def tuned_mod_gemm(
         **{f"ta__{k}": v for k, v in (transform_operands or {}).items()},
         **epi_args,
     )
-    m_gemm, n_gemm = _gemm_mn(A, B, b_kn)
-    if transform_a is not None and transform_a.padded_n(B) is not None:
-        n_gemm = transform_a.padded_n(B)
-    if A_idx is not None and cu_seqlens_k is None:
-        m_gemm = A_idx.shape[0]
-    return TunedModGemm(
-        plan,
-        best,
-        _slice_sinks(
+    try:
+        best = tuner.resolve((), kwargs).kwargs["config"]
+    except TuningUnavailable:
+        if resolve_only:
+            raise  # trace-time selection owns its fallback
+        m, n, constraints = _mod_constraints(mod, transform_a, kwargs)
+        best = select_valid_config(
             mod,
-            epi_args,
-            best,
-            _lead(A, A_idx, m_gemm, cu_seqlens_k=cu_seqlens_k),
-            n_gemm,
-            SFA is not None,
-            num_seqs=None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1,
-        ),
-    )
+            A.device,
+            m,
+            n,
+            A=A,
+            B=B,
+            transform_a=transform_a,
+            allow_oversized_sinks=True,
+            **constraints,
+        )
+    if resolve_only:
+        return best
+    return tuner.fn(**kwargs, config=best)

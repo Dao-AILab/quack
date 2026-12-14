@@ -1,6 +1,7 @@
 import pytest
 import torch
 
+import quack.autotuner as at
 from quack.autotuner import AutotuneConfig, _gpu_warmup
 
 
@@ -24,19 +25,265 @@ def test_tuning_results_go_to_their_own_cache_dir(monkeypatch, tmp_path):
     between machines but keeps tuning results per run: they are written
     without the kernel cache's per-key locks, by renaming over existing files,
     which concurrent readers on shared storage can see as missing."""
-    from pathlib import Path
 
-    from quack.autotuner import FileCacheManager
+    def tune():
+        configs = [AutotuneConfig(block=b) for b in (1, 2)]
+        tuner = at.Autotuner(torch_add, [], configs, do_bench=_once, cache_results=True)
+        x = torch.arange(5)
+        torch.testing.assert_close(tuner(x), x + 1)
+
+    def torch_add(x, block):
+        return x + 1
 
     kernels, tuning = tmp_path / "kernels", tmp_path / "tuning"
     monkeypatch.setenv("QUACK_CACHE_DIR", str(kernels))
     monkeypatch.delenv("QUACK_AUTOTUNE_CACHE_DIR", raising=False)
-    assert Path(FileCacheManager("K1").put("{}", "t.autotune.json")).parent == kernels / "K1"
+    tune()
+    (first,) = kernels.glob("*/torch_add.autotune.json")
+    digest = first.parent.name
+    assert len(digest) == 64 and bytes.fromhex(digest).hex() == digest
 
     monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tuning))
-    path = Path(FileCacheManager("K2").put("{}", "t.autotune.json"))
-    assert path.parent == tuning / "K2" and path.read_text() == "{}"
-    assert not (kernels / "K2").exists()
+    tune()
+    (second,) = tuning.glob("*/torch_add.autotune.json")
+    assert first.read_text() == second.read_text()
+
+
+@pytest.fixture
+def two_configs(monkeypatch, tmp_path):
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("QUACK_FORCE_CACHE_UPDATE", raising=False)
+    monkeypatch.setattr(at, "_gpu_warmup", lambda: None)
+    return [AutotuneConfig(block=b) for b in (1, 2)]
+
+
+def _once(fn, **kwargs):
+    fn()
+    return [1.0] * 3
+
+
+def test_tensor_kwargs_participate_in_key(two_configs):
+    # Mod epilogues accept arbitrary operand names. Neither a synthetic
+    # signature nor a change in the main input is needed to trigger a miss.
+    def kernel(x, block, **operands):
+        return x + operands["bias"]
+
+    tuner = at.Autotuner(kernel, [], two_configs, do_bench=_once)
+    x = torch.arange(8).view(2, 4)
+    for bias in (torch.arange(4), torch.arange(2).view(2, 1)):
+        torch.testing.assert_close(tuner(x, bias=bias), x + bias)
+    assert len(tuner.cache) == 2
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_private_trials_preserve_aliases_and_reset_after_deferral(
+    two_configs, monkeypatch, restore
+):
+    from quack.cache import async_compile as ac
+
+    class Pool:
+        def poll(self, sha):
+            return "done", None
+
+    monkeypatch.setattr(ac, "_active_pool", Pool())
+    original = torch.arange(24.0).reshape(4, 6)
+    view = original[:, 1::2]
+    initial = original.clone()
+    calls = []
+
+    def kernel(x, *, acc, block):
+        assert x.untyped_storage().data_ptr() == acc.untyped_storage().data_ptr()
+        assert acc.stride() == view.stride() and acc.storage_offset() == view.storage_offset()
+        calls.append((block, acc is view))
+        torch.testing.assert_close(x, initial)
+        acc.add_(1)
+        if len(calls) == 1:
+            raise ac.CompilePending("a" * 64, "after_write")
+
+    def bench(fn, **kwargs):
+        fn()
+        if restore:
+            fn()  # restore_value resets every invocation, not just every config
+        return [float(calls[-1][0])] * 3
+
+    tuner = at.Autotuner(
+        kernel, [], two_configs, do_bench=bench, restore_value=["acc"] if restore else None
+    )
+    assert tuner.resolve((original,), {"acc": view}) == two_configs[0]
+    assert calls[0] == (1, False) and calls[1] == (2, False) and calls[-1] == (1, False)
+    torch.testing.assert_close(original, initial)
+    tuner(original, acc=view)
+    assert sum(real for _, real in calls) == 1
+    initial[:, 1::2].add_(1)
+    torch.testing.assert_close(original, initial)
+
+
+def test_nested_tuning_keeps_each_sweeps_inputs(two_configs):
+    visited = []
+
+    def kernel(x, block):
+        visited.append((x.numel(), block))
+        if x.numel() == 3 and block == 1:
+            for n in (1, 2):  # warm and cold reentry on the same tuner
+                inner = torch.arange(n)
+                torch.testing.assert_close(tuner(inner), inner + 1)
+        return x + 1
+
+    tuner = at.Autotuner(kernel, [], two_configs, do_bench=_once)
+    tuner(torch.zeros(1, dtype=torch.long))
+    x = torch.arange(3)
+    torch.testing.assert_close(tuner(x), x + 1)
+    assert [b for n, b in visited if n == 3] == [1, 2, 1]
+    assert len(tuner.cache) == 3
+
+
+def test_two_threads_share_one_decision_not_inputs(two_configs):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    start = Barrier(2)
+    measured = []
+
+    def bench(fn, **kwargs):
+        measured.append(1)
+        return _once(fn)
+
+    tuner = at.Autotuner(lambda x, block: x.add_(1), [], two_configs, do_bench=bench)
+
+    def run(i):
+        x = torch.full((5,), i)
+        start.wait(timeout=10)
+        return tuner(x)
+
+    with ThreadPoolExecutor(2) as threads:
+        for i, out in enumerate(threads.map(run, range(2))):
+            torch.testing.assert_close(out, torch.full_like(out, i + 1))
+    assert len(measured) == 2
+
+
+@pytest.mark.parametrize("graph", [False, True])
+@pytest.mark.parametrize("failure", ["oom", "nonfinite", "reject", "bug"])
+def test_trial_outcome_controls_disk_reuse(two_configs, tmp_path, monkeypatch, graph, failure):
+    calls = []
+    x = torch.arange(4.0)
+
+    def kernel(x, block):
+        calls.append(block)
+        if block == 1:
+            if failure == "oom":
+                raise torch.OutOfMemoryError("trial")
+            if failure == "reject":
+                raise at.ConfigRejected("unsupported tile")
+            if failure == "bug":
+                raise RuntimeError("unexpected")
+        return x * 2
+
+    def timer(fn, **kwargs):
+        fn()
+        return [float("nan") if calls[-1] == 1 else 1.0] * 3
+
+    def rotate(fn, args, kwargs, extra_kwargs, **kw):
+        return timer(lambda: fn(*args[0], **kwargs[0], **extra_kwargs))
+
+    monkeypatch.setattr(at, "bench_cuda_graph_l2_rotate", rotate)
+    monkeypatch.setattr(at, "pick_l2_rotate_count", lambda *a, **kw: 2)
+
+    def fresh():
+        return at.Autotuner(
+            kernel, [], two_configs, do_bench=None if graph else timer, cache_results=True
+        )
+
+    tuner = fresh()
+    if failure == "bug":
+        with pytest.raises(RuntimeError, match="unexpected"):
+            tuner(x)
+        assert not tuner.cache and not list(tmp_path.rglob("*.json"))
+        return
+    torch.testing.assert_close(tuner(x), x * 2)
+    assert calls == [1, 2, 2] and tuner.best_config == two_configs[1]
+    calls.clear()
+    torch.testing.assert_close(fresh()(x), x * 2)
+    assert calls == ([2] if failure == "reject" else [1, 2, 2])
+    if failure == "reject":
+        record = next(tmp_path.rglob("*.json"))
+        record.write_text('{"configs_timings": [["block: 1", [Infinity, Infinity, Infinity]]]}')
+        calls.clear()
+        torch.testing.assert_close(fresh()(x), x * 2)
+        assert calls == [1, 2, 2]
+
+
+def test_total_oom_never_launches_unmeasured_winner(two_configs, tmp_path):
+    x = torch.arange(5.0)
+
+    def kernel(x, block):
+        x.add_(1)
+        if block:
+            raise torch.OutOfMemoryError("trial")
+        return x
+
+    tuner = at.Autotuner(kernel, [], two_configs, do_bench=_once, cache_results=True)
+    with pytest.raises(at.TuningUnavailable):
+        tuner(x)
+    torch.testing.assert_close(x, torch.arange(5.0))
+    tuner.fallback = AutotuneConfig(block=0)
+    torch.testing.assert_close(tuner(x), torch.arange(5.0) + 1)
+    assert not tuner.cache and not list(tmp_path.rglob("*.json"))
+
+
+def test_clone_oom_backs_off_before_warmup(two_configs, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    now = 100.0
+    monkeypatch.setattr(at, "time", SimpleNamespace(monotonic=lambda: now))
+    events = []
+    clone = at.clone_l2_rotate_inputs
+
+    def limited(*args, **kwargs):
+        events.append("clone")
+        if len(events) == 1:
+            raise torch.OutOfMemoryError("inputs")
+        return clone(*args, **kwargs)
+
+    monkeypatch.setattr(at, "clone_l2_rotate_inputs", limited)
+    monkeypatch.setattr(at, "_gpu_warmup", lambda: events.append("warmup"))
+    tuner = at.Autotuner(
+        lambda x, block: x.add_(1),
+        [],
+        two_configs,
+        do_bench=_once,
+        cache_results=True,
+        fallback=AutotuneConfig(block=0),
+    )
+    x = torch.zeros(4, device="cuda")
+    for i in (1, 2):
+        torch.testing.assert_close(tuner(x), torch.full_like(x, i))
+    assert events == ["clone"] and not tuner.cache and not list(tmp_path.rglob("*.json"))
+    now += at._OOM_RETRY_S + 1
+    torch.testing.assert_close(tuner(x), torch.full_like(x, 3))
+    assert events == ["clone", "clone", "warmup"] and tuner.cache
+
+
+def test_reduced_rotation_clones_once_without_persisting(two_configs, monkeypatch, tmp_path):
+    sizes = []
+    clone = at.clone_l2_rotate_inputs
+
+    def limited(args, kwargs, n, **kw):
+        sizes.append(n)
+        if n > 1:
+            raise torch.OutOfMemoryError("rotation")
+        return clone(args, kwargs, n, **kw)
+
+    def rotate(fn, args, kwargs, extra_kwargs, **kw):
+        assert len(args) == 1
+        torch.testing.assert_close(args[0][0], torch.arange(5.0))
+        return _once(lambda: fn(*args[0], **kwargs[0], **extra_kwargs))
+
+    monkeypatch.setattr(at, "clone_l2_rotate_inputs", limited)
+    monkeypatch.setattr(at, "pick_l2_rotate_count", lambda *a, **kw: 4)
+    monkeypatch.setattr(at, "bench_cuda_graph_l2_rotate", rotate)
+    tuner = at.Autotuner(lambda acc, block: acc.add_(1), [], two_configs, cache_results=True)
+    torch.testing.assert_close(tuner(torch.arange(5.0)), torch.arange(5.0) + 1)
+    assert sizes == [4, 1] and not list(tmp_path.rglob("*.json"))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -130,7 +377,8 @@ def test_autotune_bench_loop_defers_and_retries(monkeypatch):
 
 
 @pytest.mark.skipif(not __import__("torch").cuda.is_available(), reason="_gpu_warmup needs a GPU")
-def test_autotune_wedged_pool_falls_back_in_process(monkeypatch):
+@pytest.mark.parametrize("ready_late", [False, True])
+def test_autotune_wedged_pool_falls_back_in_process(monkeypatch, ready_late):
     """A sha that never resolves must not hang the sweep: past the attempt
     cap the config is benched with the pool suppressed (in-process compile),
     so autotuning always terminates.
@@ -142,17 +390,21 @@ def test_autotune_wedged_pool_falls_back_in_process(monkeypatch):
 
     class _WedgedPool:
         def poll(self, sha):
-            return "pending", None  # never completes
+            return ("done" if ready_late else "pending"), None
 
     monkeypatch.setattr(async_compile, "_active_pool", _WedgedPool())
-    monkeypatch.setattr(at, "_POOL_WEDGE_TIMEOUT_S", 0.2)
+    # Other candidates finished after this deadline. Only a job that's
+    # actually still pending should force the in-process retry.
+    monkeypatch.setattr(at, "_POOL_WEDGE_TIMEOUT_S", -1.0)
 
     benched = []
+    attempts = []
 
     def kernel(x, block: int = 0):
-        # Defer as long as a pool is visible; succeed once suppressed.
-        if block == 1 and get_active_pool() is not None:
-            raise CompilePending("e" * 64, "fake._compile_kernel")
+        if block == 1:
+            attempts.append(get_active_pool() is not None)
+            if len(attempts) == 1:
+                raise CompilePending("e" * 64, "fake._compile_kernel")
         benched.append(block)
 
     tuner = Autotuner(
@@ -164,7 +416,8 @@ def test_autotune_wedged_pool_falls_back_in_process(monkeypatch):
     import torch
 
     tuner(torch.empty(4, device="cuda"))
-    assert benched.count(1) == 1  # eventually ran, via suppress_pool
+    assert attempts[:2] == [True, ready_late]
+    assert benched.count(1) == 1
     assert len(tuner.configs_timings) == 2
 
 

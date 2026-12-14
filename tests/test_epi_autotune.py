@@ -40,9 +40,36 @@ def small_space(monkeypatch, tmp_path):
     return cfgs
 
 
-def test_tuned_mod_gemm_matches_explicit(small_space):
+@pytest.fixture(params=[False, True], ids=["private", "clone_oom"])
+def clone_oom(request, monkeypatch):
+    def oom(*a, **kw):
+        raise torch.OutOfMemoryError("private inputs")
+
+    if request.param:
+        monkeypatch.setattr("quack.autotuner.clone_l2_rotate_inputs", oom)
+    return request.param
+
+
+def test_plain_gemm_accumulates_once(small_space, monkeypatch, clone_oom):
+    from quack.autotuner import AutotuneConfig
+    from quack.gemm_interface import gemm_tuned
+
+    monkeypatch.setattr(gemm_tuned, "cache", {})
+    monkeypatch.setattr(gemm_tuned, "configs", [AutotuneConfig(config=c) for c in small_space])
+    a = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn_like(a).mT
+    storage = torch.randn(256, 272, device="cuda", dtype=torch.float32)
+    out = storage[:, 8:-8]
+    ref = storage.clone()
+    ref[:, 8:-8] += a.float() @ b.float()
+    gemm_tuned(a, b, out, C=out)
+    torch.testing.assert_close(storage, ref, rtol=1e-4, atol=1e-4)
+    assert bool(gemm_tuned.cache) != clone_oom
+
+
+def test_tuned_mod_gemm_matches_explicit(small_space, clone_oom):
     """Winner output is bitwise-equal to an explicit mod.gemm at the same
-    config; sink buffers sized worst-case get sliced per config."""
+    config; reduce sink buffers sized worst-case get sliced per config."""
     device = "cuda"
     torch.random.manual_seed(40)
     l, m, n, k = 2, 512, 1536, 736
@@ -55,9 +82,21 @@ def test_tuned_mod_gemm_matches_explicit(small_space):
     assert shapes == {"sqsum": (l, m, (n + 127) // 128)}  # min tile_N in the space
     sqsum = torch.empty(shapes["sqsum"], device=device, dtype=torch.float32)
 
-    res = tuned_mod_gemm(
-        rms_fused, A, B, D, epi_args=dict(weight=weight, premult=premult, sqsum=sqsum)
-    )
+    args = dict(weight=weight, premult=premult, sqsum=sqsum)
+    if not clone_oom:
+        # A trace-time caller only wants a config. Even the winning config
+        # must not launch on its original outputs or worst-case sink buffer.
+        for buf in (D, premult, sqsum):
+            buf.fill_(42)
+        picked = tuned_mod_gemm(rms_fused, A, B, D, epi_args=args, resolve_only=True)
+        for buf in (D, premult, sqsum):
+            torch.testing.assert_close(buf, torch.full_like(buf, 42))
+
+    res = tuned_mod_gemm(rms_fused, A, B, D, epi_args=args)
+    if clone_oom:
+        assert not next(iter(epi_autotune._MOD_TUNERS.values())).cache
+    else:
+        assert res.config == picked
     n_tiles = (n + res.config.tile_n - 1) // res.config.tile_n
     assert res.sinks["sqsum"].shape == (l, m, n_tiles)
 
@@ -174,11 +213,11 @@ def test_tuned_value_transform(small_space):
     assert _tuner_halve_a.semantic_digest in key
 
 
-def test_tuned_w4_transform(small_space):
+def test_tuned_w4_transform(small_space, clone_oom):
     """A layout-owning transform tunes: config_ok prunes pingpong, the blob
     crosses as B, and the winner matches the dequant reference."""
-    if _cap() != 9:
-        pytest.skip("W4 transforms are SM90-only")
+    if _cap() not in (9, 12):
+        pytest.skip("W4 transforms require SM90 or SM120")
     from quack.operand_transform.formats import W4_FORMATS
 
     device = "cuda"
@@ -192,8 +231,9 @@ def test_tuned_w4_transform(small_space):
     act = torch.randn(m, k, device=device, dtype=torch.bfloat16)
     D = torch.empty(m, n, device=device, dtype=torch.bfloat16)
     res = tuned_mod_gemm(
-        _tuner_ident_epi, act, blob, D, epi_args={}, transform_a="int4", transform_sf=sfb
+        _tuner_ident_epi, act, blob, D, epi_args={}, b_kn=True, transform_a="int4", transform_sf=sfb
     )
+    assert bool(next(iter(epi_autotune._MOD_TUNERS.values())).cache) != clone_oom
     assert not res.config.pingpong  # config_ok pruned the pingpong candidate
     ref = act.float() @ wd.float().t()
     assert (D.float() - ref).abs().max().item() < 2e-2 * ref.abs().max().item()

@@ -292,11 +292,11 @@ High-level GEMM APIs default to `tuned=True` because tile/cluster/swap choices s
 Four mechanics in [`quack/autotuner.py`](../quack/autotuner.py) and [`quack/gemm_runtime/autotune.py`](../quack/gemm_runtime/autotune.py) exist for concrete correctness and measurement reasons:
 
 1. **L2-cold rotated CUDA-graph sweeps (`clone_l2_rotate_inputs`)**: benchmarking one buffer in a loop measures L2-hit latency rather than DRAM-cold throughput and biases toward small tiles. Pre-allocating rotated clones once per shape and rotating inside a CUDA graph removes both host enqueue overhead and artificial L2 residency, while overlapping cold compiles with the async-compile pool (`CompilePending` rotation).
-2. **Synthetic `inspect.Signature` in `tuned_mod_gemm`**: `Autotuner` keys and L2-clones only top-level named tensor parameters; a dict kwarg would share one buffer across replays. Flattening `epi_args` and `transform_operands` into explicit keyword-only parameters gives every tensor first-class keying and L2 rotation.
+2. **Flat operands in `tuned_mod_gemm`**: `Autotuner` keys on every top-level tensor, including those received through `**kwargs`. Flattening `epi_args` and `transform_operands` gives each tensor its own metadata in the key without generating a synthetic Python signature.
 3. **Worst-case sink allocation + per-config slicing (`sink_arg_shapes` / `_sink_slice`)**: reduce sinks are sized by `ceil(N / tile_n)` or `ceil(M / cta_tile_m)`. Allocating once at the sweep's minimum tile sizes and slicing per candidate config lets one buffer serve all configs.
-4. **Device capability in `key` (`dev_added`) and `UntypedStorage` CPU backup on OOM**:
-   - `self.cache` is probed *before* `prune_configs`, and disk caches may be shared across machines/GPUs. Stamping `get_device_capacity(arg.device)` once on the first CUDA tensor across `args`/`kwargs` (`dev_added`) prevents cross-arch collisions while keeping the hot key loop cheap.
-   - If L2 cloning OOMs at extreme sizes, `_bench` falls back to `do_bench` directly on caller tensors—which would corrupt live `out`/`D` on in-place accumulation (`add_to_output`, `C is out`). Because GPU HBM is already full, `Autotuner` snapshots writable output storage (`out`/`D`, deduplicated by `data_ptr()` via `seen_ptrs`) to **CPU host RAM** via `UntypedStorage` and restores it in `finally:`—using zero extra GPU memory, preserving arbitrary views, and avoiding autograd version-counter bumps.
+4. **Device capability and [private trial inputs](autotune_design.md)**:
+   - `self.cache` is probed *before* `prune_configs`, and disk caches may be shared across machines/GPUs. Stamping `get_device_capacity(arg.device)` once on the first CUDA tensor across `args`/`kwargs` prevents cross-arch collisions while keeping the hot key loop cheap.
+   - Trials run on copies that preserve values, views and aliases (`C is out`). If rotating sets don't fit, retry with one private set. If even that fails, fall back to the op's validated default without benchmarking on caller buffers. Neither degraded measurements nor heuristic fallbacks are persisted.
 
 ---
 

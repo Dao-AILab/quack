@@ -21,21 +21,16 @@ import hashlib
 import os
 import pickle
 import sys
-import tempfile
 import time
 import warnings
 from collections import namedtuple
-from getpass import getuser
 from pathlib import Path
-
-if sys.platform == "win32":
-    import quack.cache._filelock as fcntl
-else:
-    import fcntl
 
 import cutlass
 import cutlass.cute as cute
 import tvm_ffi
+
+from quack.cache.disk import FileLock, atomic_output, get_cache_path, key_digest
 
 # `quack.cache` (the package itself) holds the mutable runtime flags as a
 # single source of truth; reads happen via attribute access on `_state` so we
@@ -46,15 +41,6 @@ import quack.cache as _state  # noqa: E402  (intentional partial-import; see __i
 EXPORT_FUNC_NAME = "func"
 LOCK_TIMEOUT = 60
 CacheInfo = namedtuple("CacheInfo", ["hits", "misses", "maxsize", "currsize"])
-
-
-def get_cache_path() -> Path:
-    if _state.CACHE_DIR is not None:
-        cache_dir = Path(_state.CACHE_DIR)
-    else:
-        cache_dir = Path(tempfile.gettempdir()) / getuser() / "quack_cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    return cache_dir
 
 
 def _hash_source_dir(h, root: Path) -> None:
@@ -117,43 +103,7 @@ def _disk_key(obj):
 
 
 def _key_to_hash(key: tuple) -> str:
-    return hashlib.sha256(pickle.dumps(_disk_key(key))).hexdigest()
-
-
-# ---------------------------------------------------------------------------
-# File locking
-# ---------------------------------------------------------------------------
-
-
-class FileLock:
-    """Advisory file lock using fcntl.flock with timeout."""
-
-    def __init__(self, lock_path: Path, exclusive: bool, timeout: float = 15):
-        self.lock_path = lock_path
-        self.exclusive = exclusive
-        self.timeout = timeout
-        self._fd: int = -1
-
-    def __enter__(self) -> "FileLock":
-        flags = os.O_WRONLY | os.O_CREAT if self.exclusive else os.O_RDONLY | os.O_CREAT
-        lock_type = fcntl.LOCK_EX if self.exclusive else fcntl.LOCK_SH
-        self._fd = os.open(str(self.lock_path), flags)
-        deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
-            try:
-                fcntl.flock(self._fd, lock_type | fcntl.LOCK_NB)
-                return self
-            except OSError:
-                time.sleep(0.1)
-        os.close(self._fd)
-        self._fd = -1
-        raise RuntimeError(f"Timed out waiting for lock: {self.lock_path}")
-
-    def __exit__(self, *exc) -> None:
-        if self._fd >= 0:
-            fcntl.flock(self._fd, fcntl.LOCK_UN)
-            os.close(self._fd)
-            self._fd = -1
+    return key_digest(pickle.dumps(_disk_key(key)))
 
 
 # ---------------------------------------------------------------------------
@@ -410,19 +360,12 @@ def jit_cache(fn):
 
             misses += 1
             compiled_fn = compile_in_process()
-            # Export to a private temp file, then atomically rename into
-            # place: a process killed mid-export (xdist worker OOM-kill,
-            # timeout) must never leave a truncated .o at the final path —
-            # the advisory flock dies with the process, and a persistent
-            # cache (CI keeps one in $HOME) would then fail every future
-            # run on this key with "Symbols not found: __tvm_ffi_func".
-            tmp_path = o_path.with_suffix(f".o.tmp.{os.getpid()}")
             try:
-                compiled_fn.export_to_c(
-                    object_file_path=str(tmp_path),
-                    function_name=EXPORT_FUNC_NAME,
-                )
-                os.replace(tmp_path, o_path)
+                with atomic_output(o_path) as tmp_path:
+                    compiled_fn.export_to_c(
+                        object_file_path=str(tmp_path),
+                        function_name=EXPORT_FUNC_NAME,
+                    )
             except Exception as e:
                 warnings.warn(
                     f"quack cache: export failed for key {sha}: {e} "
@@ -430,10 +373,6 @@ def jit_cache(fn):
                     RuntimeWarning,
                     stacklevel=2,
                 )
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
             cache[cache_key] = compiled_fn
             return compiled_fn
         finally:

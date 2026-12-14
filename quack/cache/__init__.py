@@ -47,14 +47,8 @@ EXTRA_SOURCE_DIRS: List[Path] = []
 # Public API surface. Imported AFTER the flags are defined.
 # ---------------------------------------------------------------------------
 
-from quack.cache.jit import (  # noqa: E402
-    EXPORT_FUNC_NAME,
-    LOCK_TIMEOUT,
-    CacheInfo,
-    FileLock,
-    get_cache_path,
-    jit_cache,
-)
+from quack.cache.disk import FileLock, get_cache_path  # noqa: E402
+from quack.cache.jit import EXPORT_FUNC_NAME, LOCK_TIMEOUT, CacheInfo, jit_cache  # noqa: E402
 from quack.cache.async_compile import (  # noqa: E402
     CompilePending,
     pool_scope,

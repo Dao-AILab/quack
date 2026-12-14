@@ -66,6 +66,43 @@ def test_jit_module_sees_live_flags():
     assert jit_module._state is quack.cache
 
 
+def test_disk_cache_roots(tmp_path, monkeypatch):
+    import quack.cache as cache
+    from quack.autotuner import autotune_cache_dir, default_cache_dir
+    from quack.cache import disk, jit
+
+    assert cache.FileLock is jit.FileLock is disk.FileLock
+    assert cache.get_cache_path is jit.get_cache_path is disk.get_cache_path
+    # A worker can override the JIT root after import without redirecting
+    # autotuning, which reads its environment when the sweep starts.
+    monkeypatch.setattr(cache, "CACHE_DIR", str(tmp_path / "worker"))
+    monkeypatch.setenv("QUACK_HOME", str(tmp_path))
+    monkeypatch.delenv("QUACK_CACHE_DIR", raising=False)
+    monkeypatch.delenv("QUACK_AUTOTUNE_CACHE_DIR", raising=False)
+    assert default_cache_dir() == autotune_cache_dir() == str(tmp_path / ".quack" / "cache")
+    assert cache.get_cache_path() == tmp_path / "worker"
+    assert cache.get_cache_path().is_dir()
+
+
+def test_atomic_output_keeps_complete_files(tmp_path):
+    from quack.cache.disk import atomic_output
+
+    path = tmp_path / "nested" / "record"
+    with atomic_output(path) as first:
+        first.write_bytes(b"first")
+        assert not path.exists()
+    with atomic_output(path) as second:
+        second.write_bytes(b"second")
+        with pytest.raises(OSError, match="export failed"):
+            with atomic_output(path) as interrupted:
+                interrupted.write_bytes(b"partial")
+                raise OSError("export failed")
+        assert not interrupted.exists()
+        assert path.read_bytes() == b"first"
+    assert path.read_bytes() == b"second"
+    assert list(path.parent.iterdir()) == [path]
+
+
 # ---------------------------------------------------------------------------
 # Regression: lock-before-compile prevents the cold-cache convoy
 # ---------------------------------------------------------------------------

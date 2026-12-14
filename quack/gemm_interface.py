@@ -455,6 +455,7 @@ def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
 
 @autotune(
     configs=[AutotuneConfig(config=c) for c in get_all_configs()],
+    fallback=AutotuneConfig(config=None),
     key=[
         "dynamic_scheduler",
         "split_k",
@@ -1020,10 +1021,7 @@ class _DefaultGemmMod(GemmMod):
         split_k_mode=SplitKMode.SERIAL,
         **_unused,
     ):
-        cfg, sk, _, _ = gemm_tuned(
-            A_syn,
-            B_syn,
-            D_syn,
+        kwargs = dict(
             C=C_syn,
             bias=epi_args.get("bias"),
             alpha=epi_args.get("alpha", 1.0),
@@ -1036,7 +1034,8 @@ class _DefaultGemmMod(GemmMod):
             split_k=split_k,
             split_k_mode=split_k_mode,
         )
-        return cfg, sk
+        cfg = gemm_tuned.resolve((A_syn, B_syn, D_syn), kwargs).kwargs["config"]
+        return cfg, cfg.split_k if split_k is None else split_k
 
     def _default_launch_config(self, A, B, C, operands, varlen_m: bool, cap: int):
         """The config of a call that gives none (``tuned=False``), from concrete shapes."""

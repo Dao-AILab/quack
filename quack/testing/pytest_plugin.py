@@ -481,7 +481,7 @@ class _DeferAndRetry:
         item._quack_pending_sha = None
         dynamo_before = _dynamo_frame_state()
         sections_before = len(item._report_sections)
-        with suppress_pool() if force_sync else nullcontext():
+        with suppress_pool(session=True) if force_sync else nullcontext():
             reports = runtestprotocol(item, nextitem=nextitem, log=False)
         pending_sha = item._quack_pending_sha
         # Kept across deferred attempts (their reports are dropped) and

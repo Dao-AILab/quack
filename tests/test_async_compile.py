@@ -150,19 +150,16 @@ def test_flock_probe_detects_exclusive_holder(tmp_path):
     pool is already compiling, instead of burning a pool slot on a duplicate
     compile that would just block on the same flock.
     """
-    from quack.cache.async_compile import fcntl
+    from quack.cache.disk import FileLock
 
     lock_path = tmp_path / "key.lock"
     assert not _flock_held_exclusively(str(lock_path))  # nonexistent -> free
 
-    fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with FileLock(lock_path, exclusive=True):
         assert _flock_held_exclusively(str(lock_path))
-        fcntl.flock(fd, fcntl.LOCK_UN)
+    with FileLock(lock_path, exclusive=False):
         assert not _flock_held_exclusively(str(lock_path))
-    finally:
-        os.close(fd)
+    assert not _flock_held_exclusively(str(lock_path))
 
 
 def test_pool_poll_external_lifecycle(tmp_path):
@@ -173,7 +170,7 @@ def test_pool_poll_external_lifecycle(tmp_path):
     compiler would leave every waiter deferring forever (until the wedge
     deadline force-synced them one by one).
     """
-    from quack.cache.async_compile import fcntl
+    from quack.cache.disk import FileLock
 
     pool = CompilePool.__new__(CompilePool)  # skip executor spawn: bookkeeping only
     pool._futures = {}
@@ -184,9 +181,7 @@ def test_pool_poll_external_lifecycle(tmp_path):
     o_path = tmp_path / f"{sha}.o"
     lock_path = tmp_path / f"{sha}.lock"
 
-    fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with FileLock(lock_path, exclusive=True):
         pool.mark_external(sha, str(o_path), str(lock_path))
         assert pool.poll(sha) == ("pending", None)  # locked, no .o yet
 
@@ -199,11 +194,8 @@ def test_pool_poll_external_lifecycle(tmp_path):
         o2 = tmp_path / f"{sha2}.o"
         pool.mark_external(sha2, str(o2), str(lock_path))
         assert pool.poll(sha2) == ("pending", None)
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        assert pool.poll(sha2) == ("new", None)  # forgotten -> resubmittable
-        assert sha2 not in pool._external
-    finally:
-        os.close(fd)
+    assert pool.poll(sha2) == ("new", None)  # forgotten -> resubmittable
+    assert sha2 not in pool._external
 
 
 # ---------------------------------------------------------------------------
@@ -1506,6 +1498,60 @@ def test_deferred_retry_resets_dynamo_frame_cache(tmp_path):
     assert "4 test deferrals" in out, out
 
 
+def test_scoped_pool_and_suppression_are_thread_local(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import quack.cache as cache
+    from quack.cache import async_compile as ac
+
+    monkeypatch.setattr(cache, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(cache, "CACHE_ENABLED", True)
+    monkeypatch.setattr(ac, "_active_pool", None)
+    with ThreadPoolExecutor(1) as other, ac.pool_scope() as pool:
+        with ac.pool_scope() as nested:
+            assert nested is pool
+        assert other.submit(ac.get_active_pool).result() is None
+        try:
+            kernel = other.submit(_alias_probe_compile, "other thread").result()
+        except CompilePending:
+            pytest.fail("a temporary pool deferred unrelated work on another thread")
+        assert isinstance(kernel, _FakeKernel)
+        assert ac.get_active_pool() is pool
+    assert ac.get_active_pool() is None
+
+    monkeypatch.setattr(ac, "_active_pool", pool)
+    with ThreadPoolExecutor(1) as other, ac.suppress_pool():
+        assert ac.get_active_pool() is None
+        assert other.submit(ac.get_active_pool).result() is pool
+        with ac.suppress_pool(session=True):
+            assert other.submit(ac.get_active_pool).result() is None
+        assert other.submit(ac.get_active_pool).result() is pool
+    assert ac.get_active_pool() is pool
+
+
+def test_wait_times_queue_and_compile_separately(monkeypatch, tmp_path):
+    from quack.cache import async_compile as ac
+    from types import SimpleNamespace
+
+    # Already queued for longer than the compile budget, then a short
+    # compile. Future.running() would count the entire interval.
+    pool = CompilePool(executor=object())
+    pool._requests["sha"] = ("test", str(tmp_path / "sha.o"))
+    ticks = iter(range(100))
+    monkeypatch.setattr(
+        ac, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None)
+    )
+    states = iter(["pending"] * 6 + ["done"])
+    monkeypatch.setattr(pool, "poll", lambda _: (next(states, "pending"), None))
+    held = iter([False] * 4 + [True, True])
+    monkeypatch.setattr(ac, "_flock_held_exclusively", lambda _: next(held, False))
+    assert pool.wait("sha", timeout=2, queue_timeout=10) == ("done", None)
+    state, msg = pool.wait("sha", timeout=2, queue_timeout=4)
+    assert state == "failed" and "not started" in msg
+    monkeypatch.setattr(ac, "_flock_held_exclusively", lambda _: True)
+    state, msg = pool.wait("sha", timeout=2, queue_timeout=4)
+    assert state == "failed" and "still compiling" in msg
+
+
 def test_wait_pool_waits_without_raising_and_pool_scope_clears(monkeypatch, tmp_path):
     """Inside wait_pool(), jit_cache submits cold misses to the active pool and waits
     for the .o instead of raising CompilePending across C++ custom_op shims; pool_scope()
@@ -1517,6 +1563,8 @@ def test_wait_pool_waits_without_raising_and_pool_scope_clears(monkeypatch, tmp_
         def __init__(self):
             self.submitted = []
             self.polls = 0
+            self._requests = {}
+            self._external = {}
             self.noticed = set()
             self.refused = {}
 
@@ -1541,7 +1589,7 @@ def test_wait_pool_waits_without_raising_and_pool_scope_clears(monkeypatch, tmp_
     monkeypatch.setattr(qcache, "CACHE_ENABLED", True)
     monkeypatch.setattr(qcache, "CACHE_DIR", str(tmp_path))
     monkeypatch.setattr("quack.cache.async_compile._active_pool", fake_pool)
-    monkeypatch.setattr("quack.cache.async_compile._suppress_depth", 0)
+    monkeypatch.setattr("quack.cache.async_compile._wait_tls.suppressed", 0, raising=False)
     monkeypatch.setattr(
         "quack.cache.jit.cute.runtime.load_module",
         lambda p, enable_tvm_ffi=True: {qcache.jit.EXPORT_FUNC_NAME: ("loaded", str(p))},
@@ -1593,6 +1641,8 @@ def test_wait_pool_foreign_flock_release_resubmits_locally(monkeypatch, tmp_path
     class _ForeignThenLocalPool:
         def __init__(self):
             self.external_marked = []
+            self._requests = {}
+            self._external = {}
             self.submitted = []
             self.polls = 0
             self.noticed = set()
@@ -1626,7 +1676,7 @@ def test_wait_pool_foreign_flock_release_resubmits_locally(monkeypatch, tmp_path
     monkeypatch.setattr(qcache, "CACHE_ENABLED", True)
     monkeypatch.setattr(qcache, "CACHE_DIR", str(tmp_path))
     monkeypatch.setattr("quack.cache.async_compile._active_pool", pool)
-    monkeypatch.setattr("quack.cache.async_compile._suppress_depth", 0)
+    monkeypatch.setattr("quack.cache.async_compile._wait_tls.suppressed", 0, raising=False)
     monkeypatch.setattr(
         "quack.cache.async_compile._flock_held_exclusively", lambda _p: next(flock_checks)
     )

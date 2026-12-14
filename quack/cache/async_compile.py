@@ -50,12 +50,9 @@ from concurrent.futures import Future, ProcessPoolExecutor
 from multiprocessing import get_context
 from typing import NamedTuple, Optional
 
-if sys.platform == "win32":
-    import quack.cache._filelock as fcntl
-else:
-    import fcntl
-
 import cloudpickle
+
+from quack.cache.disk import flock_held_exclusively as _flock_held_exclusively
 
 
 class Fallback(NamedTuple):
@@ -97,29 +94,9 @@ def drain_fallbacks() -> list[Fallback]:
 
 def pool_bypass_reason() -> Optional[str]:
     """Why a pool that exists is not being used for this call, else None."""
-    return "suppressed" if _active_pool is not None and _suppress_depth > 0 else None
-
-
-def _flock_held_exclusively(lock_path: str) -> bool:
-    """True if some process currently holds the flock exclusively.
-
-    Used to detect "another process is compiling this key right now" so the
-    consumer defers instead of submitting a duplicate compile to its own
-    pool (a duplicate would occupy a pool slot blocked on the same flock).
-    """
-    try:
-        fd = os.open(lock_path, os.O_RDONLY | os.O_CREAT)
-    except OSError:
-        return False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return False
-        except OSError:
-            return True
-    finally:
-        os.close(fd)
+    if _pool_suppressed() and _current_pool() is not None:
+        return "suppressed"
+    return None
 
 
 class CompilePending(BaseException):
@@ -306,8 +283,9 @@ def get_shared_executor() -> ProcessPoolExecutor:
     *defer-on-miss* behavior of jit_cache, not access to compile workers.
     """
     global _shared_executor
-    if _active_pool is not None:
-        return _active_pool._executor
+    pool = _current_pool()
+    if pool is not None:
+        return pool._executor
     if _shared_executor is None:
         import atexit
 
@@ -496,15 +474,39 @@ class CompilePool:
             "errors": errors,
         }
 
-    def wait(self, sha: str, timeout: float = 180.0) -> tuple[str, Optional[str]]:
-        """Block until ``sha`` leaves ``'pending'`` or ``timeout`` seconds elapse."""
-        deadline = time.monotonic() + timeout
+    def wait(
+        self, sha: str, timeout: float = 180.0, queue_timeout: float = 600.0
+    ) -> tuple[str, Optional[str]]:
+        """Bound queueing separately from time spent compiling under the key's lock.
+
+        A ProcessPoolExecutor future can be 'running' while still queued.
+        A foreign compiler can also release the lock while we are queued.
+        """
+        if sha in self._external:
+            lock_path = self._external[sha][1]
+        elif sha in self._requests:
+            lock_path = os.path.splitext(self._requests[sha][1])[0] + ".lock"
+        else:
+            lock_path = None
+        queued_at = time.monotonic()
+        compiling_at = None
         while True:
             state, err = self.poll(sha)
             if state != "pending":
                 return state, err
-            if time.monotonic() >= deadline:
-                return "failed", f"pool timed out waiting for {sha[:12]} after {timeout:.0f}s"
+            now = time.monotonic()
+            if lock_path is None or _flock_held_exclusively(lock_path):
+                if compiling_at is None:
+                    compiling_at = now
+                if now - compiling_at >= timeout:
+                    return "failed", f"pool timed out: {sha[:12]} still compiling after {timeout}s"
+            else:
+                compiling_at = None
+                if now - queued_at >= queue_timeout:
+                    return (
+                        "failed",
+                        f"pool timed out: {sha[:12]} not started after {queue_timeout}s",
+                    )
             time.sleep(0.05)
 
     def shutdown(self) -> None:
@@ -518,8 +520,12 @@ class CompilePool:
 # --- module-level active pool -----------------------------------------------
 
 _active_pool: Optional[CompilePool] = None
-_suppress_depth = 0
+_session_suppressed = False
 _wait_tls = threading.local()
+
+
+def _current_pool() -> Optional[CompilePool]:
+    return _active_pool if _active_pool is not None else getattr(_wait_tls, "pool", None)
 
 
 def should_wait_pool() -> bool:
@@ -546,22 +552,31 @@ class wait_pool:
         _wait_tls.depth = max(0, getattr(_wait_tls, "depth", 0) - 1)
 
 
-class suppress_pool:
-    """Context manager: make :func:`get_active_pool` return None inside.
+def _pool_suppressed():
+    return _session_suppressed or getattr(_wait_tls, "suppressed", False)
 
-    Used by the test runner for a deferred test's final attempt: compile
-    in-process (blocking) so a key that never completes in the pool still
-    produces a real result or a real traceback instead of deferring forever.
+
+@contextlib.contextmanager
+def suppress_pool(*, session=False):
+    """Retry one sweep locally, or a whole pytest attempt including its threads.
+
+    Only the pytest session owner should request session-wide suppression.
     """
-
-    def __enter__(self):
-        global _suppress_depth
-        _suppress_depth += 1
-        return self
-
-    def __exit__(self, *exc):
-        global _suppress_depth
-        _suppress_depth -= 1
+    global _session_suppressed
+    if session:
+        previous = _session_suppressed
+        _session_suppressed = True
+        try:
+            yield
+        finally:
+            _session_suppressed = previous
+    else:
+        previous = getattr(_wait_tls, "suppressed", False)
+        _wait_tls.suppressed = True
+        try:
+            yield
+        finally:
+            _wait_tls.suppressed = previous
 
 
 def activate(jobs: int) -> CompilePool:
@@ -581,7 +596,7 @@ def deactivate() -> None:
 
 
 def get_active_pool() -> Optional[CompilePool]:
-    return None if _suppress_depth > 0 else _active_pool
+    return None if _pool_suppressed() else _current_pool()
 
 
 @contextlib.contextmanager
@@ -589,29 +604,29 @@ def pool_scope():
     """Activate a compile pool for the duration of the block.
 
     Reuses the globally active pool when one exists (e.g. the pytest
-    ``--async-compile`` session pool); otherwise activates a temporary pool
-    backed by the shared executor and deactivates it on exit — so
+    ``--async-compile`` session pool); otherwise activates a thread-local
+    pool backed by the shared executor and deactivates it on exit — so
     ``CompilePending`` can only escape into code inside the block, never
     into unrelated user code paths.
 
     This is how the autotuner overlaps candidate-config compilation with
     benchmarking: the bench loop runs inside ``pool_scope()``, catches
     ``CompilePending`` per config, and retries a config once its ``.o``
-    lands (see ``Autotuner.__call__``).
+    lands (see ``quack.autotuner._run_candidates``).
     """
-    global _active_pool
     prev_wait = getattr(_wait_tls, "depth", 0)
     _wait_tls.depth = 0
     try:
-        if _active_pool is not None:
-            yield _active_pool
+        pool = _current_pool()
+        if pool is not None:
+            yield pool
             return
         pool = CompilePool(executor=get_shared_executor())
-        _active_pool = pool
+        _wait_tls.pool = pool
         try:
             yield pool
         finally:
-            _active_pool = None
+            del _wait_tls.pool
             pool.shutdown()
     finally:
         _wait_tls.depth = prev_wait

@@ -1110,29 +1110,34 @@ def test_rmsnorm_fwd_config_narrow_rows_tpr():
             assert tpr(2304, width, arch_major, True) == 128
 
 
-def test_rmsnorm_fwd_tuned_requires_config():
-    """rmsnorm_fwd_tuned.fn (bypassing autotune) must raise without a config."""
+def test_rmsnorm_tuned_analytical_fallback(monkeypatch, tmp_path):
+    """When a private set won't fit, both wrappers must use the analytical path."""
+    import quack.autotuner as at
+
     _device_capacity_or_skip()
-    device = "cuda"
-    x = torch.zeros(4, 256, device=device, dtype=torch.bfloat16)
-    weight = torch.ones(256, device=device, dtype=torch.bfloat16)
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(at, "_gpu_warmup", lambda: None)
+
+    def oom(*args, **kwargs):
+        raise torch.OutOfMemoryError("private inputs")
+
+    monkeypatch.setattr(at, "clone_l2_rotate_inputs", oom)
+    for tuner in (rmsnorm_fwd_tuned, rmsnorm_bwd_tuned):
+        monkeypatch.setattr(tuner, "cache", {})
+    x = torch.randn(4, 256, device="cuda", dtype=torch.float32)
+    weight = torch.randn_like(x[0])
     out = torch.empty_like(x)
-    with pytest.raises(RuntimeError, match="requires a config"):
-        rmsnorm_fwd_tuned.fn(x, weight, out)
-
-
-def test_rmsnorm_bwd_tuned_requires_config():
-    """rmsnorm_bwd_tuned.fn (bypassing autotune) must raise without a config."""
-    _device_capacity_or_skip()
-    device = "cuda"
-    M, N = 4, 256
-    x = torch.zeros(M, N, device=device, dtype=torch.bfloat16)
-    weight = torch.ones(N, device=device, dtype=torch.bfloat16)
-    dout = torch.zeros_like(x)
-    rstd = torch.ones(M, device=device, dtype=torch.float32)
+    rstd = torch.empty(4, device="cuda")
+    rmsnorm_fwd_tuned(x, weight, out, rstd=rstd)
+    torch.testing.assert_close(out, rmsnorm_ref(x, weight))
+    torch.testing.assert_close(rstd, torch.rsqrt(x.square().mean(-1) + 1e-6))
+    dout = torch.randn_like(x)
     dx = torch.empty_like(x)
-    with pytest.raises(RuntimeError, match="requires a config"):
-        rmsnorm_bwd_tuned.fn(x, weight, dout, rstd, dx)
+    rmsnorm_bwd_tuned(x, weight, dout, rstd, dx, sm_count=4)
+    dx_ref, _ = rmsnorm_bwd_ref(x, weight, dout, rstd)
+    torch.testing.assert_close(dx, dx_ref)
+    assert not rmsnorm_fwd_tuned.cache and not rmsnorm_bwd_tuned.cache
+    assert not list(tmp_path.rglob("*.autotune.json"))
 
 
 def test_rmsnorm_bwd_config_sm120_smem_budget():

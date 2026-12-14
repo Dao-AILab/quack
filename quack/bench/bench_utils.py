@@ -187,10 +187,9 @@ def _clone_tensors(obj: Any, _storage_map: Optional[Dict[tuple, Any]] = None) ->
     if isinstance(obj, Tensor):
         st = obj.untyped_storage()
         key = (st.data_ptr(), st.nbytes(), obj.device)
-        new_st = _storage_map.get(key)
-        if new_st is None:
-            new_st = st.clone()
-            _storage_map[key] = new_st
+        if key not in _storage_map:
+            _storage_map[key] = (st, st.clone())
+        _, new_st = _storage_map[key]
         out = torch.empty(0, dtype=obj.dtype, device=obj.device)
         out.set_(new_st, obj.storage_offset(), obj.size(), obj.stride())
         return out.requires_grad_(obj.requires_grad)
@@ -367,18 +366,22 @@ def bench_cuda_graph_l2_rotate(
         return _summarize_times(times, quantiles)
 
 
-def clone_l2_rotate_inputs(args, kwargs, n_buffers: int):
+def clone_l2_rotate_inputs(args, kwargs, n_buffers: int, *, refills=None):
     """Clone tensor args AND tensor kwargs ``n_buffers`` times.
 
     Preserves tensor strides, storage offsets, expanded dims, and aliasing
     across args/kwargs within each cloned buffer set. Non-tensor values (ints,
-    strings, None, dataclasses, etc.) are shared across all sets.
+    strings, None, dataclasses, etc.) are shared across all sets. If requested,
+    collect (source, clone) storage pairs to reset the sets between candidates
+    without allocating again or copying aliases twice.
     """
     arg_sets, kwarg_sets = [], []
     for _ in range(n_buffers):
         smap: Dict[tuple, Any] = {}
         arg_sets.append(_clone_tensors(tuple(args), smap))
         kwarg_sets.append(_clone_tensors(dict(kwargs), smap))
+        if refills is not None:
+            refills.extend(smap.values())
     return arg_sets, kwarg_sets
 
 

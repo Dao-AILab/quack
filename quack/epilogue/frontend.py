@@ -1495,7 +1495,7 @@ class EpiMod(GemmMod):
                     epi_args[sname] = torch.empty(
                         shapes[sname], device=A_syn.device, dtype=torch.float32
                     )
-        res = tuned_mod_gemm(
+        cfg = tuned_mod_gemm(
             self,
             A_syn,
             B_syn,
@@ -1505,8 +1505,9 @@ class EpiMod(GemmMod):
             b_kn=b_kn,
             dynamic_scheduler=dynamic_scheduler,
             concat_layout=concat_layout,
+            resolve_only=True,
         )
-        return res.config, 1
+        return cfg, 1
 
     def _build_launch_plan(
         self,

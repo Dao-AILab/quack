@@ -213,25 +213,38 @@ def _max_gemm_grid_z(fn):
     return max(zs) if zs else None
 
 
-def test_gemm_split_k_config_autotuner_surface():
+def test_gemm_split_k_config_autotuner_surface(monkeypatch):
     """split_k is a GemmConfig field on the autotuner surface: split_k=None defers to
     config.split_k, an explicit split_k overrides the config, and the prune hook expands
     split-k variants for occupancy-starved shapes (and only when split_k is None)."""
     from dataclasses import replace
 
     from quack.autotuner import AutotuneConfig
-    from quack.gemm_interface import default_config, gemm_tuned, prune_invalid_gemm_configs
+    from quack.gemm_interface import (
+        _DEFAULT_GEMM_MOD,
+        default_config,
+        gemm_tuned,
+        prune_invalid_gemm_configs,
+    )
 
     m, n, k = 256, 512, 16384
     A, B = _make_inputs(m, n, k, None, torch.bfloat16)
     out_ref = gemm_ref(A.float(), B.float())
     cfg = replace(default_config(A.device), split_k=4)
+    monkeypatch.setattr(gemm_tuned, "configs", [AutotuneConfig(config=cfg)])
 
     def run(split_k):
-        out = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
+        out = torch.full((m, n), 42.0, dtype=torch.bfloat16, device="cuda")
+        # A trace-time caller only asks for the decision. It must agree with
+        # the real launch below without writing the synthetic output.
+        picked = _DEFAULT_GEMM_MOD._autotune_synthetic(
+            A, B, out, None, epi_args={}, split_k=split_k
+        )
+        torch.testing.assert_close(out, torch.full_like(out, 42))
         resolved_config, resolved_split_k, _, dispatch_plan = gemm_tuned.fn(
             A, B, out, config=cfg, split_k=split_k
         )
+        assert picked == (resolved_config, resolved_split_k)
         _assert_close_double_baseline(out, out_ref, A @ B, mult=2)
         assert resolved_config == cfg
         assert dispatch_plan.split_k == resolved_split_k

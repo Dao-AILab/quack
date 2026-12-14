@@ -692,6 +692,7 @@ def rmsnorm_fwd(
 
 @autotune(
     configs=[AutotuneConfig(config=c) for c in get_all_fwd_configs()],
+    fallback=AutotuneConfig(config=None),
     key=["is_layernorm", "per_head"],
     prune_configs_by={"early_config_prune": prune_invalid_rmsnorm_fwd_configs},
     extra_key_fn=rmsnorm_fwd_tuning_key,
@@ -718,11 +719,6 @@ def rmsnorm_fwd_tuned(
     and caches the winner for subsequent calls. The un-tuned counterpart is
     :func:`rmsnorm_fwd`, which uses the analytical heuristic.
     """
-    if config is None:
-        raise RuntimeError(
-            "rmsnorm_fwd_tuned requires a config (provided automatically by "
-            "the @autotune decorator). Use rmsnorm_fwd for the un-tuned path."
-        )
     assert per_head == (x.dim() == 3), "per_head inputs are (M, H, N)"
     _rmsnorm_fwd(
         x,
@@ -1969,6 +1965,7 @@ def _(
 
 @autotune(
     configs=[AutotuneConfig(config=c) for c in get_all_bwd_configs()],
+    fallback=AutotuneConfig(config=None),
     key=["per_head", "has_dw_partial", "has_db_partial", "is_layernorm"],
     prune_configs_by={"early_config_prune": prune_invalid_rmsnorm_bwd_configs},
     extra_key_fn=rmsnorm_bwd_tuning_key,
@@ -1999,11 +1996,6 @@ def rmsnorm_bwd_tuned(
     caches the winner for subsequent calls. The un-tuned counterpart is
     :func:`rmsnorm_bwd`, which uses the analytical heuristic.
     """
-    if config is None:
-        raise RuntimeError(
-            "rmsnorm_bwd_tuned requires a config (provided automatically by "
-            "the @autotune decorator). Use rmsnorm_bwd for the un-tuned path."
-        )
     # The persistent grid size is encoded in the partial-accumulator shape
     # (dw_partial / db_partial have shape (sm_count, ..., N)). Derive
     # sm_count from there when available; require it explicitly only when
