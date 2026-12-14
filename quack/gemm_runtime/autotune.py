@@ -63,6 +63,7 @@ from quack.gemm_config import (
 __all__ = [
     "TunedModGemm",
     "config_valid",
+    "dedup_scheduler_configs",
     "expand_split_k_configs",
     "select_valid_config",
     "sfd_config_valid",
@@ -394,6 +395,23 @@ def config_valid(
                             elif b_ext < req_ext:
                                 return False  # caller's partial buffer too small for this tiling
     return True
+
+
+def dedup_scheduler_configs(configs, dynamic_scheduler):
+    """Both GEMM launchers use dynamic_scheduler or config.is_dynamic_persistent.
+
+    When the caller forces dynamic scheduling, drop a static candidate only
+    if its exact dynamic twin survived pruning. Some tiles have no twin.
+    """
+    if not dynamic_scheduler:
+        return configs
+    tiles = {conf.kwargs["config"] for conf in configs}
+    return [
+        conf
+        for conf in configs
+        if (c := conf.kwargs["config"]).is_dynamic_persistent
+        or replace(c, is_dynamic_persistent=True) not in tiles
+    ]
 
 
 def expand_split_k_configs(configs, A, B, device_capacity: int, blockscaled: bool = False):
@@ -753,7 +771,7 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
     kwargs = named_args | kwargs
     m, n, constraints = _mod_constraints(mod, transform_a, kwargs)
     n_full = n if transform_a is not None and transform_a.owned_fmt is not None else None
-    return [
+    configs = [
         conf
         for conf in configs
         if config_valid(
@@ -768,6 +786,7 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
             **constraints,
         )
     ]
+    return dedup_scheduler_configs(configs, kwargs.get("dynamic_scheduler", False))
 
 
 def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):

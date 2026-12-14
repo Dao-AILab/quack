@@ -5,6 +5,7 @@ suite stays fast; the full-space sweep is exercised by the llama block harness.
 """
 
 import math
+from dataclasses import replace
 
 import pytest
 import torch
@@ -76,6 +77,36 @@ def test_plain_gemm_accumulates_once(small_space, monkeypatch, clone_oom, api):
     torch.testing.assert_close(storage, ref, rtol=1e-4, atol=1e-4)
     assert bool(gemm_tuned.cache) != clone_oom
     assert bool(gemm_tuned._retry_after) == clone_oom
+
+
+def test_forced_dynamic_scheduler_only_drops_equivalent_tiles(small_space, monkeypatch):
+    from quack.gemm_interface import gemm_tuned, prune_invalid_gemm_configs
+
+    # Keep one unpaired static tile and one dynamic-only tile. Dropping every
+    # static config would lose legal candidates on architectures such as SM90.
+    dynamic, unpaired, other = small_space
+    static = replace(dynamic, is_dynamic_persistent=False)
+    unpaired = replace(unpaired, is_dynamic_persistent=False)
+    configs = [AutotuneConfig(config=c) for c in (static, unpaired, dynamic, other)]
+    a = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn_like(a).mT
+    out = torch.empty_like(a)
+    args = dict(A=a, B=b, b_kn=True)
+    for forced in (False, True):
+        expected = configs[1:] if forced else configs
+        assert prune_invalid_gemm_configs(configs, args, dynamic_scheduler=forced) == expected
+        mod_configs = epi_autotune._prune_for_mod(
+            _tuner_ident_epi, None, configs, args, dynamic_scheduler=forced
+        )
+        assert mod_configs == expected
+
+    monkeypatch.setattr(gemm_tuned, "cache", {})
+    monkeypatch.setattr(gemm_tuned, "_retry_after", {})
+    monkeypatch.setattr(gemm_tuned, "configs", configs)
+    _, _, dyn, _ = gemm_tuned(a, b, out, dynamic_scheduler=True)
+    assert dyn
+    assert set(gemm_tuned.configs_timings) | set(gemm_tuned.early_exits) == set(configs[1:])
+    torch.testing.assert_close(out.float(), a.float() @ b.float(), atol=0.02, rtol=0.01)
 
 
 def test_tuned_mod_gemm_matches_explicit(small_space, clone_oom):

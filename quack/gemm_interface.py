@@ -39,6 +39,7 @@ from quack.epilogue.quantize_out import BlockScaleFactorStore
 from quack.gemm import gemm as gemm_dispatch
 from quack.gemm_runtime.autotune import (
     config_valid,
+    dedup_scheduler_configs,
     expand_split_k_configs,
     has_packed_fp4_out,
     select_valid_config,
@@ -440,6 +441,7 @@ def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
             allow_tma_gather=True,
         )
     ]
+    configs = dedup_scheduler_configs(configs, kwargs.get("dynamic_scheduler", False))
     if (
         "split_k" in kwargs
         and kwargs["split_k"] is None
