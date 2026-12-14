@@ -8,12 +8,16 @@ import math
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 import quack.gemm_runtime.autotune as epi_autotune
+from quack.autotuner import AutotuneConfig
 from quack.cute_dsl_utils import get_device_capacity
-from quack.gemm_runtime.autotune import sink_arg_shapes, tuned_mod_gemm
-from quack.epilogue.library import rms_fused, rstd_swiglu_epi
+from quack.epilogue.frontend import gemm_epilogue
+from quack.epilogue.library import linear_act_mod, rms_fused, rstd_swiglu_epi
 from quack.gemm_config import GemmConfig
+from quack.gemm_runtime.autotune import sink_arg_shapes, tuned_mod_gemm
+from quack.operand_transform import a_transform
 
 
 def _cap():
@@ -51,10 +55,10 @@ def clone_oom(request, monkeypatch):
 
 
 def test_plain_gemm_accumulates_once(small_space, monkeypatch, clone_oom):
-    from quack.autotuner import AutotuneConfig
     from quack.gemm_interface import gemm_tuned
 
     monkeypatch.setattr(gemm_tuned, "cache", {})
+    monkeypatch.setattr(gemm_tuned, "_retry_after", {})
     monkeypatch.setattr(gemm_tuned, "configs", [AutotuneConfig(config=c) for c in small_space])
     a = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
     b = torch.randn_like(a).mT
@@ -124,24 +128,31 @@ def test_tuned_mod_gemm_matches_explicit(small_space, clone_oom):
     assert (res.sinks["sqsum"] - sq_ref).abs().max().item() < 1e-3 * sq_ref.abs().max().item()
 
 
-def test_tuned_mod_gemm_cache_hit(small_space):
-    """Second call with identical metadata skips the sweep (in-memory cache)."""
+def test_tuned_mod_gemm_cache_hit(small_space, monkeypatch):
+    """A warm call must reuse the decision but read the new operand values."""
     device = "cuda"
     torch.random.manual_seed(41)
     l, m, n, k = 2, 384, 1024, 512
     A = torch.randn((l, m, k), device=device, dtype=torch.bfloat16)
-    B = torch.randn((l, n, k), device=device, dtype=torch.bfloat16)
+    B = torch.randn((l, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
     D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
     postact = torch.empty((l, m, n // 2), device=device, dtype=torch.bfloat16)
     rstd = torch.rand((l, m), device=device, dtype=torch.float32) + 0.5
 
-    args = dict(rstd=rstd, postact=postact)
-    tuned_mod_gemm(rstd_swiglu_epi, A, B, D, epi_args=args)
-    tuner = next(iter(epi_autotune._MOD_TUNERS.values()))
+    def run():
+        postact.fill_(float("nan"))
+        result = tuned_mod_gemm(rstd_swiglu_epi, A, B, D, epi_args=dict(rstd=rstd, postact=postact))
+        h = (A.float() @ B.float().mT) * rstd.unsqueeze(-1)
+        ref = F.silu(h[..., 0::2]) * h[..., 1::2]
+        torch.testing.assert_close(postact.float(), ref, atol=2e-2, rtol=2e-2)
+        return result.config
+
+    picked = run()
+    (tuner,) = epi_autotune._MOD_TUNERS.values()
     assert len(tuner.cache) == 1
-    bench_time = tuner.bench_time
-    tuned_mod_gemm(rstd_swiglu_epi, A, B, D, epi_args=args)
-    assert len(tuner.cache) == 1 and tuner.bench_time == bench_time  # no re-bench
+    monkeypatch.setattr(tuner, "_resolve_miss", lambda *a: pytest.fail("expected a memory hit"))
+    rstd.mul_(0.5)
+    assert run() == picked
 
 
 def test_prune_rules(small_space):
@@ -154,8 +165,6 @@ def test_prune_rules(small_space):
         B=torch.empty((1024, 512), device="cuda", dtype=torch.bfloat16),
         b_kn=False,
     )
-    from quack.autotuner import AutotuneConfig
-
     confs = [AutotuneConfig(config=c) for c in small_space + [_cfg(128, 208)]]
     surv = epi_autotune._prune_for_mod(rstd_swiglu_epi, None, confs, named)
     assert all(c.kwargs["config"].tile_n % 32 == 0 for c in surv), [
@@ -171,18 +180,11 @@ def test_prune_rules(small_space):
 def test_mod_digest_in_disk_key(small_space):
     """The disk-cache directory hash includes the mod digest via key=; two
     mods with different fn bodies must not share tuning files."""
-    from quack.epilogue.library import rms_fused as m1, rstd_swiglu_epi as m2
-
-    t1 = epi_autotune._get_tuner(m1, ("weight",), False, torch.device("cuda"))
-    t2 = epi_autotune._get_tuner(m2, ("rstd",), False, torch.device("cuda"))
-    assert m1.semantic_digest != m2.semantic_digest
+    t1 = epi_autotune._get_tuner(rms_fused, ("weight",), False, torch.device("cuda"))
+    t2 = epi_autotune._get_tuner(rstd_swiglu_epi, ("rstd",), False, torch.device("cuda"))
+    assert rms_fused.semantic_digest != rstd_swiglu_epi.semantic_digest
     assert t1.fn.__name__ != t2.fn.__name__
     assert "mod_digest" in t1.keys
-
-
-# Module-level (importable digest anchors) for the transform-aware sweep.
-from quack.epilogue.frontend import gemm_epilogue  # noqa: E402
-from quack.operand_transform import a_transform  # noqa: E402
 
 
 @gemm_epilogue()
@@ -244,9 +246,6 @@ def test_tuned_mod_tma_gather_space_and_prune():
     cap = _cap()
     if cap not in (10, 11):
         pytest.skip("TMA gather4 is SM100/SM110 only")
-    from quack.autotuner import AutotuneConfig
-    from quack.epilogue.library import linear_act_mod
-
     mod = linear_act_mod("swiglu", gated=True)
     space = epi_autotune._config_space(mod, torch.device("cuda"))
     assert any(c.use_tma_gather for c in space)
@@ -276,9 +275,6 @@ def test_tuned_mod_forwards_use_tma_gather(monkeypatch, tmp_path):
     cap = _cap()
     if cap not in (10, 11):
         pytest.skip("TMA gather4 is SM100/SM110 only")
-    import torch.nn.functional as F
-    from quack.epilogue.library import linear_act_mod
-
     monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
     tma_cfg = GemmConfig(
         tile_m=128,
