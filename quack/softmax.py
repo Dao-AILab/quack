@@ -123,32 +123,25 @@ class Softmax(ReductionBase, KernelSpec):
             cluster=[1, self.cluster_n, 1] if const_expr(self.cluster_n > 1) else None,
             stream=stream,
         )
-        # Without cp.async acting as a scheduling barrier, SM90 ptxas lets register
-        # count drift from 80 to 96/128 on clustered 256-thread 16-bit kernels,
-        # dropping occupancy from 3 to 2 CTAs/SM (-6% at N=256K). Hinting 3 CTAs/SM
-        # holds it at 80 regs with zero spills.
+        # A 16-bit tile of at most 64 elements per thread fits in 80 registers, i.e.
+        # 768 threads/SM (3 CTAs of 256 or 6 of 128). Left alone, ptxas can land just
+        # above 80, which is allocated as 88 and costs a CTA/SM: on SM100 at 256 threads
+        # (82 regs, ~22% slower at N >= 32K) and on SM90 at 128 threads (83-85 since the
+        # subtract-before-scale exp2 of #258, up to ~10% slower at 1024 x 8192). So ask
+        # for 768 threads/SM at 256 threads (on SM90/SM120 it also helps small M by 1-3%)
+        # and on SM90 at 128 threads. Elsewhere at 128 threads it does not pay: SM100
+        # stays at or below 80 and the hint costs 1-2%; SM120 lands at 81-82 but the
+        # sixth CTA is 2-4% slower. fp32 tiles hold twice the data registers, and capping
+        # them at 80 is up to ~4% slower on SM90.
         if const_expr(
-            num_threads == 256
-            and self.dtype.width == 16
-            and tiler_mn[1] <= 16384
-            and self.cluster_n > 1
+            self.dtype.width == 16
             and self.online_softmax
-        ):
-            launch_kwargs["min_blocks_per_mp"] = 3
-        # The same on SM90 for unclustered 128-thread 16-bit tiles of <= 64
-        # elements per thread (N 1-2048, 3073-4096, 6145-8192): the
-        # subtract-before-scale exp2 argument (NaN-row fix) costs ptxas ~3
-        # registers, 80 -> 83, which rounds up to 88 and drops occupancy from 6
-        # to 5 CTAs/SM (+9 % at 1024 x 8192 on H100). Hinting 6 CTAs/SM holds 80
-        # regs with zero spills. On SM100 the hint gains nothing and costs ~1 %.
-        elif const_expr(
-            cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum().major == 9
-            and num_threads == 128
-            and self.dtype.width == 16
-            and self.cluster_n == 1
             and tiler_mn[0] * tiler_mn[1] <= 64 * num_threads
+            and (
+                num_threads == 256 or cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum().major == 9
+            )
         ):
-            launch_kwargs["min_blocks_per_mp"] = 6
+            launch_kwargs["min_blocks_per_mp"] = 768 // num_threads
         self.kernel(mX, mO, tiler_mn, tiled_copy, threads_per_row).launch(**launch_kwargs)
 
     @cute.kernel
