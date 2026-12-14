@@ -750,6 +750,10 @@ class CrossEntropyBackward(KernelSpec):
 
         log2_e = math.log2(math.e)
         # Subtract before scaling, as in the forward: lse * log2_e is rounded.
+        # Known limitation (won't fix): on a row whose logits are all a large mask fill
+        # (-1e10, finfo.min), lse = max + log(N) rounds back to max, so a real target gets
+        # probs = 1 instead of 1/N. Such a row has no meaningful gradient; ignore_index
+        # padding rows are exact zeros, and the fused forward's dx is exact.
         probs = cute.math.exp2((x - lse) * log2_e, fastmath=True)
         prob_shifted = probs - 1.0
         mask = cute.make_rmem_tensor_like(tXrX, Boolean)
