@@ -29,11 +29,7 @@ from cutlass import Int32, const_expr
 from cutlass.base_dsl.ast_preprocessor import DSLPreprocessor
 from cutlass.cute.runtime import from_dlpack
 
-from quack.dsl.mixed_constexpr_if import (
-    OPT_IN_FLAG,
-    _rewrite_elif_chain,
-    rewrite_mixed_constexpr_if,
-)
+from quack.dsl.mixed_constexpr_if import _rewrite_elif_chain, rewrite_mixed_constexpr_if
 
 # This module is not part of the quack package, so opt in to the rewrite (#217).
 __quack_mixed_constexpr_if__ = True
@@ -151,225 +147,6 @@ def test_rewrite_leaves_non_matches_alone(src):
 # ---------------------------------------------------------------------------
 
 
-@cute.jit
-def _preproc_or(out: cute.Tensor, d: Int32, flag: cutlass.Constexpr[bool]):
-    val = Int32(2)
-    if const_expr(flag) or d == 1:
-        val = Int32(1)
-    out[0] = val
-
-
-@cute.jit
-def _preproc_and(out: cute.Tensor, d: Int32, flag: cutlass.Constexpr[bool]):
-    val = Int32(2)
-    if const_expr(flag) and d == 1:
-        val = Int32(1)
-    else:
-        val = Int32(3)
-    out[0] = val
-
-
-@cute.jit
-def _preproc_elif(out: cute.Tensor, d: Int32, flag: cutlass.Constexpr[bool]):
-    val = Int32(0)
-    if d == 0:
-        val = Int32(1)
-    elif const_expr(flag) and d == 1:
-        val = Int32(2)
-    else:
-        val = Int32(3)
-    out[0] = val
-
-
-def preprocess(fn) -> str:
-    # @cute.jit / @cute.kernel return a functools.wraps wrapper defined inside
-    # CUTLASS, whose __globals__ are CUTLASS's.  The DSL preprocesses the
-    # wrapped function with its own module globals, so do the same here.
-    raw = inspect.unwrap(fn)
-    pre = DSLPreprocessor(["cutlass"])
-    with pre.get_session() as session:
-        tree = session.transform(raw, dict(raw.__globals__))
-    return ast.unparse(tree)
-
-
-def constexpr_branches(src: str):
-    """Return (then_src, else_src) of the single ``if const_expr(flag):`` in src."""
-    tree = ast.parse(src)
-    hits = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.If)
-        and isinstance(node.test, ast.Call)
-        and ast.unparse(node.test) == "const_expr(flag)"
-    ]
-    assert len(hits) == 1, src
-    node = hits[0]
-    return (
-        "\n".join(ast.unparse(stmt) for stmt in node.body),
-        "\n".join(ast.unparse(stmt) for stmt in node.orelse),
-    )
-
-
-def test_preprocessed_or_static_branch_has_no_if_region():
-    src = preprocess(_preproc_or)
-    then_src, else_src = constexpr_branches(src)
-    # Static-true path is traced with zero dynamic ifs — codegen untouched.
-    assert "if_region" not in then_src and "if_selector" not in then_src
-    assert then_src == "val = Int32(1)"
-    # The dynamic gate only exists on the static-false path.
-    assert "if_selector" in else_src
-
-
-def test_preprocessed_and_static_false_branch_has_no_if_region():
-    src = preprocess(_preproc_and)
-    then_src, else_src = constexpr_branches(src)
-    assert "if_selector" in then_src
-    assert else_src == "val = Int32(3)"
-
-
-def test_preprocessed_elif_is_rewritten_despite_create_if_function_recursion():
-    # elif recursion in the DSL bypasses visit_If; the patch normalizes the
-    # chain up front.  The constexpr if must survive into the elif's region.
-    src = preprocess(_preproc_elif)
-    then_src, else_src = constexpr_branches(src)
-    assert "if_selector" in then_src
-    assert else_src == "val = Int32(3)"
-
-
-# ---------------------------------------------------------------------------
-# 2b. Scope (#217): importing quack must not change how other libraries'
-#     kernels are lowered. Only explicitly opted-in modules and packages
-#     (including quack itself) use the rewrite.
-# ---------------------------------------------------------------------------
-
-_SCOPE_SRC = """
-import cutlass
-import cutlass.cute as cute
-from cutlass import Int32, const_expr
-
-
-@cute.jit
-def mixed_and(out: cute.Tensor, d: Int32, flag: cutlass.Constexpr[bool]):
-    val = Int32(2)
-    if const_expr(flag) and d == 1:
-        val = Int32(1)
-    else:
-        val = Int32(3)
-    out[0] = val
-
-
-@cute.kernel
-def kv_loader(
-    out: cute.Tensor, kv_left: Int32, kv_right: Int32, MAY_BE_EMPTY: cutlass.Constexpr[bool]
-):
-    # Shape of cuDNN frontend's SM100 FP8 attention loader from #217.  Stock DSL
-    # keeps kv_row_base branch-local; the rewrite made the loop carry it, None on
-    # one path -> TYPE_UNSTABLE_JOIN.
-    if const_expr(MAY_BE_EMPTY) and (kv_right <= kv_left):
-        pass
-    else:
-        kv_row_base = kv_left * 4
-        out[0] = kv_row_base
-    if const_expr(MAY_BE_EMPTY) and (kv_right <= kv_left):
-        pass
-    else:
-        for kv_loop in cutlass.range(kv_left, kv_right, 1):
-            kv_row_base = kv_loop * 4
-            out[1] = kv_row_base
-
-
-@cute.jit
-def launch_kv_loader(
-    out: cute.Tensor, kv_left: Int32, kv_right: Int32, MAY_BE_EMPTY: cutlass.Constexpr[bool]
-):
-    kv_loader(out, kv_left, kv_right, MAY_BE_EMPTY).launch(grid=(1, 1, 1), block=(1, 1, 1))
-"""
-
-
-def load_scope_module(tmp_path, monkeypatch, module_name: str, extra_src: str = ""):
-    """Import _SCOPE_SRC from a real file under ``module_name`` (source must be inspectable)."""
-    path = tmp_path / f"{module_name.replace('.', '_')}.py"
-    path.write_text(_SCOPE_SRC + extra_src)
-    spec = importlib.util.spec_from_file_location(module_name, path)
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, module_name, module)
-    spec.loader.exec_module(module)
-    return module
-
-
-def num_constexpr_flag_ifs(src: str) -> int:
-    return sum(
-        isinstance(node, ast.If) and ast.unparse(node.test) == "const_expr(flag)"
-        for node in ast.walk(ast.parse(src))
-    )
-
-
-def loop_carried_names(src: str) -> list[str]:
-    """Names every lowered ``cutlass.range`` loop carries (its ``write_args_names``)."""
-    names = []
-    for node in ast.walk(ast.parse(src)):
-        if isinstance(node, ast.Call) and ast.unparse(node.func).endswith("loop_selector"):
-            for kw in node.keywords:
-                if kw.arg == "write_args_names":
-                    names += ast.literal_eval(kw.value)
-    return names
-
-
-def test_issue_217_loop_does_not_carry_branch_local_name(tmp_path, monkeypatch):
-    # The reported failure mode, checked at the preprocessor level (no GPU):
-    # outside quack the loop must not carry kv_row_base.  On main it did.
-    module = load_scope_module(tmp_path, monkeypatch, "third_party_kernels")
-    carried = loop_carried_names(preprocess(module.kv_loader))
-    assert carried, "expected a lowered cutlass.range loop"
-    assert "kv_row_base" not in carried
-
-
-def test_rewrite_skips_modules_outside_quack(tmp_path, monkeypatch):
-    module = load_scope_module(tmp_path, monkeypatch, "third_party_kernels")
-    src = preprocess(module.mixed_and)
-    # Stock DSL lowering: the whole BoolOp test is one dynamic if-region, so no
-    # `if const_expr(flag):` survives and the else branch is not duplicated.
-    assert num_constexpr_flag_ifs(src) == 0
-    assert "if_selector" in src
-
-
-def test_rewrite_applies_to_opted_in_module(tmp_path, monkeypatch):
-    module = load_scope_module(
-        tmp_path, monkeypatch, "user_opt_in_kernels", f"\n{OPT_IN_FLAG} = True\n"
-    )
-    then_src, else_src = constexpr_branches(preprocess(module.mixed_and))
-    assert "if_selector" in then_src
-    assert else_src == "val = Int32(3)"
-
-
-def test_rewrite_applies_to_quack_modules(tmp_path, monkeypatch):
-    module = load_scope_module(tmp_path, monkeypatch, "quack._scope_test_kernels")
-    then_src, else_src = constexpr_branches(preprocess(module.mixed_and))
-    assert "if_selector" in then_src
-    assert else_src == "val = Int32(3)"
-
-
-def test_vendored_package_opt_in(tmp_path, monkeypatch):
-    # A vendored package opts in after quack installed the shared hook.
-    package = ModuleType("vendor._quack")
-    package.__quack_mixed_constexpr_if__ = True
-    monkeypatch.setitem(sys.modules, package.__name__, package)
-    module = load_scope_module(tmp_path, monkeypatch, "vendor._quack.nested.kernels")
-    then_src, else_src = constexpr_branches(preprocess(module.mixed_and))
-    assert "if_selector" in then_src
-    assert else_src == "val = Int32(3)"
-
-    module.__quack_mixed_constexpr_if__ = False
-    assert num_constexpr_flag_ifs(preprocess(module.mixed_and)) == 0
-    sibling = load_scope_module(tmp_path, monkeypatch, "vendor._quack_extra.kernels")
-    assert num_constexpr_flag_ifs(preprocess(sibling.mixed_and)) == 0
-
-
-# ---------------------------------------------------------------------------
-# 3. End-to-end kernels
-# ---------------------------------------------------------------------------
-
-
 @cute.kernel
 def _kernel_and(out: cute.Tensor, d: Int32, flag: cutlass.Constexpr[bool]):
     val = Int32(2)
@@ -400,6 +177,134 @@ def _kernel_elif(out: cute.Tensor, d: Int32, flag: cutlass.Constexpr[bool]):
     else:
         val = Int32(3)
     out[0] = val
+
+
+def preprocess(fn) -> ast.Module:
+    # The decorator wrapper's globals belong to CUTLASS. Match BaseDSL.run_preprocessor.
+    raw = inspect.unwrap(fn)
+    with DSLPreprocessor(["cutlass"]).get_session() as session:
+        return session.transform(raw, dict(raw.__globals__))
+
+
+def constexpr_flag_ifs(tree):
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "const_expr(flag)"
+    ]
+
+
+def assert_static_branch(tree, *, static_true=False):
+    (branch,) = constexpr_flag_ifs(tree)
+    static, dynamic = (branch.body, branch.orelse) if static_true else (branch.orelse, branch.body)
+    assert ast.unparse(static) == ("val = Int32(1)" if static_true else "val = Int32(3)")
+    assert "if_selector" in ast.unparse(dynamic)
+
+
+def test_preprocessed_or_static_branch_has_no_if_region():
+    assert_static_branch(preprocess(_kernel_or), static_true=True)
+
+
+@pytest.mark.parametrize("kernel", [_kernel_and, _kernel_elif])
+def test_preprocessed_and_static_false_branch_has_no_if_region(kernel):
+    # Include elif: CuTe's create_if_function recursion bypasses visit_If.
+    assert_static_branch(preprocess(kernel))
+
+
+# ---------------------------------------------------------------------------
+# 2b. Package opt-in and third-party isolation (#217)
+# ---------------------------------------------------------------------------
+
+
+@cute.kernel
+def kv_loader(
+    out: cute.Tensor, kv_left: Int32, kv_right: Int32, MAY_BE_EMPTY: cutlass.Constexpr[bool]
+):
+    # Shape of cuDNN frontend's SM100 FP8 attention loader from #217.  Stock DSL
+    # keeps kv_row_base branch-local; the rewrite made the loop carry it, None on
+    # one path -> TYPE_UNSTABLE_JOIN.
+    if const_expr(MAY_BE_EMPTY) and (kv_right <= kv_left):
+        pass
+    else:
+        kv_row_base = kv_left * 4
+        out[0] = kv_row_base
+    if const_expr(MAY_BE_EMPTY) and (kv_right <= kv_left):
+        pass
+    else:
+        for kv_loop in cutlass.range(kv_left, kv_right, 1):
+            kv_row_base = kv_loop * 4
+            out[1] = kv_row_base
+
+
+@cute.jit
+def launch_kv_loader(
+    out: cute.Tensor, kv_left: Int32, kv_right: Int32, MAY_BE_EMPTY: cutlass.Constexpr[bool]
+):
+    kv_loader(out, kv_left, kv_right, MAY_BE_EMPTY).launch(grid=(1, 1, 1), block=(1, 1, 1))
+
+
+def load_scope_module(tmp_path, monkeypatch, name, *functions):
+    """Import the same kernels under another name, with inspectable source for CuTe."""
+    path = tmp_path / f"{name}.py"
+    imports = "import cutlass\nimport cutlass.cute as cute\nfrom cutlass import Int32, const_expr\n"
+    path.write_text(imports + "\n".join(inspect.getsource(inspect.unwrap(f)) for f in functions))
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    "name, marker, enabled",
+    [
+        ("third_party.kernels", None, False),
+        ("third_party.kernels", True, True),
+        ("quack._scope_test_kernels", None, True),
+        ("vendor._quack.nested.kernels", None, True),
+        ("vendor._quack.nested.kernels", False, False),
+        ("vendor._quack_extra.kernels", None, False),
+    ],
+)
+def test_rewrite_scope(tmp_path, monkeypatch, name, marker, enabled):
+    # A vendored package opts in after quack installed the shared hook.
+    package = ModuleType("vendor._quack")
+    package.__quack_mixed_constexpr_if__ = True
+    monkeypatch.setitem(sys.modules, package.__name__, package)
+    module = load_scope_module(tmp_path, monkeypatch, name, _kernel_and)
+    if marker is not None:
+        module.__quack_mixed_constexpr_if__ = marker
+    tree = preprocess(module._kernel_and)
+    if enabled:
+        assert_static_branch(tree)
+    else:
+        assert not constexpr_flag_ifs(tree)
+        assert "if_selector" in ast.unparse(tree)
+
+
+@pytest.fixture
+def third_party(tmp_path, monkeypatch):
+    return load_scope_module(
+        tmp_path, monkeypatch, "third_party.kernels", kv_loader, launch_kv_loader
+    )
+
+
+def test_issue_217_loop_does_not_carry_branch_local_name(third_party):
+    tree = preprocess(third_party.kv_loader)
+    (carried,) = [
+        ast.literal_eval(kw.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func).endswith("loop_selector")
+        for kw in node.keywords
+        if kw.arg == "write_args_names"
+    ]
+    assert "out" in carried
+    assert "kv_row_base" not in carried
+
+
+# ---------------------------------------------------------------------------
+# 3. End-to-end kernels
+# ---------------------------------------------------------------------------
 
 
 @cute.kernel
@@ -440,7 +345,6 @@ def run_kernel(kernel, d: int, flag: bool) -> int:
     out = torch.zeros(1, dtype=torch.int32, device="cuda")
     fn = cute.compile(_launch_scalar, kernel, from_dlpack(out), Int32(d), flag)
     fn(from_dlpack(out), Int32(d))
-    torch.cuda.synchronize()
     return out.item()
 
 
@@ -483,7 +387,6 @@ def test_kernel_all_static(flag1, flag2):
     out = torch.zeros(1, dtype=torch.int32, device="cuda")
     fn = cute.compile(_launch_two_flags, from_dlpack(out), flag1, flag2)
     fn(from_dlpack(out))
-    torch.cuda.synchronize()
     assert out.item() == (1 if (flag1 or flag2) else 2)
 
 
@@ -496,19 +399,10 @@ def test_kernel_trailing_constexpr_fallback(flag, d):
 
 
 @requires_cuda
-@pytest.mark.parametrize(
-    "kv_left,kv_right,expected", [(1, 3, [4, 8]), (3, 3, [0, 0]), (2, 4, [8, 12])]
-)
-def test_issue_217_third_party_kernel_compiles_after_import_quack(
-    tmp_path, monkeypatch, kv_left, kv_right, expected
-):
-    # quack is imported by this test module.  On main this compile failed with
-    # TYPE_UNSTABLE_JOIN for kv_row_base; outside quack it must lower as stock.
-    module = load_scope_module(tmp_path, monkeypatch, "third_party_kernels")
-    out = torch.zeros(2, dtype=torch.int32, device="cuda")
-    fn = cute.compile(
-        module.launch_kv_loader, from_dlpack(out), Int32(kv_left), Int32(kv_right), True
-    )
-    fn(from_dlpack(out), Int32(kv_left), Int32(kv_right))
-    torch.cuda.synchronize()
-    assert out.tolist() == expected
+def test_issue_217_third_party_kernel_compiles_after_import_quack(third_party):
+    out = torch.empty(2, dtype=torch.int32, device="cuda")
+    fn = cute.compile(third_party.launch_kv_loader, from_dlpack(out), Int32(1), Int32(3), True)
+    for left, right, expected in [(1, 3, [4, 8]), (3, 3, [0, 0]), (2, 4, [8, 12])]:
+        out.zero_()
+        fn(from_dlpack(out), Int32(left), Int32(right))
+        assert out.tolist() == expected
