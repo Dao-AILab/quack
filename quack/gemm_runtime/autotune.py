@@ -531,6 +531,7 @@ def select_valid_config(
     A=None,
     B=None,
     transform_a=None,
+    transform_operands=None,
     m_bins=None,
     blockscaled: bool = False,
     gather_A: bool = False,
@@ -558,6 +559,15 @@ def select_valid_config(
     def _ok(c: GemmConfig, exact_sinks: bool, *, allow_swap: bool = False) -> bool:
         if c.swap_ab and not allow_swap:
             return False
+        if transform_operands is not None:
+            # A normal trial rejects incompatible strip views when it builds
+            # the bundle. An OOM fallback must check before caching its tile.
+            from quack.operand_transform.kinds import StripGeometryError
+
+            try:
+                transform_a.bundle(A, transform_operands, c.tile_m, c.tile_k)
+            except StripGeometryError:
+                return False
         return config_valid(
             c,
             device_capacity=cap,
@@ -886,7 +896,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
 _MOD_TUNERS: dict = {}
 
 
-def _mod_fallback(mod, transform_a, /, **kwargs):
+def _mod_fallback(mod, transform_a, ta_names, /, **kwargs):
     m, n, constraints = _mod_constraints(mod, transform_a, kwargs)
     cfg = select_valid_config(
         mod,
@@ -896,6 +906,7 @@ def _mod_fallback(mod, transform_a, /, **kwargs):
         A=kwargs["A"],
         B=kwargs["B"],
         transform_a=transform_a,
+        transform_operands={n: kwargs[f"ta__{n}"] for n in ta_names} if ta_names else None,
         allow_oversized_sinks=True,
         **constraints,
     )
@@ -928,7 +939,7 @@ def _get_tuner(mod, epi_names, has_c, device, transform_a=None, ta_names=(), non
             ],
             configs=[AutotuneConfig(config=c) for c in _config_space_for(mod, device, transform_a)],
             prune_configs_by={"early_config_prune": partial(_prune_for_mod, mod, transform_a)},
-            fallback=partial(_mod_fallback, mod, transform_a),
+            fallback=partial(_mod_fallback, mod, transform_a, ta_names),
             cache_results=True,
         )
         _MOD_TUNERS[key] = tuner

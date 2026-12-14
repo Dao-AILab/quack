@@ -39,7 +39,7 @@ Only three pieces of data cross these boundaries. They are internal to the cache
 | Data | Representation | Lifetime |
 | --- | --- | --- |
 | Artifact | Absolute `.o` path; derive the sibling `.lock` from it | Shared across processes |
-| Request | Path, registered source roots, module, qualified name and serialized `(args, kwargs)` | Until worker delivery |
+| Request | Path, registered source roots, compiler module and origin, qualified name and serialized `(args, kwargs)` | Until worker delivery |
 | Job | Path, deadline and either a future or an indication that another process holds the lock | One outstanding build; retries can retain its result |
 
 The file is the only way compiled code moves between processes. A job completion
@@ -107,9 +107,11 @@ could now put incompatible code in the **right** directory.
    expected digest is already in the path. On mismatch report both environments
    and import origins, bypass incompatible work, and compile locally. Don't
    compare absolute installation paths as a substitute for content identity.
-4. Resolve the module and qualified name to the `@jit_cache` entry, then call
-   its immediate uncached function. Don't unwrap arbitrary decorators. A
-   non-importable entry or unserializable arguments take the local path.
+4. Verify the compiler module's actual origin: relative to the fingerprinted
+   QuACK tree for built-ins, absolute for downstream modules. A worker can
+   hash the submitted source directories yet import a different checkout.
+   Only remove QuACK's own wrapper. If the caller assigned `jit_cache(fn)`
+   to an alias, the module may still bind `fn` with all its decorators intact.
 
 Compilation takes metadata, not application tensors, and never launches a
 kernel. Anything inferred from a live device must be made explicit if it changes
@@ -177,13 +179,14 @@ including queueing and foreign writers. Budget for both queue and build time
 trades slower detection of a hung compiler for a bound that requires no guess
 about who owns a lock or when a future actually started. A foreign lock that
 comes and goes neither spends a separate compile allowance nor restarts the
-clock. This bounds waiting on the pool, not the subsequent local build.
+clock. An executor that completes no job for a whole budget is bypassed on
+subsequent misses. One external lock or a slow job in a progressing pool
+doesn't disable the executor. This bounds waiting, not the subsequent local build.
 
 Retire terminal entries from the in-flight table. A deferred caller keeps the
-job handle, not the exception or its traceback. On `fallback`, retry with
-offloading suppressed for that path. This gives the failed request **one local
-attempt** without forcing other kernels in the same test to compile locally.
-A later independent miss can try again. A timeout doesn't kill a running worker;
+job handle, not the exception or its traceback. On failure it compiles that
+path locally, remembering the failure across further attempts of this work
+item. A later independent miss can try again. A timeout doesn't kill a running worker;
 a late publication still follows the same lock and recheck.
 
 Keep per-attempt diagnostics separate from the table. On local

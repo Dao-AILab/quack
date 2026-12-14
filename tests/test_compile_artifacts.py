@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from functools import wraps
 from pathlib import Path
 
 import pytest
@@ -114,7 +115,9 @@ def test_mismatched_environment_cannot_publish(objects):
 
     path = objects / ("f" * 64) / "key.o"
     path.parent.mkdir()
-    error = _worker.compile_artifact(path, __name__, "_scale", pickle.dumps(((3,), {})), ())
+    error = _worker.compile_artifact(
+        path, __name__, "_scale", pickle.dumps(((3,), {})), (), Path(__file__).resolve()
+    )
     assert "incompatible compile environment" in str(error)
     assert not path.exists()
     assert _scale(3)(4) == 12
@@ -123,6 +126,77 @@ def test_mismatched_environment_cannot_publish(objects):
 @jit.jit_cache
 def _scale(value):
     return Scale(value)
+
+
+def _double_arg(fn):
+    @wraps(fn)
+    def wrapped(value):
+        return fn(2 * value)
+
+    return wrapped
+
+
+@_double_arg
+def _adjusted_scale(value):
+    return Scale(value)
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_worker_resolves_exact_compiler(objects, monkeypatch, foreign):
+    """The module name can refer to a decorated function or a competing checkout."""
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    class InlineExecutor:
+        def submit(self, worker, *args):
+            future = Future()
+            with monkeypatch.context() as m:
+                if foreign:
+                    other = SimpleNamespace(
+                        __file__=str(objects / "foreign.py"), _adjusted_scale=_scale
+                    )
+                    m.setitem(sys.modules, __name__, other)
+                future.set_result(worker(*args))
+            return future
+
+    pool = ac.CompilePool(executor=InlineExecutor())
+    monkeypatch.setattr(ac, "_active_pool", pool)
+    compile_alias = jit.jit_cache(_adjusted_scale)
+    with ac.wait_pool():
+        if foreign:
+            with pytest.warns(RuntimeWarning, match="compiler origin"):
+                assert compile_alias(4)(3) == 24
+        else:
+            assert compile_alias(4)(3) == 24
+    assert pool.n_submitted == 1 and pool.stats()["failed"] == int(foreign)
+    compile_alias.cache_clear()
+    assert compile_alias(4)(3) == 24
+
+
+def test_target_capacity_uses_latched_dsl_arch(monkeypatch):
+    from cutlass.cutlass_dsl import CuTeDSL
+    from quack.cute_dsl_utils import get_compile_target_capacity, _parse_arch_str
+
+    actual = CuTeDSL._get_dsl().get_arch_enum().name
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_90a" if actual != "sm_90a" else "sm_100a")
+    get_compile_target_capacity.cache_clear()
+    try:
+        assert get_compile_target_capacity() == _parse_arch_str(actual)
+    finally:
+        get_compile_target_capacity.cache_clear()
+
+
+def test_explicit_cpu_target_never_initializes_cuda(objects, monkeypatch):
+    import torch
+
+    monkeypatch.setattr(jit, "_device_guard", None)
+    monkeypatch.setattr(cache, "CACHE_ENABLED", False)
+    monkeypatch.setenv("QUACK_ARCH", "90")
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_90a")
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: pytest.fail("CUDA init"))
+    assert jit.jit_cache(Scale)(5)(3) == 15
 
 
 def test_missing_source_root_fails_before_scanning_package(tmp_path, monkeypatch):
@@ -141,11 +215,15 @@ def test_device_guard_on_memory_hit(monkeypatch, other_arch):
     device = 0
     monkeypatch.setattr(jit, "_device_guard", None)
     monkeypatch.setattr(cache, "CACHE_ENABLED", False)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: device)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: [(9, 0), other_arch][i])
     compile_scale = jit.jit_cache(Scale)
     assert compile_scale(3)(4) == 12
+    if other_arch != (9, 0):
+        with pytest.raises(RuntimeError, match="one GPU architecture"):
+            jit._check_device(torch.device("cuda:1"))
     device = 1
     if other_arch == (9, 0):
         assert not jit._device_guard
@@ -153,6 +231,8 @@ def test_device_guard_on_memory_hit(monkeypatch, other_arch):
     else:
         with pytest.raises(RuntimeError, match="one GPU architecture"):
             compile_scale(3)
+        with pytest.raises(RuntimeError, match="one GPU architecture"):
+            jit._arch_env.__wrapped__()
 
 
 def test_progress_is_per_item(objects):
@@ -201,6 +281,55 @@ def test_failed_job_only_falls_back_for_its_own_path(objects, monkeypatch):
         assert _scale(6)(3) == 18
     assert [f.reason for f in ac.drain_fallbacks()] == ["worker_failed"]
     assert pool.stats()["submitted"] == 2
+
+
+@pytest.mark.parametrize("failure", ["bad_object", "worker", "exit"])
+def test_replay_preserves_worker_failure_in_nested_scope(objects, monkeypatch, failure):
+    from concurrent.futures import Future
+
+    class Executor:
+        def submit(self, worker, path, *args):
+            self.path = path
+            self.future = Future()
+            return self.future
+
+    executor = Executor()
+    pool = ac.CompilePool(executor=executor)
+    monkeypatch.setattr(ac, "_active_pool", pool)
+    _scale.cache_clear()
+    replay = ac.Replay()
+    with replay.attempt(), ac.pool_scope(), pytest.raises(ac.CompilePending) as first:
+        _scale(11)
+    replay.defer(first.value.job)
+    if failure == "bad_object":
+        executor.path.parent.mkdir(parents=True, exist_ok=True)
+        executor.path.write_text("unloadable")
+        executor.future.set_result(None)
+    elif failure == "exit":
+        executor.future.set_exception(SystemExit(1))
+    else:
+        executor.future.set_result(_worker.WorkerError("worker failed"))
+    assert replay.ready(pool)
+    with replay.attempt(), ac.pool_scope(), pytest.warns(RuntimeWarning):
+        try:
+            assert _scale(11)(4) == 44
+        except ac.CompilePending:
+            pytest.fail("failed job was resubmitted")
+    assert not list(replay.orphaned()) and pool.n_submitted == 1
+    reason = "missing_object" if failure == "bad_object" else "worker_failed"
+    assert [f.reason for f in ac.drain_fallbacks()] == [reason]
+
+
+def test_suppressed_unpicklable_compile_is_reported(objects, monkeypatch):
+    monkeypatch.setattr(ac, "_active_pool", ac.CompilePool(executor=object()))
+
+    @jit.jit_cache
+    def compile_local(get_value):
+        return Scale(get_value())
+
+    with ac.suppress_pool(), pytest.warns(RuntimeWarning, match="cannot prepare object cache"):
+        assert compile_local(lambda: 3)(4) == 12
+    assert [f.reason for f in ac.drain_fallbacks()] == ["unshippable"]
 
 
 @pytest.mark.long_running
@@ -253,7 +382,7 @@ def test_extra_sources_and_dead_executor(tmp_path):
                 from concurrent.futures import ProcessPoolExecutor
                 from multiprocessing import get_context
                 with ProcessPoolExecutor(1, mp_context=get_context("forkserver")) as other:
-                    for var in ("CUDA_VISIBLE_DEVICES", "QUACK_ARCH", "CUTE_DSL_ARCH"):
+                    for var in ("CUDA_VISIBLE_DEVICES", "QUACK_ARCH", "CUTE_DSL_ARCH", "PYTHONPATH", "PYTHONSAFEPATH"):
                         assert other.submit(os.getenv, var).result() == os.getenv(var), var
             try:
                 pool._executor.submit(os._exit, 1).result(timeout=60)
@@ -276,7 +405,9 @@ def test_extra_sources_and_dead_executor(tmp_path):
             ac.deactivate()
     """)
     env = dict(os.environ, QUACK_CACHE_ENABLED="1", QUACK_CACHE_DIR=str(tmp_path / "objects"))
-    env["PYTHONPATH"] = os.pathsep.join([str(source), str(Path(cache.__file__).parents[2])])
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, [str(source), str(Path(cache.__file__).parents[2]), env.get("PYTHONPATH")])
+    )
     result = subprocess.run(
         [sys.executable, "-c", code],
         env=env,

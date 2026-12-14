@@ -153,8 +153,8 @@ visibility to a caller and that caller's permission to replay are separate:
 
 The pool checks for completion before checking the job’s single 780 s
 deadline, which includes queueing and other processes' work. A timed-out job
-falls back locally for that path, not for every subsequent compile. A broken
-executor is bypassed on future misses. A work item gets a synchronous attempt
+falls back locally for that path. A broken executor, or one with no progress
+for a whole timeout, is bypassed on future misses. A work item gets a synchronous attempt
 after 20 consecutive repeats or 256 distinct specializations. A new specialization
 resets the repeat counter; changing the cache directory does not. See the
 [replay policy](compilation_design.md#only-the-caller-knows-whether-replay-is-safe).
@@ -167,7 +167,8 @@ fresh interpreter instead.
 
 - [`make_executor()`](../quack/cache/_worker.py) sets the forkserver to preload
   `quack.cache` using the submitter's import path, even if the working directory
-  contains a different checkout. This imports torch, cutlass and tvm_ffi (~13 s)
+  contains a different checkout. The [preload hook](../quack/cache/_forkserver.py)
+  restores the original environment for subprocesses. This imports torch, cutlass and tvm_ffi (~13 s)
   once; each worker forks in ~0.1 s.
   Measured effect: pool CPU cost for a 130-key cold run dropped from ~11 CPU-min
   (spawn, 32 workers × import) to ~1 CPU-min.
@@ -217,6 +218,17 @@ The distinction matters when an application thread runs a sweep while a second
 thread hits a cold kernel. The second thread must not inherit a temporary pool:
 it has no retry loop to catch the deferral. Exiting a borrowed scope also must
 not cancel another caller's work.
+
+**Migrating a custom retry loop.** `CompilePending.sha` is diagnostic only:
+two cache roots can request the same specialization. Poll `pool.poll(exc.job)`
+instead of `pool.poll(exc.sha)`, or use a `Replay` per work item as in the
+[autotuner](../quack/autotuner.py). Catch `CompilePending` outside
+`with replay.attempt():`, call `replay.defer(exc.job)` and resume the item when
+`replay.ready(pool)` returns true. This retains failed outcomes for local fallback.
+The old `submit`, `submit_raw`, `mark_external`, `wait` and `orphaned(sha)`
+bookkeeping is internal to the pool and replay now. Use `wait_pool()` around
+non-replayable calls. The shared executor is no longer exposed through
+`get_shared_executor()`; clients scheduling unrelated work should own their executor.
 
 | Variable | Default | Description |
 |---|---|---|

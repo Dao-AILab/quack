@@ -8,6 +8,7 @@ imports there, but change CUDA visibility and pin the DSL only in our workers.
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import pickle
 import sys
@@ -37,8 +38,19 @@ class WorkerError(NamedTuple):
     incompatible: bool = False
 
 
+def _origin(module):
+    # Hashing registered source trees does not prove which checkout a
+    # long-lived worker imported. Compare the actual compiler module as well.
+    filename = getattr(module, "__file__", None)
+    if not filename:
+        return None
+    path = Path(filename).resolve()
+    package = Path(jit.__file__).resolve().parents[1]
+    return path.relative_to(package) if path.is_relative_to(package) else path
+
+
 def compile_artifact(
-    path: Path, module: str, qualname: str, payload: bytes, roots: tuple[Path, ...]
+    path: Path, module: str, qualname: str, payload: bytes, roots: tuple[Path, ...], origin: Path
 ) -> WorkerError | None:
     """Build the submitter's artifact without re-entering its cache decorator."""
     try:
@@ -50,9 +62,14 @@ def compile_artifact(
                 incompatible=True,
             )
         obj = importlib.import_module(module)
+        actual_origin = _origin(obj)
+        if origin is None or actual_origin != origin:
+            return WorkerError(f"compiler origin mismatch: expected {origin}, got {actual_origin}")
         for part in qualname.split("."):
             obj = getattr(obj, part)
-        fn = obj.__wrapped__
+        # A separately assigned alias (cached = jit_cache(decorated)) resolves
+        # to decorated itself. Never strip another decorator's __wrapped__.
+        fn = getattr(obj, "__quack_compile__", obj)
         args, kwargs = pickle.loads(payload)
         jit._build(path, lambda: fn(*args, **kwargs), worker=True)
         return None
@@ -68,7 +85,7 @@ def make_executor(jobs):
     if ctx.get_start_method() == "forkserver":
         # Importing quack.cache pulls in torch, CUTLASS and TVM FFI without
         # initializing CUDA. Workers share those imports by copy-on-write.
-        ctx.set_forkserver_preload(["quack.cache"])
+        ctx.set_forkserver_preload(["quack.cache._forkserver"])
     executor = ProcessPoolExecutor(
         max_workers=jobs,
         mp_context=ctx,
@@ -109,6 +126,10 @@ def _start_sidecar():
         paths.insert(0, root)
     env = {"PYTHONPATH": os.pathsep.join(paths), "PYTHONSAFEPATH": "1"}
     saved = {k: os.getenv(k) for k in env}
+    # The server is a separate interpreter. Restore there too, before it
+    # starts any children for other multiprocessing users.
+    env["_QUACK_SIDECAR_PATHS"] = json.dumps(saved)
+    saved["_QUACK_SIDECAR_PATHS"] = os.getenv("_QUACK_SIDECAR_PATHS")
     try:
         os.environ.update(env)
         forkserver.ensure_running()
@@ -130,7 +151,8 @@ def prewarm(executor, method):
 
 def submit(executor, path, fn, payload):
     roots = jit._source_roots()
+    origin = _origin(sys.modules.get(fn.__module__))
     with _neutral_main():
         return executor.submit(
-            compile_artifact, path, fn.__module__, fn.__qualname__, payload, roots
+            compile_artifact, path, fn.__module__, fn.__qualname__, payload, roots, origin
         )

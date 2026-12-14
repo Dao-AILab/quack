@@ -79,8 +79,7 @@ def _arch_env() -> tuple[str, str]:
     import torch
     from cutlass.cutlass_dsl import CuTeDSL
 
-    if _device_guard is None and os.getenv("CUDA_VISIBLE_DEVICES") != "":
-        _bind_device()
+    _check_device()
     # The DSL snapshots CUTE_DSL_ARCH on import. Check what it will actually emit.
     target = CuTeDSL._get_dsl().get_arch_enum().name
     dispatch = os.getenv("QUACK_ARCH")
@@ -129,9 +128,23 @@ _device_guard = None
 _device_lock = threading.Lock()
 
 
-def _bind_device():
+def _check_device(device=None):
+    """Check both the compiler's current device and any explicit operand device."""
     global _device_guard
+    if _device_guard is not None:
+        if _device_guard:
+            _device_guard(device)
+        return
     import torch
+
+    # Cross-compilation and forked children may not initialize CUDA. Leave
+    # the guard unbound if a real device has not been used yet.
+    if not torch.cuda.is_initialized() and (
+        os.getenv("CUDA_VISIBLE_DEVICES") == ""
+        or (os.getenv("QUACK_ARCH") and os.getenv("CUTE_DSL_ARCH"))
+        or torch.cuda._is_in_bad_fork()
+    ):
+        return
 
     with _device_lock:
         if _device_guard is None:
@@ -144,13 +157,16 @@ def _bind_device():
             else:
                 capacity = capacities[torch.cuda.current_device()]
 
-                def check():
-                    if capacities[torch.cuda.current_device()] != capacity:
+                def check(operand):
+                    idx = operand.index if operand is not None else None
+                    if capacities[torch.cuda.current_device()] != capacity or (
+                        idx is not None and capacities[idx] != capacity
+                    ):
                         raise RuntimeError("QuACK requires one GPU architecture per process")
 
                 _device_guard = check
     if _device_guard:
-        _device_guard()
+        _device_guard(device)
 
 
 @functools.lru_cache(maxsize=None)
@@ -279,7 +295,7 @@ def _resolve(fn, args, kwargs):
         warnings.warn(f"quack cache: cannot prepare object cache: {exc}", RuntimeWarning)
         start = time.monotonic()
         kernel = fn(*args, **kwargs)
-        if ac.get_active_pool() is not None:
+        if ac._current_pool() is not None:
             ac.record_fallback(
                 None, fn.__qualname__, "unshippable", str(exc), time.monotonic() - start
             )
@@ -295,7 +311,7 @@ def _resolve(fn, args, kwargs):
         try:
             kernel = _read(path)
         except Exception as exc:
-            if not present:
+            if ac._current_pool() is not None:
                 fallback = ("missing_object", f"could not load {path}: {exc}")
         else:
             return kernel, False
@@ -330,10 +346,8 @@ def jit_cache(fn):
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         nonlocal hits, misses
-        if _device_guard is None:
-            _bind_device()
-        elif _device_guard:
-            _device_guard()
+        if _device_guard is not False:
+            _check_device()
         key = args + (_KW, *sorted(kwargs.items())) if kwargs else args
         if key in cache:
             hits += 1
@@ -357,6 +371,7 @@ def jit_cache(fn):
         return CacheInfo(hits=hits, misses=misses, maxsize=None, currsize=len(cache))
 
     wrapper.cache = cache
+    wrapper.__quack_compile__ = fn
     wrapper.cache_clear = cache_clear
     wrapper.cache_info = cache_info
     return wrapper

@@ -18,6 +18,7 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple, Optional
+from weakref import WeakValueDictionary
 
 import cloudpickle
 
@@ -108,11 +109,15 @@ class CompilePool:
 
     def __init__(self, jobs=None, executor=None):
         self._lock = threading.RLock()
-        self._jobs: dict[Path, Job] = {}
+        # Futures keep their job alive through the callback. Foreign writers
+        # have no callback; forget them when their last waiter goes away.
+        self._jobs: WeakValueDictionary[Path, Job] = WeakValueDictionary()
         self._method = None
+        self._own_executor = executor is None
         self._started = False
         self._unavailable = None
-        self.n_submitted = self._done = 0
+        self.n_submitted = self._done = self._failed = 0
+        self._last_progress = None
         self._errors = []
         self._executor = executor
         if executor is None:
@@ -171,12 +176,32 @@ class CompilePool:
                 self._unavailable = f"{type(exc).__name__}: {exc}"
                 job.outcome = ("failed", self._unavailable)
                 return job
+            if self.n_submitted == self._done:
+                self._last_progress = time.monotonic()
             self.n_submitted += 1
             self._jobs[path] = job
             # A caller can abandon a sweep before polling again. Retire completed
             # deliveries even then; outstanding waiters keep the same handle.
             job.future.add_done_callback(lambda _: self.poll(job))
             return job
+
+    def _finished_without_file(self, future, path):
+        # Don't re-raise a worker's SystemExit on the executor manager thread.
+        if future.cancelled():
+            return "failed", "compile cancelled"
+        exc = future.exception()
+        if exc is not None:
+            error = f"pool worker died: {type(exc).__name__}: {exc}"
+            if isinstance(exc, BrokenProcessPool):
+                self._unavailable = error
+            return "failed", error
+        failure = future.result()
+        if failure is None:
+            return "missing_object", f"missing {path}"
+        if failure.incompatible:
+            self._unavailable = f"{failure.message} (submitter: {__file__})"
+            return "failed", self._unavailable
+        return "failed", failure.message
 
     def poll(self, job: Job) -> tuple[str, str | None]:
         """Readiness first: a slow neighbor may have delayed this poll."""
@@ -187,18 +212,16 @@ class CompilePool:
             if os.path.isfile(path):
                 outcome = ("retry", None)
             elif future is not None and future.done():
-                try:
-                    failure = future.result()
-                    error = failure.message if failure else None
-                    if failure and failure.incompatible:
-                        self._unavailable = error = f"{error} (submitter: {__file__})"
-                except Exception as exc:
-                    error = f"pool worker died: {type(exc).__name__}: {exc}"
-                    if isinstance(exc, BrokenProcessPool):
-                        self._unavailable = error
-                outcome = ("failed", error) if error else ("missing_object", f"missing {path}")
-            elif time.monotonic() >= job.deadline:
+                outcome = self._finished_without_file(future, path)
+            elif future is not None and self._unavailable:
+                outcome = ("failed", self._unavailable)
+            elif (now := time.monotonic()) >= job.deadline:
                 outcome = ("failed", f"pool timed out waiting for {job.sha[:12]}")
+                # One slow job or a foreign lock needn't poison a healthy pool.
+                # A whole budget without progress must not repeat for every key.
+                if future is not None and self._last_progress is not None:
+                    if now - self._last_progress >= _JOB_TIMEOUT:
+                        self._unavailable = "compile pool stopped making progress"
             elif future is None and not _flock_held_exclusively(str(path.with_suffix(".lock"))):
                 outcome = ("retry", None)  # foreign release; preserve deadline on resubmission
             else:
@@ -208,10 +231,14 @@ class CompilePool:
             if self._jobs.get(path) is job:
                 del self._jobs[path]
             if future is not None:
+                if future.done() or outcome[0] == "retry":
+                    self._last_progress = time.monotonic()
                 job.future = None
                 self._done += 1
                 if outcome[1]:
-                    self._errors.append((job.sha, outcome[1]))
+                    self._failed += 1
+                    if len(self._errors) < 5:  # pytest prints the first five examples
+                        self._errors.append((job.sha, outcome[1]))
             return outcome
 
     def stats(self):
@@ -219,14 +246,14 @@ class CompilePool:
             return dict(
                 submitted=self.n_submitted,
                 done=self._done,
-                failed=len(self._errors),
+                failed=self._failed,
                 errors=self._errors.copy(),
             )
 
     def shutdown(self):
         with self._lock:
             self._unavailable = "executor shut down"
-            if self._executor is not None:
+            if self._own_executor and self._executor is not None:
                 self._executor.shutdown(wait=False, cancel_futures=True)
 
 
@@ -251,6 +278,7 @@ class Replay:
     def __init__(self):
         self.pending = None
         self.results = {}
+        self.claimed = set()
         self.seen = set()
         self.stalls = 0
 
@@ -276,9 +304,20 @@ class Replay:
         self.results[job.path] = (job, state, detail)
         return True
 
+    def take(self, path):
+        previous = self.results.get(path)
+        if previous is not None:
+            if previous[1] == "retry":
+                del self.results[path]
+            else:
+                # A later deferral restarts the item from the top. Do not send
+                # a previously rejected specialization back to the same worker.
+                self.claimed.add(path)
+        return previous
+
     def orphaned(self):
         for job, state, detail in self.results.values():
-            if state == "failed" and not job.path.is_file():
+            if state == "failed" and job.path not in self.claimed and not job.path.is_file():
                 yield Fallback(job.sha, job.qualname, "never_built", detail, 0.0)
 
     @contextlib.contextmanager
@@ -302,7 +341,7 @@ def offload(path, fn, args, kwargs):
         return "suppressed", ""
 
     replay = _wait_tls.replay
-    previous = replay.results.pop(path, None) if replay is not None else None
+    previous = replay.take(path) if replay is not None else None
     deadline = None
     while True:
         if previous is not None:
@@ -435,7 +474,9 @@ def pool_scope():
     _wait_tls.pool = pool
     _wait_tls.depth = 0
     try:
-        with Replay().attempt():
+        # Preserve failures already observed by the enclosing retry loop.
+        # A caller that owns a new work item enters its own Replay.attempt().
+        with (_wait_tls.replay or Replay()).attempt():
             yield pool
     finally:
         _wait_tls.pool = previous

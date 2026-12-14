@@ -272,7 +272,12 @@ def test_pool_worker_exports_keys_equal_in_memory_but_not_on_disk(tmp_path, monk
         sha = _key_to_hash((fn.__module__, fn.__qualname__, (mode,), ()))
         o_path = tmp_path / _compute_source_fingerprint() / f"{sha}.o"
         err = _worker.compile_artifact(
-            o_path, fn.__module__, fn.__qualname__, pickle.dumps(((mode,), {})), ()
+            o_path,
+            fn.__module__,
+            fn.__qualname__,
+            pickle.dumps(((mode,), {})),
+            (),
+            Path(__file__).resolve(),
         )
         assert err is None, f"mode {mode!r}: {err}"
         assert o_path.exists()
@@ -1656,6 +1661,32 @@ def test_join_by_artifact_not_specialization(tmp_path):
         jobs = list(threads.map(submit, ["a", "a", "a", "b"]))
     assert len(executor.submitted) == 2
     assert jobs[0] is jobs[1] is jobs[2] and jobs[3] is not jobs[0]
+
+
+def test_stalled_local_executor_does_not_wait_again(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from quack.cache import async_compile as ac
+
+    now = 0
+    monkeypatch.setattr(ac, "time", SimpleNamespace(monotonic=lambda: now))
+    pool = CompilePool(executor=_Executor())
+    first = pool.get_or_submit(tmp_path / "first.o", _alias_probe_compile, (), {})
+    now = 1
+    second = pool.get_or_submit(tmp_path / "second.o", _alias_probe_compile, (), {})
+    now = first.deadline
+    assert pool.poll(first)[0] == "failed"
+    assert pool.poll(second)[0] == "failed"
+    last = pool.get_or_submit(tmp_path / "last.o", _alias_probe_compile, (), {})
+    assert pool.poll(last)[0] == "failed" and pool.n_submitted == 2
+    assert not pool._jobs
+
+
+def test_borrowed_executor_survives_pool_shutdown():
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(1) as executor:
+        CompilePool(executor=executor).shutdown()
+        assert executor.submit(pow, 2, 5).result() == 32
 
 
 def test_wait_pool_waits_without_raising_and_pool_scope_clears(monkeypatch, tmp_path):
