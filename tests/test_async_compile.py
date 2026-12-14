@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -284,6 +286,55 @@ def test_pool_worker_exports_keys_equal_in_memory_but_not_on_disk(tmp_path, monk
         assert err is None, f"mode {mode!r}: {err}"
         assert o_path.exists()
     assert len(list((tmp_path / _compute_source_fingerprint()).glob("*.o"))) == 2
+
+
+@jit_cache
+def _held_probe_compile(release_path):
+    """Occupy the only worker under the JIT lock until the test releases it."""
+    deadline = time.monotonic() + 60
+    while not os.path.exists(release_path) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return _FakeKernel()
+
+
+def test_pool_wait_timeout_ignores_queue_time(tmp_path, monkeypatch):
+    """The executor can mark a future running long before the worker takes its lock."""
+    import quack.cache as cache
+    from quack.cache.jit import _compute_source_fingerprint, _key_to_hash
+
+    monkeypatch.setattr(cache, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(cache, "CACHE_ENABLED", True)
+    root = tmp_path / _compute_source_fingerprint()
+    root.mkdir()
+    pool = CompilePool(1)
+
+    def submit(fn, arg):
+        sha = _key_to_hash((fn.__qualname__, arg))
+        assert pool.submit(sha, fn, (arg,), {}, root / f"{sha}.o")
+        return sha
+
+    release = tmp_path / "release"
+    try:
+        blocker = submit(_held_probe_compile, str(release))
+        queued = submit(_alias_probe_compile, "queued")
+        deadline = time.monotonic() + 120  # includes worker startup
+        while not _flock_held_exclusively(str(root / f"{blocker}.lock")):
+            assert pool.poll(blocker) == ("pending", None)
+            assert time.monotonic() < deadline, "worker never took the lock"
+            time.sleep(0.01)
+
+        # Release the worker only after the queued job's compile budget has elapsed.
+        timer = threading.Timer(2, release.touch)
+        timer.start()
+        try:
+            assert pool.wait(queued, timeout=1, queue_timeout=30) == ("done", None)
+        finally:
+            timer.cancel()
+            timer.join()
+        assert (root / f"{queued}.o").read_bytes() == b"fake object file"
+    finally:
+        release.touch()
+        pool.shutdown()
 
 
 @jit_cache
@@ -1515,6 +1566,15 @@ def test_scoped_pool_and_suppression_are_thread_local(monkeypatch, tmp_path):
         except CompilePending:
             pytest.fail("a temporary pool deferred unrelated work on another thread")
         assert isinstance(kernel, _FakeKernel)
+
+        # Closing a concurrent scope must not shut down this thread's pool.
+        def concurrent_scope():
+            with ac.pool_scope() as mine:
+                assert ac.get_active_pool() is mine
+                return mine
+
+        assert other.submit(concurrent_scope).result() is not pool
+        assert other.submit(ac.get_active_pool).result() is None
         assert ac.get_active_pool() is pool
     assert ac.get_active_pool() is None
 
@@ -1545,6 +1605,14 @@ def test_wait_times_queue_and_compile_separately(monkeypatch, tmp_path):
     held = iter([False] * 4 + [True, True])
     monkeypatch.setattr(ac, "_flock_held_exclusively", lambda _: next(held, False))
     assert pool.wait("sha", timeout=2, queue_timeout=10) == ("done", None)
+
+    # A foreign compiler holds the key at ticks 3 and 4, then releases it
+    # without publishing. At tick 5 our job is still queued; it needs a
+    # fresh queue budget, not the deadline from before the foreign compile.
+    states = iter(["pending"] * 6 + ["done"])
+    held = iter([False, False, True, True, False, False])
+    assert pool.wait("sha", timeout=2, queue_timeout=4) == ("done", None)
+
     state, msg = pool.wait("sha", timeout=2, queue_timeout=4)
     assert state == "failed" and "not started" in msg
     monkeypatch.setattr(ac, "_flock_held_exclusively", lambda _: True)

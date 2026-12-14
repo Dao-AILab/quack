@@ -501,7 +501,11 @@ class CompilePool:
                 if now - compiling_at >= timeout:
                     return "failed", f"pool timed out: {sha[:12]} still compiling after {timeout}s"
             else:
-                compiling_at = None
+                if compiling_at is not None:
+                    # A foreign holder released the lock while our job was
+                    # queued. Its compile time isn't our queue time.
+                    compiling_at = None
+                    queued_at = now
                 if now - queued_at >= queue_timeout:
                     return (
                         "failed",
