@@ -275,23 +275,30 @@ def test_rejected_config_does_not_prevent_disk_reuse(make_tuner):
     assert calls == [2]
 
 
-def test_early_exits_are_not_measurements(monkeypatch, tmp_path):
-    """Only completed timings tighten the cutoff or compete for the cached winner."""
-    configs = [AutotuneConfig(block=b) for b in range(5)]
+def test_only_retimed_finalists_can_win(monkeypatch, tmp_path):
+    """A short time must never beat the long-pass winner, even on disk reload."""
+    configs = [AutotuneConfig(block=b) for b in range(8)]
     cutoffs = []
+    retimed = []
 
     def kernel(x, block):
         return x * 2
 
     def rotate(fn, args, kwargs, extra_kwargs, warmup, rep, quantiles, early_exit_ms):
+        block = extra_kwargs["block"]
+        if warmup == 200.0:
+            assert rep == 100.0 and early_exit_ms is None
+            retimed.append(block)
+            # Block 6 moves from fifth to first. Block 7's short timing is
+            # lower than every long timing, but it's not a finalist.
+            return [10.0 - block] * 3
         assert (warmup, rep) == (25.0, 50.0)
         cutoffs.append(early_exit_ms)
-        block = extra_kwargs["block"]
         if block == 0:
             raise at.ConfigRejected("unsupported tile")
         if block == 2:
             return None  # two slow probes
-        return [{1: 2.0, 3: 1.0, 4: 1.5}[block]] * 3
+        return [{1: 2.0, 3: 1.0, 4: 1.5, 5: 2.1, 6: 2.2, 7: 2.3}[block]] * 3
 
     monkeypatch.setattr(at, "bench_cuda_graph_l2_rotate", rotate)
     monkeypatch.setattr(at, "pick_l2_rotate_count", lambda *a, **kw: 1)
@@ -299,11 +306,57 @@ def test_early_exits_are_not_measurements(monkeypatch, tmp_path):
     for _ in range(2):  # cold sweep, then disk hit in a fresh tuner
         tuner = at.Autotuner(kernel, [], configs, cache_results=True)
         torch.testing.assert_close(tuner(x), x * 2)
-        assert tuner.best_config == configs[3]
+        assert tuner.best_config == configs[6]
         assert tuner.early_exits == [configs[2]]
-        assert set(tuner.configs_timings) == {configs[1], configs[3], configs[4]}
-    assert cutoffs == [None, None, 4.5, 4.5, 2.5]
+        assert tuner.finalists == [configs[b] for b in (3, 4, 1, 5, 6)]
+        assert set(tuner.configs_timings) == {*tuner.finalists, configs[7]}
+        assert tuner.configs_timings[configs[6]] == [4.0] * 3
+    assert cutoffs == [None, None, 4.5, 4.5, 2.5, 2.5, 2.5, 2.5]
+    assert retimed == [3, 4, 1, 5, 6]
     assert len(list(tmp_path.rglob("*.autotune.json"))) == 1
+
+
+@pytest.mark.parametrize("all_fail", [False, True])
+def test_finalist_oom_cannot_promote_a_short_timing(monkeypatch, tmp_path, all_fail):
+    configs = [AutotuneConfig(block=b) for b in range(1, 7)]
+    x = torch.arange(5.0)
+
+    def rotate(fn, args, kwargs, extra_kwargs, **kw):
+        block = extra_kwargs["block"]
+        torch.testing.assert_close(args[0][0], torch.arange(5.0))
+        fn(*args[0], **extra_kwargs)
+        if kw["warmup"] == 200.0 and (all_fail or block == 1):
+            raise torch.OutOfMemoryError("finalist")
+        return [float(block)] * 3
+
+    monkeypatch.setattr(at, "bench_cuda_graph_l2_rotate", rotate)
+    monkeypatch.setattr(at, "pick_l2_rotate_count", lambda *a, **kw: 1)
+    tuner = at.Autotuner(lambda x, block: x.add_(1), [], configs, cache_results=True)
+    if all_fail:
+        with pytest.raises(at.TuningUnavailable):
+            tuner(x)
+        torch.testing.assert_close(x, torch.arange(5.0))
+        assert not tuner.cache
+    else:
+        torch.testing.assert_close(tuner(x), torch.arange(5.0) + 1)
+        assert tuner.best_config == configs[1]
+        assert configs[0] not in tuner.configs_timings
+    assert not list(tmp_path.rglob("*.autotune.json"))
+
+
+def test_small_graph_space_goes_straight_to_long_timings(monkeypatch, two_configs):
+    trials = []
+
+    def rotate(fn, args, kwargs, extra_kwargs, **kw):
+        trials.append((kw["warmup"], kw["rep"], kw["early_exit_ms"]))
+        return [1.0] * 3
+
+    monkeypatch.setattr(at, "bench_cuda_graph_l2_rotate", rotate)
+    monkeypatch.setattr(at, "pick_l2_rotate_count", lambda *a, **kw: 1)
+    tuner = at.Autotuner(lambda x, block: x + 1, [], two_configs)
+    x = torch.arange(4.0)
+    torch.testing.assert_close(tuner(x), x + 1)
+    assert trials == [(200.0, 100.0, None)] * 2
 
 
 def test_unexpected_error_aborts_sweep(make_tuner, tmp_path):
@@ -317,10 +370,12 @@ def test_unexpected_error_aborts_sweep(make_tuner, tmp_path):
     "record",
     [
         "{",
-        '{"configs_timings": [["unknown", [1, 1, 1]]]}',
-        '{"configs_timings": [["block: 1", [Infinity, Infinity, Infinity]]]}',
+        '{"configs_timings": [["unknown", [1, 1, 1]]], "finalists": null}',
+        '{"configs_timings": [["block: 1", [Infinity, Infinity, Infinity]]], "finalists": null}',
+        '{"configs_timings": [["block: 1", [1, 1, 1]]], "finalists": []}',
+        '{"configs_timings": [["block: 1", [1, 1, 1]]], "finalists": ["block: 2"]}',
     ],
-    ids=["truncated", "unknown_config", "nonfinite"],
+    ids=["truncated", "unknown_config", "nonfinite", "empty_finalists", "unmeasured_finalist"],
 )
 def test_invalid_disk_record_triggers_new_sweep(make_tuner, tmp_path, record):
     x = torch.arange(4.0)

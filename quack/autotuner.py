@@ -14,6 +14,7 @@ import warnings
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -41,6 +42,7 @@ from quack.cute_dsl_utils import get_device_capacity
 _POOL_WEDGE_TIMEOUT_S = 300.0
 _OOM_RETRY_S = 60.0
 _AUTOTUNE_LOCK_TIMEOUT_S = 600.0
+_NUM_FINALISTS = 5
 
 
 def _gpu_warmup(duration_ms=200):
@@ -78,14 +80,21 @@ def _is_oom(exc):
 
 @dataclass
 class _SweepResult:
+    """Last measurement per config. Only the final round can select a winner."""
+
     timings: dict[AutotuneConfig, list[float]]
     early_exits: list[AutotuneConfig] = field(default_factory=list)
+    finalists: list[AutotuneConfig] | None = None
     elapsed: float = 0.0
     persistable: bool = True
 
     @property
+    def eligible(self):
+        return self.timings.keys() if self.finalists is None else self.finalists
+
+    @property
     def winner(self):
-        return min(self.timings, key=self.timings.get)
+        return min(self.eligible, key=self.timings.get)
 
 
 class _DiskCache:
@@ -97,7 +106,7 @@ class _DiskCache:
             raise ValueError("Config strings must be unique")
         self.key = str(key)
         name = fn.__name__
-        identity = json.dumps(["sweep-v3", __version__, name, self.key, list(self.by_name)])
+        identity = json.dumps(["sweep-v4", __version__, name, self.key, list(self.by_name)])
         digest = key_digest(identity.encode())
         # The filename is just a label. Windows forbids e.g. <lambda> and
         # device names like CON even with an extension. Never embed a path.
@@ -119,17 +128,24 @@ class _DiskCache:
             early_exits = [self.by_name[name] for name in record.get("early_exits", [])]
             if not timings or timings.keys() & early_exits:
                 return None
-            return _SweepResult(timings, early_exits)
+            finalists = record["finalists"]
+            if finalists is not None:
+                finalists = [self.by_name[name] for name in finalists]
+                if not finalists or any(c not in timings for c in finalists):
+                    return None
+            return _SweepResult(timings, early_exits, finalists)
         except (OSError, ValueError, TypeError, KeyError, OverflowError):
             return None  # incomplete, malformed or stale record
 
     def save(self, result):
         records = [(str(c), times) for c, times in result.timings.items()]
+        finalists = None if result.finalists is None else list(map(str, result.finalists))
         data = json.dumps(
             {
                 "key": self.key,
                 "configs_timings": records,
                 "early_exits": [str(c) for c in result.early_exits],
+                "finalists": finalists,
             }
         )
         try:
@@ -270,7 +286,7 @@ class Autotuner:
         if do_bench is None and self.restore_value:
             self.do_bench = _triton_bench
 
-    def _bench(self, config, arg_sets, kwarg_sets, resets, early_exit_ms):
+    def _bench(self, config, arg_sets, kwarg_sets, resets, *, screening, early_exit_ms):
         extra = config.all_kwargs()
         conflicts = kwarg_sets[0].keys() & extra.keys()
         if conflicts:
@@ -282,8 +298,8 @@ class Autotuner:
                 arg_sets,
                 kwarg_sets,
                 extra_kwargs=extra,
-                warmup=25.0,
-                rep=50.0,
+                warmup=25.0 if screening else 200.0,
+                rep=50.0 if screening else 100.0,
                 quantiles=quantiles,
                 early_exit_ms=early_exit_ms,
             )
@@ -328,7 +344,7 @@ class Autotuner:
         first = True
         best_ms = None
 
-        def benchmark(config):
+        def benchmark(config, *, screening=False):
             nonlocal first, had_oom, best_ms
             # Refill outside timing even after a partially executed attempt
             # deferred. Each (possibly aliased) storage is copied just once.
@@ -339,8 +355,10 @@ class Autotuner:
             try:
                 # Only a completed measurement can set the cutoff. The additive
                 # margin keeps host launch gaps from screening out fast kernels.
-                cutoff = None if best_ms is None else 2 * best_ms + 0.5
-                times = self._bench(config, arg_sets, kwarg_sets, resets, cutoff)
+                cutoff = 2 * best_ms + 0.5 if screening and best_ms is not None else None
+                times = self._bench(
+                    config, arg_sets, kwarg_sets, resets, screening=screening, early_exit_ms=cutoff
+                )
             except ConfigRejected as exc:
                 # A known incompatibility is safe to omit from a disk record.
                 reason = str(exc)
@@ -361,19 +379,31 @@ class Autotuner:
                     raise ValueError(f"Expected three timing quantiles, got {times}")
                 if _valid_times(times):
                     result.timings[config] = times
-                    if best_ms is None or times[0] < best_ms:
+                    if screening and (best_ms is None or times[0] < best_ms):
                         best_ms = times[0]
                     if verbose:
-                        print(f"[{config}] -> {times[0]:.3f}ms")
+                        phase = "screen" if screening else "measure"
+                        print(f"[{config}] {phase} -> {times[0]:.3f}ms")
                     return
                 result.persistable = False
                 reason = f"invalid timing {times}"
+            result.timings.pop(config, None)  # discard a failed finalist's short timing
             failures.append(f"{config}: {reason}")
             if verbose:
                 print(f"Autotuning failed: {failures[-1]}")
 
-        _run_candidates(configs, benchmark)
-        if not result.timings:
+        # Small spaces go straight to long measurements. Custom timers set
+        # their own timing policy and always run a single pass.
+        screen = self.do_bench is None and len(configs) > _NUM_FINALISTS
+        _run_candidates(configs, partial(benchmark, screening=screen))
+        if screen and len(result.timings) > 1:
+            # Boost clocks can favor a different tile during a short trial.
+            # Compare only the long measurements, even if a non-finalist's
+            # short timing was faster than every settled timing.
+            shortlist = sorted(result.timings, key=result.timings.get)[:_NUM_FINALISTS]
+            _run_candidates(shortlist, benchmark)
+            result.finalists = [c for c in shortlist if c in result.timings]
+        if not result.eligible:
             error = TuningUnavailable if had_oom else RuntimeError
             raise error(f"No valid timings for {self.fn.__name__}{key}: " + "; ".join(failures))
         if failures:
@@ -417,6 +447,7 @@ class Autotuner:
             self.cache[key] = config
             self.configs_timings = result.timings
             self.early_exits = result.early_exits
+            self.finalists = result.finalists
             self.bench_time = result.elapsed
             if os.getenv("QUACK_PRINT_AUTOTUNING") == "1":
                 print(

@@ -58,6 +58,11 @@ a caller-provided sink can hold all the partial reductions. An optional performa
 model can shortlist candidates to bound tuning time at the cost of potentially
 excluding the fastest legal choice.
 
+GEMM backward calls can force dynamic scheduling regardless of the candidate's
+own scheduler flag. In that case the plain and epilogue pruners drop a static
+candidate only if its exact dynamic twin is also legal. Unpaired tiles still
+run, and an unforced sweep compares both schedulers.
+
 ## What makes a fair trial?
 
 ### Preserve the workload without touching caller storage
@@ -121,6 +126,24 @@ whole rotations; queuing warmup and timed replays back-to-back keeps short kerne
 from measuring gaps between CPU submissions. Selection compares the median time
 per call, breaking ties with the 20th and then the 80th percentile.
 
+Short trials keep a large search affordable, but boost clocks can change which
+tile wins. The default graph timer therefore separates screening from selection:
+
+1. **Screen** with 25 ms of warmup and 50 ms of measurement per candidate. After
+   the first valid measurement, skip graph capture only if two consecutive eager
+   probes each exceed `2 × best median + 0.5 ms`. The margin accommodates launch
+   overhead; the second probe guards against a single transient stall.
+2. **Select** among the fastest five measured candidates with 200 ms of warmup
+   and 100 ms of measurement each, without a cutoff. Only successful long trials
+   compete. Comparing a short timing with a long one would bias the choice toward
+   candidates that weren't retimed.
+
+Spaces of five or fewer candidates go directly to the long pass. If screening
+leaves only one measured candidate, no comparison is needed. Custom callable
+timers run a single pass. Standalone graph benchmarks have no cutoff unless
+given `early_exit_ms`. The shortlist is a heuristic: a fast tile can still miss
+the top five under contention.
+
 Events and graph capture must run on the inputs' GPU. Timing a different device
 can produce a plausible-looking measurement of an empty stream. An explicit
 capture stream on that device and thread-local capture mode let unrelated threads
@@ -150,7 +173,8 @@ reason is useful to future runs.
 
 | Outcome | Selection and reuse |
 | --- | --- |
-| Three finite timing quantiles | Eligible to win. |
+| Three finite timing quantiles | Eligible in the measured round. The disk record retains the latest timings and the successful finalist list so a reload makes the same choice. |
+| Two slow probes | Record the config in `early_exits`, separate from `configs_timings` in memory and on disk. Neither probe can win or tighten the cutoff. |
 | `ConfigRejected` | Skip a known incompatibility, such as a tile that cannot represent a packed operand's strip geometry. Other timings remain eligible for disk caching. |
 | Recoverable out-of-memory error or nonfinite timing | Skip that trial. A measured winner can be reused in this process only. |
 | Unexpected exception | Propagate it. A programming error is not evidence that a tile is slow. |
