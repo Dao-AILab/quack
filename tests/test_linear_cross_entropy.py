@@ -296,6 +296,18 @@ def test_chunked_linear_cross_entropy_partial_grad(frozen, chunk_size, use_scale
         assert torch.allclose(x.grad, x_full.grad, atol=1e-5, rtol=1e-3)
 
 
+def test_scaled_exp_lce_dw_single_rounding():
+    # One token, uniform logits: every non-target dW row is exactly X/V
+    # rounded once. Rounding 1/V to bf16 before multiplying gives different bits.
+    x = torch.arange(1, 257, device="cuda", dtype=torch.bfloat16)[None, :]
+    w = torch.zeros(384, x.size(1), device=x.device, dtype=x.dtype, requires_grad=True)
+    _require_scaled_exp(x, w, 128, "sum")
+    target = torch.zeros(1, device=x.device, dtype=torch.long)
+    scaled_exp_linear_cross_entropy(x, w, target, chunk_size=128, reduction="sum").backward()
+    expected = (x.float() / len(w)).to(w.dtype)
+    torch.testing.assert_close(w.grad[1:], expected.expand_as(w.grad[1:]), atol=0, rtol=0)
+
+
 def test_scaled_exp_lce_out_of_range_target():
     """Out-of-range non-ignored labels (-1, V, int64 low-32-bit alias, boundary rows) give NaN loss
     and NaN grad on the bad rows / dW while leaving other rows' dx bitwise identical to ignoring

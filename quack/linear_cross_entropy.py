@@ -299,7 +299,8 @@ def _lce_glue_row(
     se = tl.load(sum_exp_ptr + i * T + offs_t, mask=mt, other=0.0)
     k = tl.load(max_log2_ptr + i * T + offs_t, mask=mt, other=0.0)
     k_r = tl.max(tl.where(mt, k, float("-inf")), 0)  # k can be negative (true max)
-    L = k_r * _LN2 + tl.log(tl.sum(se * tl.exp2(k - k_r), 0))
+    denom = tl.sum(se * tl.exp2(k - k_r), 0)
+    L = k_r * _LN2 + tl.log(denom)
     y = tl.load(target_ptr + i)
     ignored = y == ignore_index
     # An out-of-range non-ignored label skips the E[i, y] target fix (which would
@@ -316,17 +317,17 @@ def _lce_glue_row(
     ky = tl.load(max_log2_ptr + i * T + y // TILE_N1, mask=valid, other=0.0)
     fix = (tl.exp(Zy - L) - 1.0) * tl.exp(L - ky * _LN2)
     tl.store(E_ptr + i * V + y, fix.to(tl.bfloat16), mask=valid)
-    v = tl.where(valid, tl.exp(k_r * _LN2 - L), tl.where(ignored, 0.0, float("nan")))
+    # Use the shifted sum directly instead of undoing the log and row shift in L.
+    v = tl.where(valid, 1.0 / denom, tl.where(ignored, 0.0, float("nan")))
     if HAS_SCALE:
         v = v * tl.load(scale_ptr)
     tl.store(v_ptr + i, v)
     if WRITE_XS:
-        vb = v.to(tl.bfloat16).to(tl.float32)  # xs sees the bf16-rounded v
         offs_d = tl.arange(0, BLOCK_D)
         for d0 in range(0, D, BLOCK_D):
             md = d0 + offs_d < D
             xv = tl.load(x_ptr + i * stride_xm + d0 + offs_d, mask=md, other=0.0).to(tl.float32)
-            tl.store(xs_ptr + i * D + d0 + offs_d, (xv * vb).to(tl.bfloat16), mask=md)
+            tl.store(xs_ptr + i * D + d0 + offs_d, (xv * v).to(tl.bfloat16), mask=md)
 
 
 @triton.jit
@@ -385,7 +386,7 @@ def lce_glue(
       E[i, y_i] = (e^{Zy-L} - 1) * e^{L - k_y ln2}   (the target fix, in place)
       strip[v64, i] = 2^(k[i, v64 // REP] - k_r[i])  (exact pow2)
       v[i] = grad_scale * 2^{k_r} * e^{-L}       (0 for ignored rows)
-      xs = bf16(v) * x                           (the dw GEMM's B operand)
+      xs = bf16(v * x)                           (the dw GEMM's B operand)
 
     Exactness: k and Zy are READ from the epilogue, not re-derived — there is
     no rounding convention to match, and the target-fix term uses the same
