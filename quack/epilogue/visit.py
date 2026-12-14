@@ -26,7 +26,7 @@ class _EpiModMixinBase(ComposableEpiMixin):
     _epi_mod_inactive_defaults = ()  # ((name, None), ...) for inactive optional fn params
     _epi_mod_outputs = ()
     _epi_mod_sinks = ()  # names of sink-port ops (fn returns them; op consumes)
-    _epi_mod_group_n = 1  # 2 = gated: fn consumes adjacent-N pairs, aux is half-width
+    _epi_mod_group_n = 1  # 2 = fn consumes adjacent-N pairs
     _epi_mod_packed_cd = False  # dgated: C/D pack 2 x implicit_dtype lanes per f32
     _epi_mod_prepass_fn = None  # fn run over the raw accumulator before any store
     _epi_mod_prepass_operands = ()  # ((name, kind), ...) subset the prepass fn reads
@@ -270,15 +270,25 @@ class _EpiModMixinBase(ComposableEpiMixin):
             return outs
 
         if const_expr(paired):
-            # Gated pairs: adjacent-N accumulator lanes feed one fn call; aux
-            # fragments are half-width. Same structure as the hand-written
+            # Adjacent-N accumulator lanes feed one fn call. Same structure as the hand-written
             # GemmGatedMixin: flat_divide pair views built OUTSIDE the loop so
             # every in-loop access is a plain loop index (the SM100 vectorizer
             # rejects affine indices like 2*i), scalar calls + vectorize=True.
             aux_shape = cute.recast_layout(2, 1, tRS_rD.layout).shape
-            outs = tuple(
-                cute.make_rmem_tensor(aux_shape, self.acc_dtype) for _ in self._epi_mod_outputs
-            )
+            # Preserve declaration order for stores, collecting full-width Pairs like D.
+            outs = []
+            half_width_outs = []
+            full_width_outs = []
+            for name in self._epi_mod_outputs:
+                if const_expr(ops_by_name[name].gated):
+                    frag = cute.make_rmem_tensor(aux_shape, self.acc_dtype)
+                    half_width_outs.append((name, frag))
+                else:
+                    frag = cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype)
+                    pair = cute.flat_divide(frag, cute.make_layout(2))
+                    full_width_outs.append((name, (pair[0, ...], pair[1, ...])))
+                outs.append(frag)
+            outs = tuple(outs)
             # Sink values in acc_pair mode: gated sinks collect half-width
             # post-gate scalars (supporting scaled (val, scale) pairs);
             # non-gated sinks span both lanes (full N) through pair views.
@@ -350,8 +360,11 @@ class _EpiModMixinBase(ComposableEpiMixin):
                     for name, kind in self._epi_mod_operands
                 }
                 res = fn(Pair(acc0[i], acc1[i]), **base_kw, **kw)
-                for oname, ofrag in zip(self._epi_mod_outputs, outs):
+                for oname, ofrag in half_width_outs:
                     ofrag[i] = res[oname]
+                for oname, (o0, o1) in full_width_outs:
+                    v = res[oname]
+                    o0[i], o1[i] = v[0], v[1]
                 for sview, sname, is_g in zip(sink_views, self._epi_mod_sinks, sink_is_gated):
                     v = res[sname]
                     if const_expr(is_g):

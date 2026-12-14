@@ -425,10 +425,9 @@ def _cold_resolve_config(
             else:
                 D_syn = None
             epi_args = {}
-            n_aux = n_b // 2 if mod.mode == "acc_pair" else n_b
             for out_name in active_outs:
                 o_dt = getattr(torch, aux_dts[out_name]) if aux_dts.get(out_name) else d_dt
-                o_n = n_aux // 2 if o_dt == torch.float4_e2m1fn_x2 else n_aux
+                o_n = mod._aux_n(out_name, n_b, o_dt)
                 epi_args[out_name] = torch.empty((*lead, o_n), device=dev, dtype=o_dt)
 
             op_specs = ast.literal_eval(op_spec_repr) if op_spec_repr else ()

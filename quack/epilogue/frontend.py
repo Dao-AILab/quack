@@ -49,7 +49,9 @@ guesses about vectorization.
   and D two lanes per f32 element — and expressed in the body via
   ``unpack``/``pack`` (see :class:`Pair`, whose arithmetic is lane-wise).
   ``paired=("acc",)`` declares pairing when tensors give no signal (RoPE:
-  full-width D, no aux).
+  full-width D, no aux). Paired outputs are half of GEMM-N; declare one as
+  ``TileStore(name, gated=False)`` to keep it full width: the fn returns a
+  Pair for it (e.g. the raw ``acc``), stored interleaved like D.
 * SINKS: ``outputs=(names,)`` declares aux tile stores (each TileStore owns
   its own dtype/rounding, so multiple mixed-dtype outputs compose); ``reduces={name:
   ColVecReduce/RowVecReduce/ScalarReduce(name, combine="add"|"max"|"min", transform=None|"sq"|"abs")}`` declares reduce
@@ -595,8 +597,6 @@ class EpiMod(GemmMod):
             op = self.output_ops.get(out_name)
             if op is None:
                 op = TileStore(out_name, gated=paired_acc)
-            elif paired_acc and not op.gated:
-                raise ValueError(f"output op {out_name!r} must be gated in acc_pair mode")
             epi_ops.append(op)
         for sink_name in eff_sinks:
             epi_ops.append(self.sinks[sink_name])
@@ -1089,9 +1089,7 @@ class EpiMod(GemmMod):
                 raise ValueError(f"missing epilogue output buffer '{out_name}'")
             active_outputs.append(out_name)
             aux = epi_args[out_name]
-            out_n = n_gemm // 2 if paired_acc else n_gemm
-            if aux.dtype == torch.float4_e2m1fn_x2:
-                out_n //= 2  # fp4 values are stored packed, two per byte
+            out_n = self._aux_n(out_name, n_gemm, aux.dtype)
             _require_shape(out_name, aux, _tile_shape(batch, m, out_n, varlen_m))
             if paired_acc:
                 if aux.element_size() != 2 and aux.dtype not in (
@@ -1429,6 +1427,13 @@ class EpiMod(GemmMod):
                 return cfg
         return default_config(A.device)
 
+    def _aux_n(self, name, n, dtype):
+        # Plain names default to one value per pair; an explicit TileStore can keep both.
+        op = self.output_ops.get(name)
+        if self.mode == "acc_pair" and (op is None or op.gated):
+            n = n // 2
+        return n // 2 if dtype == torch.float4_e2m1fn_x2 else n
+
     def _alloc_outputs(
         self,
         out,
@@ -1456,11 +1461,10 @@ class EpiMod(GemmMod):
             else:
                 d_n = n // 2 if dt == torch.float4_e2m1fn_x2 else n
                 out["D"] = torch.empty((*lead, d_n), dtype=dt, device=A.device)
-        n_store = n // 2 if self.mode == "acc_pair" else n
         eff_outputs = self.outputs if active_outputs is None else active_outputs
         for name in eff_outputs:
             if out.get(name) is None:
-                aux_n = n_store // 2 if dt == torch.float4_e2m1fn_x2 else n_store
+                aux_n = self._aux_n(name, n, dt)
                 out[name] = torch.empty((*lead, aux_n), dtype=dt, device=A.device)
         return out
 
@@ -2535,7 +2539,8 @@ def gemm_epilogue(
 
     ``mode='acc_pair'`` is expressed in the fn body with ``unpack``/``pack``
     (see :class:`Pair`): gated is ``gate, up = unpack(acc)`` with a
-    half-of-GEMM-N aux buffer
+    half-of-GEMM-N aux buffer (declare ``TileStore(name, gated=False)`` for a
+    full-width one that takes a Pair, like D)
     (per-pair aux is 16-bit n-major; interleave gate/up along N in B exactly
     as with the hand-written kernels; row/tile/c operands arrive paired, col
     operands as one scalar since they broadcast along N). Use
