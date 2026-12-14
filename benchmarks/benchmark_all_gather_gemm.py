@@ -3,12 +3,19 @@
 
 Methods:
   gemm_only   local persistent GEMM on the pre-gathered A (compute roof)
-  quack_ag    this work: reverse-ring CE push + flag-gated shard-rotated persistent GEMM
-  nccl_seq    NCCL all_gather_into_tensor, then the same quack GEMM (exposed comm)
+  quack_ag    this work: reverse-ring CE push + flag-gated shard-rotated persistent GEMM; the caller's
+              shard is copied into the symmetric buffer every call
+  quack_ag_zc the same with the shard produced in place (next_local_slot): the reported number
+  quack_ag_noflags  the gated GEMM with flags pre-satisfied and no transport (kernel-side cost)
+  nccl_seq   NCCL all_gather_into_tensor, then the same quack GEMM (exposed comm)
   torch_fused torch.ops.symm_mem.fused_all_gather_matmul (if available)
+  quack_ag_swiglu / quack_ag_rope      quack_ag_zc with the gate/up GEMM's gated SwiGLU or the QKV GEMM's
+                                       RoPE fused in the epilogue
+  nccl_seq_swiglu / nccl_seq_rope      NCCL all_gather_into_tensor, then the same fused GEMM
 
-Protocol (shared-node rules): methods interleaved per round, per-launch CUDA
-events, median over rounds, cross-rank max reported. Run:
+Protocol = the other distributed benches' (quack.bench.bench_utils.bench_l2_rotate_dist): one captured
+200-call window over rotated clones of (B, D), warmed by replaying itself, one replay timed, cross-rank
+max, the best of --rounds. Run:
 
   torchrun --nproc_per_node=8 benchmarks/benchmark_all_gather_gemm.py
 
@@ -25,10 +32,13 @@ Traps that produced WRONG conclusions until fixed (do not relearn):
   runs per iteration) — the honest quack comparator for them is
   quack_ag_zc; quack_ag additionally pays the per-iteration producer
   dependency.
-- Burst timing: a dist.barrier per iteration injects cross-rank skew and
+- Window timing: a dist.barrier per iteration injects cross-rank skew and
   forbids cross-iteration pipelining (+139% -> +69% at one shape when
-  fixed). One event pair over BURST back-to-back iterations is the honest
-  protocol; barrier once per (method, round).
+  fixed). One event pair over a window of back-to-back calls is the honest
+  protocol.
+- Captured call count: short graphs flatter capture_lockstep=False (qkv-8B
+  TP4: 226 us at 2 calls per graph, 251 at 16 and up; lockstep 231 at
+  every count), so the window is long.
 - Cross-rank pacing is load-bearing for PERF, not just correctness:
   stripping signals/barriers measures SLOWER (unpaced comm drifts into
   peers' compute windows).
@@ -46,14 +56,15 @@ producer dependency in these numbers.
 
 import argparse
 import os
-import statistics
 
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
-from quack.distributed import AllGatherRunner
-from quack.gemm import AllGatherArguments, gemm as quack_gemm
+from quack.bench.bench_utils import bench_l2_rotate_dist, l2_rotate_arg_sets_dist
+from quack.distributed import AllGather, AllGatherArguments, AllGatherRunner
+from quack.epilogue.library import linear_act_mod, rope_epi
+from quack.gemm import gemm as quack_gemm
 
 
 def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, args):
@@ -71,7 +82,9 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
         tile_M=args.tile_m, tile_N=args.tile_n, cluster_M=args.cluster_m, cluster_N=args.cluster_n
     )
 
-    def run_gemm_only():
+    sets = l2_rotate_arg_sets_dist(b, d)  # every method is fn(b, d) over these
+
+    def run_gemm_only(b=b, d=d):
         quack_gemm(
             a_full,
             b,
@@ -83,10 +96,11 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
             gemm_cfg["cluster_M"],
             gemm_cfg["cluster_N"],
             max_swizzle_size=args.swizzle,
+            is_dynamic_persistent=args.dynamic_persistent,
         )
 
-    def ag_gemm(a):
-        with ag.gather(a) as (a_buf, ag_args):
+    def ag_gemm(a, b, d):
+        with ag.prepare(a) as (a_buf, ag_args):
             quack_gemm(
                 a_buf,
                 b,
@@ -98,11 +112,13 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
                 gemm_cfg["cluster_M"],
                 gemm_cfg["cluster_N"],
                 max_swizzle_size=args.swizzle,
-                ag_args=ag_args,
+                is_dynamic_persistent=args.dynamic_persistent,
+                dist_op=AllGather(),
+                dist_op_args=ag_args,
             )
 
-    def run_quack_ag():
-        ag_gemm(a_shard)
+    def run_quack_ag(b=b, d=d):
+        ag_gemm(a_shard, b, d)
 
     # Zero-copy variant: the producer wrote A directly into the symmetric
     # buffer (both double-buffer slots prefilled below), matching PK's
@@ -112,12 +128,12 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
         ag.last_parity ^= 1  # two flips = restored; visits both slots
     torch.cuda.synchronize(device)
 
-    def run_quack_ag_zc():
-        ag_gemm(ag.next_local_slot())
+    def run_quack_ag_zc(b=b, d=d):
+        ag_gemm(ag.next_local_slot(), b, d)
 
-    def run_nccl_seq():
+    def run_nccl_seq(b=b, d=d):
         dist.all_gather_into_tensor(a_full, a_shard)
-        run_gemm_only()
+        run_gemm_only(b, d)
 
     # AG schedule + gating with flags pre-satisfied and zero comm: isolates the
     # kernel-side cost of the rotated shard-major schedule + flag checks.
@@ -126,7 +142,7 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
     # always satisfied.
     pre_epoch = torch.ones(1, dtype=torch.int32, device=device)
 
-    def run_quack_ag_noflags():
+    def run_quack_ag_noflags(b=b, d=d):
         quack_gemm(
             a_full,
             b,
@@ -138,7 +154,9 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
             gemm_cfg["cluster_M"],
             gemm_cfg["cluster_N"],
             max_swizzle_size=args.swizzle,
-            ag_args=AllGatherArguments(
+            is_dynamic_persistent=args.dynamic_persistent,
+            dist_op=AllGather(),
+            dist_op_args=AllGatherArguments(
                 flags=preflags, epoch=pre_epoch, num_shards=world_size, first_shard=rank
             ),
         )
@@ -157,7 +175,7 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
         symm_mem.rendezvous(a_shard_symm, group_name)
         a_shard_symm.copy_(a_shard)
 
-        def run_torch_fused():
+        def run_torch_fused(b=b, d=d):
             torch.ops.symm_mem.fused_all_gather_matmul(a_shard_symm, [b.T], 0, group_name)
 
         methods["torch_fused"] = run_torch_fused
@@ -179,87 +197,87 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
         gemm_cfg["cluster_M"],
         gemm_cfg["cluster_N"],
         max_swizzle_size=args.swizzle,
+        is_dynamic_persistent=args.dynamic_persistent,
     )
     torch.cuda.synchronize(device)
     tol = (d2.float() - ref).abs().max().item() + 1e-4
     assert err <= 2 * tol, f"rank{rank} quack_ag mismatch: {err} vs tol {tol}"
 
-    # warmup (compiles, symm rendezvous, clock ramp)
-    for fn in methods.values():
-        for _ in range(3):
-            fn()
-    torch.cuda.synchronize(device)
+    # the TP block's fused epilogues on the same route: gated SwiGLU on gate/up (pairs interleaved along
+    # N), RoPE on QKV (an interleaved cos/sin table); nccl_seq_* = the gather, then the same fused GEMM
+    torch.manual_seed(4322)
+    table = torch.randn(m_total, n_local, dtype=dtype, device=device)
+    postact = torch.empty(m_total, n_local // 2, dtype=dtype, device=device)
+    swiglu = linear_act_mod("swiglu", gated=True, has_c=False, has_rowvec=False, has_colvec=False)
+    epi_cfg = dict(
+        gemm_cfg,
+        max_swizzle_size=args.swizzle,
+        is_dynamic_persistent=args.dynamic_persistent,
+    )
 
-    # --- CUDA-graph modes: capture GRAPH_CALLS calls (even count), replay.
-    # quack_ag_graph: current design — gather()'s capture join restores the
-    #   dep set, so side branches are graph LEAVES; interior calls keep the
-    #   full 2-buffer slack and the barrier hits the critical path only at
-    #   the replay boundary (whole-graph completion).
-    # quack_ag_graph_lockstep: emulates a plain per-call join (barrier_i ->
-    #   compute_{i+1} edges after every captured call) — the 1-buffer
-    #   schedule a naive capture join produces. A/B for the dep-restore.
-    GRAPH_CALLS = 4
+    def run_quack_ag_swiglu(b=b, d=d):
+        with ag.prepare(ag.next_local_slot()) as (a_buf, ag_args):
+            swiglu.gemm(
+                a_buf,
+                b,
+                None,
+                None,
+                epi_args=dict(mAuxOut=postact),
+                dist_op=AllGather(),
+                dist_op_args=ag_args,
+                **epi_cfg,
+            )
 
-    def _capture(lockstep):
-        dist.barrier()
-        ag.capture_lockstep = lockstep  # read at capture time, bakes per graph
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
-            for _ in range(GRAPH_CALLS):
-                ag_gemm(a_shard)
-        ag.capture_lockstep = False
-        return g
+    def run_nccl_seq_swiglu(b=b, d=d):
+        dist.all_gather_into_tensor(a_full, a_shard)
+        swiglu.gemm(a_full, b, None, None, epi_args=dict(mAuxOut=postact), **epi_cfg)
 
-    for _ in range(2):
-        ag_gemm(a_shard)
-    torch.cuda.synchronize(device)
-    g_leaf = _capture(lockstep=False)
-    g_lockstep = _capture(lockstep=True)
-    methods["quack_ag_graph"] = g_leaf.replay
-    methods["quack_ag_graph_lockstep"] = g_lockstep.replay
-    calls_per_inv = {name: 1 for name in methods}
-    calls_per_inv["quack_ag_graph"] = GRAPH_CALLS
-    calls_per_inv["quack_ag_graph_lockstep"] = GRAPH_CALLS
-    for _ in range(3):
-        g_leaf.replay()
-        g_lockstep.replay()
-    torch.cuda.synchronize(device)
+    def run_quack_ag_rope(b=b, d=d):
+        with ag.prepare(ag.next_local_slot()) as (a_buf, ag_args):
+            rope_epi.gemm(
+                a_buf,
+                b,
+                d,
+                None,
+                epi_args=dict(table=table),
+                dist_op=AllGather(),
+                dist_op_args=ag_args,
+                **epi_cfg,
+            )
 
-    # Steady-state protocol: one barrier per (method, round), then BURST
-    # back-to-back iterations timed as a block. This measures the pipelined
-    # regime (cross-iteration overlap allowed — the training-loop reality)
-    # instead of injecting per-iteration cross-rank skew into every
-    # distributed method. Medians over rounds, cross-rank max.
-    BURST = 10
-    times = {name: [] for name in methods}
-    ev = {
-        name: [
-            (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
-            for _ in range(rounds)
-        ]
-        for name in methods
-    }
-    for r in range(rounds):
-        for name, fn in methods.items():
-            dist.barrier()
-            torch.cuda.synchronize(device)
-            s_ev, e_ev = ev[name][r]
-            fn()  # one un-timed iteration absorbs the post-barrier skew
-            s_ev.record()
-            for _ in range(BURST):
-                fn()
-            e_ev.record()
-            torch.cuda.synchronize(device)
-    for name in methods:
-        times[name] = [s.elapsed_time(e) / (BURST * calls_per_inv[name]) for s, e in ev[name]]
+    def run_nccl_seq_rope(b=b, d=d):
+        dist.all_gather_into_tensor(a_full, a_shard)
+        rope_epi.gemm(a_full, b, d, None, epi_args=dict(table=table), **epi_cfg)
 
+    cos, sin = table.float()[:, 0::2], table.float()[:, 1::2]
+
+    def swiglu_ref(x):
+        return torch.nn.functional.silu(x[:, 0::2]) * x[:, 1::2]
+
+    def rope_ref(x):
+        x1, x2 = x[:, 0::2], x[:, 1::2]
+        return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], -1).reshape(m_total, n_local)
+
+    refq = ref.to(dtype).float()  # the baseline's one rounding
+    for name, fn, out, epi_ref in (
+        ("quack_ag_swiglu", run_quack_ag_swiglu, postact, swiglu_ref),
+        ("nccl_seq_swiglu", run_nccl_seq_swiglu, postact, swiglu_ref),
+        ("quack_ag_rope", run_quack_ag_rope, d, rope_ref),
+        ("nccl_seq_rope", run_nccl_seq_rope, d, rope_ref),
+    ):
+        fn()
+        torch.cuda.synchronize(device)
+        err = (out.float() - epi_ref(ref)).abs().max().item()
+        tol = (epi_ref(refq) - epi_ref(ref)).abs().max().item() + 1e-4
+        assert err <= 2 * tol, f"rank{rank} {name} mismatch: {err} vs tol {tol}"
+        methods[name] = fn
+
+    # every method captured (the runner's default schedule: each call paced behind the barrier)
     flops = 2 * m_total * n_local * k
-    results = {}
-    for name, ts in times.items():
-        med = statistics.median(ts)
-        t = torch.tensor([med], device=device)
-        dist.all_reduce(t, op=dist.ReduceOp.MAX)
-        results[name] = t.item()
+    results = {
+        name: min(bench_l2_rotate_dist(fn, sets) for _ in range(rounds))
+        for name, fn in methods.items()
+    }
     if rank == 0:
         roof = results["gemm_only"]
         print(
@@ -270,7 +288,7 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
         for name, med in results.items():
             tflops = flops / (med * 1e-3) / 1e12
             print(
-                f"  {name:<12} {med:8.3f} ms  {tflops:7.0f} TFLOPS  "
+                f"  {name:<16} {med:8.3f} ms  {tflops:7.0f} TFLOPS  "
                 f"overhead vs roof {100 * (med / roof - 1):6.1f}%"
             )
     return results
@@ -284,12 +302,13 @@ def main():
         default="8192,2048,8192;16384,2048,8192;16384,4096,8192;32768,2048,8192",
     )
     parser.add_argument("--dtype", type=str, default="bfloat16")
-    parser.add_argument("--rounds", type=int, default=25)
+    parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--tile-m", type=int, default=128)
     parser.add_argument("--tile-n", type=int, default=256)
     parser.add_argument("--cluster-m", type=int, default=2)
     parser.add_argument("--cluster-n", type=int, default=1)
     parser.add_argument("--swizzle", type=int, default=8)
+    parser.add_argument("--dynamic-persistent", action="store_true", help="Dynamic persistent")
     parser.add_argument("--torch-fused", action="store_true")
     args = parser.parse_args()
 
