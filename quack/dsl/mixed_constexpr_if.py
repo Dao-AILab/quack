@@ -51,18 +51,26 @@ Rules:
   ``create_if_function`` which bypasses ``visit_If``.
 - ``not const_expr(S)`` is not recognized; write ``const_expr(not S)``.
 
-Like flash-attention's block-sparse loop patch, this intentionally
-monkey-patches the installed CuTe DSL at import time rather than editing
-site-packages; ``quack.dsl.__init__`` installs it before any quack kernel is
-preprocessed.
+Importing quack installs one process-wide hook, but copying branches changes
+CuTe's variable scoping (#217), so the rewrite is opt-in. Set this in the
+kernel package's ``__init__.py`` (e.g. ``flash_attn/cute/__init__.py``) before
+the first trace, or in a single kernel module::
+
+    __quack_mixed_constexpr_if__ = True
+
+The nearest setting wins; use False to opt a subpackage or module out.
+Registering cache source directories does not change lowering.
 """
 
 import ast
+import sys
 from copy import deepcopy
 
 import cutlass.base_dsl.ast_preprocessor as ast_preprocessor
 
-__all__ = ["rewrite_mixed_constexpr_if"]
+__all__ = ["OPT_IN_FLAG", "rewrite_mixed_constexpr_if"]
+
+OPT_IN_FLAG = "__quack_mixed_constexpr_if__"
 
 
 def _is_constexpr_call(node: ast.expr) -> bool:
@@ -132,6 +140,22 @@ def _rewrite_elif_chain(node: ast.If) -> ast.If:
     return rewrite_mixed_constexpr_if(node) or node
 
 
+def _rewrite_enabled(fn_globals: dict | None) -> bool:
+    # Look up the defining package, not the copy of quack that installed the
+    # hook. Vendored copies can thus share the hook without a shared registry.
+    if not fn_globals:
+        return False
+    if OPT_IN_FLAG in fn_globals:
+        return fn_globals[OPT_IN_FLAG] is True
+    name = fn_globals.get("__name__")
+    while isinstance(name, str) and "." in name:
+        name = name.rpartition(".")[0]
+        package = sys.modules.get(name)
+        if package is not None and OPT_IN_FLAG in vars(package):
+            return vars(package)[OPT_IN_FLAG] is True
+    return False
+
+
 def _install_mixed_constexpr_if_ast_patch() -> None:
     preprocessor_cls = ast_preprocessor.DSLPreprocessor
     if getattr(preprocessor_cls, "_quack_mixed_constexpr_if_patch", False):
@@ -140,6 +164,8 @@ def _install_mixed_constexpr_if_ast_patch() -> None:
     original_visit_if = preprocessor_cls.visit_If
 
     def visit_if(self, node: ast.If):
+        if not _rewrite_enabled(getattr(self.session_data, "function_globals", None)):
+            return original_visit_if(self, node)
         # The DSL recurses into elifs via create_if_function, which bypasses
         # visit_If, so normalize the whole chain while we still hold its head.
         # Work tail-first: rewriting an earlier mixed elif duplicates its
