@@ -18,6 +18,7 @@ import ast
 import importlib.util
 import inspect
 import sys
+from pathlib import Path
 from types import ModuleType
 
 import pytest
@@ -147,36 +148,23 @@ def test_rewrite_leaves_non_matches_alone(src):
 # ---------------------------------------------------------------------------
 
 
-@cute.kernel
-def _kernel_and(out: cute.Tensor, d: Int32, flag: cutlass.Constexpr[bool]):
-    val = Int32(2)
-    if const_expr(flag) and d == 1:
-        val = Int32(1)
-    else:
-        val = Int32(3)
-    out[0] = val
+def load_kernels(monkeypatch, name):
+    # CuTe replaces __code__ on first trace. Afterwards inspect.getsource starts
+    # at "def", missing @cute.kernel, and the preprocessor skips the function.
+    # Load fresh functions from the same file regardless of GPU test order.
+    path = Path(__file__).with_name("mixed_if_kernels.py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
 
 
-@cute.kernel
-def _kernel_or(out: cute.Tensor, d: Int32, flag: cutlass.Constexpr[bool]):
-    val = Int32(2)
-    if const_expr(flag) or d == 1:
-        val = Int32(1)
-    else:
-        val = Int32(3)
-    out[0] = val
-
-
-@cute.kernel
-def _kernel_elif(out: cute.Tensor, d: Int32, flag: cutlass.Constexpr[bool]):
-    val = Int32(0)
-    if d == 0:
-        val = Int32(1)
-    elif const_expr(flag) and d == 1:
-        val = Int32(2)
-    else:
-        val = Int32(3)
-    out[0] = val
+@pytest.fixture
+def kernels(monkeypatch):
+    module = load_kernels(monkeypatch, "opted_in.kernels")
+    module.__quack_mixed_constexpr_if__ = True
+    return module
 
 
 def preprocess(fn) -> ast.Module:
@@ -201,58 +189,19 @@ def assert_static_branch(tree, *, static_true=False):
     assert "if_selector" in ast.unparse(dynamic)
 
 
-def test_preprocessed_or_static_branch_has_no_if_region():
-    assert_static_branch(preprocess(_kernel_or), static_true=True)
+def test_preprocessed_or_static_branch_has_no_if_region(kernels):
+    assert_static_branch(preprocess(kernels.kernel_or), static_true=True)
 
 
-@pytest.mark.parametrize("kernel", [_kernel_and, _kernel_elif])
-def test_preprocessed_and_static_false_branch_has_no_if_region(kernel):
+@pytest.mark.parametrize("kernel", ["kernel_and", "kernel_elif"])
+def test_preprocessed_and_static_false_branch_has_no_if_region(kernels, kernel):
     # Include elif: CuTe's create_if_function recursion bypasses visit_If.
-    assert_static_branch(preprocess(kernel))
+    assert_static_branch(preprocess(getattr(kernels, kernel)))
 
 
 # ---------------------------------------------------------------------------
 # 2b. Package opt-in and third-party isolation (#217)
 # ---------------------------------------------------------------------------
-
-
-@cute.kernel
-def kv_loader(
-    out: cute.Tensor, kv_left: Int32, kv_right: Int32, MAY_BE_EMPTY: cutlass.Constexpr[bool]
-):
-    # Shape of cuDNN frontend's SM100 FP8 attention loader from #217.  Stock DSL
-    # keeps kv_row_base branch-local; the rewrite made the loop carry it, None on
-    # one path -> TYPE_UNSTABLE_JOIN.
-    if const_expr(MAY_BE_EMPTY) and (kv_right <= kv_left):
-        pass
-    else:
-        kv_row_base = kv_left * 4
-        out[0] = kv_row_base
-    if const_expr(MAY_BE_EMPTY) and (kv_right <= kv_left):
-        pass
-    else:
-        for kv_loop in cutlass.range(kv_left, kv_right, 1):
-            kv_row_base = kv_loop * 4
-            out[1] = kv_row_base
-
-
-@cute.jit
-def launch_kv_loader(
-    out: cute.Tensor, kv_left: Int32, kv_right: Int32, MAY_BE_EMPTY: cutlass.Constexpr[bool]
-):
-    kv_loader(out, kv_left, kv_right, MAY_BE_EMPTY).launch(grid=(1, 1, 1), block=(1, 1, 1))
-
-
-def load_scope_module(tmp_path, monkeypatch, name, *functions):
-    """Import the same kernels under another name, with inspectable source for CuTe."""
-    path = tmp_path / f"{name}.py"
-    imports = "import cutlass\nimport cutlass.cute as cute\nfrom cutlass import Int32, const_expr\n"
-    path.write_text(imports + "\n".join(inspect.getsource(inspect.unwrap(f)) for f in functions))
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, name, module)
-    spec.loader.exec_module(module)
-    return module
 
 
 @pytest.mark.parametrize(
@@ -266,15 +215,15 @@ def load_scope_module(tmp_path, monkeypatch, name, *functions):
         ("vendor._quack_extra.kernels", None, False),
     ],
 )
-def test_rewrite_scope(tmp_path, monkeypatch, name, marker, enabled):
+def test_rewrite_scope(monkeypatch, name, marker, enabled):
     # A vendored package opts in after quack installed the shared hook.
     package = ModuleType("vendor._quack")
     package.__quack_mixed_constexpr_if__ = True
     monkeypatch.setitem(sys.modules, package.__name__, package)
-    module = load_scope_module(tmp_path, monkeypatch, name, _kernel_and)
+    module = load_kernels(monkeypatch, name)
     if marker is not None:
         module.__quack_mixed_constexpr_if__ = marker
-    tree = preprocess(module._kernel_and)
+    tree = preprocess(module.kernel_and)
     if enabled:
         assert_static_branch(tree)
     else:
@@ -283,10 +232,8 @@ def test_rewrite_scope(tmp_path, monkeypatch, name, marker, enabled):
 
 
 @pytest.fixture
-def third_party(tmp_path, monkeypatch):
-    return load_scope_module(
-        tmp_path, monkeypatch, "third_party.kernels", kv_loader, launch_kv_loader
-    )
+def third_party(monkeypatch):
+    return load_kernels(monkeypatch, "third_party.kernels")
 
 
 def test_issue_217_loop_does_not_carry_branch_local_name(third_party):
@@ -354,30 +301,30 @@ requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requir
 @requires_cuda
 @pytest.mark.parametrize("flag", [False, True])
 @pytest.mark.parametrize("d", [0, 1])
-def test_kernel_and(flag, d):
+def test_kernel_and(kernels, flag, d):
     expected = 1 if (flag and d == 1) else 3
-    assert run_kernel(_kernel_and, d, flag) == expected
+    assert run_kernel(kernels.kernel_and, d, flag) == expected
 
 
 @requires_cuda
 @pytest.mark.parametrize("flag", [False, True])
 @pytest.mark.parametrize("d", [0, 1])
-def test_kernel_or(flag, d):
+def test_kernel_or(kernels, flag, d):
     expected = 1 if (flag or d == 1) else 3
-    assert run_kernel(_kernel_or, d, flag) == expected
+    assert run_kernel(kernels.kernel_or, d, flag) == expected
 
 
 @requires_cuda
 @pytest.mark.parametrize("flag", [False, True])
 @pytest.mark.parametrize("d", [0, 1, 2])
-def test_kernel_elif(flag, d):
+def test_kernel_elif(kernels, flag, d):
     if d == 0:
         expected = 1
     elif flag and d == 1:
         expected = 2
     else:
         expected = 3
-    assert run_kernel(_kernel_elif, d, flag) == expected
+    assert run_kernel(kernels.kernel_elif, d, flag) == expected
 
 
 @requires_cuda
