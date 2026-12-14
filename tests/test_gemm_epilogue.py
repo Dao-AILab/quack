@@ -1322,7 +1322,7 @@ def test_epi_mod_gated_operands_and_d(cluster_M):
 def test_epi_mod_gated_full_width_output(cluster_M):
     """A paired store keeps both lanes; a plain TileStore takes one scalar per pair."""
 
-    # preact first: outputs keep declaration order, not grouped by width
+    # Reverse the eager test's output order to catch stores grouped by width.
     @gemm_epilogue(
         outputs=(TileStore("preact", paired=True), TileStore("postact")), mode="acc_pair"
     )
@@ -1330,25 +1330,16 @@ def test_epi_mod_gated_full_width_output(cluster_M):
         gate, up = unpack(acc)
         return {"D": acc * 2.0, "postact": swiglu(gate, up), "preact": acc}
 
-    device = "cuda"
-    torch.random.manual_seed(6)
-    l, m, N, k = 2, 512, 2048, 736
-    A = torch.randn((l, m, k), dtype=torch.bfloat16, device=device) / math.sqrt(k) * 4
-    B = torch.randn((l, N, k), dtype=torch.bfloat16, device=device) / math.sqrt(k) * 4
-    D = torch.empty((l, m, N), dtype=torch.bfloat16, device=device)
-    postact = torch.empty((l, m, N // 2), dtype=torch.bfloat16, device=device)
-    preact = torch.empty((l, m, N), dtype=torch.bfloat16, device=device)
-
-    swiglu_preact_mod.gemm(
-        A,
-        B,
-        D,
-        epi_args=dict(postact=postact, preact=preact),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=cluster_M,  # see cluster_M note on test_epi_mod_gated_swiglu
-        cluster_N=1,
-    )
+    torch.manual_seed(6)
+    l, m, n, k = 2, 512, 2048, 736
+    A = torch.randn(l, m, k, dtype=torch.bfloat16, device="cuda") / math.sqrt(k) * 4
+    B = torch.randn(l, n, k, dtype=torch.bfloat16, device="cuda") / math.sqrt(k) * 4
+    D = A.new_empty((l, m, n))
+    postact = A.new_empty((l, m, n // 2))
+    # Only the half-width postact requires N-major storage.
+    preact = A.new_empty((l, n, m)).mT
+    tile = dict(tile_M=128, tile_N=256, cluster_M=cluster_M, cluster_N=1)
+    swiglu_preact_mod.gemm(A, B, D, epi_args=dict(postact=postact, preact=preact), **tile)
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
     gate, up = x[..., 0::2], x[..., 1::2]
@@ -1359,17 +1350,7 @@ def test_epi_mod_gated_full_width_output(cluster_M):
     _rel_check(postact, ref, "postact")
 
     postact2 = torch.empty_like(postact)
-    swiglu_mod.gemm(
-        A,
-        B,
-        None,
-        epi_args=dict(postact=postact2),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=cluster_M,
-        cluster_N=1,
-    )
-    # The full-width output leaves postact untouched.
+    swiglu_mod.gemm(A, B, None, epi_args=dict(postact=postact2), **tile)
     assert torch.equal(postact, postact2)
 
 
@@ -2717,7 +2698,8 @@ def test_epi_mod_qknorm_rope_prepass(pingpong, tma, save_preact):
     mod = qk_rope_epi if tma else qk_rope_ldg_epi
     epi_args = dict(cs=table, qk=w, w=w.repeat(heads))
     if save_preact:
-        epi_args["preact"] = torch.empty_like(D)
+        # A paired output can save both lanes at accumulator precision.
+        epi_args["preact"] = torch.empty_like(D, dtype=torch.float32)
     mod.gemm(
         A,
         B,
@@ -2732,7 +2714,7 @@ def test_epi_mod_qknorm_rope_prepass(pingpong, tma, save_preact):
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
     if save_preact:
-        _rel_check(epi_args["preact"], x, "raw Q/K projection")
+        torch.testing.assert_close(epi_args["preact"], x, atol=1e-5, rtol=1e-5)
     y = _qknorm_ref(x, w, 1e-6)
     yp = y.unflatten(-1, (heads, head_dim // 2, 2))
     c = ang.cos()[None, :, None, :]

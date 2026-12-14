@@ -970,10 +970,8 @@ class TileStore(EpiOp):
         if paired and gated:
             raise ValueError(f"output {name!r}: paired=True conflicts with gated=True")
         self.paired = paired
-        if gated and epi_tile_fn is None:
-            epi_tile_fn = _gated_epi_tile_fn
         self.epi_tile_fn = epi_tile_fn
-        self.gated = gated
+        self._set_gated(gated)
         self.rounding = rounding
         self.store_pred_fn = store_pred_fn
         if quant is not None:
@@ -982,6 +980,11 @@ class TileStore(EpiOp):
             )
         self.quant = quant
         self.optional = bool(optional)
+
+    def _set_gated(self, gated):
+        self.gated = gated
+        if gated and self.epi_tile_fn is None:
+            self.epi_tile_fn = _gated_epi_tile_fn
 
     def bind_mode(self, mode):
         """Lower scalar acc_pair outputs to half-N stores without mutating the declaration."""
@@ -996,10 +999,29 @@ class TileStore(EpiOp):
         import copy
 
         store = copy.copy(self)
-        store.gated = True
-        if store.epi_tile_fn is None:
-            store.epi_tile_fn = _gated_epi_tile_fn
+        store._set_gated(True)
         return store
+
+    def storage_n(self, n, dtype):
+        """Stored columns: apply logical pairing before packing FP4 values into bytes."""
+        if self.gated:
+            n = n // 2
+        return n // 2 if dtype == torch.float4_e2m1fn_x2 else n
+
+    def validate_output(self, aux, D, tile_N, device_major):
+        # Only the half-N store uses the gated register permutation and copy layout.
+        if not self.gated:
+            return
+        if aux.element_size() != 2 and aux.dtype not in (
+            torch.float8_e4m3fn,
+            torch.float8_e5m2,
+            torch.float4_e2m1fn_x2,
+        ):
+            raise TypeError(f"half-width output {self.name!r} must be 16-bit (or fp8/fp4)")
+        if aux.stride(-1) != 1 or (D is not None and D.stride(-1) != 1):
+            raise ValueError(f"half-width output {self.name!r} and D must be N-major")
+        if device_major == 9 and tile_N % 32:
+            raise ValueError("SM90 half-width auxiliary output requires tile_N divisible by 32")
 
     def swapped_op(self):
         if (

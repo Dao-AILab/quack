@@ -427,7 +427,7 @@ def _cold_resolve_config(
             epi_args = {}
             for out_name in active_outs:
                 o_dt = getattr(torch, aux_dts[out_name]) if aux_dts.get(out_name) else d_dt
-                o_n = mod._aux_n(out_name, n_b, o_dt)
+                o_n = mod.output_ops[out_name].storage_n(n_b, o_dt)
                 epi_args[out_name] = torch.empty((*lead, o_n), device=dev, dtype=o_dt)
 
             op_specs = ast.literal_eval(op_spec_repr) if op_spec_repr else ()

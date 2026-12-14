@@ -387,7 +387,7 @@ class EpiMod(GemmMod):
                 self._quant_op_owner[out.quant.name] = out.name
         self.outputs = tuple(self.output_ops)
         self.optional_outputs = frozenset(
-            name for name, op in self.output_ops.items() if getattr(op, "optional", False)
+            name for name, op in self.output_ops.items() if op.optional
         )
         # ``extra_ops``: ops the driver consumes that the fn never sees (e.g.
         # Scalar("sr_seed") feeding stochastic-rounding stores). An output's
@@ -1070,25 +1070,18 @@ class EpiMod(GemmMod):
                     raise ValueError(
                         "layout-owning transform_a: D must be row-major with 16B-aligned row stride"
                     )
+        device_capacity = get_device_capacity(A.device)
         active_outputs = []
-        for out_name in self.outputs:
-            if epi_args.get(out_name) is None:
-                if out_name in self.optional_outputs:
+        for out_name, store in self.output_ops.items():
+            aux = epi_args.get(out_name)
+            if aux is None:
+                if store.optional:
                     continue
                 raise ValueError(f"missing epilogue output buffer '{out_name}'")
             active_outputs.append(out_name)
-            aux = epi_args[out_name]
-            out_n = self._aux_n(out_name, n_gemm, aux.dtype)
+            out_n = store.storage_n(n_gemm, aux.dtype)
             _require_shape(out_name, aux, _tile_shape(batch, m, out_n, varlen_m))
-            if paired_acc:
-                if aux.element_size() != 2 and aux.dtype not in (
-                    torch.float8_e4m3fn,
-                    torch.float8_e5m2,
-                    torch.float4_e2m1fn_x2,
-                ):
-                    raise TypeError("acc_pair auxiliary output must be 16-bit (or fp8/fp4)")
-                if aux.stride(-1) != 1 or (D is not None and D.stride(-1) != 1):
-                    raise ValueError("acc_pair auxiliary output and D must be N-major")
+            store.validate_output(aux, D, tile_N, device_capacity[0])
         active_outputs = tuple(active_outputs)
         # Swap-at-trace relabels pinned vec pins into KERNEL coordinates: a
         # caller colvec is the swapped kernel's rowvec (and vice versa), so the
@@ -1173,9 +1166,7 @@ class EpiMod(GemmMod):
         # Sink partials are per-CTA-tile along the reduce dim: under SM100/110
         # 2-CTA MMA (even cluster_M) each CTA of the pair owns half the M tile,
         # so M-tile-unit buffers count in cta_tile_M, not tile_M.
-        cta_tile_M = cta_tile_shape_m(
-            tile_M, cluster_M, get_device_capacity(A.device)[0], blockscaled
-        )
+        cta_tile_M = cta_tile_shape_m(tile_M, cluster_M, device_capacity[0], blockscaled)
         active_sinks = []
         for sink_name in self.sinks:
             if epi_args.get(sink_name) is None:
@@ -1244,15 +1235,8 @@ class EpiMod(GemmMod):
                 epi_values[op.name] = epi_args[op.name]
         kind_sig = tuple(kind_sig)
 
-        device_capacity = get_device_capacity(A.device)
         if is_dynamic_persistent and device_capacity[0] == 9 and tile_count_semaphore is None:
             raise ValueError("SM90 dynamic persistent scheduling requires tile_count_semaphore")
-        if (
-            device_capacity[0] == 9
-            and tile_N % 32
-            and any(self.output_ops[name].gated for name in active_outputs)
-        ):
-            raise ValueError("SM90 half-width auxiliary output requires tile_N divisible by 32")
         sf_dtype = sf_vec_size = None
         a_mma_dtype = b_mma_dtype = None
         if blockscaled:
@@ -1420,11 +1404,6 @@ class EpiMod(GemmMod):
                 return cfg
         return default_config(A.device)
 
-    def _aux_n(self, name, n, dtype):
-        if self.output_ops[name].gated:
-            n = n // 2
-        return n // 2 if dtype == torch.float4_e2m1fn_x2 else n
-
     def _alloc_outputs(
         self,
         out,
@@ -1455,7 +1434,7 @@ class EpiMod(GemmMod):
         eff_outputs = self.outputs if active_outputs is None else active_outputs
         for name in eff_outputs:
             if out.get(name) is None:
-                aux_n = self._aux_n(name, n, dt)
+                aux_n = self.output_ops[name].storage_n(n, dt)
                 out[name] = torch.empty((*lead, aux_n), dtype=dt, device=A.device)
         return out
 
