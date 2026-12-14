@@ -254,13 +254,15 @@ def test_clone_oom_backs_off_before_warmup(two_configs, monkeypatch, tmp_path):
         cache_results=True,
         fallback=AutotuneConfig(block=0),
     )
-    x = torch.zeros(4, device="cuda")
+    # The OOM is injected, so CPU-only builds can exercise the same retry path.
+    x = torch.zeros(4, device="cuda" if torch.cuda.is_available() else "cpu")
     for i in (1, 2):
         torch.testing.assert_close(tuner(x), torch.full_like(x, i))
     assert events == ["clone"] and not tuner.cache and not list(tmp_path.rglob("*.json"))
     now += at._OOM_RETRY_S + 1
     torch.testing.assert_close(tuner(x), torch.full_like(x, 3))
-    assert events == ["clone", "clone", "warmup"] and tuner.cache
+    assert events == ["clone", "clone"] + (["warmup"] if x.is_cuda else [])
+    assert tuner.cache
 
 
 def test_reduced_rotation_clones_once_without_persisting(two_configs, monkeypatch, tmp_path):
