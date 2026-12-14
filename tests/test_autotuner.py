@@ -275,6 +275,37 @@ def test_rejected_config_does_not_prevent_disk_reuse(make_tuner):
     assert calls == [2]
 
 
+def test_early_exits_are_not_measurements(monkeypatch, tmp_path):
+    """Only completed timings tighten the cutoff or compete for the cached winner."""
+    configs = [AutotuneConfig(block=b) for b in range(5)]
+    cutoffs = []
+
+    def kernel(x, block):
+        return x * 2
+
+    def rotate(fn, args, kwargs, extra_kwargs, warmup, rep, quantiles, early_exit_ms):
+        assert (warmup, rep) == (25.0, 50.0)
+        cutoffs.append(early_exit_ms)
+        block = extra_kwargs["block"]
+        if block == 0:
+            raise at.ConfigRejected("unsupported tile")
+        if block == 2:
+            return None  # two slow probes
+        return [{1: 2.0, 3: 1.0, 4: 1.5}[block]] * 3
+
+    monkeypatch.setattr(at, "bench_cuda_graph_l2_rotate", rotate)
+    monkeypatch.setattr(at, "pick_l2_rotate_count", lambda *a, **kw: 1)
+    x = torch.arange(5)
+    for _ in range(2):  # cold sweep, then disk hit in a fresh tuner
+        tuner = at.Autotuner(kernel, [], configs, cache_results=True)
+        torch.testing.assert_close(tuner(x), x * 2)
+        assert tuner.best_config == configs[3]
+        assert tuner.early_exits == [configs[2]]
+        assert set(tuner.configs_timings) == {configs[1], configs[3], configs[4]}
+    assert cutoffs == [None, None, 4.5, 4.5, 2.5]
+    assert len(list(tmp_path.rglob("*.autotune.json"))) == 1
+
+
 def test_unexpected_error_aborts_sweep(make_tuner, tmp_path):
     tuner, calls = make_tuner(RuntimeError("unexpected"))
     with pytest.raises(RuntimeError, match="unexpected"):
@@ -791,6 +822,32 @@ def test_pick_l2_rotate_count_scales_down_for_large_inputs(monkeypatch):
     assert pick_l2_rotate_count((big,), {}, min_buffers=4) == 2  # limited by memory
     assert pick_l2_rotate_count((torch.empty(512, dtype=torch.float32),), {}) == 2
     assert pick_l2_rotate_count((torch.empty(1),), {}, max_buffers=16) == 16
+
+
+@requires_cuda
+@pytest.mark.parametrize("second_ms", [3.0, 4.0], ids=["transient", "confirmed"])
+def test_graph_early_exit_requires_two_slow_probes(monkeypatch, second_ms):
+    # Control just the eager probes: graph capture, replay, and output are real.
+    probes = iter([4.0, second_ms])
+    elapsed = torch.cuda.Event.elapsed_time
+    captured = False
+
+    def timed(start, end):
+        return elapsed(start, end) if captured else next(probes)
+
+    def op(x, out):
+        nonlocal captured
+        captured |= torch.cuda.is_current_stream_capturing()
+        return torch.add(x, 1, out=out)
+
+    monkeypatch.setattr(torch.cuda.Event, "elapsed_time", timed)
+    x = torch.arange(16, device="cuda", dtype=torch.float32)
+    out = torch.empty_like(x)
+    ms = bench_cuda_graph_l2_rotate(op, [(x, out)], [{}], warmup=1, rep=1, early_exit_ms=3.0)
+    assert not list(probes)
+    assert captured == (second_ms <= 3.0)
+    assert (ms is None) == (not captured)
+    torch.testing.assert_close(out, x + 1)
 
 
 @requires_cuda

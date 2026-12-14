@@ -13,7 +13,7 @@ import time
 import warnings
 from collections import deque
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
@@ -79,6 +79,7 @@ def _is_oom(exc):
 @dataclass
 class _SweepResult:
     timings: dict[AutotuneConfig, list[float]]
+    early_exits: list[AutotuneConfig] = field(default_factory=list)
     elapsed: float = 0.0
     persistable: bool = True
 
@@ -95,9 +96,8 @@ class _DiskCache:
         if len(self.by_name) != len(configs):
             raise ValueError("Config strings must be unique")
         self.key = str(key)
-        # v1 could persist failed trials or sweeps degraded by memory pressure.
         name = fn.__name__
-        identity = json.dumps(["sweep-v2", __version__, name, self.key, list(self.by_name)])
+        identity = json.dumps(["sweep-v3", __version__, name, self.key, list(self.by_name)])
         digest = key_digest(identity.encode())
         # The filename is just a label. Windows forbids e.g. <lambda> and
         # device names like CON even with an extension. Never embed a path.
@@ -109,20 +109,29 @@ class _DiskCache:
 
     def load(self):
         try:
-            records = json.loads(self.path.read_text())["configs_timings"]
+            record = json.loads(self.path.read_text())
             timings = {}
-            for name, times in records:
+            for name, times in record["configs_timings"]:
                 config = self.by_name[name]
                 if config in timings or not isinstance(times, list) or not _valid_times(times):
                     return None
                 timings[config] = times
-            return _SweepResult(timings) if timings else None
+            early_exits = [self.by_name[name] for name in record.get("early_exits", [])]
+            if not timings or timings.keys() & early_exits:
+                return None
+            return _SweepResult(timings, early_exits)
         except (OSError, ValueError, TypeError, KeyError, OverflowError):
             return None  # incomplete, malformed or stale record
 
     def save(self, result):
         records = [(str(c), times) for c, times in result.timings.items()]
-        data = json.dumps({"key": self.key, "configs_timings": records})
+        data = json.dumps(
+            {
+                "key": self.key,
+                "configs_timings": records,
+                "early_exits": [str(c) for c in result.early_exits],
+            }
+        )
         try:
             with atomic_output(self.path) as tmp:
                 tmp.write_text(data)
@@ -261,7 +270,7 @@ class Autotuner:
         if do_bench is None and self.restore_value:
             self.do_bench = _triton_bench
 
-    def _bench(self, config, arg_sets, kwarg_sets, resets):
+    def _bench(self, config, arg_sets, kwarg_sets, resets, early_exit_ms):
         extra = config.all_kwargs()
         conflicts = kwarg_sets[0].keys() & extra.keys()
         if conflicts:
@@ -273,9 +282,10 @@ class Autotuner:
                 arg_sets,
                 kwarg_sets,
                 extra_kwargs=extra,
-                warmup=200.0,
-                rep=100.0,
+                warmup=25.0,
+                rep=50.0,
                 quantiles=quantiles,
+                early_exit_ms=early_exit_ms,
             )
 
         # A custom timer may invoke its callable repeatedly. restore_value
@@ -288,7 +298,7 @@ class Autotuner:
                 dst.copy_(src)
             self.fn(*args, **kwargs)
 
-        return self.do_bench(kernel_call, quantiles=quantiles)
+        return list(self.do_bench(kernel_call, quantiles=quantiles))
 
     @torch.no_grad()
     @_disable_current_modes()  # Don't populate a selective checkpoint cache.
@@ -316,9 +326,10 @@ class Autotuner:
         failures = []
         had_oom = False
         first = True
+        best_ms = None
 
         def benchmark(config):
-            nonlocal first, had_oom
+            nonlocal first, had_oom, best_ms
             # Refill outside timing even after a partially executed attempt
             # deferred. Each (possibly aliased) storage is copied just once.
             if not first:
@@ -326,7 +337,10 @@ class Autotuner:
                     dst.copy_(src, non_blocking=True)
             first = False
             try:
-                times = list(self._bench(config, arg_sets, kwarg_sets, resets))
+                # Only a completed measurement can set the cutoff. The additive
+                # margin keeps host launch gaps from screening out fast kernels.
+                cutoff = None if best_ms is None else 2 * best_ms + 0.5
+                times = self._bench(config, arg_sets, kwarg_sets, resets, cutoff)
             except ConfigRejected as exc:
                 # A known incompatibility is safe to omit from a disk record.
                 reason = str(exc)
@@ -338,10 +352,17 @@ class Autotuner:
                 result.persistable = False
                 reason = str(exc)
             else:
+                if times is None:
+                    result.early_exits.append(config)
+                    if verbose:
+                        print(f"[{config}] -> early exit (both probes > {cutoff:.3f}ms)")
+                    return
                 if len(times) != 3:
                     raise ValueError(f"Expected three timing quantiles, got {times}")
                 if _valid_times(times):
                     result.timings[config] = times
+                    if best_ms is None or times[0] < best_ms:
+                        best_ms = times[0]
                     if verbose:
                         print(f"[{config}] -> {times[0]:.3f}ms")
                     return
@@ -395,6 +416,7 @@ class Autotuner:
             config = result.winner
             self.cache[key] = config
             self.configs_timings = result.timings
+            self.early_exits = result.early_exits
             self.bench_time = result.elapsed
             if os.getenv("QUACK_PRINT_AUTOTUNING") == "1":
                 print(

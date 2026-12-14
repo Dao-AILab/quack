@@ -243,6 +243,7 @@ def bench_cuda_graph_l2_rotate(
     warmup: float = 25.0,
     rep: float = 100.0,
     quantiles=None,
+    early_exit_ms: Optional[float] = None,
 ):
     """L2-cold multi-replay CUDA-graph benchmark with time-based warmup and rep.
 
@@ -257,6 +258,10 @@ def bench_cuda_graph_l2_rotate(
     event-bracketed timed replays without intervening host syncs, keeping the
     GPU continuously loaded, and returns the median ms/call (or requested
     ``quantiles`` across replays).
+
+    With ``early_exit_ms`` set, return None instead of capturing a graph if
+    two consecutive eager probes exceed the cutoff. Probes are not timings
+    for ranking candidates. Standalone benchmarks always measure by default.
 
     Round-robin over fresh tensor sets defeats the L2-resident caching
     that inflates short-kernel timing under ``triton.testing.do_bench``
@@ -285,11 +290,20 @@ def bench_cuda_graph_l2_rotate(
         # Probe one eager launch to size the captured graph body.
         probe_start = torch.cuda.Event(enable_timing=True)
         probe_end = torch.cuda.Event(enable_timing=True)
-        probe_start.record()
-        fn(*arg_sets[0], **kwarg_sets[0], **extra_kwargs)
-        probe_end.record()
-        torch.cuda.synchronize()
-        est_ms = max(probe_start.elapsed_time(probe_end), 1e-3)
+
+        def probe():
+            probe_start.record()
+            fn(*arg_sets[0], **kwarg_sets[0], **extra_kwargs)
+            probe_end.record()
+            probe_end.synchronize()
+            return max(probe_start.elapsed_time(probe_end), 1e-3)
+
+        est_ms = probe()
+        if early_exit_ms is not None and est_ms > early_exit_ms:
+            # One slow launch can be a transient host or device stall.
+            est_ms = probe()
+            if est_ms > early_exit_ms:
+                return None
 
         # Size graph body to whole rotations of ``n_sets`` targeting ~2-10 ms per
         # replay, capped so graph capture stays fast even on sub-10 us kernels.
