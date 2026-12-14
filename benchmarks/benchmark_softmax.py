@@ -1,16 +1,17 @@
 import argparse
+from functools import partial
 import os
 
 os.environ.setdefault("TORCH_COMPILE_DYNAMIC", "0")
 
 import torch
 import torch.nn.functional as F
-from triton.testing import Benchmark, do_bench, perf_report
+from triton.testing import Benchmark, perf_report
 
 import cutlass
 import cutlass.torch as cutlass_torch
 
-from quack.bench.bench_utils import run_and_print
+from quack.bench.bench_utils import do_bench, run_and_print
 from quack.softmax import softmax
 
 try:
@@ -65,7 +66,7 @@ def _bwd_providers():
     ]
 
 
-def make_fwd_benchmark(dtype_name: str, x_vals=None) -> Benchmark:
+def make_fwd_benchmark(dtype_name: str, x_vals=None, l2_cold: bool = True) -> Benchmark:
     line_vals, line_names = zip(*_fwd_providers())
     return Benchmark(
         x_names=["M", "N"],
@@ -74,13 +75,13 @@ def make_fwd_benchmark(dtype_name: str, x_vals=None) -> Benchmark:
         line_vals=list(line_vals),
         line_names=list(line_names),
         plot_name=f"softmax-fwd-{dtype_name}",
-        args={"dtype_name": dtype_name},
+        args={"dtype_name": dtype_name, "l2_cold": l2_cold},
         xlabel="(M, N)",
         ylabel="GB/s",
     )
 
 
-def make_bwd_benchmark(dtype_name: str, x_vals=None) -> Benchmark:
+def make_bwd_benchmark(dtype_name: str, x_vals=None, l2_cold: bool = True) -> Benchmark:
     line_vals, line_names = zip(*_bwd_providers())
     return Benchmark(
         x_names=["M", "N"],
@@ -89,13 +90,13 @@ def make_bwd_benchmark(dtype_name: str, x_vals=None) -> Benchmark:
         line_vals=list(line_vals),
         line_names=list(line_names),
         plot_name=f"softmax-bwd-{dtype_name}",
-        args={"dtype_name": dtype_name},
+        args={"dtype_name": dtype_name, "l2_cold": l2_cold},
         xlabel="(M, N)",
         ylabel="GB/s",
     )
 
 
-def softmax_fwd_runner(M, N, provider, dtype_name):
+def softmax_fwd_runner(M, N, provider, dtype_name, l2_cold=True):
     dtype = DTYPE_MAP[dtype_name]
     torch_dtype = cutlass_torch.dtype(dtype)
     elem_bytes = dtype.width // 8
@@ -103,21 +104,21 @@ def softmax_fwd_runner(M, N, provider, dtype_name):
     x = 0.1 * torch.randn(M, N, device="cuda", dtype=torch_dtype)
 
     if provider == "quack":
-        fn = lambda: softmax(x)
+        fn = partial(softmax, x)
     elif provider == "torch_compile":
         compiled = torch.compile(lambda x: F.softmax(x, dim=-1))
-        fn = lambda: compiled(x)
+        fn = partial(compiled, x)
     elif provider == "liger":
-        fn = lambda: liger_softmax(x)
+        fn = partial(liger_softmax, x)
     else:
         raise ValueError(provider)
 
-    ms = do_bench(fn, warmup=10, rep=100)
+    ms = do_bench(fn, l2_cold=l2_cold)
     # I/O: read x + write y
     return _result(2 * x.numel(), elem_bytes, ms)
 
 
-def softmax_bwd_runner(M, N, provider, dtype_name):
+def softmax_bwd_runner(M, N, provider, dtype_name, l2_cold=True):
     dtype = DTYPE_MAP[dtype_name]
     torch_dtype = cutlass_torch.dtype(dtype)
     elem_bytes = dtype.width // 8
@@ -140,7 +141,7 @@ def softmax_bwd_runner(M, N, provider, dtype_name):
     else:
         raise ValueError(provider)
 
-    ms = do_bench(fn, warmup=10, rep=100, grad_to_none=grad_to_none)
+    ms = do_bench(fn, l2_cold=l2_cold, grad_to_none=grad_to_none)
 
     # I/O: read y + read dy + write dx
     return _result(3 * x.numel(), elem_bytes, ms)
@@ -152,19 +153,29 @@ def main():
     parser.add_argument("--backward", action="store_true")
     parser.add_argument("--M", type=int, default=None, help="Bench a single M (requires --N)")
     parser.add_argument("--N", type=int, default=None, help="Bench a single N (requires --M)")
+    parser.add_argument(
+        "--l2-hot",
+        action="store_true",
+        help="Run single-buffer L2-hot CUDA graph instead of default L2-cold rotation",
+    )
     parser.add_argument("--save_path", default=None, help="Directory to save CSV results")
     args = parser.parse_args()
 
     if (args.M is None) != (args.N is None):
         parser.error("--M and --N must be given together")
     x_vals = [(args.M, args.N)] if args.M is not None else None
+    l2_cold = not args.l2_hot
 
     torch.manual_seed(0)
 
     if args.backward:
-        bench = perf_report(make_bwd_benchmark(args.dtype, x_vals))(softmax_bwd_runner)
+        bench = perf_report(make_bwd_benchmark(args.dtype, x_vals, l2_cold=l2_cold))(
+            softmax_bwd_runner
+        )
     else:
-        bench = perf_report(make_fwd_benchmark(args.dtype, x_vals))(softmax_fwd_runner)
+        bench = perf_report(make_fwd_benchmark(args.dtype, x_vals, l2_cold=l2_cold))(
+            softmax_fwd_runner
+        )
 
     run_and_print(bench, save_path=args.save_path)
 

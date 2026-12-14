@@ -35,6 +35,10 @@ from cutlass import const_expr
 __all__ = ["ARG_KINDS", "SeedKind", "StripKind", "strip_geometry"]
 
 
+class StripGeometryError(AssertionError):
+    """The selected tile cannot represent this operand's strip geometry."""
+
+
 def strip_geometry(gran_m, gran_k, tile_m, tile_k):
     """(gran_m, g_m, gran_k, g_k, k_inner) for a (gran_m, gran_k) strip at
     (tile_m, tile_k); ``None`` gran means the whole tile extent. THE single
@@ -45,8 +49,10 @@ def strip_geometry(gran_m, gran_k, tile_m, tile_k):
     dw strip's per-m-tile stride is tile_M/64 elements = 4-16 B)."""
     gran_m = tile_m if gran_m is None else gran_m
     gran_k = tile_k if gran_k is None else gran_k
-    assert tile_m % gran_m == 0, f"gran_m {gran_m} must divide tile_M ({tile_m})"
-    assert tile_k % gran_k == 0, f"gran_k {gran_k} must divide tile_K ({tile_k})"
+    if tile_m % gran_m:
+        raise StripGeometryError(f"gran_m {gran_m} must divide tile_M ({tile_m})")
+    if tile_k % gran_k:
+        raise StripGeometryError(f"gran_k {gran_k} must divide tile_K ({tile_k})")
     return gran_m, tile_m // gran_m, gran_k, tile_k // gran_k, gran_k < gran_m
 
 
@@ -93,7 +99,9 @@ class _StripAux:
         gemm = self.gemm
         box = self._box()
         smem_layout = cute.make_ordered_layout(box, order=(0, 1))
-        return gemm._make_tma_atoms_and_tensors(mAux, smem_layout, box, gemm.cluster_shape_mnk[1])
+        # multicast=False: build the non-multicast atom (mcast_dim=1) so the
+        # atom agrees with the copy site's per-CTA duplicate load.
+        return gemm._make_tma_atoms_and_tensors(mAux, smem_layout, box, 1)
 
     def gmem_slice(self, mAux, tile_coord_mnkl, batch_idx):
         # (inner, outer, Gm, RestK, L) -> (inner, outer, RestK)
@@ -206,16 +214,18 @@ class StripKind:
         m, k = A.shape
         assert value.dtype == A.dtype and value.element_size() == 2
         assert value.is_contiguous(), "strip operands need a contiguous (outer, inner) tensor"
-        assert m % tile_m == 0, f"M ({m}) must be divisible by tile_M ({tile_m})"
+        if m % tile_m:
+            raise StripGeometryError(f"M ({m}) must be divisible by tile_M ({tile_m})")
         rk = -(-k // tile_k)
         mg, kg = m // granm, rk * g_k
         shape = (mg, kg) if k_inner else (kg, mg)
-        assert value.shape == torch.Size(shape), (
-            f"strip shape {tuple(value.shape)} must be {shape} = "
-            f"(M / {granm}, ceil(K / tile_K) * {g_k})"
-            + ("" if k_inner else " transposed")
-            + " (K padded to whole k-tiles)"
-        )
+        if value.shape != torch.Size(shape):
+            raise StripGeometryError(
+                f"strip shape {tuple(value.shape)} must be {shape} = "
+                f"(M / {granm}, ceil(K / tile_K) * {g_k})"
+                + ("" if k_inner else " transposed")
+                + " (K padded to whole k-tiles)"
+            )
         if k_inner:
             # (g_k, g_m, Gm, rk, 1); strides (1, KG, g_m*KG, g_k, 1)
             return value.view(m // tile_m, g_m, rk, g_k).permute(3, 1, 0, 2).unsqueeze(-1)

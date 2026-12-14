@@ -11,10 +11,15 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, const_expr
 
-import quack.layout_utils as layout_utils
 from quack.epilogue.math import F2, F16Lanes, Pair
 from quack.epilogue.mixin import ComposableEpiMixin
 from quack.rounding import RoundingMode
+
+
+def _pair_views(frag):
+    """Split adjacent lanes before the loop: SM100 vectorization needs unit-stride indexing."""
+    pair = cute.flat_divide(frag, cute.make_layout(2))
+    return pair[0, ...], pair[1, ...]
 
 
 class _EpiModMixinBase(ComposableEpiMixin):
@@ -24,12 +29,14 @@ class _EpiModMixinBase(ComposableEpiMixin):
 
     _epi_mod_fn = None
     _epi_mod_operands = ()
+    _epi_mod_inactive_defaults = ()  # ((name, None), ...) for inactive optional fn params
     _epi_mod_outputs = ()
     _epi_mod_sinks = ()  # names of sink-port ops (fn returns them; op consumes)
-    _epi_mod_group_n = 1  # 2 = gated: fn consumes adjacent-N pairs, aux is half-width
+    _epi_mod_group_n = 1  # 2 = fn consumes adjacent-N pairs
     _epi_mod_packed_cd = False  # dgated: C/D pack 2 x implicit_dtype lanes per f32
     _epi_mod_prepass_fn = None  # fn run over the raw accumulator before any store
     _epi_mod_prepass_operands = ()  # ((name, kind), ...) subset the prepass fn reads
+    _epi_mod_prepass_inactive_defaults = ()
     _epi_mod_prepass_outs = ()  # sink-op names the prepass fn returns
     _epi_mod_rounding = RoundingMode.RN  # kernel-global rounding (D store + default for TileStores)
     _epi_mod_vectorize = None  # False = keep the SM100 loop vectorizer off (escape hatch)
@@ -46,9 +53,6 @@ class _EpiModMixinBase(ComposableEpiMixin):
         # asserted by each TileStore op in to_params; the store path itself is
         # the generic ComposableEpiMixin/TileStore one.
         d = self._epi_ops_to_params_dict(args)
-        for key in getattr(self, "concat_layout", None) or ():
-            if key in d:
-                d[key] = layout_utils.concat_to_interleave(d[key], 1)
         d["split_k_semaphore"] = getattr(args, "split_k_semaphore", None)
         d["split_k_workspace"] = getattr(args, "split_k_workspace", None)
         return self.EpilogueParams(**d)
@@ -100,12 +104,13 @@ class _EpiModMixinBase(ComposableEpiMixin):
             name: cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype)
             for name in self._epi_mod_prepass_outs
         }
+        base_pkw = dict(self._epi_mod_prepass_inactive_defaults)
         for i in cutlass.range(cute.size(tRS_rD), unroll_full=True):
             kw = {
                 name: (frags[name] if kind == "scalar" else frags[name][i])
                 for name, kind in self._epi_mod_prepass_operands
             }
-            res = pfn(tRS_rD[i], **kw)
+            res = pfn(tRS_rD[i], **base_pkw, **kw)
             for name in self._epi_mod_prepass_outs:
                 tmps[name][i] = res[name]
         for name in self._epi_mod_prepass_outs:
@@ -139,6 +144,7 @@ class _EpiModMixinBase(ComposableEpiMixin):
     @cute.jit
     def epi_visit_subtile(self, params, epi_loop_tensors, tRS_rD, tRS_rC=None):
         fn = self._epi_mod_fn
+        base_kw = dict(self._epi_mod_inactive_defaults)
         ops_by_name = {op.name: op for op in self._epi_ops}
         paired = self._epi_mod_group_n == 2
         # SM100 element mode with 16-bit full-tile inputs (the C operand,
@@ -191,11 +197,9 @@ class _EpiModMixinBase(ComposableEpiMixin):
             implicit = self.implicit_dtype
             xy16 = cute.recast_tensor(tRS_rC, implicit)
             xy = xy16.to(Float32)
-            xy_pair = cute.flat_divide(xy, cute.make_layout(2))
-            xv, yv = xy_pair[0, ...], xy_pair[1, ...]
+            xv, yv = _pair_views(xy)
             dxy = cute.make_rmem_tensor(xy16.layout, Float32)
-            dxy_pair = cute.flat_divide(dxy, cute.make_layout(2))
-            dxv, dyv = dxy_pair[0, ...], dxy_pair[1, ...]
+            dxv, dyv = _pair_views(dxy)
             n_el = cute.size(tRS_rD)
 
             def _dense1(view):
@@ -215,9 +219,25 @@ class _EpiModMixinBase(ComposableEpiMixin):
                 cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype)
                 for _ in self._epi_mod_outputs
             )
-            sink_tmps = self._make_sink_tmps(ops_by_name, tRS_rD.layout.shape)
-            val_names = self._epi_mod_outputs + self._epi_mod_sinks
-            val_frags = outs + sink_tmps
+            sink_is_packed = tuple(
+                getattr(ops_by_name[s], "packed", False) for s in self._epi_mod_sinks
+            )
+            sink_tmps = tuple(
+                cute.make_rmem_tensor(xy16.layout, self.acc_dtype)
+                if is_p
+                else (
+                    (
+                        cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype),
+                        cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype),
+                    )
+                    if getattr(ops_by_name[s], "scaled", False)
+                    else cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype)
+                )
+                for s, is_p in zip(self._epi_mod_sinks, sink_is_packed)
+            )
+            sink_views = tuple(
+                _pair_views(stmp) if is_p else stmp for stmp, is_p in zip(sink_tmps, sink_is_packed)
+            )
             vectorize = const_expr(self.arch == 100 and self._epi_mod_vectorize is not False)
             for i in cutlass.range(n_el, vectorize=vectorize):
                 kw = {
@@ -230,44 +250,60 @@ class _EpiModMixinBase(ComposableEpiMixin):
                     )
                     for name, kind in self._epi_mod_operands
                 }
-                res = fn(tRS_rD[i], **kw)
+                res = fn(tRS_rD[i], **base_kw, **kw)
                 d = res["D"]  # required: it carries the (dx, dy) pair to pack
                 dxv[i], dyv[i] = d[0], d[1]
-                for vname, vfrag in zip(val_names, val_frags):
-                    if const_expr(isinstance(vfrag, tuple)):
-                        # Scaled sink: the fn returns the (val, scale) factors.
-                        v, s = res[vname]
-                        vfrag[0][i], vfrag[1][i] = v, s
+                for oname, ofrag in zip(self._epi_mod_outputs, outs):
+                    ofrag[i] = res[oname]
+                for sname, sview in zip(self._epi_mod_sinks, sink_views):
+                    if const_expr(isinstance(sview, tuple)):
+                        # Scaled sink (val, scale) OR packed 2-lane Pair(dx, dy)
+                        v0, v1 = res[sname]
+                        sview[0][i], sview[1][i] = v0, v1
                     else:
-                        vfrag[i] = res[vname]
+                        sview[i] = res[sname]
             dxy16 = dxy.to(implicit)
             tRS_rD.store(cute.recast_tensor(dxy16, Float32).load())
             self._flush_sinks(ops_by_name, epi_loop_tensors, sink_tmps)
             return outs
 
         if const_expr(paired):
-            # Gated pairs: adjacent-N accumulator lanes feed one fn call; aux
-            # fragments are half-width. Same structure as the hand-written
-            # GemmGatedMixin: flat_divide pair views built OUTSIDE the loop so
-            # every in-loop access is a plain loop index (the SM100 vectorizer
-            # rejects affine indices like 2*i), scalar calls + vectorize=True.
+            # Keep fragments in store order. Scalar outputs take one value per call;
+            # paired outputs take both lanes in the same order as D.
             aux_shape = cute.recast_layout(2, 1, tRS_rD.layout).shape
             outs = tuple(
-                cute.make_rmem_tensor(aux_shape, self.acc_dtype) for _ in self._epi_mod_outputs
+                cute.make_rmem_tensor(
+                    tRS_rD.layout.shape if ops_by_name[name].paired else aux_shape, self.acc_dtype
+                )
+                for name in self._epi_mod_outputs
             )
-            # Sink values span both lanes (full N): collect through pair views.
-            # (Scaled sinks are rejected in acc_pair mode at EpiMod init: a
-            # tuple return already means the two lanes here.)
+            out_views = tuple(
+                _pair_views(frag) if ops_by_name[name].paired else frag
+                for name, frag in zip(self._epi_mod_outputs, outs)
+            )
+            # Sink values in acc_pair mode: gated sinks collect half-width
+            # post-gate scalars (supporting scaled (val, scale) pairs);
+            # non-gated sinks span both lanes (full N) through pair views.
+            sink_is_gated = tuple(
+                getattr(ops_by_name[s], "gated", False) for s in self._epi_mod_sinks
+            )
             sink_tmps = tuple(
-                cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype)
-                for _ in self._epi_mod_sinks
+                (
+                    (
+                        cute.make_rmem_tensor(aux_shape, self.acc_dtype),
+                        cute.make_rmem_tensor(aux_shape, self.acc_dtype),
+                    )
+                    if getattr(ops_by_name[s], "scaled", False)
+                    else cute.make_rmem_tensor(aux_shape, self.acc_dtype)
+                )
+                if is_g
+                else cute.make_rmem_tensor(tRS_rD.layout.shape, self.acc_dtype)
+                for s, is_g in zip(self._epi_mod_sinks, sink_is_gated)
             )
             sink_views = tuple(
-                (p[0, ...], p[1, ...])
-                for p in (cute.flat_divide(t, cute.make_layout(2)) for t in sink_tmps)
+                stmp if is_g else _pair_views(stmp) for stmp, is_g in zip(sink_tmps, sink_is_gated)
             )
-            acc_pair = cute.flat_divide(tRS_rD, cute.make_layout(2))
-            acc0, acc1 = acc_pair[0, ...], acc_pair[1, ...]
+            acc0, acc1 = _pair_views(tRS_rD)
             n_groups = cute.size(acc0)
 
             def _dense(view):
@@ -284,14 +320,14 @@ class _EpiModMixinBase(ComposableEpiMixin):
                 if const_expr(kind in ("scalar", "apply")):
                     views[name] = frags[name]
                 else:
-                    p = cute.flat_divide(frags[name], cute.make_layout(2))
+                    lo, hi = _pair_views(frags[name])
                     if const_expr(kind == "col"):
                         # colvec broadcasts along N: both lanes are identical.
-                        views[name] = _dense(p[0, ...])
+                        views[name] = _dense(lo)
                     elif const_expr(kind == "row"):
-                        views[name] = (_dense(p[0, ...]), _dense(p[1, ...]))
+                        views[name] = (_dense(lo), _dense(hi))
                     else:  # tile / c views are dense by construction
-                        views[name] = (p[0, ...], p[1, ...])
+                        views[name] = (lo, hi)
             vectorize = const_expr(self.arch == 100 and self._epi_mod_vectorize is not False)
             for i in cutlass.range(cute.size(acc0), unroll_full=True, vectorize=vectorize):
                 kw = {
@@ -308,17 +344,26 @@ class _EpiModMixinBase(ComposableEpiMixin):
                     )
                     for name, kind in self._epi_mod_operands
                 }
-                res = fn(Pair(acc0[i], acc1[i]), **kw)
-                for oname, ofrag in zip(self._epi_mod_outputs, outs):
-                    ofrag[i] = res[oname]
-                for (s0, s1), sname in zip(sink_views, self._epi_mod_sinks):
+                res = fn(Pair(acc0[i], acc1[i]), **base_kw, **kw)
+                for oname, view in zip(self._epi_mod_outputs, out_views):
+                    v = res[oname]
+                    if const_expr(isinstance(view, tuple)):
+                        assert isinstance(v, Pair), f"paired output {oname!r} requires a Pair"
+                        view[0][i], view[1][i] = v[0], v[1]
+                    else:
+                        assert not isinstance(v, Pair), f"output {oname!r} needs paired=True"
+                        view[i] = v
+                for sname, sview in zip(self._epi_mod_sinks, sink_views):
                     v = res[sname]
-                    s0[i], s1[i] = v[0], v[1]
+                    if const_expr(isinstance(sview, tuple)):
+                        # Either a scaled (value, scale) or two full-width lanes.
+                        sview[0][i], sview[1][i] = v[0], v[1]
+                    else:
+                        sview[i] = v
                 if const_expr("D" in res):
                     d = res["D"]
                     acc0[i], acc1[i] = d[0], d[1]
-            for sname, stmp in zip(self._epi_mod_sinks, sink_tmps):
-                ops_by_name[sname].fn_sink_flush(self, epi_loop_tensors[sname], stmp)
+            self._flush_sinks(ops_by_name, epi_loop_tensors, sink_tmps)
             return outs
 
         outs = tuple(
@@ -348,7 +393,7 @@ class _EpiModMixinBase(ComposableEpiMixin):
                     )
                     for name, kind in self._epi_mod_operands
                 }
-                res = fn(F2(tRS_rD[2 * i], tRS_rD[2 * i + 1]), **kw)
+                res = fn(F2(tRS_rD[2 * i], tRS_rD[2 * i + 1]), **base_kw, **kw)
                 if const_expr("D" in res):
                     d = res["D"]
                     tRS_rD[2 * i], tRS_rD[2 * i + 1] = d[0], d[1]
@@ -370,7 +415,7 @@ class _EpiModMixinBase(ComposableEpiMixin):
                     )
                     for name, kind in self._epi_mod_operands
                 }
-                res = fn(tRS_rD[i], **kw)
+                res = fn(tRS_rD[i], **base_kw, **kw)
                 if const_expr("D" in res):
                     tRS_rD[i] = res["D"]
                 for vname, vfrag in zip(val_names, val_frags):

@@ -5,6 +5,12 @@ CuTe uses ``None`` as its underscore/full-mode slice marker, e.g. ``A[i, None]``
 This module teaches CuTe tensors the equivalent Python spelling ``:`` and expands
 ``...`` to the right number of full-mode slices.
 
+A top-level Python slice on a ``TensorSSA`` (``frg[2:6]``, ``frg[:]``) is left to CuTe:
+CuTe-DSL >= 4.9 defines it as linear slicing over the element order (always a 1-D
+result), and older versions reject it. For rank-preserving keep-mode on a
+``TensorSSA``, spell ``frg[None]`` or ``frg[...]`` instead of ``frg[:]`` so the
+meaning does not change silently between 4.8.1 and 4.9.
+
 Importing this module intentionally mutates CuTe's tensor classes process-wide.
 The original methods are retained as ``_quack_original_getitem`` and
 ``_quack_original_setitem`` for debugging or manual rollback.
@@ -92,9 +98,11 @@ def _canonicalize_cute_tensor_index(idx: Any, tensor_shape: Any = None) -> Any:
     return tuple(result)
 
 
-def _make_getitem(original_getitem: Any) -> Any:
+def _make_getitem(original_getitem: Any, *, forward_top_level_slices: bool = False) -> Any:
     @dsl_user_op
     def _getitem(self: Any, idx: Any, *, loc: Any = None, ip: Any = None) -> Any:
+        if forward_top_level_slices and isinstance(idx, slice):
+            return original_getitem(self, idx, loc=loc, ip=ip)
         tensor_shape = self.shape if _index_uses_ellipsis(idx) else None
         idx = _canonicalize_cute_tensor_index(idx, tensor_shape)
         return original_getitem(self, idx, loc=loc, ip=ip)
@@ -122,7 +130,9 @@ def patch_cute_tensor_indexing() -> None:
     for cls in (_cute_tensor._Tensor, _cute_tensor.TensorSSA):
         if _PATCHED_ATTR not in cls.__dict__:
             setattr(cls, _ORIGINAL_GETITEM_ATTR, cls.__getitem__)
-            cls.__getitem__ = _make_getitem(cls.__getitem__)  # type: ignore[method-assign]
+            cls.__getitem__ = _make_getitem(  # type: ignore[method-assign]
+                cls.__getitem__, forward_top_level_slices=cls is _cute_tensor.TensorSSA
+            )
             setattr(cls, _PATCHED_ATTR, True)
 
     # TensorSSA has no upstream __setitem__, so only _Tensor needs the store path patched.

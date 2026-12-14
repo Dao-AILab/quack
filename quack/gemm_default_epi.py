@@ -13,8 +13,6 @@ from quack.gemm_sm80 import GemmSm80
 from quack.gemm_sm90 import GemmSm90
 from quack.gemm_sm100 import GemmSm100
 from quack.gemm_sm120 import GemmSm120
-from quack.rounding import RoundingMode
-import quack.layout_utils as layout_utils
 import quack.utils as utils
 
 
@@ -69,16 +67,16 @@ def apply_linear_epilogue(
 
 class GemmDefaultEpiMixin(ComposableEpiMixin):
     _epi_ops = (
-        Scalar("alpha"),
-        Scalar("beta"),
+        Scalar("alpha", neutral=1.0),
+        Scalar("beta", neutral=1.0),
         Scalar("sr_seed", dtype=Int32),
         RowVecLoad("mRowVecBroadcast"),
         ColVecLoad("mColVecBroadcast"),
         # D quantize codecs (at most one active): the driver's store loop runs
         # the active codec on the final D fragment right before DStore's
         # convert (see gemm_base.epilogue / ComposableEpiMixin._epi_store_quant).
-        # Each op's to_params pairs the flat sfd_norm_const arg into its param.
         BlockScaleFactorStore("mSFD"),
+        Scalar("sfd_norm_const", neutral=1.0),
         BlockScaleFactorStore("mSFDCol", direction="col"),
     )
     # Split-K (serial/parallel): the epilogue runs only on the finalizing split, which
@@ -98,8 +96,6 @@ class GemmDefaultEpiMixin(ComposableEpiMixin):
         beta: Optional[Float32 | cute.Tensor] = None
         mRowVecBroadcast: Optional[cute.Tensor] = None
         mColVecBroadcast: Optional[cute.Tensor] = None
-        add_to_output: cutlass.Constexpr[bool] = False
-        rounding_mode: cutlass.Constexpr[int] = RoundingMode.RN
         sr_seed: Optional[Int32 | cute.Tensor] = None
         split_k_semaphore: Optional[cute.Tensor] = None
         split_k_workspace: Optional[cute.Tensor] = None
@@ -115,11 +111,7 @@ class GemmDefaultEpiMixin(ComposableEpiMixin):
     # EpilogueParams auto-generated from _epi_ops
 
     def epi_to_underlying_arguments(self, args, *, loc=None, ip=None):
-        self.rounding_mode = args.rounding_mode
         d = self._epi_ops_to_params_dict(args)
-        for key in ("mRowVecBroadcast", "mColVecBroadcast"):
-            if key in self.concat_layout and key in d:
-                d[key] = layout_utils.concat_to_interleave(d[key], 1)
         d["split_k_semaphore"] = getattr(args, "split_k_semaphore", None)
         d["split_k_workspace"] = getattr(args, "split_k_workspace", None)
         return self.EpilogueParams(**d)
@@ -141,11 +133,12 @@ class GemmDefaultEpiMixin(ComposableEpiMixin):
         # Use .get(): inactive ops are filtered out of epi_loop_tensors.
         # Under split-K this runs exactly once per output tile, on the finalizing
         # entity, with the fully reduced accumulator in tRS_rD — no per-split gating.
+        # Device alpha / beta have already been resolved before the tile loop.
         apply_linear_epilogue(
             tRS_rD,
             tRS_rC,
-            params.alpha if const_expr(hasattr(params, "alpha")) else None,
-            params.beta if const_expr(hasattr(params, "beta")) else None,
+            epi_loop_tensors.get("alpha"),
+            epi_loop_tensors.get("beta"),
             epi_loop_tensors.get("mRowVecBroadcast"),
             epi_loop_tensors.get("mColVecBroadcast"),
         )

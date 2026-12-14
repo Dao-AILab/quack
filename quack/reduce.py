@@ -6,16 +6,14 @@ from typing import Callable, Optional
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Float32, Boolean, const_expr
-from cutlass.base_dsl.enums import Arch
+from cutlass import Arch, Int32, Int64, Float32, Boolean, const_expr
 from cutlass.experimental import primitives as prims
 
 import quack.utils as utils
+from quack.sync import mbarrier_arrive_and_expect_tx_cluster, mbarrier_wait_cluster
 
-
-_operator_max = getattr(operator, "max", None)
-_operator_min = getattr(operator, "min", None)
-_cutlass_min = getattr(cutlass, "min", None)
+_BUILTIN_MAX = max
+_BUILTIN_MIN = min
 
 
 @cute.jit
@@ -28,65 +26,137 @@ def warp_reduce(
     nan: cutlass.Constexpr[bool] = False,
 ) -> cute.Numeric:
     """Reduce across the aligned ``threads_in_group``-lane subgroup this thread
-    belongs to (all lanes receive the result). Lowers to one ``redux.sync``
-    where the hardware has it — Int32 everywhere, Float32 min/max on the SM100
-    family (redux fp32 does not exist on SM120) — with a per-subgroup member
-    mask for groups smaller than a warp; shuffle-butterfly otherwise.
+    belongs to (all lanes receive the result).
 
-    ``abs``: reduce |val| (fp32 min/max only). Folded into the REDUX.MAXABS
-    instruction on the redux path, an explicit absf on the fallback.
+    For full-warp reductions (``threads_in_group == 32``), lowers to one
+    hardware ``redux.sync`` where supported:
+      * ``Int32`` add/min/max on SM80+;
+      * ``Float32`` min/max (incl. ``abs`` / ``nan``) natively on the SM100
+        family (``CREDUX`` — fp32 redux does not exist on SM80/90/110/120);
+      * ``Float32`` ``abs=True`` max on SM80/90/110/120 via ``absf`` +
+        ``Int32`` bitcast + ``REDUX.MAX.S32`` (with a reserved ``-1`` key for
+        NaNs when ``nan=False`` so mixed NaNs are ignored and all-NaN returns
+        NaN);
+      * ``Float32`` signed min/max (``abs=False``) on SM80/90/110/120 via the
+        self-inverse IEEE-754 monotonic int encoding
+        ``b ^ ((b >> 31) & 0x7fffffff)`` + ``REDUX.{MAX,MIN}.S32``, remapping
+        the out-of-order NaN sign to a reserved NaN key outside ``[-inf, +inf]``
+        so both ``nan=False`` (ignore mixed NaNs, all-NaN -> NaN) and
+        ``nan=True`` (propagate any NaN) match ``fmax``/``fmin``.
+
+    Sub-warp groups (``threads_in_group < 32``) always use a butterfly shuffle
+    tree: hardware ``REDUX``/``CREDUX`` writes a single warp-uniform register,
+    so per-subgroup masks serialize all ``32 / G`` subgroups via
+    ``WARPSYNC.EXCLUSIVE`` (1.4x-137x slower than butterfly on H100 & B200,
+    and subject to a ptxas dynamic-mask miscompilation hazard).
+
+    ``abs``: reduce |val| (fp32 min/max only). Folded into ``CREDUX.MAXABS`` on
+    SM100f, ``absf`` + ``REDUX.MAX.S32`` on SM80/90/110/120 for full-warp max,
+    and an explicit ``absf`` on the butterfly fallback.
     ``nan``: propagate NaN (any NaN input poisons the result — the CUTLASS
-    amax semantics). Redux path only; the fallback butterfly's max.f32 drops
-    NaNs, so only rely on this where the SM100 family is guaranteed.
+    amax semantics). Honored uniformly across SM100f ``CREDUX``, SM80/90/110/120
+    integer ``REDUX``, and the fp32 butterfly fallback (which normalizes
+    ``max``/``min`` aliases to ``cute.arch.fmax``/``fmin``).
     """
     arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
     val_dtype = dtype if const_expr(dtype is not None) else getattr(val, "dtype", None)
-    is_max = const_expr(op is max or op is cutlass.max or op is _operator_max)
-    is_min = const_expr(op is min or op is _cutlass_min or op is _operator_min)
-    kind = None
-    if const_expr(val_dtype == Int32):
-        if const_expr(op is operator.add):
-            kind = "add"
-        elif const_expr(is_max):
-            kind = "max"
-        elif const_expr(is_min):
-            kind = "min"
-    elif const_expr(val_dtype == Float32 and arch.is_family_of(Arch.sm_100f)):
-        if const_expr(is_max or op is cute.arch.fmax):
-            kind = "fmax"
-        elif const_expr(is_min or op is cute.arch.fmin):
-            kind = "fmin"
-    if const_expr(kind is not None):
-        if const_expr(threads_in_group == cute.arch.WARP_SIZE):
+    is_max = const_expr(op is _BUILTIN_MAX or op is cutlass.max)
+    is_min = const_expr(op is _BUILTIN_MIN or op is cutlass.min)
+    is_fmax = const_expr(is_max or op is cute.arch.fmax)
+    is_fmin = const_expr(is_min or op is cute.arch.fmin)
+    full_warp = const_expr(threads_in_group == cute.arch.WARP_SIZE)
+
+    if const_expr(full_warp):
+        kind = None
+        bitcast_mode = None  # "amax" or "signed"
+        if const_expr(val_dtype == Int32):
+            if const_expr(op is operator.add):
+                kind = "add"
+            elif const_expr(is_max):
+                kind = "max"
+            elif const_expr(is_min):
+                kind = "min"
+        elif const_expr(val_dtype == Float32 and arch.is_family_of(Arch.sm_100f)):
+            if const_expr(is_fmax):
+                kind = "fmax"
+            elif const_expr(is_fmin):
+                kind = "fmin"
+        elif const_expr(val_dtype == Float32):
+            if const_expr(abs and is_fmax):
+                # Non-negative IEEE-754 f32 (sign bit 0) is strictly
+                # order-preserving as Int32: [0 (+0.0), 0x7F800000 (+inf)],
+                # with NaNs in [0x7F800001, 0x7FFFFFFF].
+                kind = "max"
+                bitcast_mode = "amax"
+            elif const_expr(not abs and (is_fmax or is_fmin)):
+                # Self-inverse monotonic int encoding over [-inf, +inf]:
+                #   +inf -> +0x7F800000, -inf -> -0x7F800001 (0x807FFFFF),
+                #   +NaN > +inf, -NaN < -inf.
+                kind = "max" if is_fmax else "min"
+                bitcast_mode = "signed"
+
+        if const_expr(kind is not None):
             mask = 0xFFFFFFFF
-        else:
-            # Aligned contiguous subgroup (same grouping as the butterfly
-            # below): this lane's group mask, shifted to its base lane
-            # (32 - g == the 5-bit ~(g - 1), kept positive for the DSL).
-            group_mask = (1 << threads_in_group) - 1
-            base_lane = cute.arch.lane_idx() & (cute.arch.WARP_SIZE - threads_in_group)
-            mask = cutlass.Uint32(group_mask) << base_lane
-        # Only forward the qualifiers when set: the dsl_user_op wrapper
-        # rejects explicit None keyword values.
-        kwargs = {}
-        if const_expr(abs):
-            kwargs["abs"] = True
-        if const_expr(nan):
-            kwargs["nan"] = True
-        # prims.redux_sync models Float32 fmin/fmax (incl. .abs/.NaN) as the
-        # Pure nvvm.redux_sync dialect op; cute.arch.warp_redux_sync routes
-        # f32 through effectful inline asm instead.
-        redux_kind = {
-            "add": prims.ReductionKind.ADD,
-            "max": prims.ReductionKind.MAX,
-            "min": prims.ReductionKind.MIN,
-            "fmax": prims.ReductionKind.FMAX,
-            "fmin": prims.ReductionKind.FMIN,
-        }[kind]
-        return prims.redux_sync(val, redux_kind, mask, **kwargs)
+            redux_kind = {
+                "add": prims.ReductionKind.ADD,
+                "max": prims.ReductionKind.MAX,
+                "min": prims.ReductionKind.MIN,
+                "fmax": prims.ReductionKind.FMAX,
+                "fmin": prims.ReductionKind.FMIN,
+            }[kind]
+            pos_inf_bits = Int32(0x7F800000)
+            neg_inf_key = Int32(-0x7F800001)  # 0x807FFFFF = encoded(-inf)
+            pos_nan_key = Int32(0x7FC00000)  # > +inf, decodes to +qNaN
+            neg_nan_key = Int32(-0x7FC00001)  # 0x803FFFFF < -inf, decodes to -qNaN
+            if const_expr(bitcast_mode == "amax"):
+                # mov_b32 bitcasts are free; H100 SASS is FADD |x|,-RZ + REDUX.MAX.S32
+                # (2 ops, plus ISETP.GT + SEL -1 when nan=False to ignore mixed NaNs).
+                bits = prims.mov_b32(Float32(cute.math.absf(val)), target_type=Int32)
+                if const_expr(not nan):
+                    # Map NaNs to -1 (< +0.0) so mixed NaNs lose to any
+                    # non-NaN value, while all-NaN returns -1 (0xFFFFFFFF, qNaN).
+                    bits = cutlass.select_(bits > pos_inf_bits, Int32(-1), bits)
+                res_bits = prims.redux_sync(bits, redux_kind, mask)
+                return prims.mov_b32(Int32(res_bits), target_type=Float32)
+            if const_expr(bitcast_mode == "signed"):
+                # H100 SASS (mov_b32 bitcasts are free):
+                #   encode:    SHF.R.S32.HI (b>>31) + LOP3.LUT (b ^ (s & 0x7fffffff))
+                #   NaN remap: ISETP + SEL (moves out-of-order NaN sign outside [-inf, +inf])
+                #   reduce:    REDUX.{MAX,MIN}.S32 UR, R
+                #   decode:    SHF.R.S32.HI + LOP3.LUT (self-inverse)
+                b = prims.mov_b32(Float32(val), target_type=Int32)
+                key = b ^ ((b >> Int32(31)) & Int32(0x7FFFFFFF))
+                #   (max, nan=False) or (min, nan=True): put all NaNs below -inf
+                #   (min, nan=False) or (max, nan=True): put all NaNs above +inf
+                if const_expr(is_fmax != nan):
+                    key = cutlass.select_(key > pos_inf_bits, neg_nan_key, key)
+                else:
+                    key = cutlass.select_(key < neg_inf_key, pos_nan_key, key)
+                res_key = prims.redux_sync(key, redux_kind, mask)
+                res_bits = res_key ^ ((res_key >> Int32(31)) & Int32(0x7FFFFFFF))
+                return prims.mov_b32(Int32(res_bits), target_type=Float32)
+            # Only forward the qualifiers when set: the dsl_user_op wrapper
+            # rejects explicit None keyword values.
+            kwargs = {}
+            if const_expr(abs):
+                kwargs["abs"] = True
+            if const_expr(nan):
+                kwargs["nan"] = True
+            # prims.redux_sync models Float32 fmin/fmax (incl. .abs/.NaN) as the
+            # Pure nvvm.redux_sync dialect op; on cutlass-dsl 4.8.1,
+            # cute.arch.warp_redux_sync routes f32 through effectful inline asm.
+            # Clean up once QuACK requires >= 4.9.0, where warp_redux_sync emits
+            # the same pure nvvm.redux.sync op for Float32.
+            return prims.redux_sync(val, redux_kind, mask, **kwargs)
+
     if const_expr(abs):
         val = cute.math.absf(val)
-    return cute.arch.warp_reduction(val, op, threads_in_group=threads_in_group)
+    if const_expr(val_dtype == Float32 and (is_fmax or is_fmin)):
+        fop = cute.arch.fmax if const_expr(is_fmax) else cute.arch.fmin
+        reduce_op = (lambda a, b: fop(a, b, nan=True)) if const_expr(nan) else fop
+    else:
+        reduce_op = op
+    return cute.arch.warp_reduction(val, reduce_op, threads_in_group=threads_in_group)
 
 
 @cute.jit
@@ -111,6 +181,54 @@ def block_reduce(
 
 
 @cute.jit
+def _cluster_exchange(
+    vals: tuple,
+    bufs: tuple,
+    mbar_ptr: cute.Pointer,
+    row_idx: Int32,
+    col_idx: Int32,
+    phase: Optional[Int32] = None,
+) -> None:
+    """Broadcast each warp's partial(s) to every CTA in the cluster via STAS and wait.
+
+    Each buffer has shape (rows_per_block, (warps_per_row, cluster_n)). Each entry in
+    ``vals`` is either a scalar or a tuple/list of scalars packed into the corresponding
+    buffer's element width (e.g. ``(max_x, sum_exp_x)`` into an ``Int64`` slot). Arms
+    mbar_ptr once with the combined byte count, writes every value to every peer CTA's
+    buffer via st.async.shared::cluster.mbarrier::complete_tx::bytes, and waits with
+    cluster-scope shared-memory acquire semantics to pair with the peers' cluster-scope
+    complete-tx.
+    """
+    cta_rank_in_cluster = cute.arch.block_idx_in_cluster()
+    lane_idx, warp_idx = cute.arch.lane_idx(), cute.arch.warp_idx()
+    rows_per_block, (warps_per_row, cluster_n) = bufs[0].shape
+    if warp_idx == 0:
+        with cute.arch.elect_one():
+            num_warps = rows_per_block * warps_per_row
+            tx_bytes = sum(num_warps * cluster_n * buf.element_type.width // 8 for buf in bufs)
+            mbarrier_arrive_and_expect_tx_cluster(mbar_ptr, tx_bytes)
+    if lane_idx < cluster_n:
+        for buf, v in zip(bufs, vals):
+            items = v if const_expr(isinstance(v, (tuple, list))) else (v,)
+            v_bits = sum(
+                32
+                if const_expr(isinstance(item, (int, float)))
+                else (item.width if hasattr(item, "width") else item.type.width)
+                for item in items
+            )
+            assert v_bits == buf.element_type.width, (
+                f"STAS payload width ({v_bits}b) != buffer element width ({buf.element_type.width}b)"
+            )
+            utils.store_shared_remote(
+                v,
+                utils.elem_pointer(buf, (row_idx, (col_idx, cta_rank_in_cluster))),
+                mbar_ptr,
+                peer_cta_rank_in_cluster=lane_idx,
+            )
+    mbarrier_wait_cluster(mbar_ptr, phase if phase is not None else 0)
+
+
+@cute.jit
 def cluster_reduce(
     val: cute.Numeric | tuple,
     op: Callable,
@@ -131,24 +249,10 @@ def cluster_reduce(
     vals = val if const_expr(is_multi) else (val,)
     bufs = reduction_buffer if const_expr(is_multi) else (reduction_buffer,)
     assert len(vals) == len(bufs), "one reduction buffer per value"
-    cta_rank_in_cluster = cute.arch.block_idx_in_cluster()
     lane_idx, warp_idx = cute.arch.lane_idx(), cute.arch.warp_idx()
     rows_per_block, (warps_per_row, cluster_n) = bufs[0].shape
     row_idx, col_idx = warp_idx // warps_per_row, warp_idx % warps_per_row
-    if warp_idx == 0:
-        with cute.arch.elect_one():
-            num_warps = rows_per_block * warps_per_row
-            tx_bytes = sum(num_warps * cluster_n * buf.element_type.width // 8 for buf in bufs)
-            cute.arch.mbarrier_arrive_and_expect_tx(mbar_ptr, tx_bytes)
-    if lane_idx < cluster_n:
-        for buf, v in zip(bufs, vals):
-            utils.store_shared_remote(
-                v,
-                utils.elem_pointer(buf, (row_idx, (col_idx, cta_rank_in_cluster))),
-                mbar_ptr,
-                peer_cta_rank_in_cluster=lane_idx,
-            )
-    cute.arch.mbarrier_wait(mbar_ptr, phase=phase if phase is not None else 0)
+    _cluster_exchange(vals, bufs, mbar_ptr, row_idx, col_idx, phase=phase)
     results = []
     num_iter = cute.ceil_div(warps_per_row * cluster_n, cute.arch.WARP_SIZE)
     for buf in bufs:
@@ -268,6 +372,19 @@ def row_reduce(
 
 
 @cute.jit
+def _sum_packed_f32x2(v: cute.TensorSSA) -> Float32:
+    """Pairwise packed FADD2 sum reduction (4-way ILP) for SM100/SM110."""
+    n = const_expr(cute.size(v.shape))
+    acc0 = (v[0], v[1])
+    acc1 = (v[2], v[3])
+    for i in cutlass.range_constexpr(4, n, 4):
+        acc0 = cute.arch.add_packed_f32x2(acc0, (v[i], v[i + 1]))
+        acc1 = cute.arch.add_packed_f32x2(acc1, (v[i + 2], v[i + 3]))
+    acc0 = cute.arch.add_packed_f32x2(acc0, acc1)
+    return acc0[0] + acc0[1]
+
+
+@cute.jit
 def online_softmax_reduce(
     x: cute.TensorSSA,
     threads_per_row: cutlass.Constexpr[int],
@@ -277,8 +394,12 @@ def online_softmax_reduce(
     phase: Optional[Int32] = None,
     return_exp_x: bool = False,
 ) -> [Float32, Float32, Optional[cute.TensorSSA]]:
+    """Online softmax reduction across warp, block, and optional cluster.
+
+    reduction_buffer must have shape (num_warps / warps_per_row, (warps_per_row, cluster_n))
+    and dtype Int64 (each slot packs a (max_x, sum_exp_x) Float32 pair).
+    """
     assert x.dtype == Float32, "x must be of type Float32"
-    """reduction_buffer must have shape (num_warps / warps_per_row, (warps_per_row, cluster_n), 2)"""
     max_x = warp_reduce(
         x.reduce(cute.ReductionOp.MAX, init_val=-Float32.inf, reduction_profile=0),
         cute.arch.fmax,
@@ -286,9 +407,57 @@ def online_softmax_reduce(
         dtype=Float32,
     )
     log2_e = math.log2(math.e)
-    exp_x = cute.math.exp2(x * log2_e - (max_x * log2_e), fastmath=True)
+    # Guard all-masked / empty-CTA warps where max_x == -inf: subtracting -inf
+    # from -inf would produce NaN and poison the block/cluster reduction.
+    # Subtract before scaling: the FFMA form x * log2_e - max_x * log2_e rounds
+    # max_x * log2_e, an error that grows with |max_x| (up to 2^9 for a -1e10 mask
+    # fill), so exp2 of a masked warp overflows to inf and inf * 0 = NaN.
+    max_x_safe = Float32(0.0) if max_x == -Float32.inf else max_x
+    arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+    use_f32x2 = const_expr(arch.major in (10, 11))
+    n = const_expr(cute.size(x.shape))
+    if const_expr(not return_exp_x and n >= 4 and n % 4 == 0):
+        # Fuse (x - max) * log2_e -> exp2 -> 4-way ILP accumulation (packed FADD2/FMUL2
+        # on SM100/SM110) so loss-only CE breaks the serial FADD chain and keeps regs low.
+        exp_x = None
+        if const_expr(use_f32x2):
+            neg_max = -max_x_safe
+            for i in cutlass.range_constexpr(0, n, 4):
+                d0 = cute.arch.add_packed_f32x2((x[i], x[i + 1]), (neg_max, neg_max))
+                d1 = cute.arch.add_packed_f32x2((x[i + 2], x[i + 3]), (neg_max, neg_max))
+                s0 = cute.arch.mul_packed_f32x2(d0, (log2_e, log2_e))
+                s1 = cute.arch.mul_packed_f32x2(d1, (log2_e, log2_e))
+                e0 = (cute.math.exp2(s0[0], fastmath=True), cute.math.exp2(s0[1], fastmath=True))
+                e1 = (cute.math.exp2(s1[0], fastmath=True), cute.math.exp2(s1[1], fastmath=True))
+                if const_expr(i == 0):
+                    acc0, acc1 = e0, e1
+                else:
+                    acc0 = cute.arch.add_packed_f32x2(acc0, e0)
+                    acc1 = cute.arch.add_packed_f32x2(acc1, e1)
+            acc0 = cute.arch.add_packed_f32x2(acc0, acc1)
+            local_sum = acc0[0] + acc0[1]
+        else:
+            for i in cutlass.range_constexpr(0, n, 4):
+                e0 = cute.math.exp2((x[i] - max_x_safe) * log2_e, fastmath=True)
+                e1 = cute.math.exp2((x[i + 1] - max_x_safe) * log2_e, fastmath=True)
+                e2 = cute.math.exp2((x[i + 2] - max_x_safe) * log2_e, fastmath=True)
+                e3 = cute.math.exp2((x[i + 3] - max_x_safe) * log2_e, fastmath=True)
+                if const_expr(i == 0):
+                    a0, a1, a2, a3 = e0, e1, e2, e3
+                else:
+                    a0 = a0 + e0
+                    a1 = a1 + e1
+                    a2 = a2 + e2
+                    a3 = a3 + e3
+            local_sum = (a0 + a1) + (a2 + a3)
+    else:
+        exp_x = cute.math.exp2((x - max_x_safe) * log2_e, fastmath=True)
+        if const_expr(use_f32x2 and n >= 4 and n % 4 == 0):
+            local_sum = _sum_packed_f32x2(exp_x)
+        else:
+            local_sum = exp_x.reduce(cute.ReductionOp.ADD, init_val=0.0, reduction_profile=0)
     sum_exp_x = cute.arch.warp_reduction(
-        exp_x.reduce(cute.ReductionOp.ADD, init_val=0.0, reduction_profile=0),
+        local_sum,
         operator.add,
         threads_in_group=min(threads_per_row, cute.arch.WARP_SIZE),
     )
@@ -316,30 +485,21 @@ def online_softmax_reduce(
                         reduction_buffer[row_idx, lane_idx]
                     )
                 max_x_final = warp_reduce(max_x_single_warp, cute.arch.fmax, dtype=Float32)
-                sum_exp_x *= cute.math.exp(max_x_single_warp - max_x_final, fastmath=True)
+                max_x_final_safe = Float32(0.0) if max_x_final == -Float32.inf else max_x_final
+                sum_exp_x *= cute.math.exp(max_x_single_warp - max_x_final_safe, fastmath=True)
                 sum_exp_x = cute.arch.warp_reduction(sum_exp_x, operator.add)
                 if const_expr(return_exp_x):
-                    exp_x *= cute.math.exp(max_x - max_x_final, fastmath=True)
+                    exp_x *= cute.math.exp(max_x - max_x_final_safe, fastmath=True)
                 max_x = max_x_final
             else:
-                cta_rank_in_cluster = cute.arch.block_idx_in_cluster()
-                if warp_idx == 0:
-                    with cute.arch.elect_one():
-                        num_warps = rows_per_block * warps_per_row
-                        cute.arch.mbarrier_arrive_and_expect_tx(
-                            mbar_ptr,
-                            num_warps * cluster_n * reduction_buffer.element_type.width // 8,
-                        )
-                if lane_idx < cluster_n:
-                    utils.store_shared_remote(
-                        utils.f32x2_to_i64(max_x, sum_exp_x),
-                        utils.elem_pointer(
-                            reduction_buffer, (row_idx, (col_idx, cta_rank_in_cluster))
-                        ),
-                        mbar_ptr,
-                        peer_cta_rank_in_cluster=lane_idx,
-                    )
-                cute.arch.mbarrier_wait(mbar_ptr, phase=phase if phase is not None else 0)
+                _cluster_exchange(
+                    ((max_x, sum_exp_x),),
+                    (reduction_buffer,),
+                    mbar_ptr,
+                    row_idx,
+                    col_idx,
+                    phase=phase,
+                )
                 num_iter = cute.ceil_div(warps_per_row * cluster_n, cute.arch.WARP_SIZE)
                 max_x_single_warp = cute.make_rmem_tensor(num_iter, Float32)
                 max_x_single_warp.fill(-Float32.inf)
@@ -355,14 +515,15 @@ def online_softmax_reduce(
                     cute.ReductionOp.MAX, init_val=-Float32.inf, reduction_profile=0
                 )
                 max_x_final = warp_reduce(max_x_final, cute.arch.fmax, dtype=Float32)
+                max_x_final_safe = Float32(0.0) if max_x_final == -Float32.inf else max_x_final
                 sum_exp_x = 0.0
                 for i in cutlass.range_constexpr(num_iter):
                     sum_exp_x += sum_exp_x_single_warp[i] * cute.math.exp(
-                        max_x_single_warp[i] - max_x_final, fastmath=True
+                        max_x_single_warp[i] - max_x_final_safe, fastmath=True
                     )
                 sum_exp_x = cute.arch.warp_reduction(sum_exp_x, operator.add)
                 if const_expr(return_exp_x):
-                    exp_x *= cute.math.exp(max_x - max_x_final, fastmath=True)
+                    exp_x *= cute.math.exp(max_x - max_x_final_safe, fastmath=True)
                 max_x = max_x_final
     return max_x, sum_exp_x, (exp_x if const_expr(return_exp_x) else None)
 

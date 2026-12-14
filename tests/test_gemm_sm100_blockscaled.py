@@ -5,73 +5,57 @@ import cutlass
 
 from quack.blockscaled.utils import (
     blockscaled_gemm_reference,
-    compile_blockscaled_gemm_tvm_ffi,
     create_blockscaled_operand_quantized,
     create_blockscaled_operand_tensor,
     create_blockscaled_scale_tensor,
-    create_blockscaled_varlen_k_operands,
-    create_blockscaled_varlen_m_operands,
     scale_blocked_for_cublas,
     scale_view_for_kernel,
 )
 from quack.blockscaled.operand import (
+    BlockScaledFormat,
     MXFP4,
     MXFP6_E2M3,
     MXFP6_E2M3_PACKED,
     MXFP8_E4M3,
     NVFP4,
 )
+from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
+from quack.gemm import gemm
 from quack.gemm_default_epi import GemmDefaultSm100
+from quack.sm100_utils import MmaKind
 from quack.blockscaled.quantize import to_blocked
 
 
-def _skip_if_not_sm100():
-    major = torch.cuda.get_device_properties(0).major
-    if major < 10:
-        pytest.skip("SM100+ required")
+_SM100_FAMILY = (10, 11)
+_PHYSICAL_ARCH = torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+# SM100-family kernel configs (2-CTA tiles, tile_n 64/192). QUACK_ARCH can select a
+# dispatch arch but cannot give a proxy GPU tcgen05 instructions.
+requires_sm100 = pytest.mark.skipif(
+    _PHYSICAL_ARCH not in _SM100_FAMILY
+    or get_compile_target_capacity()[0] not in _SM100_FAMILY
+    or get_device_capacity()[0] not in _SM100_FAMILY,
+    reason="SM100/SM110 tcgen05 kernel configs",
+)
 
 
-def _compile_blockscaled_gemm(
-    ab_dtype,
-    sf_dtype,
-    sf_vec_size,
-    d_dtype,
-    mma_tiler_mn,
-    cluster_shape_mn,
-    m,
-    n,
-    k,
-    l,
-):
-    a_ref, mA = create_blockscaled_operand_tensor(l, m, k, False, ab_dtype)
-    b_ref, mB = create_blockscaled_operand_tensor(l, n, k, False, ab_dtype)
-    _, mD = create_blockscaled_operand_tensor(l, m, n, False, d_dtype, init="empty")
-    sfa_ref, mSFA = create_blockscaled_scale_tensor(l, m, k, sf_vec_size, sf_dtype)
-    sfb_ref, mSFB = create_blockscaled_scale_tensor(l, n, k, sf_vec_size, sf_dtype)
-    compiled = compile_blockscaled_gemm_tvm_ffi(
-        ab_dtype,
-        sf_dtype,
-        sf_vec_size,
-        d_dtype,
-        mma_tiler_mn,
-        cluster_shape_mn,
-        mA,
-        mB,
-        mD,
-        mSFA,
-        mSFB,
+def _run_gemm(mA, mB, mD, mSFA, mSFB, fmt, mma_tiler_mn, cluster_shape_mn, *, use_clc=True):
+    """quack.gemm.gemm on batch-last (mn, k, l) operands with an explicit tile and cluster."""
+    gemm(
+        mA.permute(2, 0, 1),
+        mB.permute(2, 0, 1),
+        mD.permute(2, 0, 1),
+        None,
+        None,
+        tile_M=mma_tiler_mn[0],
+        tile_N=mma_tiler_mn[1],
+        cluster_M=cluster_shape_mn[0],
+        cluster_N=cluster_shape_mn[1],
+        is_dynamic_persistent=use_clc,
+        SFA=mSFA,
+        SFB=mSFB,
+        bs_format_a=fmt,
+        bs_format_b=fmt,
     )
-    return (
-        compiled,
-        (mA, mB, mD, mSFA, mSFB),
-        (a_ref, b_ref, sfa_ref, sfb_ref, mD),
-    )
-
-
-def _run_blockscaled_gemm(compiled, args):
-    mA, mB, mD, mSFA, mSFB = args
-    compiled(mA, mB, mD, mSFA, mSFB)
-    torch.cuda.synchronize()
 
 
 def test_blockscaled_validation():
@@ -235,6 +219,37 @@ def test_blockscaled_validation():
         "n",
     )
 
+    # Operand layouts. can_implement is not on the gemm() dispatch path (benchmarks filter
+    # configs with it), so the kernel tests can't catch a wrong layout rule here.
+    def layout_ok(fmt_a, fmt_b, a_major, b_major):
+        return GemmDefaultSm100.can_implement(
+            fmt_a,
+            fmt_b,
+            cutlass.Float32,
+            cutlass.BFloat16,
+            (128, 128),
+            (1, 1),
+            256,
+            256,
+            256,
+            1,
+            a_major,
+            b_major,
+            "n",
+        )
+
+    # fp8 may be M-major A / N-major B; the scale tensor stays K-major.
+    for a_major, b_major in [("k", "k"), ("m", "k"), ("k", "n"), ("m", "n")]:
+        assert layout_ok(MXFP8_E4M3, MXFP8_E4M3, a_major, b_major), (a_major, b_major)
+    # Packed sub-byte operands pack along K, so they must be K-major. Each pair is
+    # accepted K-major first, so a rejection below is the layout rule's.
+    for fmt_a, fmt_b in [(MXFP4, MXFP4), (MXFP6_E2M3_PACKED, MXFP8_E4M3), (MXFP8_E4M3, MXFP4)]:
+        assert layout_ok(fmt_a, fmt_b, "k", "k"), (fmt_a.name, fmt_b.name)
+        if fmt_a is not MXFP8_E4M3:
+            assert not layout_ok(fmt_a, fmt_b, "m", "k"), (fmt_a.name, "m-major A")
+        if fmt_b is not MXFP8_E4M3:
+            assert not layout_ok(fmt_a, fmt_b, "k", "n"), (fmt_b.name, "n-major B")
+
 
 def test_can_implement_operand_kind_polymorphism():
     """One preflight entry point for both kernels: plain cutlass dtypes select
@@ -293,7 +308,7 @@ def test_mixed_unpack_explicit_tile_k_validation(fmt_a):
 
 
 def test_direct_quantized_generator_rejects_packed_fp6():
-    """The direct TVM-FFI helper has no separate uint8-storage/FP6-MMA dtype."""
+    """The raw-tensor generator has no separate uint8-storage/FP6-MMA dtype."""
     with pytest.raises(ValueError, match="init=quant does not support"):
         create_blockscaled_operand_quantized(
             1,
@@ -306,6 +321,7 @@ def test_direct_quantized_generator_rejects_packed_fp6():
         )
 
 
+@requires_sm100
 @pytest.mark.parametrize(
     "ab_dtype,sf_dtype,sf_vec_size,d_dtype,mma_tiler_mn,cluster_shape_mn,m,n,k,l",
     [
@@ -421,18 +437,6 @@ def test_direct_quantized_generator_rejects_packed_fp6():
         ),
         (
             cutlass.Float4E2M1FN,
-            cutlass.Float8E8M0FNU,
-            16,
-            cutlass.Float32,
-            (128, 64),
-            (1, 1),
-            256,
-            64,
-            256,
-            1,
-        ),
-        (
-            cutlass.Float4E2M1FN,
             cutlass.Float8E4M3FN,
             16,
             cutlass.Float32,
@@ -459,9 +463,9 @@ def test_direct_quantized_generator_rejects_packed_fp6():
         # straddles past the last allocated SF atom (ceil(448/128)=4).
         # Regression: the old overlapped-window TMA remap presented atoms in
         # groups of 4 and zero-filled past the presented extent, silently
-        # zeroing the last 64 output columns; the chunk-granular SFB load
-        # bounds-checks the atom-n dim and zero-fills only the truly
-        # out-of-range atom.
+        # zeroing the last 64 output columns; domain_offset on the logical
+        # (N, K, L) SF layout keeps the true allocated atom-n extent and
+        # hardware-zero-fills only the truly out-of-range atom.
         (
             cutlass.Float8E4M3FN,
             cutlass.Float8E8M0FNU,
@@ -471,6 +475,47 @@ def test_direct_quantized_generator_rejects_packed_fp6():
             (1, 1),
             256,
             448,
+            256,
+            1,
+        ),
+        # tile_n=64 with multiple N-tiles + M-multicast: exercises shared SF
+        # atoms and odd-tile TMEM +2 col offset across >1 N-tiles.
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (128, 64),
+            (2, 1),
+            256,
+            320,
+            256,
+            1,
+        ),
+        # tile_n=192 with 4-way cluster-M SFB multicast across 2-CTA pairs and
+        # straddling tail atom.
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (256, 192),
+            (4, 1),
+            512,
+            448,
+            256,
+            1,
+        ),
+        # tile_n=192 with N=64 (RN=1 < 2-atom SFB TMA window).
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (128, 192),
+            (1, 1),
+            256,
+            64,
             256,
             1,
         ),
@@ -501,34 +546,61 @@ def test_direct_quantized_generator_rejects_packed_fp6():
             256,
             1,
         ),
+        # Problem smaller than a CTA-pair/cluster tile or a single scale-factor block:
+        # 2-CTA pair's second half (rows 128..255) is entirely past M (rm=1).
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (256, 256),
+            (2, 1),
+            64,
+            512,
+            1280,
+            1,
+        ),
+        # cluster_n peer's N tile is entirely past N (rn=1).
+        (
+            cutlass.Float4E2M1FN,
+            cutlass.Float8E4M3FN,
+            16,
+            cutlass.Float32,
+            (128, 256),
+            (1, 2),
+            128,
+            64,
+            512,
+            1,
+        ),
+        # K is a single scale block (K=32 < tile_K, rk=1).
+        (
+            cutlass.Float4E2M1FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.Float32,
+            (128, 128),
+            (1, 1),
+            128,
+            576,
+            32,
+            1,
+        ),
     ],
 )
 def test_blockscaled_correctness(
     ab_dtype, sf_dtype, sf_vec_size, d_dtype, mma_tiler_mn, cluster_shape_mn, m, n, k, l
 ):
-    _skip_if_not_sm100()
+    fmt = BlockScaledFormat.from_cutlass_dtypes(ab_dtype, sf_dtype, sf_vec_size).name
+    a_ref, mA = create_blockscaled_operand_tensor(l, m, k, False, ab_dtype)
+    b_ref, mB = create_blockscaled_operand_tensor(l, n, k, False, ab_dtype)
+    _, mD = create_blockscaled_operand_tensor(l, m, n, False, d_dtype, init="empty")
+    sfa_ref, mSFA = create_blockscaled_scale_tensor(l, m, k, sf_vec_size, sf_dtype)
+    sfb_ref, mSFB = create_blockscaled_scale_tensor(l, n, k, sf_vec_size, sf_dtype)
+    _run_gemm(mA, mB, mD, mSFA, mSFB, fmt, mma_tiler_mn, cluster_shape_mn)
 
-    (
-        compiled,
-        args,
-        (a_ref, b_ref, sfa_ref, sfb_ref, _),
-    ) = _compile_blockscaled_gemm(
-        ab_dtype,
-        sf_dtype,
-        sf_vec_size,
-        d_dtype,
-        mma_tiler_mn,
-        cluster_shape_mn,
-        m,
-        n,
-        k,
-        l,
-    )
-    _run_blockscaled_gemm(compiled, args)
-
-    _, _, d_torch, _, _ = args
     ref = blockscaled_gemm_reference(a_ref, b_ref, sfa_ref, sfb_ref)
-    err = (d_torch.float() - ref).abs().max().item()
+    err = (mD.float() - ref).abs().max().item()
     tol = 5e-3 if d_dtype != cutlass.Float32 else 5e-4
     assert err < tol, f"max_err={err}"
 
@@ -585,6 +657,7 @@ def test_scale_layout_matches_cublas(mn, sf_k, l):
 # ---------------------------------------------------------------------------
 # End-to-end: quantized MXFP8 inputs through quack kernel vs cuBLAS vs dequant ref
 # ---------------------------------------------------------------------------
+@requires_sm100
 @pytest.mark.parametrize(
     "mma_tiler_mn,cluster_shape_mn,m,n,k",
     [
@@ -599,10 +672,14 @@ def test_scale_layout_matches_cublas(mn, sf_k, l):
         ((256, 192), (2, 1), 256, 384, 256),
         ((256, 192), (2, 1), 512, 192, 512),
         ((256, 256), (2, 1), 512, 256, 512),
+        # Size-8 preferred shapes: test their multicast partitions without CLC stealing.
+        ((256, 256), (4, 2), 1024, 512, 512),
+        ((256, 128), (4, 2), 1024, 256, 512),
+        ((256, 256), (2, 4), 512, 1024, 512),
+        ((256, 128), (2, 4), 512, 512, 512),
     ],
 )
 def test_blockscaled_mxfp8_quantized(mma_tiler_mn, cluster_shape_mn, m, n, k):
-    _skip_if_not_sm100()
     l, sf_vec = 1, 32
 
     torch.manual_seed(0)
@@ -613,28 +690,25 @@ def test_blockscaled_mxfp8_quantized(mma_tiler_mn, cluster_shape_mn, m, n, k):
     mSFA = scale_view_for_kernel(a_sc, m, k // sf_vec, l)
     mSFB = scale_view_for_kernel(b_sc, n, k // sf_vec, l)
 
-    runner = compile_blockscaled_gemm_tvm_ffi(
-        cutlass.Float8E4M3FN,
-        cutlass.Float8E8M0FNU,
-        sf_vec,
-        cutlass.BFloat16,
-        mma_tiler_mn,
-        cluster_shape_mn,
+    _run_gemm(
         mA,
         mB,
         mD,
         mSFA,
         mSFB,
+        "mxfp8_e4m3",
+        mma_tiler_mn,
+        cluster_shape_mn,
+        use_clc=cluster_shape_mn not in ((4, 2), (2, 4)),
     )
-    runner(mA, mB, mD, mSFA, mSFB)
-    torch.cuda.synchronize()
 
     # Reference: dequant matmul (a_ref/b_ref are already dequantized)
     d_ref = torch.einsum("mkl,nkl->mnl", a_ref, b_ref)
     err = (mD.float() - d_ref).abs().max().item()
     assert err < 5e-3, f"quack vs dequant max_err={err}"
 
-    # cuBLAS: bit-exact match expected (same operand bits, same scale bytes, same hw MMA)
+    # Compare cuBLAS on identical operand bits and scale bytes: bit-exact
+    # (same tcgen05 accumulation), so assert exact equality, not 1-ulp.
     from torch.nn.functional import scaled_mm as F_scaled_mm, ScalingType, SwizzleType
 
     a_cub = mA[:, :, 0].contiguous()
@@ -652,647 +726,186 @@ def test_blockscaled_mxfp8_quantized(mma_tiler_mn, cluster_shape_mn, m, n, k):
         swizzle_b=SwizzleType.SWIZZLE_32_4_4,
         output_dtype=torch.bfloat16,
     )
-    assert torch.equal(mD.squeeze(-1), out_cublas), (
-        f"quack != cuBLAS: max_err={(mD.squeeze(-1).float() - out_cublas.float()).abs().max().item()}"
-    )
+    torch.testing.assert_close(mD.squeeze(-1), out_cublas, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("a_major", ["k", "m"])
-@pytest.mark.parametrize("b_major", ["k", "n"])
-def test_blockscaled_mxfp8_major_modes(a_major, b_major):
-    """MXFP8 with A in {k,m}-major × B in {k,n}-major. The SF tensor layout
-    stays K-major (hardware convention); only A/B operand strides differ."""
-    _skip_if_not_sm100()
-    from quack.blockscaled.quantize import to_mx
+@requires_sm100
+@pytest.mark.parametrize(
+    "mma_tiler_mn,cluster_shape_mn,n",
+    [
+        ((128, 192), (1, 1), 448),
+        ((256, 192), (2, 1), 448),
+        ((128, 64), (1, 1), 320),
+    ],
+)
+def test_blockscaled_varlen_k_non128_tile_n_pitched_sfb(mma_tiler_mn, cluster_shape_mn, n):
+    """varlen_k across multiple experts with tile_n in {64, 192}, odd N-tiles,
+    and a pitched (non-packed) SFB buffer — exercises offset_batch_SFB +
+    domain_offset on the outer 128-N atom mode + TMEM +2 col shift together."""
+    from quack.blockscaled.utils import create_blockscaled_varlen_k_operands
 
-    m, n, k, l = 256, 256, 256, 1
-    sf_vec = 32
-
-    def _make_operand(mn, major):
-        hp = (torch.randn(l, mn, k, device="cuda", dtype=torch.bfloat16) * k**-0.5).contiguous()
-        q_flat, sc_flat = to_mx(hp.view(l * mn, k), sf_vec)
-        ref_mkl = (
-            (
-                q_flat.float().view(l, mn, k)
-                * sc_flat.float().view(l, mn, k // sf_vec).repeat_interleave(sf_vec, dim=-1)
-            )
-            .permute(1, 2, 0)
-            .contiguous()
-        )
-        if major == "k":
-            # (l, mn, k) contig → permute to (mn, k, l) → stride (k, 1, mn*k)
-            q_mkl = q_flat.view(l, mn, k).contiguous().permute(1, 2, 0)
-        else:
-            # (l, mn, k) contig → permute to (mn, k, l) with mn fastest → stride (1, mn, mn*k)
-            q_mkl = (
-                q_flat.view(l, mn, k).contiguous().permute(0, 2, 1).contiguous().permute(2, 1, 0)
-            )
-        return ref_mkl, q_mkl, sc_flat.view(l, mn, k // sf_vec)
-
-    a_ref, mA, sa_2d = _make_operand(m, a_major)
-    b_ref, mB, sb_2d = _make_operand(n, b_major)
-    # Sanity: stride(0) == 1 iff mn-major.
-    assert (mA.stride(0) == 1) == (a_major == "m"), f"mA stride: {mA.stride()}"
-    assert (mB.stride(0) == 1) == (b_major == "n"), f"mB stride: {mB.stride()}"
-    from quack.blockscaled.utils import pack_scale_2d_to_blocked_contig
-
-    a_sc = pack_scale_2d_to_blocked_contig(sa_2d)
-    b_sc = pack_scale_2d_to_blocked_contig(sb_2d)
-    _, mD = create_blockscaled_operand_tensor(l, m, n, False, cutlass.BFloat16, init="empty")
-
-    assert GemmDefaultSm100.can_implement(
-        MXFP8_E4M3,
-        MXFP8_E4M3,
-        cutlass.Float32,
-        cutlass.BFloat16,
-        (128, 128),
-        (1, 1),
+    seqlens_k = [96, 160, 128]
+    m, sf_vec = 256, 32
+    torch.manual_seed(0)
+    a_ref_list, b_ref_list, qa, qb, SFA, SFB, cu_seqlens_k = create_blockscaled_varlen_k_operands(
+        len(seqlens_k),
+        0,
         m,
         n,
-        k,
-        l,
-        a_major,
-        b_major,
-        "n",
-    )
-    runner = compile_blockscaled_gemm_tvm_ffi(
+        sf_vec,
         cutlass.Float8E4M3FN,
-        cutlass.Float8E8M0FNU,
-        sf_vec,
-        cutlass.BFloat16,
-        (128, 128),
-        (1, 1),
-        mA,
-        mB,
-        mD,
-        a_sc,
-        b_sc,
+        seqlens_k=seqlens_k,
+        sf_pad_byte=0xFF,
     )
-    runner(mA, mB, mD, a_sc, b_sc)
-    torch.cuda.synchronize()
-
-    ref = torch.einsum("mkl,nkl->mnl", a_ref, b_ref)
-    err = (mD.float() - ref).abs().max().item()
-    assert err < 5e-3, f"A={a_major} B={b_major} max_err={err}"
-
-
-VARLEN_FMT = {
-    # format: (ab_dtype, sf_dtype, sf_vec_size)
-    "mxfp8": (cutlass.Float8E4M3FN, cutlass.Float8E8M0FNU, 32),
-    "mxfp8_e5m2": (cutlass.Float8E5M2, cutlass.Float8E8M0FNU, 32),
-    "mxfp4": (cutlass.Float4E2M1FN, cutlass.Float8E8M0FNU, 32),
-    "mxfp6_e2m3_packed": (cutlass.Float6E2M3FN, cutlass.Float8E8M0FNU, 32),
-    "mxfp6_e3m2_packed": (cutlass.Float6E3M2FN, cutlass.Float8E8M0FNU, 32),
-    "nvfp4": (cutlass.Float4E2M1FN, cutlass.Float8E4M3FN, 16),
-}
-
-
-@pytest.mark.parametrize("fmt", ["mxfp8", "mxfp4", "nvfp4"])
-@pytest.mark.parametrize("b_major", ["k", "n"])
-@pytest.mark.parametrize(
-    "seqlens_m",
-    [
-        [128, 128, 128],  # baseline: all aligned
-        [100, 200, 150],  # none aligned to 128
-        [30, 300, 64, 200],  # mix small + non-aligned
-        [1, 128, 127, 129],  # boundary conditions
-    ],
-)
-def test_blockscaled_varlen_m_nonaligned(seqlens_m, b_major, fmt):
-    """varlen_m with per-expert seqlens not divisible by 128, plus k/n-major B.
-    SFA is stored with tile-aligned per-batch padding; kernel reads it via
-    offset_batch_SFA."""
-    _skip_if_not_sm100()
-    if fmt != "mxfp8" and b_major == "n":
-        pytest.skip("fp4 operands must be K-major")
-    ab_dtype, sf_dtype, sf_vec = VARLEN_FMT[fmt]
-    num_experts = len(seqlens_m)
-    n, k = 256, 256
-    mma_tiler_mn = (128, 128)
-    cluster_shape_mn = (1, 1)
-
-    torch.manual_seed(0)
-    a_ref_dq, b_ref_dq, mA, mB, a_sc_contig, b_sc_contig, cu_seqlens_m = (
-        create_blockscaled_varlen_m_operands(
-            num_experts,
-            0,
-            n,
-            k,
-            sf_vec,
-            ab_dtype,
-            sf_dtype,
-            seqlens_m=seqlens_m,
-            b_major=b_major,
-        )
+    # Embed SFB in a larger buffer so both RN and RK strides are non-packed (512-B multiples).
+    big_sfb = torch.zeros(
+        (SFB.shape[0], SFB.shape[1] + 2, SFB.shape[2] + 3, 32, 4, 4),
+        dtype=SFB.dtype,
+        device=SFB.device,
     )
-    expected_b_stride0 = 1 if b_major == "n" else mB.shape[1]  # k, or k/2 for packed fp4
-    assert mB.stride(0) == expected_b_stride0, (
-        f"b_major={b_major} → mB.stride(0) should be {expected_b_stride0}, got {mB.stride()}"
-    )
-    total_m = int(sum(seqlens_m))
-    mSFA = a_sc_contig  # (1, total_padded_rm, rk, 32, 4, 4)
-    mSFB = b_sc_contig  # (L, rn, rk, 32, 4, 4)
+    big_sfb[:, : SFB.shape[1], : SFB.shape[2]] = SFB
+    SFB_pitched = big_sfb[:, : SFB.shape[1], : SFB.shape[2]]
 
-    mD = torch.empty(total_m, n, dtype=torch.bfloat16, device="cuda")
-    runner = compile_blockscaled_gemm_tvm_ffi(
-        ab_dtype,
-        sf_dtype,
-        sf_vec,
-        cutlass.BFloat16,
-        mma_tiler_mn,
-        cluster_shape_mn,
-        mA,
-        mB,
-        mD,
-        mSFA,
-        mSFB,
-        varlen_m=True,
-    )
-    runner(mA, mB, mD, mSFA, mSFB, cu_seqlens_m)
-    torch.cuda.synchronize()
-
-    # Per-expert reference matmul on dequantized operands.
-    cu = cu_seqlens_m.tolist()
-    ref = torch.cat([a_ref_dq[cu[i] : cu[i + 1]] @ b_ref_dq[i].T for i in range(num_experts)])
-    err = (mD.float() - ref).abs().max().item()
-    assert err < 5e-3, f"varlen_m non-aligned {fmt} seqlens_m={seqlens_m} max_err={err}"
-
-
-@pytest.mark.parametrize(
-    "seqlens_k",
-    [
-        [128, 128, 128],  # all aligned to 128
-        [128, 256, 128],  # 128-aligned mixed sizes
-        [96, 160, 128],  # not 128-aligned (but all sf_vec-aligned)
-        [32, 256, 64, 128],  # small + varied
-        [100, 220, 65],  # not even sf_vec(32)-aligned: partial last scale block
-        [1, 33, 158, 192],  # boundary conditions, non-aligned
-    ],
-)
-def test_blockscaled_mxfp8_varlen_k(seqlens_k):
-    """varlen_k blockscaled: per-expert k_i is arbitrary (neither 128- nor
-    sf_vec(32)-alignment required; a partial last scale block pairs with the
-    ragged TMA's zero-filled value tail). SFA/SFB use tile-aligned per-batch K
-    padding and the kernel reads them via offset_batch_SFA/offset_batch_SFB
-    padded-K formula."""
-    _skip_if_not_sm100()
-    num_experts = len(seqlens_k)
-    m, n = 256, 256
-    sf_vec = 32
-    mma_tiler_mn = (128, 128)
-    cluster_shape_mn = (1, 1)
-
-    torch.manual_seed(0)
-    a_ref_list, b_ref_list, mA, mB, a_sc_contig, b_sc_contig, cu_seqlens_k = (
-        create_blockscaled_varlen_k_operands(num_experts, 0, m, n, sf_vec, seqlens_k=seqlens_k)
-    )
-    # (m, n, L) with stride 1 on N dim (compile expects leading_dim=1 on mD).
-    mD = torch.empty(num_experts, m, n, dtype=torch.bfloat16, device="cuda").permute(1, 2, 0)
-    runner = compile_blockscaled_gemm_tvm_ffi(
-        cutlass.Float8E4M3FN,
-        cutlass.Float8E8M0FNU,
-        sf_vec,
-        cutlass.BFloat16,
-        mma_tiler_mn,
-        cluster_shape_mn,
-        mA,
-        mB,
-        mD,
-        a_sc_contig,
-        b_sc_contig,
-        varlen_k=True,
-    )
-    runner(mA, mB, mD, a_sc_contig, b_sc_contig, cu_seqlens_k)
-    torch.cuda.synchronize()
-
-    # Per-expert reference: for expert i, result = a_ref[i] @ b_ref[i].T.
-    # mD has shape (m, n, L) N-major; each mD[:, :, i] is one expert's output.
-    for i in range(num_experts):
-        ref_i = a_ref_list[i] @ b_ref_list[i].T
-        out_i = mD[:, :, i].float()
-        err = (out_i - ref_i).abs().max().item()
-        assert err < 5e-3, f"varlen_k seqlens_k={seqlens_k} expert={i} max_err={err}"
-
-
-@pytest.mark.parametrize(
-    "seqlens_k",
-    [
-        [128, 128, 128],  # baseline: all aligned
-        [96, 160, 128],  # not 128-aligned
-        [100, 220, 65],  # not even sf_vec(32)-aligned
-    ],
-)
-def test_blockscaled_varlen_k_public_api(seqlens_k):
-    """varlen_k through the public quack.gemm.gemm API (jit-cached compile path).
-    A is (m, total_k) m-major, B is (n, total_k) n-major, and BOTH SFA/SFB are
-    tile-aligned K-padded buffers passed as (1, rm/rn, total_padded_rk, 32, 4, 4)."""
-    _skip_if_not_sm100()
-    from quack.gemm import gemm as gemm_public
-
-    num_experts = len(seqlens_k)
-    m, n, sf_vec = 256, 256, 32
-
-    torch.manual_seed(0)
-    a_ref_list, b_ref_list, mA, mB, a_sc_contig, b_sc_contig, cu_seqlens_k = (
-        create_blockscaled_varlen_k_operands(num_experts, 0, m, n, sf_vec, seqlens_k=seqlens_k)
-    )
-    mD = torch.empty(num_experts, m, n, dtype=torch.bfloat16, device="cuda")
-    gemm_public(
-        mA,  # (m, total_k) m-major
-        mB,  # (n, total_k) n-major
-        mD,  # (L, m, n); gemm() permutes to (m, n, L) internally
-        None,
-        None,
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        cu_seqlens_k=cu_seqlens_k,
-        SFA=a_sc_contig,
-        SFB=b_sc_contig,
-        bs_format_a="mxfp8_e4m3",
-        bs_format_b="mxfp8_e4m3",
-    )
-    torch.cuda.synchronize()
-
-    for i in range(num_experts):
-        ref_i = a_ref_list[i] @ b_ref_list[i].T
-        err = (mD[i].float() - ref_i).abs().max().item()
-        assert err < 5e-3, f"public API varlen_k seqlens_k={seqlens_k} expert={i} max_err={err}"
-
-
-@pytest.mark.parametrize(
-    "a_fmt,b_fmt",
-    [("mxfp8_e4m3", "mxfp8_e5m2"), ("mxfp8_e5m2", "mxfp8_e4m3")],
-)
-@pytest.mark.parametrize("seqlens_k", [[128, 128, 128], [96, 160, 128]])
-def test_blockscaled_varlen_k_mixed_dtype(seqlens_k, a_fmt, b_fmt):
-    """varlen_k with mixed fp8 operand dtypes (mxf8f6f4 kind). Only fp8 pairs
-    are possible here: varlen_k needs m-major A / n-major B, while packed
-    sub-byte (fp4/fp6) operands must be K-major."""
-    _skip_if_not_sm100()
-    from quack.gemm import gemm as gemm_public
-    from quack.blockscaled.operand import BLOCKSCALED_FORMAT_REGISTRY
-
-    a_dtype = BLOCKSCALED_FORMAT_REGISTRY[a_fmt].to_cutlass_dtype()
-    b_dtype = BLOCKSCALED_FORMAT_REGISTRY[b_fmt].to_cutlass_dtype()
-    num_experts = len(seqlens_k)
-    m, n, sf_vec = 256, 256, 32
-
-    torch.manual_seed(0)
-    a_ref_list, b_ref_list, mA, mB, a_sc_contig, b_sc_contig, cu_seqlens_k = (
-        create_blockscaled_varlen_k_operands(
-            num_experts, 0, m, n, sf_vec, a_dtype, seqlens_k=seqlens_k, b_dtype=b_dtype
-        )
-    )
-    mD = torch.empty(num_experts, m, n, dtype=torch.bfloat16, device="cuda")
-    gemm_public(
-        mA,  # (m, total_k) m-major
-        mB,  # (n, total_k) n-major
-        mD,  # (L, m, n); gemm() permutes to (m, n, L) internally
-        None,
-        None,
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        cu_seqlens_k=cu_seqlens_k,
-        SFA=a_sc_contig,
-        SFB=b_sc_contig,
-        bs_format_a=a_fmt,
-        bs_format_b=b_fmt,
-    )
-    torch.cuda.synchronize()
-
-    for i in range(num_experts):
-        ref_i = a_ref_list[i] @ b_ref_list[i].T
-        err = (mD[i].float() - ref_i).abs().max().item()
-        assert err < 5e-3, (
-            f"varlen_k mixed a={a_fmt} b={b_fmt} seqlens_k={seqlens_k} expert={i} max_err={err}"
-        )
-
-
-@pytest.mark.parametrize(
-    "tile_cluster",
-    [((128, 128), (1, 1)), ((128, 256), (1, 2)), ((256, 128), (2, 1)), ((256, 256), (2, 2))],
-)
-@pytest.mark.parametrize("seqlens_k", [[96, 160, 128], [100, 220, 65]])
-def test_blockscaled_varlen_k_poisoned_sf_pad(seqlens_k, tile_cluster):
-    """For mxfp8 one MMA instruction consumes exactly one SF k-block, so the
-    kernel skips the instructions for pad blocks on the ragged last k-tile
-    (their A/B values are TMA-zero-filled, contributing nothing) — pad scales
-    are never consumed and the gmem SF pad may be arbitrary. Poison it with
-    0xFF (e8m0 NaN): any pad byte reaching an MMA would turn whole output rows
-    NaN via 0-value x NaN-scale products in the K tail. Instruction issue is a
-    leader-only decision, so 2-CTA MMA (tile_M 256) is covered too."""
-    _skip_if_not_sm100()
-    from quack.gemm import gemm as gemm_public
-
-    (tile_m, tile_n), (cluster_m, cluster_n) = tile_cluster
-    num_experts = len(seqlens_k)
-    m, n, sf_vec = 256, 256, 32
-    torch.manual_seed(0)
-    a_ref_list, b_ref_list, mA, mB, SFA, SFB, cu_seqlens_k = create_blockscaled_varlen_k_operands(
-        num_experts, 0, m, n, sf_vec, seqlens_k=seqlens_k, sf_pad_byte=0xFF
-    )
-    mD = torch.empty(num_experts, m, n, dtype=torch.bfloat16, device="cuda")
-    gemm_public(
-        mA,
-        mB,
-        mD,
-        None,
-        None,
-        tile_M=tile_m,
-        tile_N=tile_n,
-        cluster_M=cluster_m,
-        cluster_N=cluster_n,
-        cu_seqlens_k=cu_seqlens_k,
-        SFA=SFA,
-        SFB=SFB,
-        bs_format_a="mxfp8_e4m3",
-        bs_format_b="mxfp8_e4m3",
-    )
-    torch.cuda.synchronize()
-    assert not mD.isnan().any(), "NaN leaked from poisoned SF pad into the output"
-    for i in range(num_experts):
-        ref_i = a_ref_list[i] @ b_ref_list[i].T
-        err = (mD[i].float() - ref_i).abs().max().item()
-        assert err < 5e-3, f"poisoned pad seqlens_k={seqlens_k} expert={i} max_err={err}"
-
-
-@pytest.mark.parametrize("fmt", ["mxfp8", "mxfp4", "nvfp4"])
-@pytest.mark.parametrize("b_major", ["k", "n"])
-@pytest.mark.parametrize(
-    "seqlens_m",
-    [
-        [128, 128, 128],  # baseline: all aligned
-        [100, 200, 150],  # none aligned to 128
-        [1, 128, 127, 129],  # boundary conditions
-    ],
-)
-def test_blockscaled_varlen_m_public_api(seqlens_m, b_major, fmt):
-    """varlen_m through the public quack.gemm.gemm API (jit-cached compile path).
-    SFA is the tile-aligned M-padded buffer passed as a
-    (1, total_padded_rm, rk, 32, 4, 4) view."""
-    _skip_if_not_sm100()
-    if fmt != "mxfp8" and b_major == "n":
-        pytest.skip("fp4 operands must be K-major")
-    from quack.gemm import gemm as gemm_public
-
-    ab_dtype, sf_dtype, sf_vec = VARLEN_FMT[fmt]
-    num_experts = len(seqlens_m)
-    n, k = 256, 256
-
-    torch.manual_seed(0)
-    a_ref_dq, b_ref_dq, mA, mB, a_sc_contig, b_sc_contig, cu_seqlens_m = (
-        create_blockscaled_varlen_m_operands(
-            num_experts, 0, n, k, sf_vec, ab_dtype, sf_dtype, seqlens_m=seqlens_m, b_major=b_major
-        )
-    )
-    total_m = int(sum(seqlens_m))
-    SFA, SFB = a_sc_contig, b_sc_contig  # (1, total_padded_rm, rk, 32, 4, 4), (L, rn, rk, 32, 4, 4)
-    mD = torch.empty(total_m, n, dtype=torch.bfloat16, device="cuda")
-    gemm_public(
-        mA,
-        mB.permute(2, 0, 1),  # (n, k, l) -> (l, n, k); gemm() permutes back internally
-        mD,
-        None,
-        None,
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        cu_seqlens_m=cu_seqlens_m,
-        SFA=SFA,
-        SFB=SFB,
-        bs_format_a=fmt,  # from_name resolves the legacy "mxfp8" alias
-        bs_format_b=fmt,
-    )
-    torch.cuda.synchronize()
-
-    cu = cu_seqlens_m.tolist()
-    ref = torch.cat([a_ref_dq[cu[i] : cu[i + 1]] @ b_ref_dq[i].T for i in range(num_experts)])
-    err = (mD.float() - ref).abs().max().item()
-    assert err < 5e-3, f"public API varlen_m {fmt} seqlens_m={seqlens_m} max_err={err}"
-
-
-@pytest.mark.parametrize("fmt", ["mxfp8_e5m2", "mxfp6_e2m3_packed", "mxfp6_e3m2_packed"])
-def test_blockscaled_varlen_m_extended_formats_public_api(fmt):
-    """The benchmark's varlen generator supports every advertised same-format input."""
-    _skip_if_not_sm100()
-    from quack.gemm import gemm as gemm_public
-
-    seqlens_m = [100, 156]
-    num_experts = len(seqlens_m)
-    n, k = 256, 256
-    ab_dtype, sf_dtype, sf_vec = VARLEN_FMT[fmt]
-
-    torch.manual_seed(0)
-    a_ref, b_ref, A, B, SFA, SFB, cu_seqlens_m = create_blockscaled_varlen_m_operands(
-        num_experts,
-        0,
-        n,
-        k,
-        sf_vec,
-        ab_dtype,
-        sf_dtype,
-        seqlens_m=seqlens_m,
-    )
-    if fmt.startswith("mxfp6"):
-        assert A.shape[1] == 3 * k // 4
-        assert B.shape[1] == 3 * k // 4
-
-    out = torch.empty(sum(seqlens_m), n, dtype=torch.bfloat16, device="cuda")
-    gemm_public(
-        A,
-        B.permute(2, 0, 1),
+    out = torch.empty((len(seqlens_k), m, n), dtype=torch.bfloat16, device="cuda")
+    gemm(
+        qa,
+        qb,
         out,
         None,
         None,
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        cu_seqlens_m=cu_seqlens_m,
+        tile_M=mma_tiler_mn[0],
+        tile_N=mma_tiler_mn[1],
+        cluster_M=cluster_shape_mn[0],
+        cluster_N=cluster_shape_mn[1],
+        is_dynamic_persistent=True,
+        cu_seqlens_k=cu_seqlens_k,
         SFA=SFA,
-        SFB=SFB,
+        SFB=SFB_pitched,
+        bs_format_a="mxfp8_e4m3",
+        bs_format_b="mxfp8_e4m3",
+    )
+    ref = torch.stack([a_ref_list[i] @ b_ref_list[i].T for i in range(len(seqlens_k))])
+    err = (out.float() - ref.to(torch.bfloat16).float()).abs().max().item()
+    assert err < 5e-3, f"max_err={err}"
+
+
+@requires_sm100
+@pytest.mark.parametrize(
+    "ab_dtype,sf_dtype,sf_vec_size,d_dtype,mma_tiler_mn,cluster_shape_mn,k,is_dynamic_persistent",
+    [
+        # Static persistent launches cap the grid at SM count (<=148 CTAs / <=74 2-CTA clusters),
+        # deterministically forcing every CTA/cluster through multiple even/odd/even waves.
+        # 1-ktile cases stress immediate early acc_pipeline release; k=512 (>=2*tile_k) cycles
+        # AB source stages while holding one SF TMEM destination stage per output tile.
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (128, 256),
+            (1, 1),
+            128,
+            False,
+        ),
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (256, 256),
+            (2, 1),
+            128,
+            False,
+        ),
+        (
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E8M0FNU,
+            32,
+            cutlass.BFloat16,
+            (256, 256),
+            (2, 1),
+            512,
+            False,
+        ),
+        (
+            cutlass.Float4E2M1FN,
+            cutlass.Float8E4M3FN,
+            16,
+            cutlass.BFloat16,
+            (256, 256),
+            (2, 1),
+            256,
+            False,
+        ),
+        (
+            cutlass.Float4E2M1FN,
+            cutlass.Float8E4M3FN,
+            16,
+            cutlass.BFloat16,
+            (256, 256),
+            (2, 1),
+            512,
+            True,
+        ),
+        (
+            cutlass.Float4E2M1FN,
+            cutlass.Float8E4M3FN,
+            16,
+            cutlass.Float32,
+            (128, 256),
+            (1, 1),
+            256,
+            True,
+        ),
+    ],
+)
+def test_blockscaled_overlap_accum_sf_multi_tile(
+    ab_dtype,
+    sf_dtype,
+    sf_vec_size,
+    d_dtype,
+    mma_tiler_mn,
+    cluster_shape_mn,
+    k,
+    is_dynamic_persistent,
+):
+    l, m, n = 4, 2048, 2048
+    fmt = BlockScaledFormat.from_cutlass_dtypes(ab_dtype, sf_dtype, sf_vec_size).name
+    a_ref, mA = create_blockscaled_operand_tensor(l, m, k, False, ab_dtype)
+    b_ref, mB = create_blockscaled_operand_tensor(l, n, k, False, ab_dtype)
+    _, mD = create_blockscaled_operand_tensor(l, m, n, False, d_dtype, init="empty")
+    sfa_ref, mSFA = create_blockscaled_scale_tensor(l, m, k, sf_vec_size, sf_dtype)
+    sfb_ref, mSFB = create_blockscaled_scale_tensor(l, n, k, sf_vec_size, sf_dtype)
+    gemm(
+        mA.permute(2, 0, 1),
+        mB.permute(2, 0, 1),
+        mD.permute(2, 0, 1),
+        None,
+        None,
+        tile_M=mma_tiler_mn[0],
+        tile_N=mma_tiler_mn[1],
+        cluster_M=cluster_shape_mn[0],
+        cluster_N=cluster_shape_mn[1],
+        is_dynamic_persistent=is_dynamic_persistent,
+        SFA=mSFA,
+        SFB=mSFB,
         bs_format_a=fmt,
         bs_format_b=fmt,
     )
-    torch.cuda.synchronize()
 
-    cu = cu_seqlens_m.tolist()
-    ref = torch.cat([a_ref[cu[i] : cu[i + 1]] @ b_ref[i].T for i in range(num_experts)])
-    torch.testing.assert_close(out.float(), ref, atol=5e-3, rtol=1e-3)
-
-
-@pytest.mark.parametrize("rk_pad", [1, 3, 5])
-def test_blockscaled_mxfp8_strided_sf(rk_pad):
-    """Verify the kernel honors mSFA/mSFB's actual outer strides (doesn't
-    require the full scale tensor to be contig — only the innermost 512-B
-    tile). Allocates a larger scale buffer with extra rk padding and slices
-    back to the valid rk, producing a non-packed rm stride."""
-    _skip_if_not_sm100()
-    m, n, k = 256, 256, 512  # k=512 → sf_k=16 → rk=4 (meaningful stride change)
-    l, sf_vec = 1, 32
-
-    torch.manual_seed(0)
-    a_ref, mA, a_sc = create_blockscaled_operand_quantized(l, m, k, False, sf_vec)
-    b_ref, mB, b_sc = create_blockscaled_operand_quantized(l, n, k, False, sf_vec)
-
-    rm = (m + 127) // 128
-    rn = (n + 127) // 128
-    rk = ((k // sf_vec) + 3) // 4
-
-    # Allocate padded scale buffers (rk + rk_pad along K-blocks), copy valid
-    # tiles into the prefix, slice back to rk.  The slice is non-contig:
-    # stride(1) = (rk + rk_pad) * 512 elements instead of rk * 512.
-    a_sc_big = torch.zeros(l, rm, rk + rk_pad, 32, 4, 4, dtype=torch.float8_e8m0fnu, device="cuda")
-    b_sc_big = torch.zeros(l, rn, rk + rk_pad, 32, 4, 4, dtype=torch.float8_e8m0fnu, device="cuda")
-    a_sc_big[:, :, :rk] = a_sc
-    b_sc_big[:, :, :rk] = b_sc
-    mSFA_strided = a_sc_big[:, :, :rk]
-    mSFB_strided = b_sc_big[:, :, :rk]
-    assert not mSFA_strided.is_contiguous()
-    assert mSFA_strided.stride(-1) == 1
-    assert mSFA_strided.stride(1) == (rk + rk_pad) * 512, (
-        f"expected non-packed rm stride {(rk + rk_pad) * 512}, got {mSFA_strided.stride(1)}"
-    )
-
-    # Validate our helper accepts the non-contig layout
-    _ = scale_view_for_kernel(mSFA_strided, m, k // sf_vec, l)
-    _ = scale_view_for_kernel(mSFB_strided, n, k // sf_vec, l)
-
-    _, mD_strided = create_blockscaled_operand_tensor(
-        l, m, n, False, cutlass.BFloat16, init="empty"
-    )
-    runner = compile_blockscaled_gemm_tvm_ffi(
-        cutlass.Float8E4M3FN,
-        cutlass.Float8E8M0FNU,
-        sf_vec,
-        cutlass.BFloat16,
-        (128, 128),
-        (1, 1),
-        mA,
-        mB,
-        mD_strided,
-        mSFA_strided,
-        mSFB_strided,
-    )
-    runner(mA, mB, mD_strided, mSFA_strided, mSFB_strided)
-
-    # Compare bit-exactly against the same matmul with contig scales.
-    _, mD_contig = create_blockscaled_operand_tensor(l, m, n, False, cutlass.BFloat16, init="empty")
-    runner_contig = compile_blockscaled_gemm_tvm_ffi(
-        cutlass.Float8E4M3FN,
-        cutlass.Float8E8M0FNU,
-        sf_vec,
-        cutlass.BFloat16,
-        (128, 128),
-        (1, 1),
-        mA,
-        mB,
-        mD_contig,
-        a_sc,
-        b_sc,
-    )
-    runner_contig(mA, mB, mD_contig, a_sc, b_sc)
-    torch.cuda.synchronize()
-
-    assert torch.equal(mD_strided, mD_contig), (
-        f"strided-SF output differs from contig-SF: "
-        f"max_abs_err={(mD_strided.float() - mD_contig.float()).abs().max().item()}"
-    )
+    ref = blockscaled_gemm_reference(a_ref, b_ref, sfa_ref, sfb_ref).to(mD.dtype).float()
+    err = (mD.float() - ref).abs().max().item()
+    assert err < 1e-3, f"max_err={err}"
 
 
-# ---------------------------------------------------------------------------
-# Split-K (MXFP8 block-scaled)
-# ---------------------------------------------------------------------------
-@pytest.mark.parametrize("split_k_mode", ["serial", "parallel"])
-@pytest.mark.parametrize("split_k", [2, 4])
-@pytest.mark.parametrize("batched", [False, True])
-def test_mxfp8_split_k(batched, split_k, split_k_mode):
-    """MXFP8 block-scaled split-K: the dense finalizer-only split-K device path composes
-    with block-scaled as-is (the SF loads ride the same k_tile_start-offset copy list as
-    A/B; the accumulator is already descaled f32 before the epilogue). split-K must match
-    the plain (split_k=1) MXFP8 kernel to within ~1 bf16 ULP and stay deterministic for
-    serial."""
-    _skip_if_not_sm100()
-    from quack.blockscaled.operand import BlockScaledOperand
-    from quack.blockscaled.utils import blockscaled_quantize
-    from quack.gemm_config import SplitKMode
-    from quack.gemm_interface import gemm, gemm_blockscaled_ref
-
-    mode = SplitKMode[split_k_mode.upper()]
-    # Small M/N, large K -> the regime split-K targets. K a multiple of 32 (sf_vec).
-    M, N, K = 256, 256, 8192
-    L = 2 if batched else 1
-    torch.manual_seed(0)
-    shape_A = (L, M, K) if batched else (M, K)
-    shape_W = (L, N, K) if batched else (N, K)
-    A_hp = torch.randn(*shape_A, device="cuda", dtype=torch.bfloat16) * K**-0.5
-    W_hp = torch.randn(*shape_W, device="cuda", dtype=torch.bfloat16) * K**-0.5
-    A_q, A_sc = blockscaled_quantize(A_hp, "mxfp8")
-    W_q, W_sc = blockscaled_quantize(W_hp, "mxfp8")
-    A_op = BlockScaledOperand.from_parts(A_q, A_sc, "mxfp8")
-    B_op = BlockScaledOperand.from_parts(W_q, W_sc, "mxfp8").mT  # B = (..., K, N) K-contig view
-
-    ref = gemm_blockscaled_ref(A_op, B_op)
-    base = gemm(A_op, B_op, tuned=False)  # plain (split_k=1) MXFP8 kernel
-    out = gemm(A_op, B_op, split_k=split_k, split_k_mode=mode, tuned=False)
-    assert out.shape == ((L, M, N) if batched else (M, N))
-
-    # f32 partials accumulation -> split-K is no less accurate than the plain kernel.
-    err = (out.float() - ref.float()).abs().max().item()
-    base_err = (base.float() - ref.float()).abs().max().item()
-    assert err < 2 * base_err + 5e-3, f"split-K err={err} vs base_err={base_err}"
-    # Differs from the plain kernel only by f32 reassociation (~1 bf16 ULP at O(1)).
-    assert (out.float() - base.float()).abs().max().item() < 1e-2
-
-    if mode != SplitKMode.PARALLEL:  # arrival-order reduction is not deterministic
-        for _ in range(3):
-            out2 = gemm(A_op, B_op, split_k=split_k, split_k_mode=mode, tuned=False)
-            assert torch.equal(out, out2), "serial split-K is not bitwise deterministic"
-
-
-def test_mxfp8_split_k_staged_rejected():
-    """SEPARATE needs a block-scaled-reachable reduction kernel (not yet wired); it must
-    raise a clear error rather than silently misconfigure."""
-    _skip_if_not_sm100()
-    from quack.blockscaled.operand import BlockScaledOperand
-    from quack.blockscaled.utils import blockscaled_quantize
-    from quack.gemm_config import SplitKMode
-    from quack.gemm_interface import gemm
-
-    M, N, K = 256, 256, 2048
-    torch.manual_seed(0)
-    A_q, A_sc = blockscaled_quantize(
-        torch.randn(M, K, device="cuda", dtype=torch.bfloat16) * K**-0.5, "mxfp8"
-    )
-    W_q, W_sc = blockscaled_quantize(
-        torch.randn(N, K, device="cuda", dtype=torch.bfloat16) * K**-0.5, "mxfp8"
-    )
-    with pytest.raises(NotImplementedError, match="SEPARATE"):
-        gemm(
-            BlockScaledOperand.from_parts(A_q, A_sc, "mxfp8"),
-            BlockScaledOperand.from_parts(W_q, W_sc, "mxfp8").mT,
-            split_k=2,
-            split_k_mode=SplitKMode.SEPARATE,
-            tuned=False,
-        )
-
-
-def test_mma_kind_mirrors_kernel_inst_k():
+def test_mma_kind_mirrors_kernel_kind():
     """The tcgen05 kind rules are encoded at two layers that key on different
     things: quack.blockscaled.operand.mma_kind_for_pair (format names, torch
-    layer) and GemmSm100._blockscaled_mma_inst_k (storage cutlass dtypes,
-    kernel layer). Pin the mirror so they cannot drift apart: every
-    hardware-representable pair must get the instruction K of its kind
-    (mxf4/mxf4nvf4 -> 64, mxf8f6f4 -> 32). Host-only, no GPU needed."""
+    layer) and MmaKind.for_operands (storage cutlass dtypes, kernel layer). Pin
+    the mirror so they cannot drift apart. Host-only, no GPU needed."""
     from quack.blockscaled.operand import BLOCKSCALED_FORMAT_REGISTRY, mma_kind_for_pair
     from quack.cute_dsl_utils import torch2cute_dtype_map
 
-    kind_inst_k = {"mxf4": 64, "mxf4nvf4": 64, "mxf8f6f4": 32}
     fmts = list(BLOCKSCALED_FORMAT_REGISTRY.values())
     for fmt_a in fmts:
         for fmt_b in fmts:
@@ -1300,11 +913,569 @@ def test_mma_kind_mirrors_kernel_inst_k():
                 kind = mma_kind_for_pair(fmt_a, fmt_b)
             except ValueError:
                 continue  # not hardware-representable; no instruction to agree on
-            inst_k = GemmDefaultSm100._blockscaled_mma_inst_k(
+            kernel_kind = MmaKind.for_operands(
                 torch2cute_dtype_map[fmt_a.qdata_dtype],
                 torch2cute_dtype_map[fmt_b.qdata_dtype],
+                blockscaled=True,
             )
-            assert inst_k == kind_inst_k[kind], (
-                f"{fmt_a.name} x {fmt_b.name}: kind {kind} implies inst_k "
-                f"{kind_inst_k[kind]}, kernel derives {inst_k}"
+            # PTX spells the vec-32 instantiation of kind::mxf4nvf4 as kind::mxf4.
+            assert kernel_kind.value == {"mxf4": "mxf4nvf4"}.get(kind, kind), (
+                f"{fmt_a.name} x {fmt_b.name}: kind {kind}, kernel derives {kernel_kind}"
             )
+
+
+def test_sm100_dtype_gate():
+    """Kernel dtype support is a per-architecture gate
+    (GemmSm100.is_valid_dtypes_and_scale_factor_vec_size), not a registry
+    property. New world: fp6 MMA dtypes are accepted with a Uint8 copy dtype
+    (packed fp6 crosses the FFI boundary as raw bytes and is TMA-unpacked
+    in-kernel) and mixed fp4/fp8 pairs are accepted with packed-fp4 storage;
+    byte-container (one code per uint8) sub-byte storage has no kernel path."""
+    from quack.gemm_sm100 import GemmSm100
+
+    ok = GemmSm100.is_valid_dtypes_and_scale_factor_vec_size
+    e8m0, e4m3, bf16 = cutlass.Float8E8M0FNU, cutlass.Float8E4M3FN, cutlass.BFloat16
+    f4, f6a, f6b, u8 = (
+        cutlass.Float4E2M1FN,
+        cutlass.Float6E2M3FN,
+        cutlass.Float6E3M2FN,
+        cutlass.Uint8,
+    )
+    # fp6 MMA dtypes with Uint8 copy dtype (packed 6-bit gmem, raw bytes at FFI)
+    assert ok(f6a, e4m3, e8m0, 32, bf16, a_copy_dtype=u8)
+    assert ok(e4m3, f6b, e8m0, 32, bf16, b_copy_dtype=u8)
+    assert ok(f6a, f6b, e8m0, 32, bf16, a_copy_dtype=u8, b_copy_dtype=u8)
+    # mixed packed fp4 x fp8 (TMA unpack under kind::mxf8f6f4) and pure packed fp4
+    assert ok(f4, e4m3, e8m0, 32, bf16)
+    assert ok(e4m3, f4, e8m0, 32, bf16)
+    assert ok(f4, f4, e8m0, 32, bf16)
+    assert ok(f4, f4, e4m3, 16, bf16)  # nvfp4
+    # copy dtype must be the storage the kernel implements: byte-container fp4
+    # (one code per uint8) and non-Uint8 fp6 copy dtypes have no kernel path
+    assert not ok(f4, e4m3, e8m0, 32, bf16, a_copy_dtype=u8)
+    assert not ok(f6a, e4m3, e8m0, 32, bf16, a_copy_dtype=e4m3)
+    # vec-16 (nvfp4 scale config) requires fp4 on BOTH operands
+    assert not ok(f4, e4m3, e4m3, 16, bf16)
+    assert not ok(f6a, f6a, e4m3, 16, bf16, a_copy_dtype=u8, b_copy_dtype=u8)
+
+
+def test_make_tiled_mma_rejects_mxfp4_vec32_non_e8m0():
+    """The DSL's vec-32 fp4 op (MmaMXF4Op) hard-codes e8m0 scales and would
+    silently accept e4m3; make_tiled_mma must reject non-e8m0 directly rather
+    than relying on GemmSm100's outer assert."""
+    from cutlass.cute.nvgpu import OperandMajorMode, tcgen05
+    from quack.sm100_utils import make_tiled_mma
+
+    with pytest.raises(ValueError, match="e8m0"):
+        make_tiled_mma(
+            MmaKind.MXF4NVF4,
+            (128, 128, 64),
+            cutlass.Float4E2M1FN,
+            cutlass.Float4E2M1FN,
+            OperandMajorMode.K,
+            OperandMajorMode.K,
+            tcgen05.CtaGroup.ONE,
+            sf_dtype=cutlass.Float8E4M3FN,
+            sf_vec_size=32,
+        )
+
+
+def test_config_valid_blockscaled_swap_ab(monkeypatch):
+    """Host-only legality gate for blockscaled swap_ab (also runs on H100 CI)."""
+    from types import SimpleNamespace
+    from quack.gemm_config import GemmConfig
+    from quack.gemm_runtime.autotune import config_valid
+
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=64,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        swap_ab=True,
+        device_capacity=10,
+    )
+    assert config_valid(cfg, device_capacity=10, blockscaled=True)
+    assert config_valid(cfg, device_capacity=11, blockscaled=True)
+    # SM120 accepts (128, 128) 1x1 blockscaled without swap_ab, but rejects swap_ab.
+    sm120_base = dict(
+        tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, pingpong=True, device_capacity=12
+    )
+    assert config_valid(
+        GemmConfig(swap_ab=False, **sm120_base), device_capacity=12, blockscaled=True
+    )
+    assert not config_valid(
+        GemmConfig(swap_ab=True, **sm120_base), device_capacity=12, blockscaled=True
+    )
+    # Exclusions: varlen_m/varlen_k, packed FP4 output, SFD, non-element/sink epilogue mods.
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, varlen_m=True)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, varlen_k=True)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, packed_out=True)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=False, packed_out=True)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, sfd=True)
+    elem_mod = SimpleNamespace(swap_at_trace=True, mode="element", prepass=None)
+    assert config_valid(cfg, device_capacity=10, blockscaled=True, mod=elem_mod)
+    assert not config_valid(
+        cfg, device_capacity=10, blockscaled=True, mod=elem_mod, active_sinks=("r",)
+    )
+    prepass_mod = SimpleNamespace(swap_at_trace=True, mode="element", prepass=lambda acc: {})
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, mod=prepass_mod)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=False, mod=prepass_mod)
+    pair_mod = SimpleNamespace(swap_at_trace=True, mode="acc_pair", prepass=None)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, mod=pair_mod)
+    # Real prepass epilogue (head_rmsnorm_epi) must reject swap_ab in both prune and explicit config.
+    from quack.epilogue.library import head_rmsnorm_epi
+
+    assert not config_valid(cfg, device_capacity=10, blockscaled=True, mod=head_rmsnorm_epi)
+    assert not config_valid(cfg, device_capacity=10, blockscaled=False, mod=head_rmsnorm_epi)
+    # _prune_for_mod keeps blockscaled swap_ab for element-mode mods, and drops
+    # swap_ab when an aux output (with D=None) is packed FP4 or mod has a prepass.
+    import quack.gemm_runtime.autotune as rt_autotune
+    from quack.autotuner import AutotuneConfig
+
+    monkeypatch.setattr(rt_autotune, "get_device_capacity", lambda _dev: (10, 0))
+    aux_mod = SimpleNamespace(
+        swap_at_trace=True,
+        mode="element",
+        prepass=None,
+        ops={},
+        extra_ops=(),
+        sinks={},
+        outputs={"mAuxOut": None},
+    )
+    a = torch.empty((16, 128), device="meta", dtype=torch.bfloat16)
+    b = torch.empty((128, 128), device="meta", dtype=torch.bfloat16)
+    sf = torch.empty((1, 1, 32, 4, 4), device="meta", dtype=torch.float8_e8m0fnu)
+    aux_bf16 = torch.empty((16, 128), device="meta", dtype=torch.bfloat16)
+    aux_fp4 = torch.empty((16, 64), device="meta", dtype=torch.float4_e2m1fn_x2)
+    cands = [
+        AutotuneConfig(
+            config=GemmConfig(
+                tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, swap_ab=s, device_capacity=10
+            )
+        )
+        for s in (False, True)
+    ]
+    kept_bs = rt_autotune._prune_for_mod(
+        aux_mod,
+        None,
+        cands,
+        {"A": a, "B": b, "D": None, "mAuxOut": aux_bf16, "SFA": sf, "SFB": sf, "b_kn": True},
+    )
+    assert [c.kwargs["config"].swap_ab for c in kept_bs] == [False, True]
+    kept_prepass = rt_autotune._prune_for_mod(
+        head_rmsnorm_epi,
+        None,
+        cands,
+        {"A": a, "B": b, "D": aux_bf16, "qk": torch.empty((128,), device="meta"), "b_kn": True},
+    )
+    assert [c.kwargs["config"].swap_ab for c in kept_prepass] == [False]
+    kept = rt_autotune._prune_for_mod(
+        aux_mod, None, cands, {"A": a, "B": b, "D": None, "mAuxOut": aux_fp4, "b_kn": True}
+    )
+    assert [c.kwargs["config"].swap_ab for c in kept] == [False]
+    # Low-level EpiMod.gemm rejects packed FP4 outputs and prepass mods under swap_ab=True,
+    # and EpiMod._validate_explicit_config ignores an unused packed D when store_d=False.
+    from quack.epilogue.library import linear_act_mod
+
+    act_mod = linear_act_mod("silu", gated=False)
+    with pytest.raises(ValueError, match="float4_e2m1fn_x2"):
+        act_mod.gemm(
+            a,
+            b,
+            None,
+            None,
+            epi_args={"mAuxOut": aux_fp4},
+            tile_M=128,
+            tile_N=128,
+            cluster_M=1,
+            cluster_N=1,
+            b_kn=True,
+            swap_ab=True,
+            _launch=False,
+        )
+    with pytest.raises(ValueError, match="prepass-less"):
+        head_rmsnorm_epi.gemm(
+            a,
+            b,
+            aux_bf16,
+            None,
+            epi_args={"qk": torch.empty((128,), device="meta")},
+            tile_M=128,
+            tile_N=128,
+            cluster_M=1,
+            cluster_N=1,
+            b_kn=True,
+            swap_ab=True,
+            _launch=False,
+        )
+    # Ignored packed D with store_d=False must not block explicit swap_ab config validation.
+    import quack.epilogue.frontend as epi_frontend
+
+    monkeypatch.setattr(epi_frontend, "get_device_capacity", lambda _dev: (10, 0))
+    act_mod._validate_explicit_config(
+        cfg,
+        A=a,
+        transform_a=None,
+        n_full=128,
+        m=16,
+        n=128,
+        lead=(16,),
+        cu_seqlens_m=None,
+        A_idx=None,
+        SFA=sf,
+        b_kn=True,
+        sfd=False,
+        sfd_col=False,
+        outputs=(None, aux_bf16),
+        active_sinks=(),
+        caller_sinks={},
+        operands={},
+        caller="test",
+    )
+
+
+@pytest.mark.parametrize(
+    "m,n,l,blockscaled,expected",
+    [
+        # Narrowest token tile covering M; tiles >= 64 use 2-CTA MMA.
+        (1, 28672, 1, False, (128, 16, 1)),
+        (16, 28672, 1, False, (128, 16, 1)),
+        (32, 8192, 1, False, (128, 32, 1)),
+        (64, 8192, 1, False, (256, 64, 2)),
+        (64, 14336, 1, False, (256, 64, 2)),
+        (96, 10240, 1, False, (256, 128, 2)),
+        (128, 28672, 1, False, (256, 128, 2)),
+        # Split tokens into narrower tile_n when total CTAs fit within 3/4 of 148 SMs (<= 111).
+        (32, 4096, 1, False, (128, 16, 1)),  # 32 * 2 = 64 <= 111
+        (32, 6144, 1, False, (128, 16, 1)),  # 48 * 2 = 96 <= 111
+        (32, 4096, 2, False, (128, 32, 1)),  # 64 * 2 = 128 > 111: no split
+        (64, 1024, 1, False, (128, 16, 1)),  # 8 * 4 = 32 <= 111
+        (64, 4096, 1, False, (128, 32, 1)),  # 32 * 4 = 128 > 111, 32 * 2 = 64 <= 111
+        (64, 6144, 1, False, (128, 32, 1)),  # 48 * 4 = 192 > 111, 48 * 2 = 96 <= 111
+        (48, 4096, 1, False, (128, 16, 1)),  # 32 * 3 = 96 <= 111
+        (48, 6144, 1, False, (128, 32, 1)),  # 48 * 3 = 144 > 111, 48 * 2 = 96 <= 111
+        (96, 4096, 1, False, (128, 32, 1)),  # 32 * 3 = 96 <= 111
+        (128, 1024, 1, False, (128, 16, 1)),  # 8 * 8 = 64 <= 111
+        (128, 4096, 1, False, (256, 64, 2)),  # 32 * 4 = 128 > 111, 32 * 2 = 64 <= 111
+        (128, 6144, 1, False, (256, 64, 2)),  # 48 * 2 = 96 <= 111
+        (128, 8192, 1, False, (256, 128, 2)),  # 64 * 2 = 128 > 111: no split
+        # Blockscaled token tiles are 64-N granular: (64, 128).
+        (1, 4096, 1, True, (256, 64, 2)),
+        (64, 28672, 1, True, (256, 64, 2)),
+        (96, 4096, 1, True, (256, 64, 2)),  # 32 * 2 = 64 <= 111: split to 64
+        (128, 6144, 1, True, (256, 64, 2)),  # 48 * 2 = 96 <= 111: split to 64
+        (128, 10240, 1, True, (256, 128, 2)),  # 80 * 2 = 160 > 111: no split
+        # Empty / M > 128 keeps the un-swapped defaults.
+        (0, 4096, 1, False, None),
+        (16, 0, 1, False, None),
+        (129, 4096, 1, False, None),
+        (256, 4096, 1, True, None),
+    ],
+)
+def test_small_m_swap_selection(m, n, l, blockscaled, expected):
+    """Host-only decode-M swap selector check (also runs on H100 CI)."""
+    from quack.gemm_config import blockscaled_config_ok, small_m_swap_config
+    from quack.gemm_sm100 import GemmSm100
+
+    c = small_m_swap_config(m, n, 148, 10, blockscaled=blockscaled, l=l)
+    if expected is None:
+        assert c is None
+        return
+    assert c.swap_ab and (c.tile_m, c.tile_n, c.cluster_m) == expected
+    assert small_m_swap_config(m, n, 148, 11, blockscaled=blockscaled, l=l) == c
+    # Public SM100 validity probe agrees with every selected swap config and rejects 2-CTA tile_n=16.
+    assert GemmSm100.is_valid_mma_tiler_and_cluster_shape(
+        (c.tile_m, c.tile_n, 128), (c.cluster_m, c.cluster_n), blockscaled=blockscaled
+    )
+    assert not GemmSm100.is_valid_mma_tiler_and_cluster_shape(
+        (128, 16, 128), (2, 1), blockscaled=False
+    )
+    assert not GemmSm100.is_valid_mma_tiler_and_cluster_shape(
+        (256, 16, 128), (2, 1), blockscaled=False
+    )
+    if blockscaled:
+        assert blockscaled_config_ok(c)
+    for other_cap in (8, 9, 12):
+        assert small_m_swap_config(m, n, 148, other_cap, blockscaled=blockscaled, l=l) is None
+    # Explicit split_k counts toward occupancy (32 * 2 * 2 = 128 > 111: no split).
+    if (m, n, l, blockscaled) == (64, 4096, 1, False):
+        c_sk = small_m_swap_config(m, n, 148, 10, blockscaled=False, l=1, split_k=2)
+        assert c_sk.swap_ab and (c_sk.tile_m, c_sk.tile_n, c_sk.cluster_m) == (256, 64, 2)
+
+
+def test_get_device_multiprocessor_count_resolves_current_device(monkeypatch):
+    """_cuda_device_query keys on resolved device index, not unresolved None / torch.device('cuda')."""
+    from types import SimpleNamespace
+    import quack.cute_dsl_utils as cdu
+
+    cdu.get_device_multiprocessor_count.cache_clear()
+    cdu._get_cuda_device_capacity.cache_clear()
+    monkeypatch.delenv("QUACK_ARCH", raising=False)
+    cur = {"idx": 0}
+    counts = {0: 132, 1: 148}
+    caps = {0: (9, 0), 1: (10, 0)}
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: cur["idx"])
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda idx: SimpleNamespace(multi_processor_count=counts[idx]),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda idx: caps[idx])
+    try:
+        assert cdu.get_device_multiprocessor_count(None) == 132
+        assert cdu.get_device_multiprocessor_count("cuda") == 132
+        assert cdu.get_device_multiprocessor_count(torch.device("cuda")) == 132
+        assert cdu.get_device_capacity(None) == (9, 0)
+        assert cdu.get_device_capacity("cuda") == (9, 0)
+        assert cdu.get_device_capacity(torch.device("cuda")) == (9, 0)
+        cur["idx"] = 1
+        assert cdu.get_device_multiprocessor_count(None) == 148
+        assert cdu.get_device_multiprocessor_count("cuda") == 148
+        assert cdu.get_device_multiprocessor_count(torch.device("cuda")) == 148
+        assert cdu.get_device_multiprocessor_count("cuda:0") == 132
+        assert cdu.get_device_multiprocessor_count(torch.device("cuda:0")) == 132
+        assert cdu.get_device_capacity(None) == (10, 0)
+        assert cdu.get_device_capacity("cuda") == (10, 0)
+        assert cdu.get_device_capacity(torch.device("cuda")) == (10, 0)
+        assert cdu.get_device_capacity("cuda:0") == (9, 0)
+        assert cdu.get_device_capacity(torch.device("cuda:0")) == (9, 0)
+    finally:
+        cdu.get_device_multiprocessor_count.cache_clear()
+        cdu._get_cuda_device_capacity.cache_clear()
+
+
+def test_epi_op_swap_ab_properties():
+    """EpiOp swap_ab properties fail closed by default and expose duals cleanly."""
+    from quack.epilogue.ops import ColVecLoad, RowVecLoad, Scalar, TileLoad, TileStore
+    from quack.epilogue.quantize_out import BlockScaleFactorStore
+    from quack.epilogue.rotary import rotary_cos_sin_load
+
+    sc = Scalar("alpha")
+    assert sc.supports_swap_ab and sc.swap_ab_invariant and sc.swapped_op() is sc
+    rv = RowVecLoad("bias")
+    cv = ColVecLoad("scale")
+    assert rv.supports_swap_ab and not rv.swap_ab_invariant
+    assert type(rv.swapped_op()) is ColVecLoad and rv.swapped_op().name == "bias"
+    assert cv.supports_swap_ab and not cv.swap_ab_invariant
+    assert type(cv.swapped_op()) is RowVecLoad and cv.swapped_op().name == "scale"
+    tl = TileLoad("t")
+    ts = TileStore("aux")
+    assert tl.supports_swap_ab and not tl.swap_ab_invariant and tl.swapped_op() is tl
+    assert ts.supports_swap_ab and not ts.swap_ab_invariant and ts.swapped_op() is ts
+    # Subclasses and reshaped/gated/predicated/quantized ops fail closed.
+    for bad in (
+        TileLoad("t", epi_tile_fn=lambda _g, t: t),
+        TileStore("aux", epi_tile_fn=lambda _g, t: t),
+        TileStore("aux", gated=True),
+        TileStore("aux", store_pred_fn=lambda _g, _c: True),
+        rotary_cos_sin_load("cs", tma=False),
+        rotary_cos_sin_load("cs", tma=True),
+        BlockScaleFactorStore("mSFD"),
+    ):
+        assert not bad.supports_swap_ab and not bad.swap_ab_invariant and bad.swapped_op() is None
+
+
+def test_select_valid_config_small_m_swap(monkeypatch):
+    """Unified select_valid_config handles lazy SM query, EpiMods, buckets, SymInts, and vetoes."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+    from quack.epilogue.frontend import gemm_epilogue
+    from quack.epilogue.library import head_rmsnorm_epi, linear_act_mod
+    from quack.epilogue.ops import ColVecLoad, TileStore
+    from quack.epilogue.rotary import rotary_cos_sin_load
+    import quack.gemm_interface as gi
+    import quack.gemm_runtime.autotune as rt_autotune
+
+    sm_calls = []
+
+    def fake_sm_count(dev):
+        sm_calls.append(dev)
+        return 148
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(rt_autotune, "get_device_multiprocessor_count", fake_sm_count)
+    act_mod = linear_act_mod("silu", gated=False)
+    gated_mod = linear_act_mod("swiglu", gated=True)
+    reshaped_out_mod = gemm_epilogue(
+        outputs=(TileStore("aux", epi_tile_fn=lambda _gemm, tile: tile),)
+    )(lambda acc: {"D": acc, "aux": acc})
+    rope_elem_mod = gemm_epilogue(ops={"cs": rotary_cos_sin_load("cs", tma=False)})(
+        lambda acc, cs: {"D": acc + cs}
+    )
+    extra_colvec_mod = gemm_epilogue(extra_ops=(ColVecLoad("v"),))(lambda acc: {"D": acc})
+
+    with FakeTensorMode():
+        a_fp8 = torch.empty((64, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
+        b_fp8 = torch.empty((1024, 6144), device="cuda:0", dtype=torch.float8_e4m3fn)
+        a_bf16 = torch.empty((32, 1024), device="cuda:0", dtype=torch.bfloat16)
+        b_bf16 = torch.empty((1024, 6144), device="cuda:0", dtype=torch.bfloat16)
+        a_fp32 = torch.empty((16, 1024), device="cuda:0", dtype=torch.float32)
+        b_fp32 = torch.empty((1024, 4096), device="cuda:0", dtype=torch.float32)
+
+        # 1. Lazy SM-count guard: SM90/120, M>128, dense M<=16, blockscaled M<=64, float32, OOB ordinal skip query.
+        sm_calls.clear()
+        c_sm90 = rt_autotune.select_valid_config(
+            None, a_fp8.device, 64, 6144, A=a_fp8, B=b_fp8, device_capacity=9
+        )
+        assert not c_sm90.swap_ab
+        c_large_m = rt_autotune.select_valid_config(
+            None, a_fp8.device, 192, 6144, A=a_fp8, B=b_fp8, device_capacity=10
+        )
+        assert not c_large_m.swap_ab
+        c_m16 = rt_autotune.select_valid_config(
+            None, a_fp8.device, 16, 6144, A=a_fp8, B=b_fp8, device_capacity=10
+        )
+        assert c_m16.swap_ab and (c_m16.tile_m, c_m16.tile_n, c_m16.cluster_m) == (128, 16, 1)
+        c_bs = rt_autotune.select_valid_config(
+            None, a_fp8.device, 64, 6144, A=a_fp8, B=b_fp8, blockscaled=True, device_capacity=10
+        )
+        assert c_bs.swap_ab and (c_bs.tile_m, c_bs.tile_n, c_bs.cluster_m) == (256, 64, 2)
+        c_fp32 = rt_autotune.select_valid_config(
+            None, a_fp32.device, 16, 4096, A=a_fp32, B=b_fp32, device_capacity=10
+        )
+        assert not c_fp32.swap_ab
+        a_oob = torch.empty((64, 1024), device="cuda:7", dtype=torch.float8_e4m3fn)
+        c_oob = rt_autotune.select_valid_config(
+            None, a_oob.device, 64, 6144, A=a_oob, B=b_fp8, device_capacity=10
+        )
+        assert c_oob.swap_ab and (c_oob.tile_m, c_oob.tile_n, c_oob.cluster_m) == (256, 64, 2)
+        assert sm_calls == [], f"unexpected SM count queries: {sm_calls}"
+
+        # 2. Dense FP8/BF16 (M>16) and blockscaled (M>64) query SM count lazily and take the 3/4-wave split tile.
+        c_fp8 = rt_autotune.select_valid_config(
+            None, a_fp8.device, 64, 6144, A=a_fp8, B=b_fp8, device_capacity=10
+        )
+        assert c_fp8.swap_ab and (c_fp8.tile_m, c_fp8.tile_n, c_fp8.cluster_m) == (128, 32, 1)
+        c_bf16 = rt_autotune.select_valid_config(
+            None, a_bf16.device, 32, 6144, A=a_bf16, B=b_bf16, device_capacity=10
+        )
+        assert c_bf16.swap_ab and (c_bf16.tile_m, c_bf16.tile_n, c_bf16.cluster_m) == (128, 16, 1)
+        c_bs128 = rt_autotune.select_valid_config(
+            None, a_fp8.device, 128, 6144, A=a_fp8, B=b_fp8, blockscaled=True, device_capacity=10
+        )
+        assert c_bs128.swap_ab and (c_bs128.tile_m, c_bs128.tile_n, c_bs128.cluster_m) == (
+            256,
+            64,
+            2,
+        )
+        c_bs128_wide = rt_autotune.select_valid_config(
+            None, a_fp8.device, 128, 10240, A=a_fp8, B=b_fp8, blockscaled=True, device_capacity=10
+        )
+        assert c_bs128_wide.swap_ab and (
+            c_bs128_wide.tile_m,
+            c_bs128_wide.tile_n,
+            c_bs128_wide.cluster_m,
+        ) == (256, 128, 2)
+        assert len(sm_calls) == 4
+
+        # 3. Element-mode sink-less prepass-less EpiMod gets swap; gated/prepass/sinks/flags stay unswapped.
+        c_act = rt_autotune.select_valid_config(
+            act_mod, a_fp8.device, 64, 6144, A=a_fp8, B=b_fp8, device_capacity=10
+        )
+        assert c_act.swap_ab and (c_act.tile_m, c_act.tile_n, c_act.cluster_m) == (128, 32, 1)
+        c_act_bs = rt_autotune.select_valid_config(
+            act_mod, a_fp8.device, 16, 6144, A=a_fp8, B=b_fp8, blockscaled=True, device_capacity=10
+        )
+        assert c_act_bs.swap_ab and (c_act_bs.tile_m, c_act_bs.tile_n, c_act_bs.cluster_m) == (
+            256,
+            64,
+            2,
+        )
+        for bad_kwargs in (
+            dict(mod=gated_mod),
+            dict(mod=head_rmsnorm_epi),
+            dict(mod=reshaped_out_mod),
+            dict(mod=rope_elem_mod),
+            dict(mod=extra_colvec_mod),
+            dict(mod=act_mod, b_kn=False),
+            dict(mod=act_mod, split_k=2),
+            dict(mod=act_mod, packed_out=True),
+            dict(mod=None, sfd=True),
+            dict(mod=None, varlen_m=True),
+            dict(mod=None, gather_A=True),
+            dict(mod=None, allow_small_m_swap=False),
+        ):
+            mod_arg = bad_kwargs.pop("mod")
+            c_bad = rt_autotune.select_valid_config(
+                mod_arg, a_fp8.device, 16, 4096, A=a_fp8, B=b_fp8, device_capacity=10, **bad_kwargs
+            )
+            assert not c_bad.swap_ab, f"expected unswapped for {bad_kwargs}, got {c_bad}"
+
+        # _DEFAULT_GEMM_MOD allows split_k > 1 with swap_ab (host-swap).
+        c_def_sk = rt_autotune.select_valid_config(
+            gi._DEFAULT_GEMM_MOD,
+            a_fp8.device,
+            64,
+            4096,
+            A=a_fp8,
+            B=b_fp8,
+            split_k=2,
+            device_capacity=10,
+        )
+        assert c_def_sk.swap_ab and (c_def_sk.tile_m, c_def_sk.tile_n, c_def_sk.cluster_m) == (
+            256,
+            64,
+            2,
+        )
+
+        # Bucketed blockscaled fallback (m_bins) also takes small-M swap when bucket <= 64.
+        c_buck = rt_autotune.select_valid_config(
+            gi._DEFAULT_GEMM_MOD,
+            a_fp8.device,
+            16,
+            4096,
+            A=a_fp8,
+            B=b_fp8,
+            m_bins=(32, 128),
+            blockscaled=True,
+            device_capacity=10,
+        )
+        assert c_buck.swap_ab and (c_buck.tile_m, c_buck.tile_n, c_buck.cluster_m) == (256, 64, 2)
+
+    # 4. Dynamic SymInt shapes without m_bins skip swap cleanly without specializing.
+    from torch._dynamo.source import ConstantSource
+
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env):
+        sym_m = shape_env.create_symintnode(
+            shape_env.create_symbol(16, source=ConstantSource("m")), hint=16
+        )
+        a_sym = torch.empty((sym_m, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
+        b_sym = torch.empty((1024, 4096), device="cuda:0", dtype=torch.float8_e4m3fn)
+        c_sym = rt_autotune.select_valid_config(
+            gi._DEFAULT_GEMM_MOD, a_sym.device, sym_m, 4096, A=a_sym, B=b_sym, device_capacity=10
+        )
+        assert not c_sym.swap_ab
+
+
+def test_default_launch_config_small_m_fp8_swap(monkeypatch):
+    """A compiled call without a config uses the SM100 small-M swap default (incl. bias,
+    batch, meta)."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    import quack.gemm_interface as gi
+    import quack.gemm_runtime.autotune as rt_autotune
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(rt_autotune, "get_device_multiprocessor_count", lambda _dev: 148)
+    with FakeTensorMode():
+        A = torch.empty((64, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
+        B = torch.empty((1024, 4096), device="cuda:0", dtype=torch.float8_e4m3fn)
+        bias = torch.empty((4096,), device="cuda:0", dtype=torch.bfloat16)
+        cfg = gi._DEFAULT_GEMM_MOD._default_launch_config(A, B, None, {"bias": bias}, False, 10)
+        assert cfg.swap_ab and (cfg.tile_m, cfg.tile_n, cfg.cluster_m) == (128, 32, 1)
+        A3 = torch.empty((2, 64, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
+        B3 = torch.empty((2, 1024, 4096), device="cuda:0", dtype=torch.float8_e4m3fn)
+        cfg3 = gi._DEFAULT_GEMM_MOD._default_launch_config(A3, B3, None, {}, False, 10)
+        assert cfg3.swap_ab and (cfg3.tile_m, cfg3.tile_n, cfg3.cluster_m) == (256, 64, 2)
+    # Meta tensors degrade cleanly to non-split tile without a CUDA query.
+    Am = torch.empty((64, 1024), device="meta", dtype=torch.float8_e4m3fn)
+    Bm = torch.empty((1024, 4096), device="meta", dtype=torch.float8_e4m3fn)
+    cfg_meta = gi._DEFAULT_GEMM_MOD._default_launch_config(Am, Bm, None, {}, False, 10)
+    assert cfg_meta.swap_ab and (cfg_meta.tile_m, cfg_meta.tile_n, cfg_meta.cluster_m) == (
+        256,
+        64,
+        2,
+    )

@@ -1,4 +1,5 @@
 import argparse
+from functools import partial
 import os
 from typing import Optional
 
@@ -6,9 +7,9 @@ os.environ.setdefault("TORCH_COMPILE_DYNAMIC", "0")
 
 import torch  # noqa: E402
 import torch._functorch.config as _functorch_config  # noqa: E402
-from triton.testing import Benchmark, do_bench, perf_report  # noqa: E402
+from triton.testing import Benchmark, perf_report  # noqa: E402
 
-from quack.bench.bench_utils import run_and_print  # noqa: E402
+from quack.bench.bench_utils import do_bench, run_and_print  # noqa: E402
 from quack.rmsnorm import rmsnorm, rmsnorm_bwd, rmsnorm_fwd, rmsnorm_ref  # noqa: E402
 
 # Inductor's donated-buffer optimization is incompatible with retain_graph=True
@@ -48,13 +49,9 @@ def _result(num_bytes: int, ms: float) -> dict:
     return {"ms": round(ms, 4), "GB/s": round(gbps)}
 
 
-def _bench(fn, **kwargs) -> float:
-    return do_bench(fn, warmup=10, rep=100, **kwargs)
-
-
-def _fwd_providers():
+def _fwd_providers(has_residual: bool = False):
     providers = [("quack", "quack"), ("torch_compile", "torch.compile")]
-    if cudnn is not None:
+    if cudnn is not None and not has_residual:
         providers.append(("cudnn", "cudnn"))
     return providers
 
@@ -64,9 +61,9 @@ def _bwd_providers():
 
 
 def make_fwd_benchmark(
-    dtype_name: str, residual_dtype_name: Optional[str], x_vals=None
+    dtype_name: str, residual_dtype_name: Optional[str], x_vals=None, l2_cold: bool = True
 ) -> Benchmark:
-    line_vals, line_names = zip(*_fwd_providers())
+    line_vals, line_names = zip(*_fwd_providers(has_residual=residual_dtype_name is not None))
     suffix = dtype_name + (f"-res-{residual_dtype_name}" if residual_dtype_name else "")
     return Benchmark(
         x_names=["M", "N"],
@@ -75,14 +72,18 @@ def make_fwd_benchmark(
         line_vals=list(line_vals),
         line_names=list(line_names),
         plot_name=f"rmsnorm-fwd-{suffix}",
-        args={"dtype_name": dtype_name, "residual_dtype_name": residual_dtype_name},
+        args={
+            "dtype_name": dtype_name,
+            "residual_dtype_name": residual_dtype_name,
+            "l2_cold": l2_cold,
+        },
         xlabel="(M, N)",
         ylabel="GB/s",
     )
 
 
 def make_bwd_benchmark(
-    dtype_name: str, residual_dtype_name: Optional[str], x_vals=None
+    dtype_name: str, residual_dtype_name: Optional[str], x_vals=None, l2_cold: bool = True
 ) -> Benchmark:
     line_vals, line_names = zip(*_bwd_providers())
     suffix = dtype_name + (f"-res-{residual_dtype_name}" if residual_dtype_name else "")
@@ -98,7 +99,11 @@ def make_bwd_benchmark(
         line_vals=list(line_vals),
         line_names=list(line_names),
         plot_name=f"rmsnorm-bwd-{suffix}",
-        args={"dtype_name": dtype_name, "residual_dtype_name": residual_dtype_name},
+        args={
+            "dtype_name": dtype_name,
+            "residual_dtype_name": residual_dtype_name,
+            "l2_cold": l2_cold,
+        },
         xlabel="(M, N)",
         ylabel="GB/s",
     )
@@ -152,7 +157,7 @@ def rmsnorm_cudnn_setup(M, N, dtype):
     return run
 
 
-def rmsnorm_fwd_runner(M, N, provider, dtype_name, residual_dtype_name):
+def rmsnorm_fwd_runner(M, N, provider, dtype_name, residual_dtype_name, l2_cold=True):
     dtype = DTYPE_MAP[dtype_name]
     residual_dtype = DTYPE_MAP[residual_dtype_name] if residual_dtype_name else None
     eps = 1e-6
@@ -166,19 +171,19 @@ def rmsnorm_fwd_runner(M, N, provider, dtype_name, residual_dtype_name):
     )
 
     if provider == "quack":
-        fn = lambda: rmsnorm_fwd(x, w, residual=residual, eps=eps)
-        ms = _bench(fn)
+        fn = partial(rmsnorm_fwd, x, w, residual=residual, eps=eps)
+        ms = do_bench(fn, l2_cold=l2_cold)
         nbytes = _fwd_mem_bytes(x, w, residual)
     elif provider == "torch_compile":
         compiled = torch.compile(rmsnorm_ref)
-        fn = lambda: compiled(x, w, residual=residual, eps=eps)
-        ms = _bench(fn)
+        fn = partial(compiled, x, w, residual=residual, eps=eps)
+        ms = do_bench(fn, l2_cold=l2_cold)
         nbytes = _fwd_mem_bytes(x, w, residual)
     elif provider == "cudnn":
         if residual is not None:
-            return float("nan")
+            return {"ms": float("nan"), "GB/s": float("nan")}
         run_cudnn = rmsnorm_cudnn_setup(M, N, dtype)
-        ms = _bench(run_cudnn)
+        ms = do_bench(run_cudnn, l2_cold=l2_cold)
         nbytes = 2 * x.numel() * x.dtype.itemsize + w.numel() * 4
     else:
         raise ValueError(provider)
@@ -186,7 +191,7 @@ def rmsnorm_fwd_runner(M, N, provider, dtype_name, residual_dtype_name):
     return _result(nbytes, ms)
 
 
-def rmsnorm_bwd_runner(M, N, provider, dtype_name, residual_dtype_name):
+def rmsnorm_bwd_runner(M, N, provider, dtype_name, residual_dtype_name, l2_cold=True):
     dtype = DTYPE_MAP[dtype_name]
     residual_dtype = DTYPE_MAP[residual_dtype_name] if residual_dtype_name else None
     eps = 1e-6
@@ -210,11 +215,15 @@ def rmsnorm_bwd_runner(M, N, provider, dtype_name, residual_dtype_name):
 
     if provider == "quack":
         in_x = x if residual is None else residual_out
-
-        def fn():
-            rmsnorm_bwd(in_x, w, dy, rstd, dresidual_out=dresidual_out)
-
-        ms = _bench(fn, grad_to_none=(x,))
+        fn = partial(
+            rmsnorm_bwd,
+            in_x.detach(),
+            w.detach(),
+            dy,
+            rstd,
+            dresidual_out=dresidual_out,
+        )
+        ms = do_bench(fn, l2_cold=l2_cold)
 
         def in_bytes(*ts):
             return sum(t.numel() * t.dtype.itemsize for t in ts if t is not None)
@@ -232,7 +241,7 @@ def rmsnorm_bwd_runner(M, N, provider, dtype_name, residual_dtype_name):
         w_ref = w.detach().clone().requires_grad_()
         y_ref = torch.compile(rmsnorm_ref)(x_ref, w_ref, eps=eps)
         fn = lambda: torch.autograd.grad(y_ref, [x_ref, w_ref], grad_outputs=dy, retain_graph=True)
-        ms = _bench(fn, grad_to_none=(x_ref, w_ref))
+        ms = do_bench(fn, l2_cold=l2_cold, grad_to_none=(x_ref, w_ref))
         sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count * 2
         nbytes = (
             3 * x.numel() * dtype.itemsize
@@ -253,23 +262,29 @@ def main():
     parser.add_argument("--backward", action="store_true")
     parser.add_argument("--M", type=int, default=None, help="Bench a single M (requires --N)")
     parser.add_argument("--N", type=int, default=None, help="Bench a single N (requires --M)")
+    parser.add_argument(
+        "--l2-hot",
+        action="store_true",
+        help="Run single-buffer L2-hot CUDA graph instead of default L2-cold rotation",
+    )
     parser.add_argument("--save_path", default=None)
     args = parser.parse_args()
 
     if (args.M is None) != (args.N is None):
         parser.error("--M and --N must be given together")
     x_vals = [(args.M, args.N)] if args.M is not None else None
+    l2_cold = not args.l2_hot
 
     torch.manual_seed(0)
 
     if args.backward:
-        bench = perf_report(make_bwd_benchmark(args.dtype, args.residual_dtype, x_vals))(
-            rmsnorm_bwd_runner
-        )
+        bench = perf_report(
+            make_bwd_benchmark(args.dtype, args.residual_dtype, x_vals, l2_cold=l2_cold)
+        )(rmsnorm_bwd_runner)
     else:
-        bench = perf_report(make_fwd_benchmark(args.dtype, args.residual_dtype, x_vals))(
-            rmsnorm_fwd_runner
-        )
+        bench = perf_report(
+            make_fwd_benchmark(args.dtype, args.residual_dtype, x_vals, l2_cold=l2_cold)
+        )(rmsnorm_fwd_runner)
 
     run_and_print(bench, save_path=args.save_path)
 

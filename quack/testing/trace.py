@@ -9,7 +9,10 @@ through them and corrupts the heap — glibc aborts with ``malloc(): unaligned
 tcache chunk detected`` (or SIGSEGV) in whatever kernel happens to compile
 next. This was the cause of the intermittent xdist worker crashes in CI
 (worker dies during the cross-entropy backward compile). Upstream
-nvidia-cutlass-dsl bug, reproduced with pure-cutlass code on 4.6.0.dev0.
+nvidia-cutlass-dsl bug, reproduced with pure-cutlass code on 4.6.0.dev0 and still
+present in 4.8.1 and 4.9.0: one ``cute.make_layout`` in a raw context aborts
+the next large allocation in ~95% of fresh processes. Plain MLIR builtin types
+(``T.f32()``) are safe.
 
 Use :func:`run_traced` instead: the check runs at ``cute.jit`` trace time,
 inside a context whose lifecycle the DSL owns.

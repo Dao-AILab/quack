@@ -213,25 +213,38 @@ def _max_gemm_grid_z(fn):
     return max(zs) if zs else None
 
 
-def test_gemm_split_k_config_autotuner_surface():
+def test_gemm_split_k_config_autotuner_surface(monkeypatch):
     """split_k is a GemmConfig field on the autotuner surface: split_k=None defers to
     config.split_k, an explicit split_k overrides the config, and the prune hook expands
     split-k variants for occupancy-starved shapes (and only when split_k is None)."""
     from dataclasses import replace
 
     from quack.autotuner import AutotuneConfig
-    from quack.gemm_interface import default_config, gemm_tuned, prune_invalid_gemm_configs
+    from quack.gemm_interface import (
+        _DEFAULT_GEMM_MOD,
+        default_config,
+        gemm_tuned,
+        prune_invalid_gemm_configs,
+    )
 
     m, n, k = 256, 512, 16384
     A, B = _make_inputs(m, n, k, None, torch.bfloat16)
     out_ref = gemm_ref(A.float(), B.float())
     cfg = replace(default_config(A.device), split_k=4)
+    monkeypatch.setattr(gemm_tuned, "configs", [AutotuneConfig(config=cfg)])
 
     def run(split_k):
-        out = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
+        out = torch.full((m, n), 42.0, dtype=torch.bfloat16, device="cuda")
+        # A trace-time caller only asks for the decision. It must agree with
+        # the real launch below without writing the synthetic output.
+        picked = _DEFAULT_GEMM_MOD._autotune_synthetic(
+            A, B, out, None, epi_args={}, split_k=split_k
+        )
+        torch.testing.assert_close(out, torch.full_like(out, 42))
         resolved_config, resolved_split_k, _, dispatch_plan = gemm_tuned.fn(
             A, B, out, config=cfg, split_k=split_k
         )
+        assert picked == (resolved_config, resolved_split_k)
         _assert_close_double_baseline(out, out_ref, A @ B, mult=2)
         assert resolved_config == cfg
         assert dispatch_plan.split_k == resolved_split_k
@@ -262,17 +275,35 @@ def test_gemm_split_k_one_matches_baseline():
         assert torch.equal(out_base, out1)
 
 
-def test_gemm_split_k_serial_staged_f32_bitwise_equal():
-    """Both modes sum raw f32 partials in ascending split order (serial: turnstile-ordered
-    red.add.f32 into the workspace + the finalizer's register add; staged: the reduction
-    kernel's register adds) and run the identical shared epilogue once, so f32 outputs
-    must agree bitwise. (red.add.f32 flushes subnormals where FADD does not — randn
-    inputs keep everything normal.)"""
-    m, n, k, split_k = 192, 480, 8192, 4
+@pytest.mark.parametrize(
+    "m, n, k, one_wave",
+    [(192, 480, 8192, True), (2048, 2048, 4096, False)],
+    ids=["sliced", "turnstile"],
+)
+def test_gemm_split_k_serial_staged_f32_bitwise_equal(m, n, k, one_wave, monkeypatch):
+    """Both modes sum raw f32 partials in ascending split order (serial: per-split
+    workspace slices summed by the finalizer when the grid is one wave, else
+    turnstile-ordered red.add.f32 into one region, then the finalizer's register add;
+    staged: the reduction kernel's register adds) and run the identical shared epilogue
+    once, so f32 outputs must agree bitwise. (red.add.f32 flushes subnormals where FADD
+    does not — randn inputs keep everything normal.) The two shapes cover both serial
+    commit protocols."""
+    import quack.gemm_runtime.host as host
+
+    split_k = 4
+    alloc, waves = host.alloc_split_k_kernel_buffers, []
+
+    def spy(*args, **kwargs):
+        sem, ws = alloc(*args, **kwargs)
+        waves.append(sem.numel() * split_k <= kwargs["max_resident_ctas"])
+        return sem, ws
+
+    monkeypatch.setattr(host, "alloc_split_k_kernel_buffers", spy)
     A, B = _make_inputs(m, n, k, None, torch.bfloat16)
     out_serial = gemm(
         A, B, out_dtype=torch.float32, tuned=False, split_k=split_k, split_k_mode=SplitKMode.SERIAL
     )
+    assert waves == [one_wave]
     out_staged = gemm(
         A,
         B,
@@ -349,8 +380,18 @@ def test_gemm_split_k_rejects_unsupported():
     m, n, k = 128, 256, 1024
     A, B = _make_inputs(m, n, k, None, torch.bfloat16)
     cu_seqlens_m = torch.tensor([0, m], dtype=torch.int32, device="cuda")
+    A_idx = torch.arange(m, dtype=torch.int32, device="cuda")
     with pytest.raises(Exception, match="split_k"):
-        gemm(A, B, cu_seqlens_m=cu_seqlens_m, tuned=False, split_k=2)
+        gemm(
+            A,
+            B.unsqueeze(0),
+            cu_seqlens_m=cu_seqlens_m,
+            tuned=False,
+            split_k=2,
+            split_k_mode=SplitKMode.SEPARATE,
+        )
+    with pytest.raises(Exception, match="split_k"):
+        gemm(A, B.unsqueeze(0), cu_seqlens_m=cu_seqlens_m, A_idx=A_idx, tuned=False, split_k=2)
     with pytest.raises(Exception, match="split_k"):
         gemm(A, B, tuned=False, split_k=2, split_k_mode="bogus")
     from quack.gemm_interface import gemm_act, gemm_symmetric
@@ -422,7 +463,7 @@ def test_gemm_split_k_full_linear_epilogue(split_k_mode):
 @pytest.mark.parametrize("split_k_mode", list(SplitKMode), ids=lambda m: m.name.lower())
 def test_gemm_split_k_mixed_c_majorness(split_k_mode):
     """C m-major with an n-major output: legal in the GEMM epilogue (c_major is tracked
-    independently); the staged reduce kernel materializes a contiguous C view
+    independently); the staged reduce kernel reads C with scalar loads
     (regression: the staged path used to raise a TVM-FFI stride mismatch)."""
     m, n, k = 192, 512, 6144
     A, B = _make_inputs(m, n, k, None, torch.bfloat16)
@@ -586,3 +627,115 @@ def test_gemm_split_k_odd_epi_subtile_count():
     for _ in range(DETERMINISM_RUNS):
         D2 = run(torch.empty_like(D_base), split_k=split_k, split_k_mode=SplitKMode.SERIAL)
         assert torch.equal(D, D2), "split_k result is not bitwise deterministic"
+
+
+@pytest.mark.parametrize("out_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "case",
+    ["n_not_div4", "stride_only", "ptr_shifted", "m_major_c", "strided_rowvec_colvec", "empty"],
+)
+def test_split_k_reduce_strided_and_unaligned(out_dtype, case):
+    """Direct split_k_reduce must derive alignment from actual ws/out/C/rowvec pointers
+    and strides, handle M-major C without TVM-FFI stride errors, and handle empty tensors."""
+    from quack.split_k_reduce import split_k_reduce
+
+    device = "cuda"
+    torch.manual_seed(0)
+    L, split_k = 2, 3
+
+    if case == "empty":
+        ws = torch.empty(L * split_k, 0, 8, device=device, dtype=torch.float32)
+        out = torch.empty(L, 0, 8, device=device, dtype=out_dtype)
+        split_k_reduce(ws, out, split_k)
+        assert out.numel() == 0
+        return
+
+    M = 17
+    if case == "n_not_div4":
+        N = 6
+        ws = torch.randn(L * split_k, M, N, device=device, dtype=torch.float32)
+        out = torch.randn(L, M, N, device=device, dtype=out_dtype)
+        C = torch.randn(L, M, N, device=device, dtype=out_dtype)
+        rv = torch.randn(L, N, device=device, dtype=torch.float32)
+        cv = torch.randn(L, M, device=device, dtype=torch.float32)
+    elif case == "stride_only":
+        N = 4
+        ws = torch.randn(L * split_k, M, 5, device=device, dtype=torch.float32)[:, :, :N]
+        out = torch.randn(L, M, 5, device=device, dtype=out_dtype)[:, :, :N]
+        C = torch.randn(L, M, 5, device=device, dtype=out_dtype)[:, :, :N]
+        rv = torch.randn(L, 5, device=device, dtype=torch.float32)[:, :N]
+        cv = torch.randn(L, M + 1, device=device, dtype=torch.float32)[:, :M]
+        assert out.stride(-2) == 5 and out.data_ptr() % 16 == 0
+    elif case == "ptr_shifted":
+        N = 4
+        ws = torch.randn(L * split_k, M, 8, device=device, dtype=torch.float32)[:, :, 1 : 1 + N]
+        out = torch.randn(L, M, 8, device=device, dtype=out_dtype)[:, :, 1 : 1 + N]
+        C = torch.randn(L, M, 8, device=device, dtype=out_dtype)[:, :, 1 : 1 + N]
+        rv = torch.randn(L, 8, device=device, dtype=torch.float32)[:, 1 : 1 + N]
+        cv = torch.randn(L, M, device=device, dtype=torch.float32)
+        assert out.data_ptr() % 16 != 0
+    elif case == "m_major_c":
+        N = 12
+        ws = torch.randn(L * split_k, M, N, device=device, dtype=torch.float32)
+        out = torch.randn(L, M, N, device=device, dtype=out_dtype)
+        C = torch.randn(L, N, M, device=device, dtype=out_dtype).mT
+        assert C.stride(-1) != 1
+        rv = torch.randn(L, N, device=device, dtype=torch.float32)
+        cv = torch.randn(L, M, device=device, dtype=torch.float32)
+    elif case == "strided_rowvec_colvec":
+        N = 8
+        ws = torch.randn(L * split_k, M, N, device=device, dtype=torch.float32)
+        out = torch.randn(L, M, N, device=device, dtype=out_dtype)
+        C = torch.randn(L, M, N, device=device, dtype=out_dtype)
+        rv = torch.randn(L, N * 2, device=device, dtype=torch.float32)[:, ::2]
+        cv = torch.randn(L, M * 2, device=device, dtype=torch.float32)[:, ::2]
+        assert rv.stride(-1) == 2 and cv.stride(-1) == 2
+
+    out_init = out.clone()
+    alpha, beta = 0.5, 2.0
+    split_k_reduce(
+        ws,
+        out,
+        split_k,
+        alpha=alpha,
+        beta=beta,
+        C=C,
+        rowvec_bias=rv,
+        colvec_bias=cv,
+        add_to_output=True,
+    )
+    ws_sum = ws.view(L, split_k, M, N).sum(dim=1)
+    ref = (
+        alpha * ws_sum
+        + beta * C.float()
+        + rv[:, None, :].float()
+        + cv[:, :, None].float()
+        + out_init.float()
+    ).to(out_dtype)
+    atol = 1e-4 if out_dtype == torch.float32 else 2e-2
+    rtol = 1e-4 if out_dtype == torch.float32 else 2e-2
+    torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
+
+
+def test_split_k_reduce_singleton_and_noncontiguous_outputs():
+    """Singleton N output view must work; non-unit last-dim output stride must be rejected."""
+    from quack.split_k_reduce import split_k_reduce
+
+    device = "cuda"
+    L, M, split_k = 2, 7, 3
+    torch.manual_seed(0)
+    ws = torch.randn(L * split_k, M, 1, device=device, dtype=torch.float32)
+    out_singleton = torch.empty(L, 1, M, device=device, dtype=torch.float32).transpose(1, 2)
+    assert out_singleton.shape == (L, M, 1) and out_singleton.stride() == (M, 1, M)
+    split_k_reduce(ws, out_singleton, split_k)
+    torch.testing.assert_close(
+        out_singleton, ws.view(L, split_k, M, 1).sum(dim=1), atol=1e-4, rtol=1e-4
+    )
+
+    bad_out = torch.empty(L, 4, M, device=device, dtype=torch.float32).transpose(1, 2)
+    with pytest.raises(ValueError, match="contiguous"):
+        split_k_reduce(
+            torch.randn(L * split_k, M, 4, device=device, dtype=torch.float32),
+            bad_out,
+            split_k,
+        )

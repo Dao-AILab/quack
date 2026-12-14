@@ -3,6 +3,7 @@
 import pytest
 
 from cutlass import Float16, Float32
+import cutlass
 import cutlass.cute as cute
 import cutlass.cute.tensor as cutlass_cute_tensor
 
@@ -18,7 +19,7 @@ def test_rmem_tensor_to_materializes_converted_fragment(monkeypatch) -> None:
             return "converted"
 
     class Src:
-        memspace = cute.AddressSpace.rmem
+        memspace = cutlass.AddressSpace.rmem
 
         def load(self, *, loc=None, ip=None):
             calls.append(("load", loc, ip))
@@ -118,7 +119,7 @@ def test_tensor_has_contiguous_and_clone_methods() -> None:
 
 def test_rmem_tensor_to_rejects_non_rmem_tensor() -> None:
     class Src:
-        memspace = cute.AddressSpace.gmem
+        memspace = cutlass.AddressSpace.gmem
 
     with pytest.raises(ValueError, match="only supported for rmem"):
         cutlass_cute_tensor._Tensor.to(Src(), Float32)

@@ -2,60 +2,33 @@
 # Copyright (C) 2025, Tri Dao.
 from __future__ import annotations
 
-import builtins
-import os
-import sys
-import time
 import inspect
-import base64
-import hashlib
 import json
+import math
+import os
+import re
+import sys
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
-from functools import cached_property, partial
-from typing import Dict, Tuple, List, Optional, Any
-from quack.bench.bench_utils import (
-    _bench_cuda_graph_l2_rotate,
-    _clone_l2_rotate_inputs,
-    _pick_l2_rotate_count,
-)
 
 import torch
 from torch import Tensor
+from torch.utils._python_dispatch import _disable_current_modes
 
-import triton
-
-from . import __version__
-
-
-PACKAGE_NAME = "quack"
-VERSION = __version__
-
-
-def get_home_dir():
-    return os.getenv(f"{PACKAGE_NAME.upper()}_HOME", Path.home())
-
-
-def default_cache_dir():
-    return os.path.join(get_home_dir(), f".{PACKAGE_NAME}", "cache")
-
-
-class FileCacheManager(triton.runtime.cache.FileCacheManager):
-    def __init__(self, key):
-        super().__init__(key)
-        self.cache_dir = (
-            os.getenv(f"{PACKAGE_NAME.upper()}_CACHE_DIR", "").strip() or default_cache_dir()
-        )
-        if self.cache_dir:
-            self.cache_dir = os.path.join(self.cache_dir, self.key)
-            self.lock_path = os.path.join(self.cache_dir, "lock")
-            os.makedirs(self.cache_dir, exist_ok=True)
-        else:
-            raise RuntimeError("Could not create or locate cache dir")
-
-
-def _base32(key):
-    # Assume key is a hex string.
-    return base64.b32encode(bytes.fromhex(key)).decode("utf-8").rstrip("=")
+from quack import __version__
+from quack.bench.bench_utils import (
+    _cuda_device_ctx,
+    bench_cuda_graph_l2_rotate,
+    clone_l2_rotate_inputs,
+    gpu_thermal_warmup,
+    pick_l2_rotate_count,
+)
+from quack.cache.disk import atomic_output, autotune_cache_dir, key_digest
+from quack.cache.disk import default_cache_dir as default_cache_dir
+from quack.cute_dsl_utils import get_device_capacity
 
 
 #: How long a deferred config may wait on its pool compile before the bench
@@ -64,6 +37,7 @@ def _base32(key):
 #: holder that never produces the .o; without it a permanently-"pending"
 #: sha would rotate forever. Tests override this.
 _POOL_WEDGE_TIMEOUT_S = 300.0
+_OOM_RETRY_S = 60.0
 
 
 def _gpu_warmup(duration_ms=200):
@@ -72,29 +46,145 @@ def _gpu_warmup(duration_ms=200):
     Without this, the first autotuning config gets artificially good numbers
     because the GPU hasn't been power-throttled yet.
     """
-    a = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16)
-    torch.cuda.synchronize()
-    target = duration_ms / 1000
-    t0 = time.time()
-    while time.time() - t0 < target:
-        for _ in range(100):
-            a = a @ a
-        torch.cuda.synchronize()
+    gpu_thermal_warmup(duration_ms / 1000.0)
 
 
-# ---------------------------------------------------------------------------
-# Candidate-config compilation
-#
-# There is no separate precompile phase: the bench loop in ``benchmark()``
-# (inside ``Autotuner.__call__``) runs under ``pool_scope()`` from
-# quack.cache.async_compile. A config whose kernel misses the .o cache
-# raises ``CompilePending`` from jit_cache after shipping the pickled
-# ``_compile_*`` key to a CPU worker; the loop rotates that config to the
-# back and benches whichever config is ready. Total wall stays
-# max(parallel_compile, serial_bench), key discovery uses the real tensors
-# in-process, and workers never launch kernels (they call the tensor-free
-# ``_compile_*`` functions directly).
-# ---------------------------------------------------------------------------
+# Only misses serialize. Different tuners can benchmark the same GPU, and
+# multiprocessing startup temporarily swaps sys.modules["__main__"].
+_sweep_lock = threading.RLock()
+
+
+class ConfigRejected(Exception):
+    """The op knows this particular configuration is not supported."""
+
+
+class TuningUnavailable(RuntimeError):
+    """Insufficient memory to obtain a measurement. The op may have a fallback."""
+
+
+def _is_oom(exc):
+    if isinstance(exc, (MemoryError, torch.OutOfMemoryError)):
+        return True
+    # Some allocations happen outside the torch allocator (e.g. CuTe DSL).
+    if isinstance(exc, RuntimeError) or any(
+        c.__name__ in ("CUDADialectError", "DSLCudaRuntimeError") for c in type(exc).__mro__
+    ):
+        return "out of memory" in str(exc).lower()
+    return False
+
+
+@dataclass
+class _SweepResult:
+    timings: dict[AutotuneConfig, list[float]]
+    elapsed: float = 0.0
+    persistable: bool = True
+
+    @property
+    def winner(self):
+        return min(self.timings, key=self.timings.get)
+
+
+class _DiskCache:
+    """One tuning record, identified by the call key and the full pruned space."""
+
+    def __init__(self, fn, key, configs):
+        self.by_name = {str(c): c for c in configs}
+        if len(self.by_name) != len(configs):
+            raise ValueError("Config strings must be unique")
+        self.key = str(key)
+        # v1 could persist failed trials or sweeps degraded by memory pressure.
+        name = fn.__name__
+        identity = json.dumps(["sweep-v2", __version__, name, self.key, list(self.by_name)])
+        digest = key_digest(identity.encode())
+        # The filename is just a label. Windows forbids e.g. <lambda> and
+        # device names like CON even with an extension. Never embed a path.
+        if not (name.isascii() and name.isidentifier()) or re.fullmatch(
+            r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", name, re.IGNORECASE
+        ):
+            name = "kernel"
+        self.path = Path(autotune_cache_dir()) / digest / f"{name[:150]}.autotune.json"
+
+    def load(self):
+        if os.getenv("QUACK_FORCE_CACHE_UPDATE"):
+            return None
+        try:
+            records = json.loads(self.path.read_text())["configs_timings"]
+            timings = {}
+            for name, times in records:
+                config = self.by_name[name]
+                if config in timings or not isinstance(times, list) or not _valid_times(times):
+                    return None
+                timings[config] = times
+            return _SweepResult(timings) if timings else None
+        except (FileNotFoundError, ValueError, TypeError, KeyError, OverflowError):
+            return None  # incomplete, malformed or stale record
+
+    def save(self, result):
+        records = [(str(c), times) for c, times in result.timings.items()]
+        data = json.dumps({"key": self.key, "configs_timings": records})
+        with atomic_output(self.path) as tmp:
+            tmp.write_text(data)
+
+
+def _valid_times(times):
+    return len(times) == 3 and all(math.isfinite(t) for t in times)
+
+
+def _private_inputs(args, kwargs, count):
+    """Retry a failed allocation once with one set, never with live tensors."""
+    for n in (count, 1) if count > 1 else (1,):
+        refills = []
+        try:
+            sets = clone_l2_rotate_inputs(args, kwargs, n, refills=refills)
+        except Exception as exc:
+            if not _is_oom(exc):
+                raise
+            # Leave the handler (and its traceback) before allocating again.
+            continue
+        return *sets, refills, n == count
+    raise TuningUnavailable("Not enough memory for a private benchmark input set")
+
+
+def _run_candidates(configs, benchmark):
+    """Overlap discovery on real tensors with compilation in CPU workers.
+
+    Only priming launches can defer; a captured graph is already hot. Re-enter
+    jit_cache for every non-pending state: it owns loading and worker fallback.
+    """
+    from quack.cache.async_compile import CompilePending, pool_scope, suppress_pool
+
+    with pool_scope() as pool:
+        queue = deque((c, None, 0.0, 0) for c in configs)
+        spins = 0
+        while queue:
+            config, sha, deadline, attempts = queue.popleft()
+            sync = attempts >= 20
+            if sha is not None and not sync and pool.poll(sha)[0] == "pending":
+                if time.monotonic() < deadline:
+                    queue.append((config, sha, deadline, attempts))
+                    spins += 1
+                    if spins >= len(queue):
+                        time.sleep(0.05)
+                        spins = 0
+                    continue
+                sync = True
+            spins = 0
+            if sync:
+                with suppress_pool():
+                    benchmark(config)
+                continue
+            try:
+                benchmark(config)
+            except CompilePending as exc:
+                if sha != exc.sha:
+                    deadline = time.monotonic() + _POOL_WEDGE_TIMEOUT_S
+                queue.append((config, exc.sha, deadline, attempts + 1))
+
+
+def _triton_bench(fn, quantiles):
+    import triton
+
+    return triton.testing.do_bench(fn, warmup=5, rep=25, quantiles=quantiles)
 
 
 class Autotuner:
@@ -104,390 +194,261 @@ class Autotuner:
         key,
         configs,
         restore_value=None,
-        prune_configs_by: Optional[Dict] = None,
+        prune_configs_by=None,
         do_bench=None,
         cache_results=False,
+        extra_key_fn=None,
+        fallback=None,
     ):
-        """
-        :param prune_configs_by: a dict of functions that are used to prune configs, fields:
-            'perf_model': performance model used to predicate running time with different configs, returns running time
-            'top_k': number of configs to bench
-            'prune_num_stages_by'(optional): a function used to prune num_stages. It takes configs:List[Config] as its input, and returns pruned configs.
-        """
-        if not configs:
-            self.configs = [AutotuneConfig()]
-        else:
-            self.configs = configs
-        signature = inspect.signature(fn)
-        self.keys = key
-        self.cache: Dict[Tuple, AutotuneConfig] = {}
-        self.arg_names = list(signature.parameters.keys())
-        self._arg_name_set = frozenset(self.arg_names)
-        self.cache_results = (
-            cache_results or os.getenv(f"{PACKAGE_NAME.upper()}_CACHE_AUTOTUNING", None) == "1"
-        )
-
-        self.restore_value = []
-        if restore_value is not None:
-            self.restore_value = list(restore_value)
-
-        if len(self.restore_value) > 0:
-
-            def _pre_hook(kwargs):
-                self.restore_copies = {name: kwargs[name].clone() for name in self.restore_value}
-
-            self.pre_hook = _pre_hook
-        else:
-            self.pre_hook = None
-
-        if len(self.restore_value) > 0:
-
-            def _post_hook(kwargs, exception):
-                for name in self.restore_value:
-                    kwargs[name].copy_(self.restore_copies[name])
-                self.restore_copies = {}
-
-            self.post_hook = _post_hook
-        else:
-            self.post_hook = None
-
-        self.perf_model = None
-        self.configs_top_k = 1.0
-        self.early_config_prune = None
-        if prune_configs_by:
-            self.perf_model = prune_configs_by.get("perf_model", self.perf_model)
-            self.configs_top_k = prune_configs_by.get("top_k", self.configs_top_k)
-            self.early_config_prune = prune_configs_by.get(
-                "early_config_prune", self.early_config_prune
-            )
-
         self.fn = fn
-        self._do_bench = do_bench
+        self.configs = configs or [AutotuneConfig()]
+        self.keys = key
+        self.extra_key_fn = extra_key_fn
+        self.fallback = fallback
+        self.cache: dict[tuple, AutotuneConfig] = {}
+        # A failed sweep isn't a decision. Throttle retries without retaining
+        # the exception (and its tensors) or affecting successful cache hits.
+        self._retry_after = {}
+        self.cache_results = cache_results or os.getenv("QUACK_CACHE_AUTOTUNING") == "1"
 
-    @cached_property
-    def do_bench(self):
-        if self._do_bench is None:
-            return partial(triton.testing.do_bench, warmup=5, rep=25)
-        return self._do_bench
+        self.arg_names = list(inspect.signature(fn).parameters)
+        positions = {name: i for i, name in enumerate(self.arg_names)}
+        self._key_positions = [(k, positions.get(k, -1)) for k in key]
 
-    def _bench(self, *args, config, **meta):
-        verbose = os.environ.get(f"{PACKAGE_NAME.upper()}_PRINT_AUTOTUNING", None) == "1"
-        if verbose:
-            print(f"Autotuning kernel {self.fn.__name__} with config {config}")
+        pruning = prune_configs_by or {}
+        self.perf_model = pruning.get("perf_model")
+        self.configs_top_k = pruning.get("top_k", 1.0)
+        self.early_config_prune = pruning.get("early_config_prune")
 
-        # check for conflicts, i.e. meta-parameters both provided
-        # as kwargs and by the autotuner
-        conflicts = meta.keys() & config.kwargs.keys()
+        self.restore_value = tuple(restore_value or ())
+        # None selects rotating graphs. Per-launch resets need a callable timer.
+        self.do_bench = do_bench
+        if do_bench is None and self.restore_value:
+            self.do_bench = _triton_bench
+
+    def _bench(self, config, arg_sets, kwarg_sets, resets):
+        extra = config.all_kwargs()
+        conflicts = kwarg_sets[0].keys() & extra.keys()
         if conflicts:
-            raise ValueError(
-                f"Conflicting meta-parameters: {', '.join(conflicts)}."
-                " Make sure that you don't re-define auto-tuned symbols."
+            raise ValueError(f"Conflicting meta-parameters: {', '.join(conflicts)}")
+        quantiles = (0.5, 0.2, 0.8)
+        if self.do_bench is None:
+            return bench_cuda_graph_l2_rotate(
+                self.fn,
+                arg_sets,
+                kwarg_sets,
+                extra_kwargs=extra,
+                warmup=200.0,
+                rep=100.0,
+                quantiles=quantiles,
             )
-        # augment meta-parameters with tunable ones
-        current = dict(meta, **config.all_kwargs())
-        full_nargs = {**self.nargs, **current}
 
-        # Default path: L2-cold CUDA-graph round-robin bench. ``__call__``
-        # sets ``self._l2_cold_arg_sets`` / ``self._l2_cold_kwarg_sets`` to
-        # pre-cloned (args, kwargs) sets once per shape (reused across all
-        # configs). Round-robin over fresh sets keeps the kernel measured
-        # under the cache-cold conditions that match production access
-        # patterns, so the autotuner picks configs that win at the same
-        # workload the user actually runs.
-        l2_cold_arg_sets = getattr(self, "_l2_cold_arg_sets", None)
-        l2_cold_kwarg_sets = getattr(self, "_l2_cold_kwarg_sets", None)
-        has_hooks = self.pre_hook is not None or self.post_hook is not None
-        use_l2_cold = (
-            self._do_bench is None
-            and l2_cold_arg_sets is not None
-            and l2_cold_kwarg_sets is not None
-            and not has_hooks
-        )
+        # A custom timer may invoke its callable repeatedly. restore_value
+        # resets before *each* invocation, not merely before each candidate.
+        args = arg_sets[0]
+        kwargs = {**kwarg_sets[0], **extra}
 
-        if use_l2_cold:
-            try:
-                return _bench_cuda_graph_l2_rotate(
-                    self.fn,
-                    l2_cold_arg_sets,
-                    l2_cold_kwarg_sets,
-                    extra_kwargs=config.all_kwargs(),
-                    quantiles=(0.5, 0.2, 0.8),
-                )
-            except (RuntimeError, MemoryError) as e:
-                # Narrow catch: only swallow GPU-side failures (smem
-                # overflow, kernel launch errors, OOM). Programming errors
-                # (TypeError, AssertionError, ValueError from conflict check
-                # above) propagate so the user sees them.
-                if verbose:
-                    print(f"Autotuning failed with {type(e).__name__}: {e}")
-                return [float("inf"), float("inf"), float("inf")]
-
-        # Legacy path: triton.testing.do_bench or user-supplied do_bench.
-        # Used when (a) a custom do_bench was passed via the decorator's
-        # ``do_bench=`` arg, or (b) pre/post hooks are configured (the
-        # clone/restore inside hooks doesn't work under CUDA graph capture).
         def kernel_call():
-            if self.pre_hook is not None:
-                self.pre_hook(full_nargs)
+            for src, dst in resets:
+                dst.copy_(src)
+            self.fn(*args, **kwargs)
+
+        return self.do_bench(kernel_call, quantiles=quantiles)
+
+    @torch.no_grad()
+    @_disable_current_modes()  # Don't populate a selective checkpoint cache.
+    def _sweep(self, args, kwargs, configs, key, device):
+        start = time.monotonic()
+        verbose = os.getenv("QUACK_PRINT_AUTOTUNING") == "1"
+        count = pick_l2_rotate_count(args, kwargs, max_buffers=16) if self.do_bench is None else 1
+        arg_sets, kwarg_sets, refills, full_rotation = _private_inputs(args, kwargs, count)
+        if device is not None:
             try:
-                self.fn.__call__(
-                    *args,
-                    **current,
-                )
-            except Exception as e:
-                try:
-                    if self.post_hook is not None:
-                        self.post_hook(full_nargs, exception=e)
-                finally:
-                    # Throw exception raised by `self.fn.run`
+                _gpu_warmup()
+            except Exception as exc:
+                if not _is_oom(exc):
                     raise
+                raise TuningUnavailable("Not enough memory for GPU warmup") from exc
+        resets = []
+        if self.restore_value:
+            original = dict(zip(self.arg_names, args)) | kwargs
+            private = dict(zip(self.arg_names, arg_sets[0])) | kwarg_sets[0]
+            resets = [
+                (original[k], private[k]) for k in self.restore_value if original[k] is not None
+            ]
 
-            if self.post_hook is not None:
-                self.post_hook(full_nargs, exception=None)
+        result = _SweepResult({}, persistable=full_rotation)
+        failures = []
+        had_oom = False
+        first = True
 
-        try:
-            return self.do_bench(kernel_call, quantiles=(0.5, 0.2, 0.8))
-        except Exception as e:
+        def benchmark(config):
+            nonlocal first, had_oom
+            # Refill outside timing even after a partially executed attempt
+            # deferred. Each (possibly aliased) storage is copied just once.
+            if not first:
+                for src, dst in refills:
+                    dst.copy_(src, non_blocking=True)
+            first = False
+            try:
+                times = list(self._bench(config, arg_sets, kwarg_sets, resets))
+            except ConfigRejected as exc:
+                # A known incompatibility is safe to omit from a disk record.
+                reason = str(exc)
+            except Exception as exc:
+                if not _is_oom(exc):
+                    exc.add_note(f"While tuning {self.fn.__name__} with {config}")
+                    raise
+                had_oom = True
+                result.persistable = False
+                reason = str(exc)
+            else:
+                if len(times) != 3:
+                    raise ValueError(f"Expected three timing quantiles, got {times}")
+                if _valid_times(times):
+                    result.timings[config] = times
+                    if verbose:
+                        print(f"[{config}] -> {times[0]:.3f}ms")
+                    return
+                result.persistable = False
+                reason = f"invalid timing {times}"
+            failures.append(f"{config}: {reason}")
             if verbose:
-                print(f"Autotuning failed with {e}")
-            return [float("inf"), float("inf"), float("inf")]
+                print(f"Autotuning failed: {failures[-1]}")
+
+        _run_candidates(configs, benchmark)
+        if not result.timings:
+            error = TuningUnavailable if had_oom else RuntimeError
+            raise error(f"No valid timings for {self.fn.__name__}{key}: " + "; ".join(failures))
+        if failures:
+            print(
+                f"quack autotune: {len(failures)}/{len(configs)} configs failed for "
+                f"{self.fn.__name__}{key}; set QUACK_PRINT_AUTOTUNING=1 for details",
+                file=sys.stderr,
+            )
+        result.elapsed = time.monotonic() - start
+        return result
 
     @torch.compiler.disable
-    def check_disk_cache(self, tuning_key, configs, bench_fn):
-        if not tuning_key:
-            bench_fn()
-            return
-
-        fn = self.fn
-        config_str_list = [str(c) for c in configs]
-        assert len(config_str_list) == len(set(config_str_list)), "Config strings must be unique"
-        cache_key = [VERSION, str(tuning_key)] + config_str_list
-        cache_key = hashlib.sha256("-".join(cache_key).encode("utf-8")).hexdigest()
-        cache = FileCacheManager(_base32(cache_key))
-        file_name = f"{fn.__name__[:150]}.autotune.json"
-        path = cache.get_file(file_name)
-        # There's an environment variable to force cache update
-        if path and not os.environ.get(f"{PACKAGE_NAME.upper()}_FORCE_CACHE_UPDATE", False):
-            str2config = {s: c for s, c in zip(config_str_list, configs)}
-            with open(path, "r") as cached_configs:
-                timings = json.load(cached_configs)["configs_timings"]
-                timings = {str2config[config]: timing for config, timing in timings}
-                self.cache[tuning_key] = builtins.min(timings, key=timings.get)
-                self.configs_timings = timings
-                self.bench_time = 0
-            return
-
-        bench_fn()
-        cache.put(
-            json.dumps(
-                {
-                    # str(): the key tuple holds torch dtypes/shape tuples, and
-                    # this field is informational (only configs_timings is read back)
-                    "key": str(tuning_key),
-                    "configs_timings": [
-                        (str(config), timings) for config, timings in self.configs_timings.items()
-                    ],
-                }
-            ),
-            file_name,
-            binary=False,
-        )
+    def _resolve_miss(self, key, device, args, kwargs):
+        with _sweep_lock:
+            if key in self.cache:
+                return self.cache[key]
+            if time.monotonic() < self._retry_after.get(key, 0):
+                raise TuningUnavailable(f"Recent OOM tuning {self.fn.__name__}{key}")
+            self._retry_after.pop(key, None)
+            configs = self.configs
+            if self.early_config_prune is not None or self.perf_model is not None:
+                named = dict(zip(self.arg_names, args))
+                with _cuda_device_ctx(device):
+                    configs = self.prune_configs(named, kwargs)
+            if not configs:
+                raise ValueError(f"No configs after pruning for {self.fn.__name__}{key}")
+            disk = _DiskCache(self.fn, key, configs) if self.cache_results and key else None
+            result = disk.load() if disk else None
+            if result is None:
+                try:
+                    with _cuda_device_ctx(device):
+                        result = self._sweep(args, kwargs, configs, key, device)
+                except TuningUnavailable:
+                    self._retry_after[key] = time.monotonic() + _OOM_RETRY_S
+                    raise
+                if disk and result.persistable:
+                    disk.save(result)
+            config = result.winner
+            self.cache[key] = config
+            self.configs_timings = result.timings
+            self.bench_time = result.elapsed
+            if os.getenv("QUACK_PRINT_AUTOTUNING") == "1":
+                print(
+                    f"quack autotuning for function {self.fn.__name__} finished after "
+                    f"{result.elapsed:.2f}s; best config selected: {config};"
+                )
+            return config
 
     def __call__(self, *args, **kwargs):
-        used_cached_result = True
-        if len(self.configs) > 1:
-            # Cache-hit fast path: build the key straight from args/kwargs —
-            # this runs on EVERY tuned call, so no dict merges and no str()
-            # formatting (together measured ~26us/call for a medium GEMM's arg
-            # list). Plain-value tuples; stringified only when persisted to
-            # the disk cache (see check_disk_cache / cache.put). The merged
-            # named-args view is materialized only on a miss, for pruning.
-            key = [kwargs[k] for k in self.keys if k in kwargs]
-            arg_name_set = self._arg_name_set
-            for arg in args:
-                if isinstance(arg, Tensor):
-                    # tuple(arg.shape), not arg.shape: torch.Size would change the
-                    # str() of the key and invalidate on-disk autotune caches.
-                    key.append(tuple(arg.shape))
-                    # If stride != 0, 1, we just cache it as 2 (strides are never negative)
-                    key.append(tuple([s if s < 2 else 2 for s in arg.stride()]))
-                    key.append(arg.dtype)
-            for name, arg in kwargs.items():
-                if isinstance(arg, Tensor) and name in arg_name_set:
-                    key.append(tuple(arg.shape))
-                    key.append(tuple([s if s < 2 else 2 for s in arg.stride()]))
-                    key.append(arg.dtype)
-            key = tuple(key)
-            if key not in self.cache:
-                self.nargs = dict(zip(self.arg_names, args))
-                used_cached_result = False
-                pruned_configs = self.prune_configs(kwargs)
-
-                @torch.compiler.disable  # Don't want any tracing here
-                def benchmark():
-                    # Compile/bench overlap via the async compile pool
-                    # (quack.cache.async_compile): the bench loop runs inside
-                    # pool_scope(). A config whose kernel isn't compiled yet
-                    # raises CompilePending from jit_cache (after shipping the
-                    # key to a CPU worker); the loop rotates it to the back
-                    # and benches whichever config is ready, retrying once its
-                    # .o lands. Discovery happens in-process with the real
-                    # tensors (no fake-tensor reconstruction), and the pool
-                    # workers replay the pickled _compile_* key directly --
-                    # which never launches, by construction.
-                    #
-                    # CompilePending can only fire OUTSIDE CUDA graph capture:
-                    # the L2-cold bench does priming launches before capture,
-                    # and the legacy do_bench path warms up first, so a cold
-                    # key raises at the first plain launch.
-                    from collections import deque
-
-                    from quack.cache.async_compile import (
-                        CompilePending,
-                        pool_scope,
-                        suppress_pool,
-                    )
-
-                    bench_start = time.time()
-                    verbose = os.getenv(f"{PACKAGE_NAME.upper()}_PRINT_AUTOTUNING", None) == "1"
-                    has_hooks = self.pre_hook is not None or self.post_hook is not None
-                    timings = {}
-                    _MAX_ATTEMPTS = 20
-                    try:
-                        _gpu_warmup()
-                        # Pre-allocate cloned (args, kwargs) sets once per
-                        # shape; the same sets are reused across all configs
-                        # to avoid ~400x re-cloning. Skipped when hooks are
-                        # present or a custom do_bench was supplied (legacy
-                        # fallback in _bench).
-                        if self._do_bench is None and not has_hooks:
-                            try:
-                                n_buffers = _pick_l2_rotate_count(args, kwargs)
-                                arg_sets, kwarg_sets = _clone_l2_rotate_inputs(
-                                    args, kwargs, n_buffers
-                                )
-                                self._l2_cold_arg_sets = arg_sets
-                                self._l2_cold_kwarg_sets = kwarg_sets
-                            except (RuntimeError, MemoryError):
-                                # Cloning failed (likely OOM at extreme N);
-                                # legacy do_bench path will be used by _bench.
-                                self._l2_cold_arg_sets = None
-                                self._l2_cold_kwarg_sets = None
-                        else:
-                            self._l2_cold_arg_sets = None
-                            self._l2_cold_kwarg_sets = None
-
-                        with pool_scope() as pool:
-                            queue = deque(pruned_configs)
-                            awaiting = {}  # id(config) -> sha
-                            attempts = {}  # id(config) -> int
-                            deadline = {}  # id(config) -> wedge deadline
-                            spins = 0
-                            while queue:
-                                config = queue.popleft()
-                                sha = awaiting.get(id(config))
-                                wedged = sha is not None and time.monotonic() > deadline[id(config)]
-                                if sha is not None and not wedged:
-                                    state, _ = pool.poll(sha)
-                                    if state == "pending":
-                                        queue.append(config)
-                                        spins += 1
-                                        if spins >= len(queue):
-                                            time.sleep(0.05)
-                                            spins = 0
-                                        continue
-                                spins = 0
-                                n = attempts.get(id(config), 0) + 1
-                                attempts[id(config)] = n
-                                try:
-                                    if wedged or n > _MAX_ATTEMPTS:
-                                        # Wedged pool: compile in-process so
-                                        # the sweep always terminates.
-                                        with suppress_pool():
-                                            timings[config] = self._bench(
-                                                *args, config=config, **kwargs
-                                            )
-                                    else:
-                                        timings[config] = self._bench(
-                                            *args, config=config, **kwargs
-                                        )
-                                except CompilePending as e:
-                                    awaiting[id(config)] = e.sha
-                                    deadline.setdefault(
-                                        id(config),
-                                        time.monotonic() + _POOL_WEDGE_TIMEOUT_S,
-                                    )
-                                    queue.append(config)
-                    finally:
-                        # Free L2-cold sets before persisting the cache so the
-                        # user's subsequent .fn(...) call has full HBM.
-                        self._l2_cold_arg_sets = None
-                        self._l2_cold_kwarg_sets = None
-                    bench_end = time.time()
-                    if verbose:
-                        for config, time_ in timings.items():
-                            print(f"[{config}] -> {time_[0]:.3f}ms")
-                    # Surface bench failures (configs returning inf timings)
-                    # so smem-overflow / launch errors aren't silently masked.
-                    n_failed = sum(1 for t in timings.values() if t[0] == float("inf"))
-                    if n_failed:
-                        print(
-                            f"quack autotune: {n_failed}/{len(timings)} configs "
-                            f"failed for {self.fn.__name__}{key}; "
-                            f"set {PACKAGE_NAME.upper()}_PRINT_AUTOTUNING=1 for details",
-                            file=sys.stderr,
-                        )
-                    self.bench_time = bench_end - bench_start
-                    self.cache[key] = builtins.min(timings, key=timings.get)
-                    self.configs_timings = timings
-
-                if self.cache_results:
-                    self.check_disk_cache(key, pruned_configs, benchmark)
-                else:
-                    benchmark()
-
-            config = self.cache[key]
-        else:
-            config = self.configs[0]
+        try:
+            config = self.resolve(args, kwargs)
+        except TuningUnavailable:
+            if self.fallback is None:
+                raise
+            config = self.fallback
+        # Outside the lock, sweep guards and exception handler: in particular
+        # no traceback retains the private inputs when the real launch starts.
         self.best_config = config
-        # Cheap flag first: the getenv (plus its f-string) is measurable on the
-        # per-call cache-hit path.
-        if not used_cached_result and (
-            os.getenv(f"{PACKAGE_NAME.upper()}_PRINT_AUTOTUNING", None) == "1"
-        ):
-            print(
-                f"{PACKAGE_NAME} autotuning for function {self.fn.__name__} finished after "
-                f"{self.bench_time:.2f}s; best config selected: {self.best_config};"
-            )
-        ret = self.fn(*args, **kwargs, **config.all_kwargs())
-        self.nargs = None
-        return ret
+        return self.fn(*args, **kwargs, **config.all_kwargs())
 
-    def prune_configs(self, kwargs: Dict) -> List[Any]:
-        pruned_configs = self.configs
+    def resolve(self, args, kwargs):
+        """Select an AutotuneConfig without launching it on the caller's inputs."""
+        if len(self.configs) == 1:
+            return self.configs[0]
+        # Cache-hit fast path: build the key straight from args/kwargs —
+        # this runs on EVERY tuned call, so no dict merges and no str()
+        # formatting (together measured ~26us/call for a medium GEMM's arg
+        # list). Plain-value tuples; stringified only when persisted to
+        # the disk cache. Only extra_key_fn needs a merged dict on hits.
+        key = []
+        for k, pos in self._key_positions:
+            if k in kwargs:
+                key.append(kwargs[k])
+            elif 0 <= pos < len(args):
+                key.append(args[pos])
+        arg_names = self.arg_names
+        # Stamp compute capability once on the first CUDA tensor across
+        # args/kwargs (callers may pass all tensors as kwargs): self.cache
+        # is probed before prune_configs and disk caches can be shared across
+        # GPUs, while guarding with device keeps this hot loop cheap. The
+        # sweep also runs on that device.
+        device = None
+        for idx, arg in enumerate(args):
+            if isinstance(arg, Tensor):
+                if device is None and arg.is_cuda:
+                    device = arg.device
+                    key.append(get_device_capacity(device))
+                key.append(arg_names[idx] if idx < len(arg_names) else idx)
+                # tuple(arg.shape), not arg.shape: torch.Size would change the
+                # str() of the key and invalidate on-disk autotune caches.
+                key.append(tuple(arg.shape))
+                # If stride != 0, 1, we just cache it as 2 (strides are never negative)
+                key.append(tuple([s if s < 2 else 2 for s in arg.stride()]))
+                key.append(arg.dtype)
+        # Include tensors accepted via **kwargs too (e.g. epilogue operands).
+        for name, arg in kwargs.items():
+            if isinstance(arg, Tensor):
+                if device is None and arg.is_cuda:
+                    device = arg.device
+                    key.append(get_device_capacity(device))
+                key.append(name)
+                key.append(tuple(arg.shape))
+                key.append(tuple([s if s < 2 else 2 for s in arg.stride()]))
+                key.append(arg.dtype)
+        if self.extra_key_fn is not None:
+            key.append(self.extra_key_fn(dict(zip(arg_names, args)) | kwargs))
+        key = tuple(key)
+        config = self.cache.get(key)
+        if config is not None:
+            return config
+        return self._resolve_miss(key, device, args, kwargs)
+
+    def prune_configs(self, named, kwargs):
+        configs = self.configs
         if self.early_config_prune:
-            pruned_configs = self.early_config_prune(self.configs, self.nargs, **kwargs)
-        if self.perf_model:
-            top_k = self.configs_top_k
-            if isinstance(top_k, float) and top_k <= 1.0:
-                top_k = int(len(self.configs) * top_k)
-            elif not isinstance(top_k, int):
-                # Slice index must be an integer
-                raise TypeError(
-                    "Error while pruning configs, top_k must be either 1) a float <= 1.0 or 2) an int"
-                )
+            configs = self.early_config_prune(configs, named, **kwargs)
+        if not self.perf_model:
+            return configs
 
-            if len(pruned_configs) > top_k:
-                est_timing = {
-                    config: self.perf_model(
-                        **self.nargs,
-                        **kwargs,
-                        **config.all_kwargs(),
-                    )
-                    for config in pruned_configs
-                }
-                pruned_configs = sorted(est_timing.keys(), key=lambda x: est_timing[x])[:top_k]
-        return pruned_configs
+        top_k = self.configs_top_k
+        if isinstance(top_k, float) and top_k <= 1.0:
+            top_k = int(len(self.configs) * top_k)
+        elif not isinstance(top_k, int):
+            raise TypeError("top_k must be a fraction <= 1.0 or an integer")
+        if len(configs) <= top_k:
+            return configs
+
+        def estimate(config):
+            return self.perf_model(**named, **kwargs, **config.all_kwargs())
+
+        return sorted(configs, key=estimate)[:top_k]
 
 
 class AutotuneConfig:
@@ -508,10 +469,7 @@ class AutotuneConfig:
         return self.kwargs
 
     def __str__(self):
-        res = []
-        for k, v in self.kwargs.items():
-            res.append(f"{k}: {v}")
-        return ", ".join(res)
+        return ", ".join(f"{k}: {v}" for k, v in self.kwargs.items())
 
     def __hash__(self):
         return hash(tuple(self.all_kwargs().items()))
@@ -523,31 +481,29 @@ class AutotuneConfig:
 
 
 def autotune(
-    configs, key=None, prune_configs_by=None, restore_value=None, do_bench=None, cache_results=True
+    configs,
+    key=None,
+    prune_configs_by=None,
+    restore_value=None,
+    do_bench=None,
+    cache_results=True,
+    extra_key_fn=None,
+    fallback=None,
 ):
-    f"""
-    Decorator for auto-tuning a function function.
+    """Tune on private copies of explicit tensor arguments.
 
-    .. highlight:: python
+    Key on tensor metadata, the scalar names in ``key``, and optionally
+    ``extra_key_fn(named_args)``. The pruner can supply ``early_config_prune``,
+    a ``perf_model``, and ``top_k`` (count or fraction of the full space).
 
-    If the environment variable :code:`{PACKAGE_NAME.upper()}_PRINT_AUTOTUNING` is set to
-    :code:`"1"`, we will print a message to stdout after autotuning each
-    kernel, including the time spent autotuning and the best configuration.
+    By default, time rotating CUDA graphs. Trials must be safe to replay:
+    don't capture mutable inputs in closures or opaque objects. A custom
+    ``do_bench(fn, quantiles=...)`` or ``restore_value`` uses one private set
+    instead, resetting the named tensors before each timed invocation.
 
-    :param configs: a list of :code:`AutotuneConfig` objects
-    :type configs: list[AutotuneConfig]
-    :param key: a list of argument names whose change in value will trigger the evaluation of all provided configs.
-    :type key: list[str]
-    :param prune_configs_by: a dict of functions that are used to prune configs, fields:
-        'perf_model': performance model used to predicate running time with different configs, returns running time
-        'top_k': number of configs to bench
-        'early_config_prune'(optional): a function used to do early prune (eg, num_stages). It takes configs:List[Config] as its input, and returns pruned configs.
-    :param restore_value: a list of argument names whose value will be restored after evaluating any configs.
-    :type restore_value: list[str]
-    :param do_bench: a benchmark function to measure the time of each run.
-    :type do_bench: lambda fn, quantiles
-    :param cache_results: whether to cache autotune timings to disk.  Defaults to False.
-    "type cache_results: bool
+    Set ``cache_results=False`` to opt out of disk caching, or
+    ``QUACK_PRINT_AUTOTUNING=1`` to log measurements. ``fallback`` is an optional
+    AutotuneConfig to execute if tuning runs out of memory.
     """
 
     if key is None:
@@ -562,6 +518,8 @@ def autotune(
             prune_configs_by=prune_configs_by,
             do_bench=do_bench,
             cache_results=cache_results,
+            extra_key_fn=extra_key_fn,
+            fallback=fallback,
         )
 
     return decorator

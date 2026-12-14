@@ -40,70 +40,63 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import fcntl
 import importlib
 import os
 import pickle
+import sys
+import threading
+import time
 from concurrent.futures import Future, ProcessPoolExecutor
 from multiprocessing import get_context
 from typing import NamedTuple, Optional
 
+import cloudpickle
 
-class PoolPayload(NamedTuple):
-    """Out-of-band worker setup attached to a stable jit-cache argument.
+from quack.cache.disk import flock_held_exclusively as _flock_held_exclusively
 
-    ``identity`` commits the payload's semantics without putting the generally
-    non-deterministic serialized bytes in the persistent cache key. The
-    installer must validate it before making the payload visible to the
-    compile function.
+
+class Fallback(NamedTuple):
+    """One kernel that an active pool should have compiled and did not.
+
+    Compiled in-process instead (the slow, serial path), ``reason``:
+    ``unshippable`` (the key could not be sent to a worker), ``worker_failed``
+    (the worker raised or died), ``missing_object`` (the worker reported
+    success but its ``.o`` is absent or unloadable), ``suppressed`` (the
+    caller gave up on the pool: max attempts / wedge).
+
+    Or compiled by nobody, ``reason`` ``never_built``: the worker failed and
+    the caller's retry got by without asking for this kernel again (see
+    :meth:`CompilePool.orphaned`). The request and the retry disagree about
+    which kernel is needed, e.g. one kernel under two disk keys.
     """
 
-    installer_module: str
-    installer_qualname: str
-    identity: str
-    data: bytes
+    sha: str
+    qualname: str
+    reason: str
+    detail: str
+    seconds: float  # wall time of the in-process compile
 
 
-def _collect_pool_payloads(obj, out: list[PoolPayload]) -> None:
-    """Walk nested tuples collecting ``__quack_pool_payload__`` side-channel
-    payloads the worker must install before compiling (e.g. shipping a
-    process-local epilogue definition by value). A provider raising means the
-    key cannot be shipped — the caller falls back to in-process compile."""
-    provider = getattr(obj, "__quack_pool_payload__", None)
-    if provider is not None:
-        payload = provider()
-        if payload is not None:
-            if not isinstance(payload, PoolPayload):
-                raise TypeError(
-                    f"{type(obj).__name__}.__quack_pool_payload__() must return PoolPayload or None"
-                )
-            out.append(payload)
-        return
-    if isinstance(obj, tuple):
-        for item in obj:
-            _collect_pool_payloads(item, out)
+# Process-wide log of fallbacks, drained by whoever attributes them (the
+# pytest plugin: per test). Bounded by the number of distinct keys.
+_fallbacks: list[Fallback] = []
 
 
-def _flock_held_exclusively(lock_path: str) -> bool:
-    """True if some process currently holds the flock exclusively.
+def record_fallback(sha: str, qualname: str, reason: str, detail: str, seconds: float) -> None:
+    _fallbacks.append(Fallback(sha, qualname, reason, detail, seconds))
 
-    Used to detect "another process is compiling this key right now" so the
-    consumer defers instead of submitting a duplicate compile to its own
-    pool (a duplicate would occupy a pool slot blocked on the same flock).
-    """
-    try:
-        fd = os.open(lock_path, os.O_RDONLY | os.O_CREAT)
-    except OSError:
-        return False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            return False
-        except OSError:
-            return True
-    finally:
-        os.close(fd)
+
+def drain_fallbacks() -> list[Fallback]:
+    out = _fallbacks[:]
+    _fallbacks.clear()
+    return out
+
+
+def pool_bypass_reason() -> Optional[str]:
+    """Why a pool that exists is not being used for this call, else None."""
+    if _pool_suppressed() and _current_pool() is not None:
+        return "suppressed"
+    return None
 
 
 class CompilePending(BaseException):
@@ -168,40 +161,6 @@ def _detect_arch_env() -> tuple[Optional[str], Optional[str]]:
     return quack_arch, cute_arch
 
 
-def _install_gpu_blind_device_attrs() -> None:
-    """Serve the DSL's one TRACE-time driver query from its own static table.
-
-    ``cute.compile`` is driver-free except for one path:
-    ``cutlass_dsl.cutlass._generate_kernel_attrs`` calls
-    ``cuDeviceGetAttribute(MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)`` when the
-    launch sets ``min_blocks_per_mp > 1`` without an explicit
-    ``preferred_smem_carveout`` (occupancy-bound kernels, e.g. the W4
-    small-N decode configs) — in a GPU-blind worker that raises
-    ``CUDA_ERROR_NOT_INITIALIZED`` and the key falls back to an in-process
-    compile. Answer it from the DSL's static per-arch capacity table
-    instead: SM total = per-CTA capacity + the 1 KiB reserved slice
-    (233472 on sm_90, verified against the driver), keyed by the pinned
-    ``CUTE_DSL_ARCH`` — so worker ``.o`` files stay bit-identical to
-    in-process compiles for the target arch. Any other attribute keeps the
-    original driver path (fails in the worker, consumer falls back, as
-    designed); an arch outside the table raises ValueError, which fails the
-    worker the same way."""
-    from cutlass.base_dsl.runtime import cuda as cuda_helpers
-    from cutlass.utils import get_smem_capacity_in_bytes
-
-    smem_attr = cuda_helpers.cuda.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR
-    orig = cuda_helpers.get_device_attribute
-
-    def get_device_attribute(attribute, device_id: int = 0):
-        if attribute == smem_attr:
-            sm = os.environ.get("CUTE_DSL_ARCH", "").removesuffix("a")
-            capacity = get_smem_capacity_in_bytes(sm)
-            return capacity + 1024  # per-CTA capacity + reserved = SM total
-        return orig(attribute, device_id)
-
-    cuda_helpers.get_device_attribute = get_device_attribute
-
-
 def _pin_dsl_arch(cute_dsl_arch: Optional[str]) -> None:
     """Force the ptxas target onto the already-built DSL singleton.
 
@@ -245,15 +204,8 @@ def _pool_initializer(quack_arch: Optional[str], cute_dsl_arch: Optional[str]):
     # way, it is idempotent.
     _pin_dsl_arch(cute_dsl_arch)
 
-    if quack_arch is not None:
-        # GPU-blind: the driver can never answer, so the one trace-time
-        # device query must come from the static arch table.
-        _install_gpu_blind_device_attrs()
 
-
-def _pool_worker(
-    mod_name: str, qualname: str, key_b64: str, o_path: str, payloads_b64: str = ""
-) -> Optional[str]:
+def _pool_worker(mod_name: str, qualname: str, key_b64: str, o_path: str) -> Optional[str]:
     """Compile one key. Returns None on success, error string on failure."""
     try:
         # Honor the submitter's cache root: the jit_cache wrapper recomputes
@@ -265,18 +217,17 @@ def _pool_worker(
         import quack.cache as _state
 
         _state.CACHE_DIR = os.path.dirname(os.path.dirname(o_path))
-        if payloads_b64:
-            # Side-channel payloads (``__quack_pool_payload__``): install
-            # process-local definitions before the compile fn resolves them.
-            for payload in pickle.loads(base64.b64decode(payloads_b64)):
-                installer = importlib.import_module(payload.installer_module)
-                for part in payload.installer_qualname.split("."):
-                    installer = getattr(installer, part)
-                installer(payload.identity, payload.data)
         obj = importlib.import_module(mod_name)
         for part in qualname.split("."):
             obj = getattr(obj, part)
         args, kwargs = pickle.loads(base64.b64decode(key_b64))
+        # A worker is asked for each disk key once, so the wrapper's in-memory
+        # cache can only ever answer for a DIFFERENT disk key: arguments that
+        # compare equal but pickle differently (an IntEnum and its int) share
+        # an in-memory entry and not a sha. Such a hit returns without
+        # exporting, and the request fails with no .o. Emptying it also drops
+        # the compiled kernels a long-lived worker would otherwise hold.
+        getattr(obj, "cache", {}).clear()
         obj(*args, **kwargs)  # jit_cache wrapper: compiles + exports .o
         if not os.path.exists(o_path):
             return "compile succeeded but .o was not exported"
@@ -293,7 +244,12 @@ def _pool_worker(
         return f"{type(e).__name__}: {e} [worker: {tail[-600:]}]"
 
 
-def _make_executor(jobs: int) -> ProcessPoolExecutor:
+def _start_method() -> str:
+    default_start = "spawn" if sys.platform == "win32" else "forkserver"
+    return os.environ.get("QUACK_ASYNC_COMPILE_START", default_start)
+
+
+def _make_executor(jobs: int, start_method: Optional[str] = None) -> ProcessPoolExecutor:
     """Build a compile-worker executor (Inductor-style forkserver sidecar).
 
     Forkserver + preload: one sidecar process pays the ~13 s torch/cutlass
@@ -302,7 +258,7 @@ def _make_executor(jobs: int) -> ProcessPoolExecutor:
     test pool, the autotuner's) fork from the same warm sidecar. Opt out
     with QUACK_ASYNC_COMPILE_START=spawn.
     """
-    start_method = os.environ.get("QUACK_ASYNC_COMPILE_START", "forkserver")
+    start_method = start_method or _start_method()
     ctx = get_context(start_method)
     if start_method == "forkserver":
         ctx.set_forkserver_preload(["quack.cache._pool_preload"])
@@ -327,8 +283,9 @@ def get_shared_executor() -> ProcessPoolExecutor:
     *defer-on-miss* behavior of jit_cache, not access to compile workers.
     """
     global _shared_executor
-    if _active_pool is not None:
-        return _active_pool._executor
+    pool = _current_pool()
+    if pool is not None:
+        return pool._executor
     if _shared_executor is None:
         import atexit
 
@@ -347,8 +304,9 @@ def _neutral_main():
     ``Process.start()`` captures preparation data from ``sys.modules['__main__']``:
     for a path-based script the *child* re-runs the whole file via
     ``runpy.run_path`` (so pickles referencing ``__main__`` resolve). Our
-    tasks never reference ``__main__`` — they resolve everything by module
-    name — and a user script that, say, builds CUDA tensors at import time
+    tasks never reference ``__main__`` — the compile function is resolved by
+    module name, and arguments defined in ``__main__`` travel by value
+    (cloudpickle) — and a user script that, say, builds CUDA tensors at import time
     would kill every worker at spawn with "Cannot re-initialize CUDA in
     forked subprocess". Executor workers are spawned synchronously inside
     ``executor.submit`` (``_adjust_process_count``), so masking ``__main__``
@@ -380,7 +338,12 @@ class CompilePool:
 
     def __init__(self, jobs: Optional[int] = None, executor: Optional[ProcessPoolExecutor] = None):
         self._own_executor = executor is None
-        self._executor = executor if executor is not None else _make_executor(jobs)
+        # How our own executor starts workers (None: a shared executor, built
+        # elsewhere); prewarm() branches on it, not on the live env.
+        self._start_method = _start_method() if executor is None else None
+        if executor is None:
+            executor = _make_executor(jobs, self._start_method)
+        self._executor = executor
         self._futures: dict[str, Future] = {}
         # Keys being compiled by *another process* (e.g. a different xdist
         # worker's pool), detected via the per-key flock. We defer on them
@@ -388,6 +351,12 @@ class CompilePool:
         # sha -> (o_path, lock_path)
         self._external: dict[str, tuple[str, str]] = {}
         self.n_submitted = 0
+        self._requests: dict[str, tuple[str, str]] = {}  # sha -> (qualname, o_path)
+        # shas whose failure a consumer has seen: jit_cache then compiles
+        # in-process, which surfaces the real error or records a Fallback
+        self.noticed: set[str] = set()
+        # sha -> why submit() refused the key (it then compiles in-process)
+        self.refused: dict[str, str] = {}
 
     def mark_external(self, sha: str, o_path: str, lock_path: str) -> None:
         """Record that some other process is compiling ``sha`` right now."""
@@ -395,51 +364,54 @@ class CompilePool:
             self._external[sha] = (str(o_path), str(lock_path))
 
     def prewarm(self) -> None:
-        """Start the sidecar + first worker now, off the critical path.
+        """Start the sidecar now, off the critical path.
 
-        Same idea as Inductor's ``warm_pool()``: the forkserver's ~13 s
-        torch/cutlass preload import starts at the first ``Process`` spawn,
-        which is lazy (first submit). Submitting a no-op at session setup
-        overlaps that import with pytest collection and the leading warm
-        tests instead of the first cold compile.
+        Same idea as Inductor's ``warm_pool()``: the forkserver's torch/cutlass
+        preload import otherwise starts at the first ``Process`` spawn, which
+        is lazy (first submit). Starting the server returns at once and its
+        import overlaps pytest collection and the leading warm tests instead
+        of the first cold compile. Forking a worker here instead (a no-op
+        submit) would block this call until the preload finishes (3-4 s, in
+        every process that activates a pool). Under ``spawn``, or for a
+        shared executor built elsewhere, a no-op submit starts the first
+        worker instead.
         """
         with _neutral_main():
-            self._executor.submit(os.getpid)
+            if self._start_method == "forkserver":
+                from multiprocessing import forkserver
 
-    def submit_raw(
-        self, sha: str, mod: str, qualname: str, key_b64: str, o_path: str, payloads_b64: str = ""
-    ) -> None:
+                forkserver.ensure_running()
+            else:
+                self._executor.submit(os.getpid)
+
+    def submit_raw(self, sha: str, mod: str, qualname: str, key_b64: str, o_path: str) -> None:
         if sha in self._futures:
             return
         with _neutral_main():
-            self._futures[sha] = self._executor.submit(
-                _pool_worker, mod, qualname, key_b64, o_path, payloads_b64
-            )
+            self._futures[sha] = self._executor.submit(_pool_worker, mod, qualname, key_b64, o_path)
+        self._requests[sha] = (qualname, o_path)
         self.n_submitted += 1
 
     def submit(self, sha: str, fn, args: tuple, kwargs: dict, o_path) -> bool:
-        """Submit a live jit_cache miss. Returns False if the key can't be
-        shipped to a subprocess (unpicklable args, ``<locals>`` qualname,
-        fn defined in ``__main__``, unserializable process-local payloads) —
-        the caller should compile in-process instead."""
+        """Submit a live jit_cache miss. Returns False if the request can't
+        be shipped to a subprocess (``<locals>`` qualname, fn defined in
+        ``__main__``, arguments that do not pickle) — the caller should
+        compile in-process instead.
+
+        The arguments go by value (cloudpickle), so an epilogue or transform
+        mod among them reaches the worker as itself, wherever it is defined."""
         if sha in self._futures:
             return True
         if "<locals>" in fn.__qualname__ or fn.__module__ == "__main__":
             # Not resolvable by module+qualname in a worker; compile in-process.
+            self.refused[sha] = f"{fn.__module__}.{fn.__qualname__} is not importable by a worker"
             return False
         try:
-            payloads: list = []
-            _collect_pool_payloads(args, payloads)
-            _collect_pool_payloads(tuple(kwargs.values()), payloads)
-            key_b64 = base64.b64encode(pickle.dumps((args, kwargs))).decode("ascii")
-            payloads_b64 = (
-                base64.b64encode(pickle.dumps(list(dict.fromkeys(payloads)))).decode("ascii")
-                if payloads
-                else ""
-            )
-        except Exception:
+            key_b64 = base64.b64encode(cloudpickle.dumps((args, kwargs))).decode("ascii")
+        except Exception as e:
+            self.refused[sha] = f"cannot serialize the arguments: {type(e).__name__}: {e}"[:800]
             return False
-        self.submit_raw(sha, fn.__module__, fn.__qualname__, key_b64, str(o_path), payloads_b64)
+        self.submit_raw(sha, fn.__module__, fn.__qualname__, key_b64, str(o_path))
         return True
 
     def poll(self, sha: str) -> tuple[str, Optional[str]]:
@@ -467,6 +439,24 @@ class CompilePool:
             err = f"pool worker died: {type(e).__name__}: {e}"
         return ("done", None) if err is None else ("failed", err)
 
+    def orphaned(self, sha: str) -> Optional[tuple[str, str]]:
+        """``(compile fn, worker error)`` if this request failed and nothing
+        built the kernel afterwards: no ``.o`` exists, and no consumer came
+        back to compile it in-process. Else None.
+
+        A failed request is normally followed by its consumer's retry, which
+        lands in jit_cache again and compiles in-process: the real error
+        surfaces there (a test that expects the rejection passes), or a
+        Fallback is recorded. A consumer that waited for the kernel and then
+        finished without it was served some other way, which means the
+        request was for a kernel nobody needed under that key."""
+        request = self._requests.get(sha)
+        if request is None or sha in self.noticed:
+            return None
+        state, err = self.poll(sha)
+        qualname, o_path = request
+        return (qualname, err) if state == "failed" and not os.path.exists(o_path) else None
+
     def stats(self) -> dict:
         done = sum(1 for f in self._futures.values() if f.done())
         errors = []
@@ -484,6 +474,45 @@ class CompilePool:
             "errors": errors,
         }
 
+    def wait(
+        self, sha: str, timeout: float = 180.0, queue_timeout: float = 600.0
+    ) -> tuple[str, Optional[str]]:
+        """Bound queueing separately from time spent compiling under the key's lock.
+
+        A ProcessPoolExecutor future can be 'running' while still queued.
+        A foreign compiler can also release the lock while we are queued.
+        """
+        if sha in self._external:
+            lock_path = self._external[sha][1]
+        elif sha in self._requests:
+            lock_path = os.path.splitext(self._requests[sha][1])[0] + ".lock"
+        else:
+            lock_path = None
+        queued_at = time.monotonic()
+        compiling_at = None
+        while True:
+            state, err = self.poll(sha)
+            if state != "pending":
+                return state, err
+            now = time.monotonic()
+            if lock_path is None or _flock_held_exclusively(lock_path):
+                if compiling_at is None:
+                    compiling_at = now
+                if now - compiling_at >= timeout:
+                    return "failed", f"pool timed out: {sha[:12]} still compiling after {timeout}s"
+            else:
+                if compiling_at is not None:
+                    # A foreign holder released the lock while our job was
+                    # queued. Its compile time isn't our queue time.
+                    compiling_at = None
+                    queued_at = now
+                if now - queued_at >= queue_timeout:
+                    return (
+                        "failed",
+                        f"pool timed out: {sha[:12]} not started after {queue_timeout}s",
+                    )
+            time.sleep(0.05)
+
     def shutdown(self) -> None:
         if self._own_executor:
             self._executor.shutdown(wait=False, cancel_futures=True)
@@ -495,25 +524,63 @@ class CompilePool:
 # --- module-level active pool -----------------------------------------------
 
 _active_pool: Optional[CompilePool] = None
-_suppress_depth = 0
+_session_suppressed = False
+_wait_tls = threading.local()
 
 
-class suppress_pool:
-    """Context manager: make :func:`get_active_pool` return None inside.
+def _current_pool() -> Optional[CompilePool]:
+    return _active_pool if _active_pool is not None else getattr(_wait_tls, "pool", None)
 
-    Used by the test runner for a deferred test's final attempt: compile
-    in-process (blocking) so a key that never completes in the pool still
-    produces a real result or a real traceback instead of deferring forever.
+
+def should_wait_pool() -> bool:
+    """True inside :class:`wait_pool` (e.g. opaque Python ``custom_op`` bodies)."""
+    return getattr(_wait_tls, "depth", 0) > 0
+
+
+class wait_pool:
+    """Context manager: submit cold misses to the active pool and wait for their
+    ``.o`` right inside ``jit_cache`` instead of raising :class:`CompilePending`.
+
+    Used at opaque Python ``torch.library.custom_op`` boundaries so C++ dispatch
+    shims such as Inductor's ``cpp_wrapper`` (``aoti_torch_call_dispatcher``)
+    never see ``CompilePending(BaseException)`` and convert it into ``RuntimeError``.
+    Preserves ``--async-compile-strict`` (still compiles in the pool), normal
+    ``.o`` loading, and worker-failure / stall fallbacks.
     """
 
     def __enter__(self):
-        global _suppress_depth
-        _suppress_depth += 1
+        _wait_tls.depth = getattr(_wait_tls, "depth", 0) + 1
         return self
 
     def __exit__(self, *exc):
-        global _suppress_depth
-        _suppress_depth -= 1
+        _wait_tls.depth = max(0, getattr(_wait_tls, "depth", 0) - 1)
+
+
+def _pool_suppressed():
+    return _session_suppressed or getattr(_wait_tls, "suppressed", False)
+
+
+@contextlib.contextmanager
+def suppress_pool(*, session=False):
+    """Retry one sweep locally, or a whole pytest attempt including its threads.
+
+    Only the pytest session owner should request session-wide suppression.
+    """
+    global _session_suppressed
+    if session:
+        previous = _session_suppressed
+        _session_suppressed = True
+        try:
+            yield
+        finally:
+            _session_suppressed = previous
+    else:
+        previous = getattr(_wait_tls, "suppressed", False)
+        _wait_tls.suppressed = True
+        try:
+            yield
+        finally:
+            _wait_tls.suppressed = previous
 
 
 def activate(jobs: int) -> CompilePool:
@@ -533,7 +600,7 @@ def deactivate() -> None:
 
 
 def get_active_pool() -> Optional[CompilePool]:
-    return None if _suppress_depth > 0 else _active_pool
+    return None if _pool_suppressed() else _current_pool()
 
 
 @contextlib.contextmanager
@@ -541,24 +608,29 @@ def pool_scope():
     """Activate a compile pool for the duration of the block.
 
     Reuses the globally active pool when one exists (e.g. the pytest
-    ``--async-compile`` session pool); otherwise activates a temporary pool
-    backed by the shared executor and deactivates it on exit — so
+    ``--async-compile`` session pool); otherwise activates a thread-local
+    pool backed by the shared executor and deactivates it on exit — so
     ``CompilePending`` can only escape into code inside the block, never
     into unrelated user code paths.
 
     This is how the autotuner overlaps candidate-config compilation with
     benchmarking: the bench loop runs inside ``pool_scope()``, catches
     ``CompilePending`` per config, and retries a config once its ``.o``
-    lands (see ``Autotuner.__call__``).
+    lands (see ``quack.autotuner._run_candidates``).
     """
-    global _active_pool
-    if _active_pool is not None:
-        yield _active_pool
-        return
-    pool = CompilePool(executor=get_shared_executor())
-    _active_pool = pool
+    prev_wait = getattr(_wait_tls, "depth", 0)
+    _wait_tls.depth = 0
     try:
-        yield pool
+        pool = _current_pool()
+        if pool is not None:
+            yield pool
+            return
+        pool = CompilePool(executor=get_shared_executor())
+        _wait_tls.pool = pool
+        try:
+            yield pool
+        finally:
+            del _wait_tls.pool
+            pool.shutdown()
     finally:
-        _active_pool = None
-        pool.shutdown()
+        _wait_tls.depth = prev_wait

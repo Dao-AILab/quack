@@ -1,4 +1,5 @@
 # Copyright (c) 2025, Tri Dao
+from contextlib import nullcontext
 from functools import partial
 
 import torch
@@ -26,6 +27,16 @@ def linear_fwd_convert_type(*tensors):
     if torch.is_autocast_enabled():
         tensors = tuple(t.to(dtype=autocast_dtype) for t in tensors)
     return tensors
+
+
+def _bwd_disable_autocast():
+    # Skip entering a redundant autocast(enabled=False) context when autocast is
+    # already off so non-AMP compiled backwards keep zero live context hooks.
+    return (
+        torch.amp.autocast("cuda", enabled=False)
+        if torch.is_autocast_enabled("cuda")
+        else nullcontext()
+    )
 
 
 def linear_fwd_postprocess(ctx, x, weight, weight_og, needs_x_w_grad):
@@ -182,7 +193,7 @@ class LinearFunc(torch.autograd.Function):
         """
         dout: (..., out_features)
         """
-        with torch.amp.autocast("cuda", enabled=False):
+        with _bwd_disable_autocast():
             ops = ctx.ops
             x, weight, weight_og = ctx.saved_tensors  # weight_og is None if not ctx.fuse_grad_accum
             batch_shape = dout.shape[:-1]
@@ -235,7 +246,7 @@ class LinearActFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout, *args):
-        with torch.amp.autocast("cuda", enabled=False):
+        with _bwd_disable_autocast():
             ops = ctx.ops
             x, weight, weight_og = ctx.saved_tensors
             batch_shape = dout.shape[:-1]
@@ -311,7 +322,7 @@ class DActLinearFunc(torch.autograd.Function):
         """
         dout: (..., out_features)
         """
-        with torch.amp.autocast("cuda", enabled=False):
+        with _bwd_disable_autocast():
             ops = ctx.ops
             # weight_og is None if not ctx.fuse_grad_accum
             preact, weight, weight_og = ctx.saved_tensors

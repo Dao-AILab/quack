@@ -3,18 +3,18 @@
 (nvfp4, int4, int4awq, mxfp4, mxfp8 — the strip rides the SFA aux operand),
 the qtip trellis family, and fn-authored packed formats.
 
-The roundtrip fixture (quantize -> the format's own offline repack -> GEMM ->
-compare against the format's own fp32 dequant reference) is the only thing
-pinning decode_k16 <-> prepare consistency — the framework never interprets
-the blob or the strip — so a NEW format gets correctness coverage by
-registering itself.
+The roundtrip tests check each participating format's prepare and decode_k16
+together: GEMM must match a matmul against the format's fp32 dequant reference.
+Large QTIP cases start from random valid trellis streams instead of running the
+Viterbi encoder. test_qtip_quantize_roundtrip covers the encoder end to end.
 """
 
 import pytest
 import torch
 
 from quack.blockscaled import nvfp4_utils as U
-from quack.operand_transform.formats import W4_FORMATS
+from quack.operand_transform.formats import DecodeFormat, Qtip, Qtip2, W4_FORMATS
+from quack.operand_transform.formats import qtip as Q
 from quack.cute_dsl_utils import get_device_capacity
 from quack.gemm_w4 import gemm_w4a16
 from quack.operand_transform import PackedInput, a_transform
@@ -34,34 +34,66 @@ sm90_only = pytest.mark.skipif(_ARCH != 9, reason="W4A8 promote (int4sm) is SM90
 _ROUNDTRIP = [n for n, f in W4_FORMATS.items() if f.roundtrip and f.mma_dtype.width == 16]
 
 
+def _random_qtip_stream(fmt, n, k):
+    # Any byte string is a valid tail-biting stream. GEMM tests need not run
+    # the offline 2^16-state Viterbi encoder, especially on async-compile retries.
+    shape = (n // 64, k // fmt.tile_k, 128, fmt.tile_k // 4)
+    return torch.randint(0, 256, shape, device="cuda", dtype=torch.uint8)
+
+
+def _check_format_gemm(fmt, act, q, sf, n):
+    blob, sf_blob = fmt.prepare(q, sf)
+    out = gemm_w4a16(act, blob, sf_blob, wformat=fmt.name)
+    ref = act.float() @ fmt.dequant_reference(q, sf).t()
+    atol = ref.abs().max().item() * 2**-7 + 1e-5
+    torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
+
+
 @pytest.mark.parametrize("fmtname", _ROUNDTRIP)
 @pytest.mark.parametrize("m,n,k", [(16, 1024, 2048), (300, 2112, 4096)])
 def test_format_roundtrip(m, n, k, fmtname):
     fmt = W4_FORMATS[fmtname]
     torch.manual_seed(11)
     act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    if isinstance(fmt, (Qtip, Qtip2)):
+        q, sf = _random_qtip_stream(fmt, n, k), None
+    else:
+        w = torch.randn(n, k, device="cuda", dtype=torch.float32)
+        q, sf = fmt.quantize_reference(w)
+    _check_format_gemm(fmt, act, q, sf, n)
+
+
+@pytest.mark.parametrize("fmtname", ["qtip", "qtip2", "qtip2s"])
+def test_qtip_quantize_roundtrip(fmtname):
+    fmt = W4_FORMATS[fmtname]
+    torch.manual_seed(11)
+    n, k = 64, 2 * fmt.tile_k  # odd N tile count exercises padding in prepare
+    act = torch.randn(17, k, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(n, k, device="cuda", dtype=torch.float32)
     q, sf = fmt.quantize_reference(w)
-    blob, sf_blob = fmt.prepare(q, sf)
-    out = gemm_w4a16(act, blob, sf_blob, wformat=fmtname)
-    ref = act.float() @ fmt.dequant_reference(q, sf).t()
-    atol = ref.abs().max().item() * 2**-7 + 1e-5
-    torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
+    # Encode the same 256 sequences with an uneven last batch. Packing must
+    # not depend on where the Viterbi batches split.
+    if fmtname == "qtip":
+        batched, _ = Q.quantize_qtip_reference(w, batch_size=100)
+    else:
+        values = Q.qtip2s_state_values(w.device) if fmtname == "qtip2s" else None
+        batched, _ = Q.quantize_qtip2_reference(w, batch_size=100, tile_k=fmt.tile_k, values=values)
+    assert torch.equal(q, batched)
+    assert (fmt.dequant_reference(q, sf) - w).square().mean().item() < 0.01
+    _check_format_gemm(fmt, act, q, sf, n)
 
 
-@pytest.mark.parametrize("wformat,tile_k", [("qtip", 64), ("qtip2s", 64), ("qtip2", 128)])
-def test_gemm_qtip_decode_exactness(wformat, tile_k):
+@pytest.mark.parametrize("wformat", ["qtip", "qtip2s", "qtip2"])
+def test_gemm_qtip_decode_exactness(wformat):
     """Trellis decodes must be bit-exact vs the host reference: with one-hot
     activations the kernel output IS the decoded weight matrix. This pins the
     window extraction (incl. the tail-biting wrap into xw[0]) and the hash
-    math against blockscaled/qtip.py. Random streams exercise every
+    math against formats/qtip.py. Random streams exercise every
     window/wrap path without a Viterbi run; tile_k=128 (qtip2) runs the
     8-block-per-tile mainloop."""
     torch.manual_seed(12)
     n, k = 128, 256
-    blob = torch.randint(
-        0, 256, (n // 64, k // tile_k, 128, tile_k // 4), device="cuda", dtype=torch.uint8
-    )
+    blob = _random_qtip_stream(W4_FORMATS[wformat], n, k)
     act = torch.eye(k, device="cuda", dtype=torch.bfloat16)
     out = gemm_w4a16(act, blob, wformat=wformat)  # (K, N) = dequant(W)^T
     w_ref = W4_FORMATS[wformat].dequant_reference(blob, None).to(torch.bfloat16)
@@ -81,11 +113,10 @@ def test_gemm_w4a16_shapes(m, n, k):
     torch.manual_seed(3)
     act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     fmt = W4_FORMATS["qtip2s"]
-    w = torch.randn(n, k, device="cuda", dtype=torch.float32)
-    q, sf = fmt.quantize_reference(w)
-    blob, _ = fmt.prepare(q, sf)
+    q = _random_qtip_stream(fmt, n, k)
+    blob, _ = fmt.prepare(q, None)
     out = gemm_w4a16(act, blob, wformat="qtip2s")
-    ref = act.float() @ fmt.dequant_reference(q, sf).t()
+    ref = act.float() @ fmt.dequant_reference(q, None).t()
     atol = ref.abs().max().item() * 2**-7 + 1e-5
     torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
 
@@ -106,11 +137,10 @@ def test_gemm_w4a16_configs(tile_m, tile_n):
         pytest.skip("padded N not divisible by tile_m")
     act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     fmt = W4_FORMATS["qtip2s"]
-    w = torch.randn(n, k, device="cuda", dtype=torch.float32)
-    q, sf = fmt.quantize_reference(w)
-    blob, _ = fmt.prepare(q, sf)
+    q = _random_qtip_stream(fmt, n, k)
+    blob, _ = fmt.prepare(q, None)
     out = gemm_w4a16(act, blob, wformat="qtip2s", tile_m=tile_m, tile_n=tile_n)
-    ref = act.float() @ fmt.dequant_reference(q, sf).t()
+    ref = act.float() @ fmt.dequant_reference(q, None).t()
     atol = ref.abs().max().item() * 2**-7 + 1e-5
     torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
 
@@ -121,11 +151,10 @@ def test_gemm_w4a16_tensor_scale():
     m, n, k = 64, 512, 768
     act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     fmt = W4_FORMATS["qtip2s"]
-    w = torch.randn(n, k, device="cuda", dtype=torch.float32)
-    q, sf = fmt.quantize_reference(w)
-    blob, _ = fmt.prepare(q, sf)
+    q = _random_qtip_stream(fmt, n, k)
+    blob, _ = fmt.prepare(q, None)
     out = gemm_w4a16(act, blob, tensor_scale=0.03125, wformat="qtip2s")
-    ref = (act.float() @ fmt.dequant_reference(q, sf).t()) * 0.03125
+    ref = (act.float() @ fmt.dequant_reference(q, None).t()) * 0.03125
     atol = ref.abs().max().item() * 2**-7 + 1e-5
     torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
 
@@ -137,7 +166,7 @@ def test_gemm_w4a16_split_k(split_k):
     contribution, so split accumulation introduces no rounding."""
     torch.manual_seed(14)
     n, k = 128, 512
-    blob = torch.randint(0, 256, (n // 64, k // 64, 128, 16), device="cuda", dtype=torch.uint8)
+    blob = _random_qtip_stream(W4_FORMATS["qtip2s"], n, k)
     act = torch.eye(k, device="cuda", dtype=torch.bfloat16)
     out = gemm_w4a16(act, blob, wformat="qtip2s", split_k=split_k)
     w_ref = W4_FORMATS["qtip2s"].dequant_reference(blob, None).to(torch.bfloat16)
@@ -153,12 +182,11 @@ def test_gemm_w4a16_split_k_auto():
     torch.manual_seed(15)
     n, k = 4096, 4096
     fmt = W4_FORMATS["qtip2s"]
-    w = torch.randn(n, k, device="cuda", dtype=torch.float32)
-    q, sf = fmt.quantize_reference(w)
-    blob, _ = fmt.prepare(q, sf)
+    q = _random_qtip_stream(fmt, n, k)
+    blob, _ = fmt.prepare(q, None)
     act = torch.randn(4, k, device="cuda", dtype=torch.bfloat16)
     out_auto = gemm_w4a16(act, blob, wformat="qtip2s")  # auto -> 2
-    ref = act.float() @ fmt.dequant_reference(q, sf).t()
+    ref = act.float() @ fmt.dequant_reference(q, None).t()
     atol = ref.abs().max().item() * 2**-7 + 1e-5
     torch.testing.assert_close(out_auto[:, :n].float(), ref, atol=atol, rtol=1e-2)
 
@@ -224,6 +252,151 @@ def test_gemm_sf_split_k(split_k):
     out = gemm_w4a16(act, blob, sf_blob, wformat="nvfp4", split_k=split_k)
     w_ref = fmt.dequant_reference(q, sf).to(torch.bfloat16)
     assert torch.equal(out[:, :n], w_ref.t().contiguous())
+
+
+def _gemm_launch_grid(fn, trace_path):
+    """Launched CUDA grid (gx, gy, gz) of the single QuACK GEMM executed by fn().
+
+    Retries once if Kineto omits the kernel event under heavy CI load; returns
+    None if both captures miss so the caller can skip only the profiler check.
+    """
+    import json
+
+    for _ in range(2):
+        torch.cuda.synchronize()
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            fn()
+            torch.cuda.synchronize()
+        prof.export_chrome_trace(str(trace_path))
+        with open(trace_path) as f:
+            events = json.load(f)["traceEvents"]
+        grids = [
+            tuple(e["args"]["grid"])
+            for e in events
+            if e.get("cat") == "kernel"
+            and "grid" in e.get("args", {})
+            and "quack" in e.get("name", "").lower()
+            and "gemm" in e.get("name", "").lower()
+        ]
+        if grids:
+            assert len(grids) == 1, f"expected a single QuACK GEMM launch, got {grids}"
+            return grids[0]
+    return None
+
+
+@pytest.mark.parametrize(
+    "case,m,tile_n,cluster_n",
+    [
+        ("occ2_between_caps", 16, 16, 1),
+        ("occ2_capped", 16, 16, 1),
+        ("occ1_control", 16, 64, 1),
+        ("occ2_cluster_n2", 32, 16, 2),
+    ],
+)
+def test_occupancy2_persistent_grid_scales(case, m, tile_n, cluster_n, tmp_path):
+    """Occupancy-2 W4 decode kernels (tile_N <= 32, min_blocks_per_mp=2) must
+    scale their persistent grid cap by occupancy so 2 CTAs/SM actually launch,
+    while occupancy-1 kernels (tile_N > 32) remain capped at max_active_clusters."""
+    from quack.cute_dsl_utils import get_max_active_clusters
+
+    if cluster_n > 1 and _ARCH != 9:
+        pytest.skip("CTA clusters > 1x1x1 are SM90-only")
+    torch.empty(1, device="cuda")  # ensure live primary CUDA context before HardwareInfo query
+    mac = get_max_active_clusters(cluster_n)
+    if case == "occ2_between_caps":
+        # Strictly between mac and 2*mac for any mac >= 2 (and == 2*mac for mac == 1)
+        num_tiles_m = mac + max(1, mac // 2)
+        expected_grid = (1, 1, num_tiles_m)
+    elif case == "occ2_capped":
+        num_tiles_m = 2 * mac + max(1, mac // 2)
+        expected_grid = (1, 1, 2 * mac)
+    elif case == "occ1_control":
+        num_tiles_m = 2 * mac + max(1, mac // 2)
+        expected_grid = (1, 1, mac)
+    else:  # occ2_cluster_n2: m=32 -> 2 N-tiles = 1 cluster along N
+        num_tiles_m = 2 * mac + max(1, mac // 2)
+        expected_grid = (1, cluster_n, 2 * mac)
+
+    fmt = W4_FORMATS["qtip2s"]
+    k = 256
+    n = num_tiles_m * 64
+    torch.manual_seed(17)
+    act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    blob = torch.randint(0, 256, (num_tiles_m, k // 64, 128, 16), device="cuda", dtype=torch.uint8)
+    call = lambda: gemm_w4a16(
+        act,
+        blob,
+        wformat="qtip2s",
+        tile_m=64,
+        tile_n=tile_n,
+        cluster_n=cluster_n,
+        split_k=1,
+    )
+    out = call()
+    ref = act.float() @ fmt.dequant_reference(blob, None).t()
+    atol = ref.abs().max().item() * 2**-7 + 1e-5
+    torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
+
+    grid = _gemm_launch_grid(call, tmp_path / f"{case}.json")
+    if grid is None:
+        pytest.skip("profiler did not expose the QuACK GEMM grid")
+    assert grid == expected_grid, f"{case}: expected grid {expected_grid}, got {grid}"
+
+
+def test_occupancy2_split_k_one_wave_uses_sliced_workspace(monkeypatch):
+    """Occupancy-2 W4 split-K with mac < ntiles * split_k <= 2 * mac fits in one
+    resident wave and must allocate the sliced (split_k - 1) serial workspace."""
+    import quack.gemm_runtime.host as host
+    from quack.cute_dsl_utils import get_max_active_clusters
+
+    torch.empty(1, device="cuda")
+    mac = get_max_active_clusters(1)
+    split_k = 4
+    # Smallest tile count strictly above mac; fits in <= 2*mac whenever mac >= split_k.
+    num_tiles_m = mac // split_k + 1
+    if not (mac < num_tiles_m * split_k <= 2 * mac):
+        pytest.skip(f"no integer tile count in (mac, 2*mac] for mac={mac}, split_k={split_k}")
+
+    seen = []
+    orig_alloc = host.alloc_split_k_kernel_buffers
+
+    def spy(*args, **kwargs):
+        sem, ws = orig_alloc(*args, **kwargs)
+        seen.append((kwargs["max_resident_ctas"], ws.shape[0]))
+        return sem, ws
+
+    monkeypatch.setattr(host, "alloc_split_k_kernel_buffers", spy)
+    fmt = W4_FORMATS["qtip2s"]
+    m, k = 16, 512
+    n = num_tiles_m * 64
+    torch.manual_seed(18)
+    act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    blob = torch.randint(0, 256, (num_tiles_m, k // 64, 128, 16), device="cuda", dtype=torch.uint8)
+    out = gemm_w4a16(act, blob, wformat="qtip2s", tile_m=64, tile_n=16, split_k=split_k)
+    ref = act.float() @ fmt.dequant_reference(blob, None).t()
+    atol = ref.abs().max().item() * 2**-7 + 1e-5
+    torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
+
+    assert len(seen) == 1
+    max_resident_ctas, ws_elems = seen[0]
+    assert max_resident_ctas == 2 * mac
+    assert ws_elems == 64 * 16 * (split_k - 1)
+
+
+@sm90_only
+def test_w4_tile_m192_small_n_stays_occupancy1():
+    """3-WG SM90 tile (192, 32) has 512 threads/CTA and must stay occupancy 1
+    instead of entering the 1-WG occupancy-2 register budget (setmaxnreg deadlock)."""
+    fmt = W4_FORMATS["qtip2s"]
+    assert fmt.target_occupancy(9, 192, 32) == 1
+    m, n, k = 32, 384, 256
+    torch.manual_seed(19)
+    act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    blob = torch.randint(0, 256, (n // 64, k // 64, 128, 16), device="cuda", dtype=torch.uint8)
+    out = gemm_w4a16(act, blob, wformat="qtip2s", tile_m=192, tile_n=32, split_k=1)
+    ref = act.float() @ fmt.dequant_reference(blob, None).t()
+    atol = ref.abs().max().item() * 2**-7 + 1e-5
+    torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
 
 
 # ── W4A8 (int4sm: promote / slow-accum format) ───────────────────────────────
@@ -439,7 +612,7 @@ def _int8_ts_fn(xw, sfw, b, consts):
 
 @pytest.mark.parametrize("m,n,k", [(16, 1024, 2048), (300, 2112, 4096)])
 def test_new_format_int8_ts_demo(m, n, k):
-    fmt = _int8_ts_fn.as_decode_format()
+    fmt = _int8_ts_fn  # a packed fn transform IS a DecodeFormat
     torch.manual_seed(13)
     act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(n, k, device="cuda", dtype=torch.float32)
@@ -449,6 +622,170 @@ def test_new_format_int8_ts_demo(m, n, k):
     ref = act.float() @ fmt.dequant_reference(q, sf).t()
     atol = ref.abs().max().item() * 2**-7 + 1e-5
     torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
+
+
+def test_packed_fn_transform_async_compile(through_pool):
+    """A packed fn transform's kernel compiles in an async-compile worker. The
+    DecodeFormat wrapping the fn has a ``@cute.jit`` decode, and the DSL needs
+    its source: a format class defined inside a function reaches the worker
+    by value, without source, and the kernel falls back to an in-process
+    compile. (The weight geometry is static in the kernel and no other test
+    uses this one, so the kernel is cold in this process too.)"""
+    fmt = _int8_ts_fn  # a packed fn transform IS a DecodeFormat
+    torch.manual_seed(17)
+    m, n, k = 16, 768, 1024
+    act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(n, k, device="cuda", dtype=torch.float32)
+    q, sf = fmt.quantize_reference(w)
+    blob, _ = fmt.prepare(q, sf)
+    out, compiled = through_pool(lambda: gemm_w4a16(act, blob, wformat=fmt))
+    assert compiled == 1, "the compile did not go through the pool"
+    ref = act.float() @ fmt.dequant_reference(q, sf).t()
+    atol = ref.abs().max().item() * 2**-7 + 1e-5
+    torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
+
+
+def test_occupancy2_pool_object_matches_in_process(through_pool, tmp_path_factory, monkeypatch):
+    """An occupancy-2 decode kernel (min_blocks_per_mp=2) must export the same
+    .o from a GPU-blind pool worker as from an in-process compile. Regression
+    (cutlass-dsl 4.9): the DSL derives the automatic smem carveout only when the
+    CUDA device matches the target arch, so pool workers silently dropped the
+    kernel's preferred-carveout attribute and every numerical test still passed."""
+    from pathlib import Path
+
+    import quack.cache as cache_state
+    from quack.cache import async_compile
+    from quack.gemm_runtime import host
+
+    compile_fn = host._compile_gemm_epi
+    keys = []
+
+    def recording_compile(*args, **kwargs):
+        keys.append((args, kwargs))
+        return compile_fn(*args, **kwargs)
+
+    monkeypatch.setattr(host, "_compile_gemm_epi", recording_compile)
+    torch.manual_seed(4)
+    # weight geometry is static in the kernel: a shape no other test uses keeps
+    # the key cold in the session pool, which dedupes requests by key
+    m, n, k = 16, 640, 1280
+    act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    fmt = W4_FORMATS["qtip2s"]
+    q = _random_qtip_stream(fmt, n, k)
+    blob, _ = fmt.prepare(q, None)
+    out, compiled = through_pool(
+        lambda: gemm_w4a16(act, blob, wformat="qtip2s", tile_m=64, tile_n=16), cold=[compile_fn]
+    )
+    assert compiled == 1, "the compile did not go through the pool"
+    ref = act.float() @ fmt.dequant_reference(q, None).t()
+    atol = ref.abs().max().item() * 2**-7 + 1e-5
+    torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
+    pool_dir = Path(cache_state.CACHE_DIR)
+
+    # Same key, compiled in this (GPU-visible) process into a fresh cache dir.
+    in_process_dir = tmp_path_factory.mktemp("in_process")
+    monkeypatch.setattr(cache_state, "CACHE_DIR", str(in_process_dir))
+    args, kwargs = keys[-1]
+    saved = dict(compile_fn.cache)
+    compile_fn.cache.clear()
+    n_fallbacks = len(async_compile._fallbacks)
+    try:
+        with async_compile.suppress_pool():
+            compile_fn(*args, **kwargs)
+    finally:
+        compile_fn.cache.clear()
+        compile_fn.cache.update(saved)
+        del async_compile._fallbacks[n_fallbacks:]  # deliberate, not a pool miss
+    (in_process_obj,) = in_process_dir.rglob("*.o")
+    (pool_obj,) = pool_dir.rglob(in_process_obj.name)
+    assert pool_obj.read_bytes() == in_process_obj.read_bytes(), (
+        "pool .o differs from the in-process compile of the same key"
+    )
+    # On cutlass-dsl >= 4.9, also assert the .o actually carries the explicit
+    # preferred_smem_carveout=100 call inside __cute_internal_func_cuda_load
+    # (not just that both sides dropped it).
+    import platform
+    import re
+    import shutil
+    import subprocess
+    import cutlass
+
+    ver = tuple(int(p) for p in cutlass.__version__.split(".")[:2] if p.isdigit())
+    objdump = shutil.which("objdump")
+    if ver >= (4, 9) and platform.machine() == "x86_64" and objdump:
+        ver_out = subprocess.run([objdump, "--version"], capture_output=True, text=True).stdout
+        if "GNU objdump" in ver_out:
+            dis = subprocess.run(
+                [objdump, "-dr", str(pool_obj)], capture_output=True, text=True, check=True
+            ).stdout
+            # Extract __cute_internal_func_cuda_load and check that attr=9 (0x9 -> %esi)
+            # and value=100 (0x64 -> %edx) appear together right before a call.
+            m_fn = re.search(
+                r"<__cute_internal_func_cuda_load>:(.*?)(?:\n[0-9a-f]+ <|\Z)", dis, re.S
+            )
+            assert m_fn is not None, "__cute_internal_func_cuda_load not found in pool .o"
+            body = m_fn.group(1)
+            assert re.search(
+                r"mov\s+\$0x9,%esi\b(?:(?!\bcall\b).){0,200}mov\s+\$0x64,%edx\b(?:(?!\bcall\b).){0,200}\bcall\b",
+                body,
+                re.S,
+            ) or re.search(
+                r"mov\s+\$0x64,%edx\b(?:(?!\bcall\b).){0,200}mov\s+\$0x9,%esi\b(?:(?!\bcall\b).){0,200}\bcall\b",
+                body,
+                re.S,
+            ), "expected cudaFuncSetAttribute(PREFERRED_SHARED_MEMORY_CARVEOUT=9, 100) in pool .o"
+
+
+def test_format_is_its_own_transform_handle(monkeypatch):
+    """A decode format is the ``transform_a=`` mod itself, whether it is
+    written as a class or as a packed fn, and a registry name is only a way
+    to look one up: every spelling is one handle and one kernel."""
+    from quack.operand_transform import FnFormat
+    from quack.operand_transform.host import as_transform_mod
+    from quack.operand_transform.mod import TransformModBase
+
+    assert isinstance(_int8_ts_fn, FnFormat) and isinstance(_int8_ts_fn, TransformModBase)
+    assert as_transform_mod(_int8_ts_fn) is _int8_ts_fn and _int8_ts_fn.owned_fmt is _int8_ts_fn
+    monkeypatch.setitem(W4_FORMATS, "int8_ts_registered", _int8_ts_fn)
+    assert as_transform_mod("int8_ts_registered") is _int8_ts_fn
+    assert as_transform_mod("int4") is W4_FORMATS["int4"]
+    with pytest.raises(KeyError, match="unknown W4 format"):
+        as_transform_mod("no_such_format")
+
+
+class _ScaledProbeFormat(DecodeFormat):
+    """Two instances differ only in ``scale``, which make_consts would bake
+    into the kernel. Never traced: the test below reads digests only."""
+
+    name = "scaled_probe"
+
+    def __init__(self, scale):
+        self.scale = scale
+        super().__init__()
+
+    def make_consts(self):
+        return self.scale
+
+    def decode_k16(self, xw, sfw, b, consts):
+        return xw[b], xw[b], xw[b], xw[b]
+
+
+def test_format_digest_covers_the_instance():
+    """A format's identity covers the INSTANCE the kernel is traced from, not
+    only its class-level name and decode source: two configurations of one
+    format class are two kernels, and two packed fns over one PackedInput
+    are two kernels although they share FnFormat's decode method."""
+    half, double = _ScaledProbeFormat(0.5), _ScaledProbeFormat(2.0)
+    assert half.semantic_digest != double.semantic_digest
+    assert half == _ScaledProbeFormat(0.5)
+    assert W4_FORMATS["int4"].semantic_digest != W4_FORMATS["int4_g32"].semantic_digest
+
+    @a_transform(packed=_int8_ts)
+    def _other_fn(xw, sfw, b, consts):
+        return xw[b], xw[b], xw[b], xw[b]
+
+    assert _other_fn.name == _int8_ts_fn.name
+    assert _other_fn.semantic_digest != _int8_ts_fn.semantic_digest
 
 
 def test_w4_epi_mod_composition():
@@ -488,14 +825,13 @@ def test_w4_epi_mod_composition():
 
 def test_w4_epi_mod_torch_compile():
     """Layout-owning transforms under torch.compile through the single
-    quack::gemm_epi op: the format crosses by digest (w4_transform handle —
+    quack::gemm_epi op: the format crosses by digest (the format itself —
     a bare string name has none and is rejected), the SF strip rides the op
     input list, and D's N comes from the blob rows (n_override) on the fake
     side. Compiled == eager bitwise."""
     import pytest
 
     from quack.epilogue.frontend import gemm_epilogue
-    from quack.operand_transform import w4_transform
 
     @gemm_epilogue()
     def _bias_w4c(acc, bias):
@@ -509,7 +845,7 @@ def test_w4_epi_mod_torch_compile():
     blob, sf_blob = fmt.prepare(q, sf)
     act = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / k**0.5
     bias = torch.randn(1, n, device="cuda", dtype=torch.float32)
-    handle = w4_transform("int4")
+    handle = W4_FORMATS["int4"]
 
     def f(act, blob, sf_blob, bias):
         return _bias_w4c(act, blob, transform_a=handle, transform_sf=sf_blob, bias=bias)["D"]
@@ -524,6 +860,12 @@ def test_w4_epi_mod_torch_compile():
     def f_str(act, blob, sf_blob, bias):
         return _bias_w4c(act, blob, transform_a="int4", transform_sf=sf_blob, bias=bias)["D"]
 
-    # Dynamo re-wraps the in-trace NotImplementedError (fullgraph), message intact
-    with pytest.raises(Exception, match="digest-carrying"):
-        torch.compile(f_str, fullgraph=True, dynamic=False)(act, blob, sf_blob, bias)
+    # Bare format name resolves to the module-level DecodeFormat mod before compile_call.
+    comp_str = torch.compile(f_str, fullgraph=True, dynamic=False)(act, blob, sf_blob, bias)
+    assert torch.equal(comp_str, eager), "w4 bare string format under compile != eager"
+
+    def f_bad_str(act, blob, sf_blob, bias):
+        return _bias_w4c(act, blob, transform_a="no_such_fmt", transform_sf=sf_blob, bias=bias)["D"]
+
+    with pytest.raises(Exception, match="unknown W4 format"):
+        torch.compile(f_bad_str, fullgraph=True, dynamic=False)(act, blob, sf_blob, bias)

@@ -34,6 +34,7 @@ def _run_rank():
         to_mx,
         to_mxfp4,
     )
+    from quack.cute_dsl_utils import get_device_capacity
     from quack.distributed import BlockScaledAllGatherRunner
     from quack.gemm import gemm as quack_gemm
 
@@ -43,6 +44,8 @@ def _run_rank():
     dist.init_process_group("nccl")
     device = torch.device("cuda", rank % torch.cuda.device_count())
     tm, tn, cm, cn = TILE
+    if get_device_capacity(device)[0] == 12:  # SM120 has no TMA multicast: 1x1 clusters
+        cm, cn = 1, 1
 
     failures = []
     a_dtypes = {
@@ -288,7 +291,15 @@ def _run_rank():
 
 
 def _visible_gpus() -> str:
-    """All GPUs, minus any with a large foreign allocation (shared node)."""
+    """GPUs for the torchrun subprocess.
+
+    An explicit CUDA_VISIBLE_DEVICES wins: it is what the caller allotted (and what the
+    skipif's device_count() saw). Otherwise all GPUs minus any with a large foreign
+    allocation (shared node).
+    """
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if visible:
+        return ",".join(g.strip() for g in visible.split(",") if g.strip())
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],

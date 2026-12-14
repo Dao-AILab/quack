@@ -96,7 +96,7 @@ def _make_to() -> Any:
         loc: Any = None,
         ip: Any = None,
     ) -> Any:
-        if self.memspace != cute.AddressSpace.rmem:
+        if self.memspace != cutlass.AddressSpace.rmem:
             raise ValueError("Tensor.to(dtype) is only supported for rmem tensors")
 
         if force_materialize:

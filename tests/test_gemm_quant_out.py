@@ -105,6 +105,32 @@ def out_values(out: torch.Tensor) -> torch.Tensor:
     return dequant_operand(out) if out.dtype == torch.float4_e2m1fn_x2 else out.float()
 
 
+def assert_scales_match(sf_2d: torch.Tensor, ref: torch.Tensor, fmt: str, rtol: float = 1e-3):
+    """Each block's scale is the one ``quant_ref`` picks for ``ref``, allowing
+    the block amax to differ by ``rtol`` (accumulation order).
+
+    The value-error bounds are relative to the kernel's own scale, so an
+    oversized scale (smaller values, less precision) would pass them. The scale
+    rounding is monotone in amax, so the kernel's scale must lie between the
+    scales of ``ref * (1 - rtol)`` and ``ref * (1 + rtol)``. All-zero blocks
+    must get the zero scale; NaN scales fail.
+    """
+    _, _, vec = fmt_props(fmt)
+    m, n = ref.shape
+    nb = ceil_div(n, vec)
+    padded = torch.nn.functional.pad(ref.float(), (0, nb * vec - n))  # zeros keep amax
+    lo = quant_ref(padded * (1 - rtol), fmt)[2]
+    hi = quant_ref(padded * (1 + rtol), fmt)[2]
+    got = sf_2d[:, :nb].float()
+    bad = ~((got >= lo) & (got <= hi))
+    if bad.any():
+        i, j = bad.nonzero()[0].tolist()
+        raise AssertionError(
+            f"{int(bad.sum())}/{bad.numel()} block scales off, first at block ({i}, {j}): "
+            f"{got[i, j].item()} not in [{lo[i, j].item()}, {hi[i, j].item()}]"
+        )
+
+
 @pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4"])
 @pytest.mark.parametrize("mnk", [(256, 256, 256), (128, 448, 64)])
 def test_quant_out_exact(fmt, mnk):
@@ -163,6 +189,7 @@ def test_quant_out_random(fmt, alpha, bias, mnk):
     assert ((deq - ref).abs() <= bound).all(), (
         f"max err {(deq - ref).abs().max().item()} vs bound {bound.max().item()}"
     )
+    assert_scales_match(sf_2d, ref, fmt)
     # no NaN scale bytes (poison) inside the covered region
     assert not torch.isnan(sf_2d[:, : ceil_div(n, vec)]).any()
 
@@ -184,7 +211,8 @@ def test_quant_out_batched():
         assert ((deq - ref).abs() <= bound).all()
 
 
-def test_quant_out_nvfp4_per_tensor_scale():
+@pytest.mark.parametrize("device_scale", [False, True])
+def test_quant_out_nvfp4_per_tensor_scale(device_scale):
     """nvfp4 with global (second-level) scale: dequant = out * sf * pts."""
     skip_unsupported("nvfp4")
     torch.manual_seed(0)
@@ -193,7 +221,8 @@ def test_quant_out_nvfp4_per_tensor_scale():
     B = torch.eye(k, n, dtype=torch.bfloat16, device="cuda")
     ref = A.float() @ B.float()
     pts = (ref.abs().max() / (448.0 * 6.0)).item()
-    res = gemm(A, B, out_dtype="nvfp4", out_per_tensor_scale=pts, tuned=False)
+    scale = torch.tensor(pts, device="cuda") if device_scale else pts
+    res = gemm(A, B, out_dtype="nvfp4", out_per_tensor_scale=scale, tuned=False)
     assert res.per_tensor_scale is not None and res.per_tensor_scale.item() == pytest.approx(pts)
     q_ref, sf_ref, scale_ref = quant_ref(ref, "nvfp4", norm_const=1.0 / pts)
     sf_2d = unpack_scale_blocked_to_2d(res.scale.unsqueeze(0), m, n // vec)[0]
@@ -543,12 +572,20 @@ def test_quant_out_stochastic_rounding(fmt):
 # --- Quantized gated postact (swiglu FC1 fusion) via the minted-mod path ------
 
 
-@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4"])
-def test_quant_postact_gated(fmt):
-    """gemm + swiglu + quantized postact: SF slots live in acc space (one
-    vector of vec postact values = 2*vec acc columns of interleaved gate/up)."""
+@pytest.mark.parametrize(
+    "fmt,activation",
+    [
+        ("mxfp8_e4m3", "swiglu"),
+        ("mxfp4", "swiglu"),
+        ("nvfp4", "swiglu"),
+        ("mxfp8_e4m3", "reglu"),
+    ],
+)
+def test_quant_postact_gated(fmt, activation):
+    """gemm + gated activation + quantized postact: SF slots live in acc space
+    (one vector of vec postact values = 2*vec acc columns of interleaved gate/up)."""
     skip_unsupported(fmt, aux=True)
-    from quack.epilogue.library import swiglu_quant_mod
+    from quack.epilogue.library import gated_quant_mod
 
     torch.manual_seed(0)
     l, m, N, k = 1, 256, 1024, 256
@@ -561,7 +598,7 @@ def test_quant_postact_gated(fmt):
     sf = torch.empty(
         l, ceil_div(m, 128), ceil_div(n_post, 4 * vec), 32, 4, 4, dtype=sf_dtype, device="cuda"
     )
-    swiglu_quant_mod.gemm(
+    gated_quant_mod(activation).gemm(
         A,
         B,
         None,
@@ -572,7 +609,8 @@ def test_quant_postact_gated(fmt):
         cluster_N=1,
     )
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
-    post_ref = torch.nn.functional.silu(x[..., 0::2]) * x[..., 1::2]
+    act = {"swiglu": torch.nn.functional.silu, "reglu": torch.relu}[activation]
+    post_ref = act(x[..., 0::2]) * x[..., 1::2]
     sf_2d = unpack_scale_blocked_to_2d(sf, m, n_post // vec).float()
     scale = sf_2d.repeat_interleave(vec, -1)
     deq = out_values(postact[0]) * scale
@@ -583,46 +621,7 @@ def test_quant_postact_gated(fmt):
     assert ((deq - post_ref[0]).abs() <= bound).all(), (
         f"max err {(deq - post_ref[0]).abs().max().item()}"
     )
-
-
-def test_quant_postact_gated_exact():
-    """reglu (relu(gate)*up) postact matches a torch fp32 reference bitwise,
-    so the mxfp8 SF bytes and values must be exact."""
-    skip_unsupported(aux=True)
-    from quack.epilogue.library import gated_quant_mod
-
-    torch.manual_seed(0)
-    l, m, N, k = 1, 256, 512, 128
-    n_post = N // 2
-    A = torch.randn(l, m, k, dtype=torch.bfloat16, device="cuda")
-    B = torch.randn(l, N, k, dtype=torch.bfloat16, device="cuda")
-    postact = torch.empty(l, m, n_post, dtype=torch.float8_e4m3fn, device="cuda")
-    sf = torch.empty(
-        l,
-        ceil_div(m, 128),
-        ceil_div(n_post, 128),
-        32,
-        4,
-        4,
-        dtype=torch.float8_e8m0fnu,
-        device="cuda",
-    )
-    gated_quant_mod("reglu").gemm(
-        A,
-        B,
-        None,
-        epi_args=dict(postact=postact, postact_sf=sf),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=1,
-        cluster_N=1,
-    )
-    x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
-    post_ref = (x[..., 0::2].relu() * x[..., 1::2])[0]
-    q_ref, sf_ref, _ = quant_ref(post_ref, "mxfp8_e4m3")
-    sf_2d = unpack_scale_blocked_to_2d(sf, m, n_post // 32)[0]
-    assert torch.equal(sf_2d.view(torch.uint8), sf_ref)
-    torch.testing.assert_close(postact[0].float(), q_ref, rtol=0, atol=0)
+    assert_scales_match(sf_2d[0], post_ref[0], fmt)
 
 
 def test_quant_postact_nvfp4_norm_const():
@@ -664,3 +663,408 @@ def test_quant_postact_nvfp4_norm_const():
     deq = out_values(postact[0]) * scale
     bound = scale * 1.05 + 1e-3
     assert ((deq - post_ref).abs() <= bound).all()
+
+
+def test_quant_out_b_n_major():
+    """N-major fp8 B must give bit-identical quantized values and SF bytes to K-major
+    B. On SM120 the vec-32 mxfp8 SFD output widens the warp's N run to 32 columns, so
+    the N-major B copy issues two 16-column ldmatrix atoms per warp
+    (GemmSm120._nmajor_b_tiled_copy, _retile_b)."""
+    m, n, k = 256, 320, 512
+
+    def quantized(rows, seed):
+        torch.manual_seed(seed)
+        x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) * k**-0.5
+        return BlockScaledOperand.quantize(x, "mxfp8_e4m3")
+
+    A, W = quantized(m, 0), quantized(n, 1)
+    W_n_major = BlockScaledOperand.from_parts(
+        W.qdata.t().contiguous(), W.scale, W.format, quant_dim=-2
+    )
+    out_kmaj = gemm(A, W.mT, out_dtype="mxfp8_e4m3", tuned=False)
+    out = gemm(A, W_n_major, out_dtype="mxfp8_e4m3", tuned=False)
+    assert torch.equal(out.qdata.view(torch.uint8), out_kmaj.qdata.view(torch.uint8)), (
+        "n-major quantized values != k-major"
+    )
+    assert torch.equal(out.scale.view(torch.uint8), out_kmaj.scale.view(torch.uint8)), (
+        "n-major SF bytes != k-major"
+    )
+
+
+# Every blockscaled-legal CTA tile_n (multiples of 64 in [64, 256]); SM120
+# also exercises tile_n=160 on dense inputs (row MX cross-warp sExch path).
+# 192 does not cover whole 128-column SF atoms AND crosses an atom boundary
+# from a mid-atom origin (every odd N tile).
+TILE_N_VALS = [64, 128, 192, 256]
+TILE_N_VALS_DENSE = [64, 128, 160, 192, 256] if IS_SM120 else TILE_N_VALS
+# SM120 has no TMA multicast, so its GEMM only takes cluster shape (1, 1, 1).
+TILE_M_CLUSTER_VALS = [(128, 1)] if IS_SM120 else [(128, 1), (256, 2)]
+
+
+@pytest.fixture(scope="module")
+def tile_n_exact_data():
+    """Shared exact-identity inputs and PyTorch references for tile_n sweeps.
+
+    m=256, n=k=1536 is divisible by 64, 128, 192, and 256 (8 tiles at tile_n=192,
+    so odd tiles start mid-atom) and exercises odd + partial-last tiles at SM120's
+    tile_n=160. Kept pure-PyTorch so pytest's --async-compile fans out every
+    tile config in parallel without deferring fixture setup.
+    """
+    torch.manual_seed(0)
+    m, n, k = 256, 1536, 1536
+    A = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    # Scale alternating 32-col blocks so MXFP8 SF bytes alternate between <0x80
+    # and >=0x80, catching any sign-extension bug in packed u8 -> u16/u32 stores.
+    blk_scale = torch.where((torch.arange(k, device="cuda") // 32) % 2 == 0, 512.0, 1.0).to(
+        torch.bfloat16
+    )
+    A = A * blk_scale
+    B = torch.eye(k, n, dtype=torch.bfloat16, device="cuda")
+    ref = A.float()  # A @ eye == A exactly
+    row_refs = {fmt: quant_ref(ref, fmt)[:2] for fmt in ("mxfp8_e4m3", "mxfp4", "nvfp4")}
+    sf_mx = row_refs["mxfp8_e4m3"][1]
+    assert (sf_mx >= 0x80).any() and (sf_mx < 0x80).any()
+    q_col_t, sf_col_ref, _ = quant_ref(ref.T.contiguous(), "mxfp8_e4m3")
+    col_ref = (q_col_t.T.contiguous(), sf_col_ref)
+    post = ref[:, 0::2].relu() * ref[:, 1::2]
+    gated_refs = {fmt: quant_ref(post, fmt)[:2] for fmt in ("mxfp8_e4m3", "nvfp4")}
+    return A, B, row_refs, col_ref, gated_refs
+
+
+@pytest.mark.parametrize("tile_n", TILE_N_VALS_DENSE)
+@pytest.mark.parametrize("tile_m,cluster_m", TILE_M_CLUSTER_VALS)
+def test_quant_out_col_exact_tile_n(tile_n_exact_data, tile_n, tile_m, cluster_m):
+    """Column-direction SFD (out_quant_dim=-2): SF bytes must not depend on
+    the CTA tile. Regression: with tile_n=192, bytes of columns past a
+    128-column atom boundary wrapped into the previous atom."""
+    skip_unsupported(col=True)
+    from quack.gemm_config import GemmConfig
+    from quack.gemm_interface import gemm_tuned
+
+    A, B, _, (q_ref, sf_ref), _ = tile_n_exact_data
+    m, n = A.shape[0], B.shape[1]
+    out = torch.full((m, n), 0x55, dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    sf = torch.full(
+        (1, ceil_div(n, 128), ceil_div(m, 128), 32, 4, 4), 0x55, dtype=torch.uint8, device="cuda"
+    ).view(torch.float8_e8m0fnu)
+    cfg = GemmConfig(
+        tile_m=tile_m,
+        tile_n=tile_n,
+        cluster_m=cluster_m,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=False,
+    )
+    gemm_tuned.fn(A, B, out, C=None, bias=None, alpha=1.0, SFDCol=sf, config=cfg)
+    sf_2d = unpack_scale_blocked_to_2d(sf, n, m // 32)[0]
+    bad = (sf_2d.view(torch.uint8) != sf_ref).sum().item()
+    assert bad == 0, f"tile_n={tile_n}: {bad} of {sf_ref.numel()} SF bytes wrong"
+    torch.testing.assert_close(out.float(), q_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4"])
+@pytest.mark.parametrize("tile_n", TILE_N_VALS_DENSE)
+@pytest.mark.parametrize("tile_m,cluster_m", TILE_M_CLUSTER_VALS)
+def test_quant_out_exact_tile_n(tile_n_exact_data, fmt, tile_n, tile_m, cluster_m):
+    """SF bytes and values must not depend on the CTA tile. Regression: with
+    tile_n=192 the mxfp8 / mxfp4 SF slots past an atom boundary wrapped into
+    the previous atom (wrong rows), leaving their own bytes unwritten."""
+    skip_unsupported(fmt)
+    from quack.gemm_config import GemmConfig
+    from quack.gemm_interface import _alloc_blockscaled_out, gemm_tuned
+
+    A, B, row_refs, _, _ = tile_n_exact_data
+    q_ref, sf_ref = row_refs[fmt]
+    m, n = A.shape[0], B.shape[1]
+    _, _, vec = fmt_props(fmt)
+    out, sfd = _alloc_blockscaled_out((m, n), BlockScaledFormat.from_name(fmt), "cuda")
+    out.view(torch.uint8).fill_(0x55)
+    sfd.view(torch.uint8).fill_(0x55)  # a slot the kernel skips stays visible
+    config = GemmConfig(
+        tile_m=tile_m,
+        tile_n=tile_n,
+        cluster_m=cluster_m,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=False,
+    )
+    gemm_tuned.fn(A, B, out, C=None, bias=None, alpha=1.0, SFD=sfd.unsqueeze(0), config=config)
+    sf_2d = unpack_scale_blocked_to_2d(sfd.unsqueeze(0), m, ceil_div(n, vec))[0]
+    assert torch.equal(sf_2d.view(torch.uint8), sf_ref), "SF bytes mismatch"
+    torch.testing.assert_close(out_values(out), q_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "nvfp4"])
+@pytest.mark.parametrize("tile_n", TILE_N_VALS)
+@pytest.mark.parametrize("tile_m,cluster_m", TILE_M_CLUSTER_VALS)
+def test_quant_postact_gated_tile_n(tile_n_exact_data, fmt, tile_n, tile_m, cluster_m):
+    """Gated (aux-target) quantized postact for every tile_n: the SF atom
+    covers 2x the acc columns here, so fractional-atom tiles cross atoms at
+    tile_n=192 for both MXFP8 (256-col atoms) and NVFP4 (128-col atoms)."""
+    skip_unsupported(fmt, aux=True)
+    from quack.epilogue.library import gated_quant_mod
+
+    A, B, _, _, gated_refs = tile_n_exact_data
+    q_ref, sf_ref = gated_refs[fmt]
+    m, N = A.shape[0], B.shape[1]
+    n_post = N // 2
+    val_dtype, sf_dtype, vec = fmt_props(fmt)
+    n_stored = n_post // 2 if val_dtype == torch.float4_e2m1fn_x2 else n_post
+    postact = torch.full((1, m, n_stored), 0x55, dtype=torch.uint8, device="cuda").view(val_dtype)
+    sf = torch.full(
+        (1, ceil_div(m, 128), ceil_div(n_post, 4 * vec), 32, 4, 4),
+        0x55,
+        dtype=torch.uint8,
+        device="cuda",
+    ).view(sf_dtype)
+    gated_quant_mod("reglu").gemm(
+        A.unsqueeze(0),
+        B.unsqueeze(0),
+        None,
+        epi_args=dict(postact=postact, postact_sf=sf),
+        tile_M=tile_m,
+        tile_N=tile_n,
+        cluster_M=cluster_m,
+        cluster_N=1,
+    )
+    sf_2d = unpack_scale_blocked_to_2d(sf, m, n_post // vec)[0]
+    assert torch.equal(sf_2d.view(torch.uint8), sf_ref), "SF bytes mismatch"
+    torch.testing.assert_close(out_values(postact[0]), q_ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("n", [208, 448])
+def test_quant_out_tile_n_192_ragged_n(n):
+    """Ragged N (partial last SF atom) with tile_n=192: odd N-tile starts
+    mid-atom and must stop at the padded SF extent without OOB or skipped slots."""
+    from quack.gemm_config import GemmConfig
+    from quack.gemm_interface import _alloc_blockscaled_out, gemm_tuned
+
+    torch.manual_seed(0)
+    fmt = "mxfp8_e4m3"
+    m, k = 256, 128
+    A = torch.randn(m, k, dtype=torch.bfloat16, device="cuda") / k**0.25
+    B = torch.randn(k, n, dtype=torch.bfloat16, device="cuda") / k**0.25
+    out, sfd = _alloc_blockscaled_out((m, n), BlockScaledFormat.from_name(fmt), "cuda")
+    sfd.view(torch.uint8).fill_(0x55)
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=192,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=False,
+    )
+    gemm_tuned.fn(A, B, out, C=None, bias=None, alpha=1.0, SFD=sfd.unsqueeze(0), config=cfg)
+    ref = A.float() @ B.float()
+    sf_2d = unpack_scale_blocked_to_2d(sfd.unsqueeze(0), m, ceil_div(n, 32))[0].float()
+    scale = sf_2d.repeat_interleave(32, -1)[:, :n]
+    deq = out.float() * scale
+    assert ((deq - ref).abs() <= scale * 16.0 * 1.05 + 1e-2).all()
+    assert_scales_match(sf_2d, ref, fmt)
+
+
+def test_quant_out_16dp_tile_n_192():
+    """tile_m=64 (16dp256b) + tile_n=192: fractional SF atoms along both M and N."""
+    from quack.gemm import gemm as gemm_lowlevel
+
+    torch.manual_seed(0)
+    m, n, k = 256, 576, 576
+    A = torch.randn(1, m, k, dtype=torch.bfloat16, device="cuda")
+    B = torch.eye(n, k, dtype=torch.bfloat16, device="cuda").unsqueeze(0)
+    D = torch.empty(1, m, n, dtype=torch.float8_e4m3fn, device="cuda")
+    SFD = torch.full(
+        (1, ceil_div(m, 128), ceil_div(n, 128), 32, 4, 4), 0x55, dtype=torch.uint8, device="cuda"
+    ).view(torch.float8_e8m0fnu)
+    gemm_lowlevel(A, B, D, None, None, 64, 192, 1, 1, SFD=SFD)
+    torch.cuda.synchronize()
+    ref = A[0].float() @ B[0].float().T
+    q_ref, sf_ref, _ = quant_ref(ref, "mxfp8_e4m3")
+    sf_2d = unpack_scale_blocked_to_2d(SFD, m, n // 32)[0]
+    assert torch.equal(sf_2d.view(torch.uint8), sf_ref)
+    torch.testing.assert_close(D[0].float(), q_ref, rtol=0, atol=0)
+
+
+def test_quant_out_varlen_m_tile_n_192():
+    """varlen_m with tile_n=192: offset_batch_SFA composed with epi-tiled SFD."""
+    from quack.gemm_config import GemmConfig
+    from quack.gemm_interface import gemm_tuned
+
+    torch.manual_seed(0)
+    fmt = "mxfp8_e4m3"
+    n, k = 576, 256
+    seqm = [200, 128, 300]
+    L = len(seqm)
+    cu_m = torch.tensor([0] + list(torch.tensor(seqm).cumsum(0)), dtype=torch.int32, device="cuda")
+    total_m = sum(seqm)
+    A = torch.randn(total_m, k, dtype=torch.bfloat16, device="cuda") / 4
+    B = torch.randn(L, k, n, dtype=torch.bfloat16, device="cuda") / 4
+    exp_rm = ceil_div(total_m, 128) + (L - 1)
+    out = torch.empty(total_m, n, dtype=torch.float8_e4m3fn, device="cuda")
+    sfd = torch.full(
+        (1, exp_rm, ceil_div(n, 128), 32, 4, 4), 0x55, dtype=torch.uint8, device="cuda"
+    ).view(torch.float8_e8m0fnu)
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=192,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=False,
+    )
+    gemm_tuned.fn(A, B, out, C=None, bias=None, alpha=1.0, cu_seqlens_m=cu_m, SFD=sfd, config=cfg)
+    sf_all = unpack_scale_blocked_to_2d(sfd, exp_rm * 128, n // 32)[0].float()
+    for b in range(L):
+        lo, hi = cu_m[b].item(), cu_m[b + 1].item()
+        ref = A[lo:hi].float() @ B[b].float()
+        row0 = (lo // 128 + b) * 128
+        scale = sf_all[row0 : row0 + hi - lo].repeat_interleave(32, -1)
+        deq = out[lo:hi].float() * scale
+        assert ((deq - ref).abs() <= scale * 16.0 * 1.05 + 1e-2).all(), f"batch {b}"
+        assert_scales_match(sf_all[row0 : row0 + hi - lo], ref, fmt)
+
+
+def test_quant_out_blockscaled_input_tile_n_192():
+    """mxfp8 blockscaled inputs (SFA/SFB) + mxfp8 quantized out (SFD) at tile_n=192."""
+    if IS_SM120:
+        pytest.skip("SM120 blockscaled inputs require tile_n in {128, 256}")
+    from quack.gemm_config import GemmConfig
+    from quack.gemm_interface import _alloc_blockscaled_out, gemm_tuned
+
+    torch.manual_seed(0)
+    fmt = "mxfp8_e4m3"
+    m, n, k = 256, 768, 256
+    A_hp = torch.randn(m, k, dtype=torch.bfloat16, device="cuda") / k**0.5
+    B_hp = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") / k**0.5
+    opA = BlockScaledOperand.quantize(A_hp, fmt)
+    opB = BlockScaledOperand.quantize(B_hp, fmt)
+    out, sfd = _alloc_blockscaled_out((m, n), BlockScaledFormat.from_name(fmt), "cuda")
+    sfd.view(torch.uint8).fill_(0x55)
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=192,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=False,
+    )
+    gemm_tuned.fn(
+        opA.qdata,
+        opB.qdata.mT,
+        out,
+        C=None,
+        bias=None,
+        alpha=1.0,
+        SFA=opA.scale.unsqueeze(0),
+        SFB=opB.scale.unsqueeze(0),
+        SFD=sfd.unsqueeze(0),
+        bs_format_a=fmt,
+        bs_format_b=fmt,
+        config=cfg,
+    )
+    a_deq = opA.qdata.float() * unpack_scale_blocked_to_2d(opA.scale.unsqueeze(0), m, k // 32)[
+        0
+    ].float().repeat_interleave(32, -1)
+    b_deq = opB.qdata.float() * unpack_scale_blocked_to_2d(opB.scale.unsqueeze(0), n, k // 32)[
+        0
+    ].float().repeat_interleave(32, -1)
+    ref = a_deq @ b_deq.t()
+    sf_2d = unpack_scale_blocked_to_2d(sfd.unsqueeze(0), m, n // 32)[0].float()
+    scale = sf_2d.repeat_interleave(32, -1)
+    deq = out.float() * scale
+    assert ((deq - ref).abs() <= scale * 16.0 * 1.05 + 1e-2).all()
+    assert_scales_match(sf_2d, ref, fmt)
+
+
+@pytest.mark.parametrize("direction", ["row", "col"])
+def test_quant_out_batched_pitched_sf_tile_n_192(direction):
+    """Batched + pitched (non-contiguous outer strides) SF view with ragged M/N
+    at tile_n=192, verifying guard atoms outside the view stay untouched."""
+    from quack.gemm_config import GemmConfig
+    from quack.gemm_interface import gemm_tuned
+
+    torch.manual_seed(0)
+    fmt = "mxfp8_e4m3"
+    L, m, n, k = 2, 200, 448, 128
+    A = torch.randn(L, m, k, dtype=torch.bfloat16, device="cuda") / k**0.25
+    B = torch.randn(L, k, n, dtype=torch.bfloat16, device="cuda") / k**0.25
+    out = torch.full((L, m, n), 0x55, dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
+    if direction == "row":
+        rm, rk = ceil_div(m, 128), ceil_div(n, 128)
+    else:
+        rm, rk = ceil_div(n, 128), ceil_div(m, 128)
+    # Allocate +1 guard atom along both outer SF dims so outer strides are pitched.
+    sf_backing = torch.full(
+        (L, rm + 1, rk + 1, 32, 4, 4), 0x55, dtype=torch.uint8, device="cuda"
+    ).view(torch.float8_e8m0fnu)
+    sf_view = sf_backing[:, :rm, :rk]
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=192,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=False,
+    )
+    kw = {"SFD": sf_view} if direction == "row" else {"SFDCol": sf_view}
+    gemm_tuned.fn(A, B, out, C=None, bias=None, alpha=1.0, config=cfg, **kw)
+    # Guard atoms outside the sliced view must remain untouched.
+    assert (sf_backing[:, rm:, :].view(torch.uint8) == 0x55).all(), "row guard atom clobbered"
+    assert (sf_backing[:, :, rk:].view(torch.uint8) == 0x55).all(), "col guard atom clobbered"
+    for li in range(L):
+        ref = A[li].float() @ B[li].float()
+        if direction == "row":
+            sf_2d = unpack_scale_blocked_to_2d(sf_view[li : li + 1], m, ceil_div(n, 32))[0].float()
+            scale = sf_2d.repeat_interleave(32, -1)[:, :n]
+            deq = out[li].float() * scale
+            assert ((deq - ref).abs() <= scale * 16.0 * 1.05 + 1e-2).all(), f"batch {li}"
+            assert_scales_match(sf_2d, ref, fmt)
+        else:
+            sf_2d = unpack_scale_blocked_to_2d(sf_view[li : li + 1], n, ceil_div(m, 32))[0].float()
+            scale = sf_2d.T.repeat_interleave(32, 0)[:m]
+            deq = out[li].float() * scale
+            assert ((deq - ref).abs() <= scale * 16.0 * 1.05 + 1e-2).all(), f"batch {li}"
+            assert_scales_match(sf_2d, ref.T, fmt)
+
+
+@pytest.mark.long_running
+@pytest.mark.parametrize("mode", ["mxfp8", "dense_fp8_b_n_major"])
+def test_swiglu_quant_mod_gemm_tuned(mode):
+    """Issue #196 regression (M=2000, K=512, H=256):
+    - mxfp8: BlockScaledOperand inputs via swiglu_quant_mod.gemm_tuned.
+    - dense_fp8_b_n_major: dense FP8 with default b_kn=False and square qw.mT
+      (stride=(1, 512) -> N-major B), which previously hit the 64-bit ldmatrix
+      alignment ICE on SM120."""
+    from quack.epilogue.library import swiglu_quant_mod
+
+    M, K, H = 2000, 512, 256
+    fmt = "mxfp8_e4m3"
+    g = torch.Generator(device="cuda").manual_seed(0)
+    a_hp = torch.randn(M, K, device="cuda", dtype=torch.bfloat16, generator=g) * K**-0.25
+    w_hp = torch.randn(2 * H, K, device="cuda", dtype=torch.bfloat16, generator=g) * K**-0.25
+
+    postact = torch.empty(M, H, device="cuda", dtype=torch.float8_e4m3fn)
+    postact_sf = torch.empty(
+        1, ceil_div(M, 128), ceil_div(H, 128), 32, 4, 4, dtype=torch.float8_e8m0fnu, device="cuda"
+    )
+    if mode == "mxfp8":
+        A = BlockScaledOperand.quantize(a_hp, fmt)
+        W = BlockScaledOperand.quantize(w_hp, fmt)
+        swiglu_quant_mod.gemm_tuned(
+            A, W.mT, None, epi_args={"postact": postact, "postact_sf": postact_sf}
+        )
+        pre_ref = A.dequantize(torch.float32) @ W.dequantize(torch.float32).T
+    else:
+        qa = a_hp.to(torch.float8_e4m3fn)
+        qw = w_hp.to(torch.float8_e4m3fn)
+        # b_kn=False with square (512, 512) qw.mT gives stride=(1, 512) -> N-major B.
+        swiglu_quant_mod.gemm_tuned(
+            qa, qw.mT, None, epi_args={"postact": postact, "postact_sf": postact_sf}
+        )
+        pre_ref = qa.float() @ qw.mT.float().T
+
+    post_ref = torch.nn.functional.silu(pre_ref[..., 0::2]) * pre_ref[..., 1::2]
+    sf_2d = unpack_scale_blocked_to_2d(postact_sf, M, H // 32)[0].float()
+    scale = sf_2d.repeat_interleave(32, -1)
+    deq = postact.float() * scale
+    assert ((deq - post_ref).abs() <= scale * 16.0 * 1.05 + 1e-2).all()
+    assert_scales_match(sf_2d, post_ref, fmt)

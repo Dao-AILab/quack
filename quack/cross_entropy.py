@@ -12,22 +12,44 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Float32, Boolean, const_expr
+from cutlass import Int32, Int64, Uint32, Uint64, Float32, Boolean, const_expr
 
 import quack.utils as utils
 import quack.copy_utils as copy_utils
-import quack.layout_utils as layout_utils
-from quack.compile_utils import make_fake_tensor as fake_tensor
+from quack.compile_utils import KernelSpec, Layout, compile_kernel
+from quack.dispatch import FREE, NOOP, BODY, Dispatch, Launch, key_vecsize
+from quack.dispatch import arg as op_arg, scalar as op_scalar
 from quack.dsl import cute_op
 from quack.reduce import row_reduce, online_softmax_reduce
 from quack.reduction_base import ReductionBase
 from quack.cache import jit_cache
-from quack.cute_dsl_utils import torch2cute_dtype_map
-from cutlass.base_dsl.enums import Arch
+from quack.cute_dsl_utils import max_cluster_size, torch2cute_dtype_map
+from cutlass import Arch
 
 
-class CrossEntropy(ReductionBase):
-    def __init__(self, dtype: Type[cutlass.Numeric], N: int, online_softmax: bool = True):
+def _encode_target(target_raw, elem_ty, ignore_index, limit) -> Int32:
+    """Label state as one Int32: >= 0 a class in [0, limit), -1 ``ignore_index``, -2 any other
+    label. Compares in 64-bit when either the label or ``ignore_index`` is 64-bit, so neither
+    is truncated before comparison."""
+    u_ty = Uint64 if const_expr(elem_ty == Int64) else Uint32
+    cmp_ty = Int64 if const_expr(elem_ty == Int64 or isinstance(ignore_index, Int64)) else Int32
+    ignored = cmp_ty(target_raw) == cmp_ty(ignore_index)
+    # Explicit >= 0 guard: in CuTe-DSL, Uint32(Int32) < Uint32(sym_int) can reflect into
+    # IntValue.__gt__ and emit signed sgt; LLVM folds this back to a single ult for static limits.
+    in_range = (target_raw >= elem_ty(0)) & (u_ty(target_raw) < u_ty(limit))
+    return cutlass.select_(
+        ignored, Int32(-1), cutlass.select_(in_range, Int32(target_raw), Int32(-2))
+    )
+
+
+class CrossEntropy(ReductionBase, KernelSpec):
+    def __init__(
+        self,
+        dtype: Type[cutlass.Numeric],
+        N: int,
+        online_softmax: bool = True,
+        vecsize: Optional[int] = None,
+    ):
         self.online_softmax = online_softmax
         # 2 stages: 1 for max, 1 for sum
         super().__init__(
@@ -37,6 +59,7 @@ class CrossEntropy(ReductionBase):
             reduction_dtype=Float32 if not self.online_softmax else Int64,
         )
         self.reload_from = None if N <= 16384 or self.online_softmax else "smem"
+        self._vecsize = vecsize
 
     def _threads_per_row(self):
         N = self.N
@@ -51,8 +74,7 @@ class CrossEntropy(ReductionBase):
         if arch < Arch.sm_90:
             self.cluster_n = 1
             return
-        # SM12x supports cluster up to 8
-        max_cluster = 8 if arch.major == 12 else 16
+        max_cluster = max_cluster_size(arch.major)
         N = self.N
         if arch.major == 12 and const_expr(self.dtype.width >= 32):
             # SM12x 99 KB SMEM: fp32 needs tighter clustering (same limits as fp16)
@@ -76,20 +98,24 @@ class CrossEntropy(ReductionBase):
         mLoss: cute.Tensor,  # (M,)
         mLSE: Optional[cute.Tensor],  # (M,)
         mdX: Optional[cute.Tensor],  # (M, N) - if provided, compute gradient
-        mWeight: Optional[cute.Tensor],
-        ignore_index: Int32,  # Index to ignore in loss computation
+        mWeight: Optional[cute.Tensor],  # (N,) or (K,) per-class weight
+        mLossWeight: Optional[cute.Tensor],  # (M,) per-row loss weight
+        ignore_index: Int32 | Int64,  # Index to ignore in loss computation
         stream: cuda.CUstream,
     ):
         assert mX.element_type == self.dtype
-        if const_expr(mTargetLogit is None):
-            mTargetLogit = mX
         if const_expr(mdX is not None):
             assert mdX.element_type == self.dtype
         self._set_cluster_n()
         largest_dtype_width = const_expr(mX.element_type.width)
         if const_expr(mdX is not None):
             largest_dtype_width = const_expr(max(largest_dtype_width, mdX.element_type.width))
-        vecsize = math.gcd(self.N, 128 // largest_dtype_width)
+        vecsize = const_expr(
+            self._vecsize
+            if self._vecsize is not None
+            else math.gcd(self.N, 128 // largest_dtype_width)
+        )
+        self._cap_cluster_n(vecsize)
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
         num_threads = tiled_copy.size
         self.kernel(
@@ -100,10 +126,12 @@ class CrossEntropy(ReductionBase):
             mLSE,
             mdX,
             mWeight,
+            mLossWeight,
             ignore_index,
             tiler_mn,
             tiled_copy,
             threads_per_row,
+            vecsize,
         ).launch(
             grid=[cute.ceil_div(mX.shape[0], tiler_mn[0]), self.cluster_n, 1],
             block=[num_threads, 1, 1],
@@ -116,15 +144,17 @@ class CrossEntropy(ReductionBase):
         self,
         mX: cute.Tensor,  # (M, N)
         mTarget: cute.Tensor,  # (M,)
-        mTargetLogit: cute.Tensor,  # (M, K) or (M,)
+        mTargetLogit: Optional[cute.Tensor],  # (M, K) or (M,); None reads from sX
         mLoss: cute.Tensor,  # (M,)
         mLSE: Optional[cute.Tensor],  # (M,)
         mdX: Optional[cute.Tensor],  # (M, N) - if provided, compute gradient
-        mWeight: Optional[cute.Tensor],
-        ignore_index: Int32,  # Index to ignore in loss computation
+        mWeight: Optional[cute.Tensor],  # (N,) or (K,) per-class weight
+        mLossWeight: Optional[cute.Tensor],  # (M,) per-row loss weight
+        ignore_index: Int32 | Int64,  # Index to ignore in loss computation
         tiler_mn: cute.Shape,
         tiled_copy: cute.TiledCopy,
         threads_per_row: cutlass.Constexpr[int],
+        vecsize: cutlass.Constexpr[int],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -136,7 +166,7 @@ class CrossEntropy(ReductionBase):
         # slice for CTAs
         gX, cX = [cute.local_tile(mT, tiler_mn, (bidx, cluster_y)) for mT in (mX, idX)]
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sX = smem.allocate_tensor(
             mX.element_type, cute.make_ordered_layout(tiler_mn, order=(1, 0)), byte_alignment=16
         )
@@ -158,38 +188,63 @@ class CrossEntropy(ReductionBase):
         num_warps = cute.size(tiled_copy) // cute.arch.WARP_SIZE
         self._initialize_cluster(tidx, mbar_ptr, num_warps)
 
+        target_limit = (
+            shape[1]
+            if const_expr(mTargetLogit is None)
+            else mTargetLogit.shape[1]
+            if const_expr(cute.rank(mTargetLogit.shape) == 2)
+            else mWeight.shape[0]
+            if const_expr(mWeight is not None)
+            else shape[1]
+            if const_expr(mdX is not None)
+            else (1 << 31)
+        )
+
+        # Issue mTarget[row] and cp.async(mX -> sX) back-to-back under one row guard so cp.async
+        # is never stalled on mTarget[row]'s load scoreboard before commit_group().
+        use_async = const_expr(vecsize * mX.element_type.width >= 32)
         row = tXcX[0][0]
-        target = Int32.zero
+        target_raw = mTarget.element_type(0)
+        if row < shape[0]:
+            target_raw = mTarget[row]
+            copy(tXgX, tXsX, is_async=use_async)
+        if const_expr(use_async):
+            cute.arch.cp_async_commit_group()
+
+        # Encode label state in a single Int32 `target` (>= 0: valid in-range class, -1: ignored
+        # or OOB row, -2: out-of-range non-ignored class -> NaN loss) while cp.async is in flight.
+        target = Int32(-1)
         target_weight = Float32.zero
         if row < shape[0]:
-            target = Int32(mTarget[row])
+            target = _encode_target(target_raw, mTarget.element_type, ignore_index, target_limit)
+            # Per-class weight (indexed by target class) and per-row loss weight (indexed by row).
             if const_expr(mWeight is not None):
-                # Gate on target != ignore_index: ignore_index may be negative
-                # (PyTorch default -100), and indexing mWeight at that offset is OOB.
-                if target != ignore_index:
+                if target >= Int32(0):
                     target_weight = Float32(mWeight[target])
             else:
                 target_weight = 1.0
+            if const_expr(mLossWeight is not None):
+                if target >= Int32(0):
+                    target_weight *= Float32(mLossWeight[row])
 
-        if row < shape[0]:
-            copy(tXgX, tXsX, is_async=True)
-        cute.arch.cp_async_commit_group()
-        cute.arch.cp_async_wait_group(0)
+        target_logit = Float32.zero
+        should_ignore = Boolean(target == Int32(-1))
+        if const_expr(mTargetLogit is not None):
+            if row < shape[0] and tXcX[0][1] == 0 and target >= Int32(0):
+                # Only load target logit if valid and not ignoring this index
+                if const_expr(cute.rank(mTargetLogit.shape) == 2):
+                    target_logit = Float32(mTargetLogit[row, target])
+                else:
+                    assert cute.rank(mTargetLogit.shape) == 1
+                    target_logit = Float32(mTargetLogit[row])
+
+        if const_expr(use_async):
+            cute.arch.cp_async_wait_group(0)
         # Fill OOB values with -inf
         if const_expr(not is_even_N):
             utils.fill_oob(tXsX, tXpX, -tXsX.element_type.inf)
         cute.autovec_copy(tXsX, tXrX)
         x = tXrX.load().to(Float32)
-
-        target_logit = Float32.zero
-        should_ignore = Boolean(target == ignore_index)
-        if row < shape[0] and tXcX[0][1] == 0 and not should_ignore:
-            # Only load target logit if not ignoring this index
-            if const_expr(cute.rank(mTargetLogit.shape) == 2):
-                target_logit = Float32(mTargetLogit[row, target])
-            else:
-                assert cute.rank(mTargetLogit.shape) == 1
-                target_logit = Float32(mTargetLogit[row])
 
         if const_expr(not self.online_softmax):
             max_x = row_reduce(
@@ -205,8 +260,12 @@ class CrossEntropy(ReductionBase):
                 cute.autovec_copy(tXsX, tXrX)
                 x = tXrX.load().to(Float32)
             log2_e = math.log2(math.e)
-            # This would use ffma instead of fadd then fmul
-            exp_x = cute.math.exp2(x * log2_e - (max_x * log2_e), fastmath=False)
+            max_x_safe = Float32(0.0) if max_x == -Float32.inf else max_x
+            # Subtract before scaling (see online_softmax_reduce): max_x * log2_e
+            # is rounded, and for a row filled with -1e10 or finfo.min that error
+            # (or the overflow to -inf) turns exp2 into inf or NaN. Same exp2 mode as
+            # softmax, reduce, topk and the backward: exp terms below 2^-126 flush to 0.
+            exp_x = cute.math.exp2((x - max_x_safe) * log2_e, fastmath=True)
             denom = row_reduce(
                 exp_x,
                 cute.ReductionOp.ADD,
@@ -225,45 +284,103 @@ class CrossEntropy(ReductionBase):
                 return_exp_x=const_expr(mdX is not None),
             )
 
-        # Write loss and lse to gmem
-        if (
-            tXcX[0][1] == 0
-            and row < shape[0]
-            and (self.cluster_n == 1 or cute.arch.block_idx_in_cluster() == 0)
-        ):
-            lse = max_x + cute.math.log(denom, fastmath=True)
-            # Set loss to 0 if this index should be ignored, otherwise compute normally
-            loss_val = target_weight * (lse - target_logit) if not should_ignore else Float32.zero
-            mLoss[row] = mLoss.element_type(loss_val)
-            if const_expr(mLSE is not None):
-                mLSE[row] = lse
+        # Write loss and lse to gmem. When mTargetLogit is None, the thread that populated
+        # sX[local_row, local_col] reads its own sX cell and writes mLoss[row] (avoiding cross-CTA
+        # global reads of mX that race with peer CTAs' in-place mdX stores); when mTargetLogit is
+        # provided, mTargetLogit's width K may exceed mX's width N (partial-LSE mode), so global
+        # col-0 thread (which loaded target_logit) owns the mLoss[row] write.
+        if row < shape[0]:
+            if tXcX[0][1] == 0:
+                if const_expr(mLSE is not None):
+                    mLSE[row] = max_x + cute.math.log(denom, fastmath=True)
+                if target < Int32(0):
+                    mLoss[row] = mLoss.element_type(
+                        Float32.zero if should_ignore else Float32(math.nan)
+                    )
+            if target >= Int32(0):
+                if const_expr(mTargetLogit is None):
+                    tXsC = thr_copy.partition_D(cute.make_identity_tensor(tiler_mn))[
+                        (0, None), None, None
+                    ]
+                    local_col = (
+                        target
+                        if const_expr(self.cluster_n == 1)
+                        else target - cluster_y * tiler_mn[1]
+                    )
+                    ucol = Uint32(local_col)
+                    owner_col = Int32(((ucol // vecsize) % threads_per_row) * vecsize)
+                    is_owner = Boolean(ucol < Uint32(tiler_mn[1]) and tXsC[0][1] == owner_col)
+                else:
+                    is_owner = Boolean(tXcX[0][1] == 0)
+                if is_owner:
+                    if const_expr(mTargetLogit is None):
+                        target_logit = Float32(sX[tXsC[0][0], local_col])
+                    # (max - x_t) + log(sum), not lse - x_t: for a row filled with
+                    # -1e10, lse = max + log(sum) rounds back to max and the loss to 0.
+                    loss = (max_x - target_logit) + cute.math.log(denom, fastmath=True)
+                    mLoss[row] = mLoss.element_type(target_weight * loss)
 
         # Compute gradient if mdX is provided
         if const_expr(mdX is not None):
             # Compute probabilities: exp(x) / sum(exp(x))
-            # If ignored, gradient should be zero
+            # Ignored rows get zero grad; out-of-range non-ignored rows get NaN grad.
             denom_inv = (
+                Float32(math.nan)
+                if target == Int32(-2)
                 # 1.0 / denom
-                cute.arch.rcp_approx(denom)
-                if not (denom == 0.0 or denom != denom or should_ignore)
-                else Float32.zero
+                else (
+                    cute.arch.rcp_approx(denom)
+                    if not (denom == 0.0 or denom != denom or should_ignore)
+                    else Float32.zero
+                )
             )
             probs = exp_x * denom_inv
             gdX = cute.local_tile(mdX, tiler_mn, (bidx, cluster_y))
             tXgdX = thr_copy.partition_D(gdX)
             tXcFull = thr_copy.partition_S(cX)
             # Compute gradient: probs for all classes, (probs - 1) for target class
-            # If ignored, gradient is already zero
+            # If ignored, gradient is already zero; if invalid (-2), already NaN.
             tXrdX_f32 = cute.make_rmem_tensor_like(tXrX, Float32)
             tXrdX_f32.store(probs)
-            if not should_ignore:
+            if target >= Int32(0):
                 for i in cutlass.range(cute.size(tXrX), unroll_full=True):
                     tXrdX_f32[i] = tXrdX_f32[i] if tXcFull[i][1] != target else tXrdX_f32[i] - 1.0
-            if const_expr(mWeight is not None):
+            if const_expr(mWeight is not None or mLossWeight is not None):
                 tXrdX_f32.store(tXrdX_f32.load() * target_weight)
             tXrdX = tXrdX_f32.to(tXgdX.element_type)
             if row < shape[0]:
                 copy(tXrdX, tXgdX)
+
+    @staticmethod
+    def signature(
+        dtype,
+        target_dtype,
+        target_logit_dtype,
+        N,
+        has_lse,
+        has_dx,
+        weight_dtype,
+        target_logit_ndim,
+        vecsize,
+        loss_weight_dtype=None,
+    ):
+        """(x, target, target_logit, loss, lse, dx, weight, loss_weight, ignore_index)."""
+        row = Layout(div=vecsize)  # x and dx: rows of N, ``vecsize`` elements at a time
+        each = Layout(leading_dim=None)  # read an element at a time: any strides, broadcasts
+        out = Layout()  # loss and lse: one value a row, written along the dim
+        return (
+            row.of(dtype, ("M", N)),
+            each.of(target_dtype, ("M",)),
+            each.of(target_logit_dtype, ("M", "K") if target_logit_ndim == 2 else ("M",)),
+            out.of(Float32, ("M",)),
+            out.of(Float32 if has_lse else None, ("M",)),
+            row.of(dtype if has_dx else None, ("M", N)),
+            # Indexed by class, which may span target_logit's width K != N (partial LSE):
+            # its length is its own.
+            each.of(weight_dtype, ("W",)),
+            each.of(loss_weight_dtype, ("M",)),
+            Int64(0),  # ignore_index
+        )
 
     @staticmethod
     @jit_cache
@@ -276,41 +393,112 @@ class CrossEntropy(ReductionBase):
         has_dx,
         weight_dtype,
         target_logit_ndim,
+        vecsize,
+        loss_weight_dtype=None,
     ):
-        batch_sym = cute.sym_int()
-        div = math.gcd(128 // dtype.width, N)
-        x_cute = fake_tensor(dtype, (batch_sym, N), div)
-        dx_cute = fake_tensor(dtype, (batch_sym, N), div) if has_dx else None
-        target_cute = fake_tensor(target_dtype, (batch_sym,))
-        if target_logit_dtype is not None:
-            if target_logit_ndim == 2:
-                target_logit_cute = fake_tensor(
-                    target_logit_dtype, (batch_sym, cute.sym_int()), div
-                )
-            else:
-                target_logit_cute = fake_tensor(target_logit_dtype, (batch_sym,))
-        else:
-            target_logit_cute = None
-        loss_cute = fake_tensor(Float32, (batch_sym,))
-        lse_cute = fake_tensor(Float32, (batch_sym,)) if has_lse else None
-        weight_cute = fake_tensor(weight_dtype, (N,)) if weight_dtype is not None else None
-        # If there's dx, it's faster to not use online softmax since we want the exp(x - max)
-        return cute.compile(
-            CrossEntropy(dtype, N, online_softmax=not has_dx),
-            x_cute,
-            target_cute,
-            target_logit_cute,
-            loss_cute,
-            lse_cute,
-            dx_cute,
-            weight_cute,
-            Int32(0),  # ignore_index, just for compilation
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--enable-tvm-ffi",
+        params = CrossEntropy.signature(
+            dtype,
+            target_dtype,
+            target_logit_dtype,
+            N,
+            has_lse,
+            has_dx,
+            weight_dtype,
+            target_logit_ndim,
+            vecsize,
+            loss_weight_dtype,
         )
+        # If there's dx, it's faster to not use online softmax since we want the exp(x - max)
+        kernel = CrossEntropy(dtype, N, online_softmax=not has_dx, vecsize=vecsize)
+        return compile_kernel(kernel, params)
 
 
-@cute_op("quack::cross_entropy_fwd_out", mutates_args={"loss", "lse", "dx"})
+_CE_FLOAT = (torch.float16, torch.bfloat16, torch.float32)
+_CE_INT = (torch.int32, torch.int64)
+
+
+def _cross_entropy_fwd_resolve(k):
+    """Kernel choice for ``cross_entropy_fwd_out`` from the call's key alone (batch FREE).
+    A call that is not one the kernel computes takes the Python body, which says why."""
+    x, target, tl, dx, weight = k.x, k.target, k.target_logit, k.dx, k.weight
+    loss_weight = k.loss_weight
+    if x.ndim != 2 or target.ndim != 1 or x.dtype not in _CE_FLOAT or target.dtype not in _CE_INT:
+        return BODY
+    N = x.size(1)
+    if N == 0:
+        return BODY
+    if x.empty:
+        return NOOP  # M == 0
+    if not target.same_size(0, x, 0):
+        return BODY
+    if dx is not None and not (dx.same_shape(x) and dx.dtype == x.dtype):
+        return BODY
+    for t in (k.loss, k.lse):
+        if t is not None and not (t.same_shape(target) and t.dtype == torch.float32):
+            return BODY
+
+    if tl is not None and tl.alias == 0 and tl.same_view:
+        tl = None  # ``target_logit is x``
+    num_classes = N
+    if tl is not None:
+        if tl.ndim not in (1, 2) or tl.dtype not in _CE_FLOAT or not tl.same_size(0, x, 0):
+            return BODY
+        # A pre-gathered target logit doesn't tell us the vocabulary size.
+        num_classes = tl.size(1) if tl.ndim == 2 else None
+    if weight is not None:
+        if weight.ndim != 1 or weight.dtype not in _CE_FLOAT:
+            return BODY
+        if num_classes is not None and weight.size(0) != num_classes:
+            return BODY
+    if loss_weight is not None and not (
+        loss_weight.ndim == 1 and loss_weight.dtype in _CE_FLOAT and loss_weight.same_size(0, x, 0)
+    ):
+        return BODY
+
+    cute_dt = lambda t: torch2cute_dtype_map[t.dtype] if t is not None else None
+    kernel = CrossEntropy.handle(
+        cute_dt(x),
+        cute_dt(target),
+        cute_dt(tl),
+        N,
+        k.lse is not None,
+        dx is not None,
+        cute_dt(weight),
+        tl.ndim if tl is not None else None,
+        key_vecsize(N, x, dx),
+        cute_dt(loss_weight),
+    )
+    return Launch(
+        kernel,
+        (
+            op_arg("x"),
+            op_arg("target"),
+            op_arg("target_logit") if tl is not None else None,
+            op_arg("loss"),
+            op_arg("lse"),
+            op_arg("dx"),
+            op_arg("weight"),
+            op_arg("loss_weight"),
+            op_scalar("ignore_index"),
+        ),
+    )
+
+
+_CE_BATCH = {0: FREE}
+
+
+@cute_op(
+    "quack::cross_entropy_fwd_out",
+    mutates_args={"loss", "lse", "dx"},
+    dispatch=Dispatch(
+        _cross_entropy_fwd_resolve,
+        dims={
+            n: _CE_BATCH
+            for n in ("x", "target", "target_logit", "loss", "lse", "dx", "loss_weight")
+        },
+        pass_scalars=("ignore_index",),
+    ),
+)
 def cross_entropy_fwd_out(
     x: Tensor,
     target: Tensor,
@@ -320,6 +508,7 @@ def cross_entropy_fwd_out(
     dx: Optional[Tensor],
     weight: Optional[Tensor],
     ignore_index: int = -100,
+    loss_weight: Optional[Tensor] = None,
 ) -> None:
     """Cross entropy forward pass.
 
@@ -333,6 +522,19 @@ def cross_entropy_fwd_out(
         dx: Optional output gradient tensor of shape (M, N)
         weight: Optional weight vector of shape (N,)
         ignore_index: Index to ignore in loss computation
+        loss_weight: Optional nondifferentiated per-row loss weight of shape (M,).
+
+    Warning:
+        Aliasing / overlap with ``dx`` is only supported in the following cases:
+        - ``dx`` is ``x`` (same ``(M, N)`` view with non-overlapping rows) and ``target_logit`` is
+          ``None`` (or ``target_logit is x``), where target logits are read from shared memory
+          before ``dx`` is written.
+        - ``target_logit`` and ``dx`` share an underlying storage allocation but access strictly
+          disjoint elements (e.g. ``dx = buf[0], target_logit = buf[1]`` or
+          ``dx = buf[:, :N], target_logit = buf[:, N]``).
+        Passing an explicit ``target_logit`` view (other than ``x`` itself) whose elements overlap
+        ``dx`` in memory — or overlapping ``x`` and ``dx`` across rows / with shifted offsets — is
+        not supported and can race across cluster CTAs.
 
     Returns:
         None (mutates loss, lse, and optionally dx in-place)
@@ -341,28 +543,30 @@ def cross_entropy_fwd_out(
     assert target.dim() == 1, "Target must be 1D"
     assert x.dtype in [torch.float16, torch.bfloat16, torch.float32], "Unsupported input dtype"
     assert target.dtype in [torch.int32, torch.int64], "Target must be int32 or int64"
+    if target_logit is x:
+        target_logit = None
     if target_logit is not None:
         assert target_logit.dtype in [torch.float16, torch.bfloat16, torch.float32]
+    if loss_weight is not None:
+        assert loss_weight.shape == target.shape
+        assert loss_weight.device == x.device
+        assert loss_weight.dtype in [torch.float16, torch.bfloat16, torch.float32]
     if x.size(0) == 0:
         return
     N = x.size(1)
-    dtype = torch2cute_dtype_map[x.dtype]
-    target_dtype = torch2cute_dtype_map[target.dtype]
-    target_logit_dtype = (
-        torch2cute_dtype_map[target_logit.dtype] if target_logit is not None else None
+    assert N > 0, "Input N must be positive"
+    if weight is not None:
+        assert weight.dim() == 1, "weight must be 1D"
+        if target_logit is None:
+            assert weight.size(0) == N, f"weight length {weight.size(0)} must match N={N}"
+        elif target_logit.ndim == 2:
+            assert weight.size(0) == target_logit.size(1), (
+                f"weight length {weight.size(0)} must match "
+                f"target_logit.size(1)={target_logit.size(1)}"
+            )
+    cross_entropy_fwd_out.launch(
+        x, target, target_logit, loss, lse, dx, weight, ignore_index, loss_weight
     )
-    target_logit_ndim = target_logit.ndim if target_logit is not None else None
-    weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
-    CrossEntropy.compile(
-        dtype,
-        target_dtype,
-        target_logit_dtype,
-        N,
-        lse is not None,
-        dx is not None,
-        weight_dtype,
-        target_logit_ndim,
-    )(x, target, target_logit, loss, lse, dx, weight, Int32(ignore_index))
 
 
 def cross_entropy_fwd(
@@ -375,11 +579,17 @@ def cross_entropy_fwd(
     return_dx: bool = False,
     inplace_backward: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor]:
+    """Cross entropy forward pass (allocates output tensors; see ``cross_entropy_fwd_out`` for
+    in-place ``inplace_backward=True`` / ``target_logit`` aliasing constraints)."""
     M = x.size(0)
     device = x.device
     loss = torch.empty(M, device=device, dtype=torch.float32)
     lse = torch.empty(M, device=device, dtype=torch.float32) if return_lse else None
-    dx = (torch.empty_like(x) if not inplace_backward else x) if return_dx else None
+    dx = (
+        (torch.empty_like(x, memory_format=torch.contiguous_format) if not inplace_backward else x)
+        if return_dx
+        else None
+    )
     cross_entropy_fwd_out(x, target, target_logit, loss, lse, dx, weight, ignore_index)
     if return_lse and return_dx:
         return loss, lse, dx
@@ -391,11 +601,11 @@ def cross_entropy_fwd(
         return loss
 
 
-class CrossEntropyBackward:
-    def __init__(self, dtype: Type[cutlass.Numeric], N: int):
+class CrossEntropyBackward(KernelSpec):
+    def __init__(self, dtype: Type[cutlass.Numeric], N: int, vecsize: Optional[int] = None):
         self.dtype = dtype
         self.N = N
-        self.vecsize = 128 // dtype.width
+        self._vecsize = vecsize
 
     def _threads_per_row(self):
         N = min(self.N, 16384)  # We split by blocks of 16k
@@ -426,19 +636,19 @@ class CrossEntropyBackward:
         mdX: cute.Tensor,
         mLSE: cute.Tensor,
         mWeight: Optional[cute.Tensor],
-        ignore_index: Int32,  # Index to ignore in gradient computation
+        ignore_index: Int32 | Int64,  # Index to ignore in gradient computation
         stream: cuda.CUstream,
     ):
         assert mX.element_type == self.dtype
         assert mdX.element_type == self.dtype
         # e.g. if self.N isn't divisible by 8 for bf16, we might use 64 bits (4 elements) copy
-        vecsize = math.gcd(self.N, 128 // self.dtype.width)
+        vecsize = const_expr(
+            self._vecsize
+            if self._vecsize is not None
+            else math.gcd(self.N, 128 // self.dtype.width)
+        )
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
         num_threads = tiled_copy.size
-        # (M,) -> (M, N) with stride 0 in the N dimension
-        mDLoss, mTarget, mLSE = [
-            layout_utils.expand(X, dim=1, size=self.N) for X in (mDLoss, mTarget, mLSE)
-        ]
         self.kernel(
             mX,
             mTarget,
@@ -451,6 +661,7 @@ class CrossEntropyBackward:
             tiler_mn,
             tiled_copy,
             threads_per_row,
+            vecsize,
         ).launch(
             grid=[
                 cute.ceil_div(mX.shape[0], tiler_mn[0]),
@@ -470,16 +681,17 @@ class CrossEntropyBackward:
         mdX: cute.Tensor,  # (M, N)
         mLSE: cute.Tensor,  # (M,)
         mWeight: Optional[cute.Tensor],
-        ignore_index: Int32,  # Index to ignore in gradient computation
+        ignore_index: Int32 | Int64,  # Index to ignore in gradient computation
         shape: cute.Shape,
         tiler_mn: cute.Shape,
         tiled_copy: cute.TiledCopy,
         threads_per_row: cutlass.Constexpr[int],
+        vecsize: cutlass.Constexpr[int],
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, bidy, _ = cute.arch.block_idx()
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sX = smem.allocate_tensor(
             mX.element_type, cute.make_ordered_layout(tiler_mn, order=(1, 0)), byte_alignment=16
         )
@@ -502,23 +714,25 @@ class CrossEntropyBackward:
         )
         copy = partial(copy_utils.copy, pred=tXpX)
 
+        # The forward's label encoding (-1 / an OOB row: zero grad, -2: NaN grad, matching the
+        # forward's NaN loss); mWeight is only read for a valid class.
         row = tXcX[0][0]
-        target = Int32.zero
+        target = Int32(-1)
         target_weight = Float32.zero
         if row < shape[0]:
-            target = Int32(mTarget[row])
+            target = _encode_target(mTarget[row], mTarget.element_type, ignore_index, shape[1])
             if const_expr(mWeight is not None):
-                # Gate on target != ignore_index: ignore_index may be negative
-                # (PyTorch default -100), and indexing mWeight at that offset is OOB.
-                if target != ignore_index:
+                if target >= Int32(0):
                     target_weight = Float32(mWeight[target])
             else:
                 target_weight = 1.0
 
+        use_async = const_expr(vecsize * mX.element_type.width >= 32)
         if row < shape[0]:
-            copy(tXgX, tXsX, is_async=True)
-        cute.arch.cp_async_commit_group()
-        cute.arch.cp_async_wait_group(0)
+            copy(tXgX, tXsX, is_async=use_async)
+        if const_expr(use_async):
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
         if const_expr(not is_even_N):
             utils.fill_oob(tXsX, tXpX, -tXsX.element_type.inf)
         cute.autovec_copy(tXsX, tXrX)
@@ -527,14 +741,20 @@ class CrossEntropyBackward:
         dloss = Float32.zero
         lse = Float32.zero
         if row < shape[0]:
-            should_ignore = Boolean(target == ignore_index)
-            # dloss is set to 0 if this index should be ignored
-            if not should_ignore:
+            # dloss stays 0 if this index should be ignored, and poisons the row if it is invalid
+            if target >= Int32(0):
                 dloss = Float32(mDLoss[row])
+            elif target == Int32(-2):
+                dloss = Float32(math.nan)
             lse = Float32(mLSE[row])
 
         log2_e = math.log2(math.e)
-        probs = cute.math.exp2(x * log2_e - (lse * log2_e), fastmath=True)
+        # Subtract before scaling, as in the forward: lse * log2_e is rounded.
+        # Known limitation (won't fix): on a row whose logits are all a large mask fill
+        # (-1e10, finfo.min), lse = max + log(N) rounds back to max, so a real target gets
+        # probs = 1 instead of 1/N. Such a row has no meaningful gradient; ignore_index
+        # padding rows are exact zeros, and the fused forward's dx is exact.
+        probs = cute.math.exp2((x - lse) * log2_e, fastmath=True)
         prob_shifted = probs - 1.0
         mask = cute.make_rmem_tensor_like(tXrX, Boolean)
         for i in cutlass.range(cute.size(tXcFull), unroll_full=True):
@@ -547,29 +767,25 @@ class CrossEntropyBackward:
             copy(tXrdX, tXgdX)
 
     @staticmethod
+    def signature(dtype, target_dtype, N, weight_dtype, vecsize):
+        """(x, target, dloss, dx, lse, weight, ignore_index)."""
+        row = Layout(div=vecsize)  # x and dx: rows of N, ``vecsize`` elements at a time
+        each = Layout(leading_dim=None)  # read an element at a time: any strides, broadcasts
+        return (
+            row.of(dtype, ("M", N)),
+            each.of(target_dtype, ("M",)),
+            each.of(Float32, ("M",)),
+            row.of(dtype, ("M", N)),
+            each.of(Float32, ("M",)),
+            each.of(weight_dtype, ("W",)),
+            Int64(0),  # ignore_index
+        )
+
+    @staticmethod
     @jit_cache
-    def compile(dtype, target_dtype, N, weight_dtype):
-        batch_sym = cute.sym_int()
-        div = math.gcd(128 // dtype.width, N)
-        x_cute, dx_cute = [fake_tensor(dtype, (batch_sym, N), div)] * 2
-        target_cute = fake_tensor(target_dtype, (batch_sym,))
-        dloss_cute = cute.runtime.make_fake_tensor(
-            Float32, (batch_sym,), stride=(cute.sym_int64(),)
-        )
-        lse_cute = fake_tensor(Float32, (batch_sym,))
-        weight_cute = fake_tensor(weight_dtype, (N,)) if weight_dtype is not None else None
-        return cute.compile(
-            CrossEntropyBackward(dtype, N),
-            x_cute,
-            target_cute,
-            dloss_cute,
-            dx_cute,
-            lse_cute,
-            weight_cute,
-            Int32(0),  # ignore_index, just for compilation
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--enable-tvm-ffi",
-        )
+    def compile(dtype, target_dtype, N, weight_dtype, vecsize):
+        params = CrossEntropyBackward.signature(dtype, target_dtype, N, weight_dtype, vecsize)
+        return compile_kernel(CrossEntropyBackward(dtype, N, vecsize=vecsize), params)
 
 
 def _cross_entropy_backward(
@@ -608,15 +824,64 @@ def _cross_entropy_backward(
     if x.size(0) == 0:
         return
     N = x.size(1)
-    dtype = torch2cute_dtype_map[x.dtype]
-    target_dtype = torch2cute_dtype_map[target.dtype]
-    weight_dtype = torch2cute_dtype_map[weight.dtype] if weight is not None else None
-    CrossEntropyBackward.compile(dtype, target_dtype, N, weight_dtype)(
-        x, target, dloss, dx, lse, weight, Int32(ignore_index)
+    assert N > 0, "Input N must be positive"
+    if weight is not None:
+        assert weight.dim() == 1, "weight must be 1D"
+        assert weight.size(0) == N, f"weight length {weight.size(0)} must match N={N}"
+    cross_entropy_bwd_out.launch(x, target, dloss, lse, dx, weight, ignore_index)
+
+
+def _cross_entropy_bwd_resolve(k):
+    """Kernel choice for ``cross_entropy_bwd_out`` from the call's key alone (batch FREE)."""
+    x, target, dloss, lse, dx, weight = k.x, k.target, k.dloss, k.lse, k.dx, k.weight
+    if x.ndim != 2 or x.dtype not in _CE_FLOAT or target.dtype not in _CE_INT:
+        return BODY
+    N = x.size(1)
+    if N == 0:
+        return BODY
+    batch = lambda t: t.ndim == 1 and t.same_size(0, x, 0)
+    if not (batch(target) and batch(dloss) and batch(lse)):
+        return BODY
+    if x.empty:
+        return NOOP  # M == 0
+    if dloss.dtype != torch.float32 or lse.dtype != torch.float32:
+        return BODY
+    if dx.dtype != x.dtype or not dx.same_shape(x):
+        return BODY
+    if weight is not None and not (
+        weight.ndim == 1 and weight.dtype in _CE_FLOAT and weight.size(0) == N
+    ):
+        return BODY
+    kernel = CrossEntropyBackward.handle(
+        torch2cute_dtype_map[x.dtype],
+        torch2cute_dtype_map[target.dtype],
+        N,
+        torch2cute_dtype_map[weight.dtype] if weight is not None else None,
+        key_vecsize(N, x, dx),
+    )
+    return Launch(
+        kernel,
+        (
+            op_arg("x"),
+            op_arg("target"),
+            op_arg("dloss"),
+            op_arg("dx"),
+            op_arg("lse"),
+            op_arg("weight"),
+            op_scalar("ignore_index"),
+        ),
     )
 
 
-@cute_op("quack::cross_entropy_bwd_out", mutates_args={"dx"})
+@cute_op(
+    "quack::cross_entropy_bwd_out",
+    mutates_args={"dx"},
+    dispatch=Dispatch(
+        _cross_entropy_bwd_resolve,
+        dims={n: _CE_BATCH for n in ("x", "target", "dloss", "lse", "dx")},
+        pass_scalars=("ignore_index",),
+    ),
+)
 def cross_entropy_bwd_out(
     x: torch.Tensor,
     target: torch.Tensor,
@@ -638,28 +903,12 @@ def cross_entropy_bwd(
     ignore_index: int = -100,
     inplace_backward: bool = False,
 ) -> None:
-    if inplace_backward and not torch.compiler.is_compiling():
-        dx = x
-        _cross_entropy_backward(
-            x=x,
-            target=target,
-            dloss=dloss,
-            lse=lse,
-            dx=x,
-            weight=weight,
-            ignore_index=ignore_index,
-        )
-    else:
-        dx = torch.empty_like(x)
-        cross_entropy_bwd_out(
-            x=x,
-            target=target,
-            dloss=dloss,
-            lse=lse,
-            dx=dx,
-            weight=weight,
-            ignore_index=ignore_index,
-        )
+    dx = (
+        x
+        if inplace_backward and not torch.compiler.is_compiling()
+        else torch.empty_like(x, memory_format=torch.contiguous_format)
+    )
+    cross_entropy_bwd_out(x, target, dloss, lse, dx, weight, ignore_index)
     return dx
 
 
@@ -731,8 +980,8 @@ def cross_entropy(
         weight: Optional per-class weight tensor of shape (N,)
         ignore_index: Index to ignore in loss computation (loss will be 0 for these indices)
         reduction: Specifies the reduction to apply to the output:
-            'none': no reduction will be applied (default)
-            'mean': the sum of the output will be divided by the number of elements
+            'none': no reduction will be applied
+            'mean': the sum of the output will be divided by the number of elements (default)
             'sum': the output will be summed
         inplace_backward: Whether to perform backward pass in-place
 
@@ -751,11 +1000,13 @@ def cross_entropy(
         inplace_backward,
     )
     if reduction == "mean":
+        not_ignored = target.long() != ignore_index
         if weight is not None:
-            valid = target != ignore_index
-            denom = (weight[target.clamp(min=0)] * valid).sum()
+            valid = not_ignored & (target >= 0) & (target < weight.shape[0])
+            target_weight = weight[target.clamp(0, max(weight.shape[0] - 1, 0))]
+            denom = torch.where(valid, target_weight, 0.0).sum(dtype=torch.float32)
             return loss.sum() / denom
-        return loss.sum() / (target != ignore_index).sum().float()
+        return loss.sum() / not_ignored.sum().float()
     elif reduction == "sum":
         return loss.sum()
     elif reduction == "none":
