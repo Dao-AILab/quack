@@ -33,7 +33,7 @@ Subclasses still define EpilogueArguments and epi_to_underlying_arguments
 manually.
 """
 
-from dataclasses import make_dataclass, MISSING
+from dataclasses import make_dataclass, MISSING, replace
 
 import cutlass.cute as cute
 from cutlass import Int32, const_expr
@@ -101,6 +101,11 @@ class ComposableEpiMixin:
         d = {}
         for op in self._epi_ops:
             d.update(op.to_params(self, args))
+        self._epi_scalar_ptrs = tuple(
+            op
+            for op in self._epi_ops
+            if isinstance(op, Scalar) and isinstance(d[op.name], cute.Pointer)
+        )
         concat_layout = getattr(self, "concat_layout", ())
         if concat_layout:
             # TileLoad/TileStore concat is applied in GemmBase.permute_batch_last_epi_args
@@ -244,6 +249,17 @@ class ComposableEpiMixin:
 
     # --- Device-side: kernel execution (delegates to ops) ---
 
+    @property
+    def epi_has_scalar_ptr(self):
+        return bool(self._epi_scalar_ptrs)
+
+    def epi_resolve_params(self, params):
+        """Resolve scalar pointers once before the persistent tile loop."""
+        if not self.epi_has_scalar_ptr:
+            return params
+        values = {op.name: op.resolve(getattr(params, op.name)) for op in self._epi_scalar_ptrs}
+        return replace(params, **values)
+
     @cute.jit
     def epi_begin(
         self,
@@ -257,7 +273,6 @@ class ComposableEpiMixin:
         epilogue_barrier,
         tidx,
         tRS_rD_layout=None,
-        kernel_state=None,
     ):
         ctx = EpiContext(
             self,
@@ -270,12 +285,8 @@ class ComposableEpiMixin:
             tidx,
             tRS_rD_layout,
         )
-        # Ops with per-kernel state (epi_begin_kernel) reuse it instead of a per-tile begin.
-        kernel_state = kernel_state if const_expr(kernel_state is not None) else {}
         results = {
-            op.name: kernel_state[op.name]
-            if const_expr(op.name in kernel_state)
-            else op.begin(
+            op.name: op.begin(
                 self,
                 getattr(params, op.name),
                 epi_smem_tensors.get(op.name),
@@ -291,16 +302,6 @@ class ComposableEpiMixin:
             cute.arch.cp_async_wait_group(0)
             epilogue_barrier.arrive_and_wait()
         return results
-
-    def epi_begin_kernel(self, params):
-        """Values loaded once per kernel by the epilogue warps (before the tile loop), keyed by op
-        name: ops whose begin_kernel returns something (device-pointer scalars)."""
-        state = {}
-        for op in self._epi_ops:
-            v = op.begin_kernel(self, getattr(params, op.name))
-            if const_expr(v is not None):
-                state[op.name] = v
-        return state
 
     def epi_begin_loop(self, params, epi_tensors, epi_coord):
         return {

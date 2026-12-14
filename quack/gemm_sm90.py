@@ -1272,12 +1272,11 @@ class GemmSm90(GemmTmaBase):
             epi_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.epi_c_stage
             )
-            # PDL: the varlen initial-work scan reads cu_seqlens from gmem
-            # the predecessor may still be writing; decoding (and caching) a
-            # stale partition desyncs the math warps from the load warp.
-            # Varlen only: dense decode reads no gmem.
-            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
+            # PDL: scalar loads and the initial varlen scan both read predecessor data
+            # before the first accumulator wait.
+            if const_expr(self.use_pdl and (varlen_m or varlen_k or self.epi_has_scalar_ptr)):
                 prims.griddepcontrol(prims.GridDepAction.WAIT)
+            epi_params = self.epi_resolve_params(epilogue_params)
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
             if const_expr(self.pingpong):
@@ -1317,8 +1316,6 @@ class GemmSm90(GemmTmaBase):
                             epi_producer_state.advance(c_cnt)
                             tile_scheduler.advance_to_next_work()
                             work_tile = tile_scheduler.get_current_work()
-            # Per-kernel epilogue state (e.g. device-pointer scalars), loaded once before the tile loop.
-            epi_kernel_state = self.epi_begin_kernel(epilogue_params)
             while work_tile.is_valid_tile:
                 # (pid_m, pid_n, split_idx | None, batch_idx), decoded by the scheduler
                 tile_coord_mnkl = work_tile.tile_idx
@@ -1404,7 +1401,7 @@ class GemmSm90(GemmTmaBase):
                     copy_C = copy_utils.tma_producer_copy_fn(copy_C_fn, epi_pipeline)
                 if const_expr(has_epi_load):
                     tile_load_copy_fns = self.epi_tile_load_g2s_copy_fns(
-                        epilogue_params,
+                        epi_params,
                         epi_smem_tensors,
                         tile_coord_mnkl,
                         varlen_manager,
@@ -1426,7 +1423,7 @@ class GemmSm90(GemmTmaBase):
                 else:
                     tiled_copy_s2r, tSR_sC, tRS_rC, tSR_rC = None, None, None, None
 
-                self.epi_visit_acc(epilogue_params, acc, tiled_mma, tile_coord_mnkl, tidx)
+                self.epi_visit_acc(epi_params, acc, tiled_mma, tile_coord_mnkl, tidx)
 
                 # Split-K (serial/parallel): non-finalizing splits commit raw f32 partials
                 # to the tile's workspace and skip the epilogue; the last split waits for
@@ -1434,7 +1431,7 @@ class GemmSm90(GemmTmaBase):
                 # accumulator (CUTLASS-3.x stream-K fixup semantics).
                 epi_fn = partial(
                     self.epilogue,
-                    epilogue_params,
+                    epi_params,
                     epi_smem_tensors,
                     epi_pipeline,
                     epi_store_pipeline,
@@ -1457,11 +1454,10 @@ class GemmSm90(GemmTmaBase):
                     epilogue_barrier=self.epilogue_barrier,
                     tile_scheduler=tile_scheduler,
                     tidx=tidx,
-                    epi_kernel_state=epi_kernel_state,
                     is_tma_warp=is_tma_warp,
                 )
                 epi_read_state, epi_producer_state = self.epilogue_split_k(
-                    epilogue_params,
+                    epi_params,
                     epi_fn,
                     load_acc_subtile,
                     tRS_rD,

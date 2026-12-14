@@ -519,11 +519,6 @@ class EpiOp:
         return None
 
     # --- Device-side: kernel execution ---
-    def begin_kernel(self, gemm, param):
-        """Optional per-kernel state, built once before the tile loop; if not None it replaces
-        begin() for every tile. Default: none."""
-        return None
-
     @cute.jit
     def begin(self, gemm, param, smem_tensor, ctx):
         """One-time per-tile setup. Returns state for begin_loop."""
@@ -585,7 +580,7 @@ class EpiOp:
 
 
 class Scalar(EpiOp):
-    """Loads a scalar value or device pointer once per tile. No smem."""
+    """Immediate or device scalar, resolved before the persistent tile loop. No smem."""
 
     fn_port = "scalar"
 
@@ -681,18 +676,11 @@ class Scalar(EpiOp):
     def to_params(self, gemm, args):
         return {self.name: getattr(args, self.name)}
 
-    def begin_kernel(self, gemm, param):
-        # A device-pointer scalar can't change during the kernel: load it once, not once per tile
-        # (each load is an L2 round trip on the epilogue's critical path). Immediates need nothing.
-        if const_expr(isinstance(param, cute.Pointer)):
-            return self.begin(gemm, param, None, None)
-        return None
+    def resolve(self, param):
+        return utils.load_scalar_or_pointer(param, dtype=self._target_dtype())
 
-    @cute.jit
     def begin(self, gemm, param, smem_tensor, ctx):
-        if const_expr(self.dtype is not None):
-            return utils.load_scalar_or_pointer(param, dtype=self.dtype)
-        return utils.load_scalar_or_pointer(param)
+        return param
 
 
 class VecLoad(EpiOp):

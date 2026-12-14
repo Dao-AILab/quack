@@ -46,7 +46,6 @@ from quack.blockscaled.quantize_utils import (
     sf_vec_size_for,
 )
 import quack.layout_utils as layout_utils
-import quack.utils as utils
 
 
 def active_row_sfd_reqs(epi_ops, epilogue_args):
@@ -95,7 +94,6 @@ class _SfdRowState(NamedTuple):
     limit_n: Int32
     lane_span: int  # static: lane_N subgroups sharing one SF vector (in-warp part)
     lane_stride: int  # static: lane stride along the vector's axis
-    norm_const: Optional[Float32]
     # Cross-warp part (SM120 warp-MMA layouts, where a 32-wide SF vector can
     # span two warps along its axis — 16-column warp N runs for row, 16-row
     # warp M stripes for col): the vector's amax is combined across
@@ -113,7 +111,6 @@ class _SfdColState(NamedTuple):
     tDcSFD: cute.Tensor  # partitioned (m, n) coordinate tensor for bounds
     limit_m: Int32
     limit_n: Int32
-    norm_const: Optional[Float32]
     row_limit_m: Optional[Int32] = None  # varlen_m unpadded M limit for OOB zero-masking
 
 
@@ -127,7 +124,6 @@ class _SfdRowLoopState(NamedTuple):
     tDrSFD_cur: cute.Tensor
     lane_span: int
     lane_stride: int
-    norm_const: Optional[Float32]
     xwarp: Optional[tuple]  # cross-warp amax exchange bundle (SM120), or None
     row_mask: Optional[tuple] = None  # (tDcD_cur, row_limit_m) for varlen_m col-direction
 
@@ -137,7 +133,6 @@ class _SfdColLoopState(NamedTuple):
     tDcSFD_cur: cute.Tensor
     limit_m: Int32
     limit_n: Int32
-    norm_const: Optional[Float32]
     row_limit_m: Optional[Int32] = None
 
 
@@ -250,11 +245,6 @@ class BlockScaleFactorStore(EpiOp):
 
     def to_params(self, gemm, args):
         mSFD = getattr(args, self.name)
-        # The optional fp32 norm constant (reciprocal of the nvfp4 per-tensor
-        # scale) is THIS op's parameter: pair it into the param so the device
-        # hooks are self-contained. The EpilogueArguments field stays flat
-        # (host FFI schemas carry no tuples).
-        norm_const = getattr(args, "sfd_norm_const", None)
         sf_dtype = mSFD.element_type
         if self.quant_output == "D":
             val_dtype, val_layout = gemm.d_dtype, gemm.d_layout
@@ -296,7 +286,7 @@ class BlockScaleFactorStore(EpiOp):
             "2-CTA tile splits SF vectors across threads (use tile_m 256 or cluster_m 1)"
         )
         if self.direction == "col":
-            return self._to_params_col(gemm, mSFD, sf_dtype, vec, norm_const)
+            return self._to_params_col(gemm, mSFD, sf_dtype, vec)
         # The op works entirely in accumulator-N space: identity for D, and
         # acc_mult * vec consecutive acc columns per SF vector for a gated
         # aux target (postact interleaves gate/up at pair granularity).
@@ -333,9 +323,9 @@ class BlockScaleFactorStore(EpiOp):
         else:
             sfd_shape = (m_pad, n_pad, mSFD.shape[0])
         sfd_layout = layout_utils.tile_atom_to_shape_SF_strided(sfd_shape, vec_acc, mSFD.stride)
-        return {self.name: (cute.make_tensor(mSFD.iterator, sfd_layout), norm_const)}
+        return {self.name: cute.make_tensor(mSFD.iterator, sfd_layout)}
 
-    def _to_params_col(self, gemm, mSFD, sf_dtype, vec, norm_const):
+    def _to_params_col(self, gemm, mSFD, sf_dtype, vec):
         """Column-direction SF: vectors of `vec` rows along M. The blocked
         tensor is (L, rn, rm_k, 32, 4, 4) — 128-column atoms with rm_k
         4-slot groups along M (or (1, rn, total_padded_rm_k, 32, 4, 4) under
@@ -370,7 +360,7 @@ class BlockScaleFactorStore(EpiOp):
                 stride=(((16, 4), s[1]), ((0, 1), s[2]), s[0]),
             )
             sfd_layout = cute.select(layout_nml, [1, 0, 2])  # (M_pad, N_pad, L)
-        return {self.name: (cute.make_tensor(mSFD.iterator, sfd_layout), norm_const)}
+        return {self.name: cute.make_tensor(mSFD.iterator, sfd_layout)}
 
     def param_fields(self):
         return [(self.name, object, None)]
@@ -538,13 +528,8 @@ class BlockScaleFactorStore(EpiOp):
 
     @cute.jit
     def begin(self, gemm, param, smem_tensor, ctx):
-        param, norm_const_arg = param
-        # Load the norm constant once per tile (immediate or device pointer).
-        norm_const = None
-        if const_expr(norm_const_arg is not None):
-            norm_const = utils.load_scalar_or_pointer(norm_const_arg)
         if const_expr(self._col_redux_path(gemm.arch)):
-            return self._begin_col(gemm, param, ctx, norm_const)
+            return self._begin_col(gemm, param, ctx)
         # Slot-machinery path: row direction on both arches, col on SM120.
         # ``ax`` is the SF vector's axis (1 = along N, 0 = along M); the
         # broadcast layout, lane/warp geometry and exchange slot indexing are
@@ -653,7 +638,6 @@ class BlockScaleFactorStore(EpiOp):
             limit_n,
             lane_span,
             lane_stride,
-            norm_const,
             warp_span,
             warp_member,
             sExch,
@@ -662,7 +646,7 @@ class BlockScaleFactorStore(EpiOp):
         )
 
     @cute.jit
-    def _begin_col(self, gemm, param, ctx, norm_const):
+    def _begin_col(self, gemm, param, ctx):
         vec = getattr(gemm, self._vec_attr())
         tile_M, tile_N = ctx.tile_M, ctx.tile_N
         # lane == row within the warp's row stripe: required so an SF vector
@@ -687,7 +671,7 @@ class BlockScaleFactorStore(EpiOp):
         row_limit_m = Int32(
             ctx.varlen_manager.len_m(ctx.batch_idx) - ctx.tile_coord_mnkl[0] * tile_M
         )
-        return _SfdColState(tDgSFD, epi_base, tDcSFD, limit_m, limit_n, norm_const, row_limit_m)
+        return _SfdColState(tDgSFD, epi_base, tDcSFD, limit_m, limit_n, row_limit_m)
 
     @cute.jit
     def begin_loop(self, gemm, state, epi_coord):
@@ -707,7 +691,6 @@ class BlockScaleFactorStore(EpiOp):
                 tDcSFD_cur,
                 state.limit_m,
                 state.limit_n,
-                state.norm_const,
                 state.row_limit_m,
             )
         tDrSFD_cur = cute.group_modes(state.tDrSFD, 3, cute.rank(state.tDrSFD))[
@@ -757,13 +740,12 @@ class BlockScaleFactorStore(EpiOp):
             tDrSFD_cur,
             state.lane_span,
             state.lane_stride,
-            state.norm_const,
             xwarp,
             row_mask,
         )
 
     @cute.jit
-    def quantize(self, gemm, loop_state, frag):
+    def quantize(self, gemm, epi_loop_tensors, frag):
         """Quantize one subtile of the owning output in place (SF generation +
         rescale). The driver's store loop calls this on the output's final
         fragment — after epi_visit_subtile and epi_end_loop, so every consumer
@@ -771,6 +753,8 @@ class BlockScaleFactorStore(EpiOp):
         storage-dtype convert, which then emits the quantized values. ``frag``
         element i maps to acc column acc_stride * i (a gated postact
         interleaves gate/up pairs)."""
+        loop_state = epi_loop_tensors[self.name]
+        norm_const = epi_loop_tensors.get("sfd_norm_const")
         value_dtype = getattr(gemm, self._val_dtype_attr())
         if const_expr(self._col_redux_path(gemm.arch)):
             sfd_quantize_subtile_col(
@@ -781,7 +765,7 @@ class BlockScaleFactorStore(EpiOp):
                 loop_state.limit_m,
                 loop_state.limit_n,
                 frag,
-                norm_const=loop_state.norm_const,
+                norm_const=norm_const,
                 value_dtype=value_dtype,
                 row_limit_m=loop_state.row_limit_m,
             )
@@ -794,7 +778,7 @@ class BlockScaleFactorStore(EpiOp):
                 frag,
                 loop_state.lane_span,
                 loop_state.lane_stride,
-                norm_const=loop_state.norm_const,
+                norm_const=norm_const,
                 value_dtype=value_dtype,
                 acc_stride=getattr(gemm, self._acc_mult_attr()),
                 xwarp=loop_state.xwarp,
