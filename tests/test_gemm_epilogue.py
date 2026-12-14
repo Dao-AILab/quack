@@ -21,7 +21,7 @@ from quack.epilogue.ops import (
     TileLoad,
 )
 from quack.epilogue.frontend import gemm_epilogue, pack, unpack
-from quack.gemm_config import cta_tile_shape_m
+from quack.gemm_config import GemmConfig, cta_tile_shape_m
 import math
 import torch
 import cutlass
@@ -3280,17 +3280,22 @@ _rowsum_mod = gemm_epilogue(reduces={"colsum": RowVecReduce("colsum", scaled=Tru
 
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize(
-    "m,tile_M,tile_N,pingpong",
+    "m,tile_M,tile_N,pingpong,cluster_M",
     [
-        (384, 128, 256, False),
-        (440, 128, 192, False),  # ragged last M tile: OOB rows are add-identity zeros
-        (384, 192, 128, True),
-        (384, 128, 128, True),
+        (384, 128, 256, False, 1),
+        (440, 128, 192, False, 1),  # ragged last M tile: OOB rows are add-identity zeros
+        (384, 192, 128, True, 1),
+        (384, 128, 128, True, 1),
+        # SM100 2-CTA MMA: each CTA of the pair owns half of tile_M, and that
+        # per-CTA tile is the unit the partial rows count in.
+        pytest.param(440, 128, 256, False, 2, marks=_needs_multicast),
     ],
 )
-def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong):
+def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong, cluster_M):
     """First RowVecReduce consumer: per-column partials (l, m_tiles, n) of a
-    scaled (acc, y) fold — the dgamma building block."""
+    scaled (acc, y) fold — the dgamma building block. Every partial row is
+    checked against its own per-CTA M tile, and the buffer starts NaN, so a
+    row the kernel never writes fails instead of reading stale memory."""
     if tile_M == 192 and _quack_capability() in (10, 11):
         pytest.skip("tile_M=192 has no SM100/SM110 tcgen05 MMA M-mode (64/128 only)")
     device = "cuda"
@@ -3301,8 +3306,9 @@ def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong):
     B = torch.randn(shape3(l, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
     y = torch.randn(shape3(l, m, n), device=device, dtype=torch.bfloat16)
     D = torch.empty(shape3(l, m, n), device=device, dtype=torch.bfloat16)
-    m_tiles = (m + tile_M - 1) // tile_M
-    colsum = torch.empty(shape3(l, m_tiles, n), device=device, dtype=torch.float32)
+    cta_tile_M = cta_tile_shape_m(tile_M, cluster_M, _quack_capability())
+    m_tiles = (m + cta_tile_M - 1) // cta_tile_M
+    colsum = torch.full(shape3(l, m_tiles, n), float("nan"), device=device)
 
     _rowsum_mod.gemm(
         A,
@@ -3311,7 +3317,7 @@ def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong):
         epi_args=dict(y=y, colsum=colsum),
         tile_M=tile_M,
         tile_N=tile_N,
-        cluster_M=1,
+        cluster_M=cluster_M,
         cluster_N=1,
         pingpong=pingpong,
     )
@@ -3319,12 +3325,118 @@ def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong):
     eq = "lmk,lnk->lmn" if batched else "mk,nk->mn"
     x = torch.einsum(eq, A.float(), B.float())
     prod = x * y.float()
-    pad = m_tiles * tile_M - m
+    pad = m_tiles * cta_tile_M - m
     if pad:
         prod = torch.nn.functional.pad(prod, (0, 0, 0, pad))
-    ref = prod.unflatten(-2, (m_tiles, tile_M)).sum(-2)
+    ref = prod.unflatten(-2, (m_tiles, cta_tile_M)).sum(-2)
     _rel_check(D, x, "D")
     _rel_check(colsum, ref, "colsum", tol=1e-3)
+
+
+def _colsum_epi_fn(acc):
+    return {"D": acc, "colsum": acc}
+
+
+_colsum_mod = gemm_epilogue(reduces={"colsum": RowVecReduce("colsum")})(_colsum_epi_fn)
+
+
+@_needs_multicast
+@pytest.mark.parametrize("route", ["eager", "compile", "compile_out"])
+def test_epi_mod_sink_alloc_ignores_config_device_capacity(route):
+    """Sink partials the frontend allocates are counted in per-CTA M tiles,
+    and those depend on the device. ``GemmConfig.device_capacity`` only says
+    which arch a config was tuned for: it defaults to 9 and a caller's config
+    is used as-is. Sizing from it on SM100 with cluster_M=2 allocated half the
+    rows the kernel writes, and the call failed before launch with
+    ``ValueError: colsum must have shape (8, 768), got (4, 768)``.
+
+    The tag here is set to an arch whose per-CTA tile differs from the
+    device's, so a site that reads it fails on SM90 and SM100 alike. Routes:
+    eager (``EpiMod._alloc_sinks``), torch.compile with graph-owned partials
+    (``_alloc_outs_from_meta``), and torch.compile with ``out=``, where
+    ``compile_call`` allocates the partials itself."""
+    cap = _quack_capability()
+    tile_M, cluster_M = 128, 2
+    tag = 9 if cap in (10, 11) else 10
+    assert cta_tile_shape_m(tile_M, cluster_M, tag) != cta_tile_shape_m(tile_M, cluster_M, cap)
+    cfg = GemmConfig(
+        tile_m=tile_M,
+        tile_n=256,
+        pingpong=False,
+        is_dynamic_persistent=False,
+        cluster_m=cluster_M,
+        device_capacity=tag,
+    )
+    torch.manual_seed(0)
+    m, n, k = 391, 768, 256  # M ragged against both candidate per-CTA tiles
+    A = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / 8
+    B = torch.randn(k, n, device="cuda", dtype=torch.bfloat16) / 8
+    if route == "eager":
+        colsum = _colsum_mod(A, B, config=cfg)["colsum"]
+    elif route == "compile":
+        fn = lambda a, b: _colsum_mod(a, b, config=cfg)["colsum"]  # noqa: E731
+        colsum = torch.compile(fn, fullgraph=True)(A, B)
+    else:
+        fn = lambda a, b, d: _colsum_mod(a, b, config=cfg, out={"D": d})["colsum"]  # noqa: E731
+        D = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+        colsum = torch.compile(fn, fullgraph=True)(A, B, D)
+    ref = (A.float() @ B.float()).sum(0)
+    torch.testing.assert_close(colsum, ref, rtol=1e-3, atol=1e-1)
+
+
+# Private to the butterfly test below: these are only ever compiled with the
+# swap-shuffle path disabled, so a cached cubin can't be the swap-path one.
+def _bfly_sum_epi_fn(acc):
+    return {"D": acc, "bfly_sum": acc}
+
+
+def _bfly_max_epi_fn(acc):
+    return {"D": acc, "bfly_max": acc}
+
+
+_bfly_sum_mod = gemm_epilogue(reduces={"bfly_sum": RowVecReduce("bfly_sum")})(_bfly_sum_epi_fn)
+_bfly_max_mod = gemm_epilogue(reduces={"bfly_max": RowVecReduce("bfly_max", combine="max")})(
+    _bfly_max_epi_fn
+)
+
+
+def test_epi_mod_rowvec_reduce_butterfly_fallback(monkeypatch):
+    """RowVecReduce reduces across M lanes with a swap shuffle when the lanes
+    form a flat power-of-2-strided run, else with a butterfly. Every layout
+    the epilogue builds today takes the swap shuffle, so the butterfly branch
+    never compiles. Making ``_mode_flat_stride`` return None forces it on a
+    real layout, so the branch is checked numerically before the first tiler
+    that needs it. The pool is suppressed so the compile happens in this
+    process, where the patch applies."""
+    import quack.epilogue.ops as ops
+    from quack.cache import async_compile
+
+    traced = []
+    real_swap = ops.swap_shuffle_reduce
+
+    def spy_swap(*args, **kwargs):
+        traced.append(True)
+        return real_swap(*args, **kwargs)
+
+    monkeypatch.setattr(ops, "swap_shuffle_reduce", spy_swap)
+    monkeypatch.setattr(ops, "_mode_flat_stride", lambda layout, mode: None)
+
+    cfg = GemmConfig(
+        tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=False, cluster_m=_CLUSTER_M
+    )
+    cta = cta_tile_shape_m(cfg.tile_m, cfg.cluster_m, _quack_capability())
+    torch.manual_seed(0)
+    m, n, k = 4 * cta + 13, 704, 256
+    A = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / 8
+    B = torch.randn(k, n, device="cuda", dtype=torch.bfloat16) / 8
+    ref = A.float() @ B.float()
+    with async_compile.suppress_pool():
+        bfly_sum = _bfly_sum_mod(A, B, config=cfg)["bfly_sum"]
+        bfly_max = _bfly_max_mod(A, B, config=cfg)["bfly_max"]
+    torch.testing.assert_close(bfly_sum, ref.sum(0), rtol=1e-3, atol=1e-1)
+    torch.testing.assert_close(bfly_max, ref.amax(0), rtol=1e-3, atol=1e-2)
+    # A warm cache skips tracing, so the spy can only show the swap path was taken.
+    assert not traced, "override failed: still compiled the swap-shuffle path"
 
 
 @pytest.mark.parametrize("last", [False, True])
