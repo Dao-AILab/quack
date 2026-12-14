@@ -62,6 +62,26 @@ def _once(fn, **kwargs):
     return [1.0] * 3
 
 
+def test_portable_tuning_record_names(two_configs, tmp_path):
+    # Invalid Windows names must not become filenames or alias each other
+    # when mapped to the same human-readable label.
+    x = torch.arange(5)
+    for name in ("<lambda>", "CON", "path/part", "kernel"):
+        fn = lambda x, block: x + 1
+        fn.__name__ = name
+        for expected in (2, 0):
+            trials = []
+
+            def timer(call, **kwargs):
+                trials.append(1)
+                return _once(call)
+
+            tuner = at.Autotuner(fn, [], two_configs, do_bench=timer, cache_results=True)
+            torch.testing.assert_close(tuner(x), x + 1)
+            assert len(trials) == expected
+    assert len(list(tmp_path.glob("*/kernel.autotune.json"))) == 4
+
+
 def test_tensor_kwargs_participate_in_key(two_configs):
     # Mod epilogues accept arbitrary operand names. Neither a synthetic
     # signature nor a change in the main input is needed to trigger a miss.

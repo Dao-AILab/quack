@@ -6,6 +6,7 @@ import inspect
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -92,9 +93,16 @@ class _DiskCache:
             raise ValueError("Config strings must be unique")
         self.key = str(key)
         # v1 could persist failed trials or sweeps degraded by memory pressure.
-        identity = json.dumps(["sweep-v2", __version__, self.key, list(self.by_name)])
+        name = fn.__name__
+        identity = json.dumps(["sweep-v2", __version__, name, self.key, list(self.by_name)])
         digest = key_digest(identity.encode())
-        self.path = Path(autotune_cache_dir()) / digest / f"{fn.__name__[:150]}.autotune.json"
+        # The filename is just a label. Windows forbids e.g. <lambda> and
+        # device names like CON even with an extension. Never embed a path.
+        if not (name.isascii() and name.isidentifier()) or re.fullmatch(
+            r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", name, re.IGNORECASE
+        ):
+            name = "kernel"
+        self.path = Path(autotune_cache_dir()) / digest / f"{name[:150]}.autotune.json"
 
     def load(self):
         if os.getenv("QUACK_FORCE_CACHE_UPDATE"):
