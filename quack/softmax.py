@@ -92,6 +92,10 @@ class Softmax(ReductionBase, KernelSpec):
         num_threads = 128 if N <= 16384 else 256
         cluster_n = cls._compute_cluster_n(arch_major, dtype_width, N)
         cluster_n = min(cluster_n, max(1, (N // vecsize) // tpr))
+        return cls._smem_bytes(num_threads, cluster_n, online_softmax)
+
+    @staticmethod
+    def _smem_bytes(num_threads: int, cluster_n: int, online_softmax: bool) -> int:
         stage = 1 if online_softmax else 2
         red_bytes = 8 if online_softmax else 4
         smem = (num_threads // 32) * cluster_n * stage * red_bytes
@@ -141,7 +145,15 @@ class Softmax(ReductionBase, KernelSpec):
                 num_threads == 256 or cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum().major == 9
             )
         ):
-            launch_kwargs["min_blocks_per_mp"] = 768 // num_threads
+            occupancy = 768 // num_threads
+            launch_kwargs["min_blocks_per_mp"] = occupancy
+            # Match CuTe's automatic carveout without querying a live GPU in async
+            # compile workers. CUDA reserves 1 KiB per CTA; capacity excludes one.
+            smem_per_cta = self._smem_bytes(num_threads, self.cluster_n, self.online_softmax) + 1024
+            smem_per_sm = cutlass.memory.get_smem_capacity_in_bytes() + 1024
+            launch_kwargs["preferred_smem_carveout"] = math.ceil(
+                100 * occupancy * smem_per_cta / smem_per_sm
+            )
         self.kernel(mX, mO, tiler_mn, tiled_copy, threads_per_row).launch(**launch_kwargs)
 
     @cute.kernel

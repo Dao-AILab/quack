@@ -111,6 +111,29 @@ def test_softmax_numerical_stability(use_compile):
     torch.testing.assert_close(out, out_shifted, atol=1e-6, rtol=1e-6)
 
 
+def test_softmax_fwd_pool_carveout(through_pool, tmp_path):
+    """A GPU-blind compile must preserve the occupancy hint's SMEM carveout."""
+    from cutlass import BFloat16
+
+    from quack.cache import EXPORT_FUNC_NAME
+    from quack.softmax import Softmax
+
+    # A cold key for the session pool, with 256 threads and 3 CTAs/SM.
+    n = 32752
+    x = torch.randn(4, n, device="cuda", dtype=torch.bfloat16)
+    out, compiled = through_pool(lambda: softmax_fwd(x), cold=[Softmax.compile])
+    assert compiled == 1
+    torch.testing.assert_close(out, F.softmax(x.float(), dim=-1).to(x.dtype), atol=1e-6, rtol=2e-2)
+
+    # Numerics alone can't detect a dropped launch attribute. Export the same
+    # specialization in this GPU-visible process, bypassing both cache layers.
+    (pool_obj,) = tmp_path.rglob("*.o")
+    direct = Softmax.compile.__wrapped__(BFloat16, BFloat16, n, 8)
+    direct_obj = tmp_path / "direct.o"
+    direct.export_to_c(object_file_path=str(direct_obj), function_name=EXPORT_FUNC_NAME)
+    assert pool_obj.read_bytes() == direct_obj.read_bytes()
+
+
 def test_softmax_fwd_empty():
     """softmax_fwd must handle zero-batch inputs without launching a kernel."""
     N = 4096
