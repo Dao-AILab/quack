@@ -604,7 +604,7 @@ class EpiOp:
 
 
 class Scalar(EpiOp):
-    """Loads a scalar value or device pointer once per tile. No smem."""
+    """Immediate or device scalar, resolved before the persistent tile loop. No smem."""
 
     fn_port = "scalar"
 
@@ -700,11 +700,11 @@ class Scalar(EpiOp):
     def to_params(self, gemm, args):
         return {self.name: getattr(args, self.name)}
 
-    @cute.jit
+    def resolve(self, param):
+        return utils.load_scalar_or_pointer(param, dtype=self._target_dtype())
+
     def begin(self, gemm, param, smem_tensor, ctx):
-        if const_expr(self.dtype is not None):
-            return utils.load_scalar_or_pointer(param, dtype=self.dtype)
-        return utils.load_scalar_or_pointer(param)
+        return param
 
 
 class VecLoad(EpiOp):

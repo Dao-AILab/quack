@@ -211,7 +211,8 @@ def test_quant_out_batched():
         assert ((deq - ref).abs() <= bound).all()
 
 
-def test_quant_out_nvfp4_per_tensor_scale():
+@pytest.mark.parametrize("device_scale", [False, True])
+def test_quant_out_nvfp4_per_tensor_scale(device_scale):
     """nvfp4 with global (second-level) scale: dequant = out * sf * pts."""
     skip_unsupported("nvfp4")
     torch.manual_seed(0)
@@ -220,7 +221,8 @@ def test_quant_out_nvfp4_per_tensor_scale():
     B = torch.eye(k, n, dtype=torch.bfloat16, device="cuda")
     ref = A.float() @ B.float()
     pts = (ref.abs().max() / (448.0 * 6.0)).item()
-    res = gemm(A, B, out_dtype="nvfp4", out_per_tensor_scale=pts, tuned=False)
+    scale = torch.tensor(pts, device="cuda") if device_scale else pts
+    res = gemm(A, B, out_dtype="nvfp4", out_per_tensor_scale=scale, tuned=False)
     assert res.per_tensor_scale is not None and res.per_tensor_scale.item() == pytest.approx(pts)
     q_ref, sf_ref, scale_ref = quant_ref(ref, "nvfp4", norm_const=1.0 / pts)
     sf_2d = unpack_scale_blocked_to_2d(res.scale.unsqueeze(0), m, n // vec)[0]

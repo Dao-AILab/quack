@@ -2126,10 +2126,11 @@ class GemmSm100(GemmTmaBase):
                     tiled_copy_t2r, self.c_layout, self.c_dtype, sC, tRS_rD.layout, epi_tidx
                 )
 
-            # PDL: see the MMA warp — the varlen initial-work scan must not
-            # read cu_seqlens before the predecessor's writes are visible.
-            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
+            # PDL: scalar loads and the initial varlen scan both read predecessor data
+            # before the first accumulator wait.
+            if const_expr(self.use_pdl and (varlen_m or varlen_k or self.epi_has_scalar_ptr)):
                 cute.arch.griddepcontrol_wait()
+            epi_params = self.epi_resolve_params(epilogue_params)
             # Persistent tile scheduling loop
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
@@ -2214,7 +2215,7 @@ class GemmSm100(GemmTmaBase):
                 iket.range_push("epilogue")
                 epi_fn = partial(
                     self.epilogue,
-                    epilogue_params,
+                    epi_params,
                     epi_smem_tensors,
                     epi_pipeline,
                     epi_store_pipeline,
@@ -2240,7 +2241,7 @@ class GemmSm100(GemmTmaBase):
                     is_tma_warp=is_tma_warp,
                 )
                 epi_read_state, _ = self.epilogue_split_k(
-                    epilogue_params,
+                    epi_params,
                     epi_fn,
                     load_acc_subtile,
                     tRS_rD,

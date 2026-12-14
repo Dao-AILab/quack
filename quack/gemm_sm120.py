@@ -1321,12 +1321,11 @@ class GemmSm120(GemmSm90):
             epi_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.epi_c_stage
             )
-            # PDL: the varlen initial-work scan reads cu_seqlens from gmem
-            # the predecessor may still be writing; decoding (and caching) a
-            # stale partition desyncs the math warps from the load warp.
-            # Varlen only: dense decode reads no gmem.
-            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
+            # PDL: scalar loads and the initial varlen scan both read predecessor data
+            # before the first accumulator wait.
+            if const_expr(self.use_pdl and (varlen_m or varlen_k or self.epi_has_scalar_ptr)):
                 prims.griddepcontrol(prims.GridDepAction.WAIT)
+            epi_params = self.epi_resolve_params(epilogue_params)
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
 
@@ -1469,7 +1468,7 @@ class GemmSm120(GemmSm90):
                     copy_C = copy_utils.tma_producer_copy_fn(copy_C_fn, epi_pipeline)
                 if const_expr(has_epi_load):
                     tile_load_copy_fns = self.epi_tile_load_g2s_copy_fns(
-                        epilogue_params,
+                        epi_params,
                         epi_smem_tensors,
                         tile_coord_mnkl,
                         varlen_manager,
@@ -1491,7 +1490,7 @@ class GemmSm120(GemmSm90):
                 else:
                     tiled_copy_s2r, tSR_sC, tRS_rC, tSR_rC = None, None, None, None
 
-                self.epi_visit_acc(epilogue_params, acc, tiled_mma, tile_coord_mnkl, tidx)
+                self.epi_visit_acc(epi_params, acc, tiled_mma, tile_coord_mnkl, tidx)
 
                 # Split-K (serial/parallel): non-finalizing splits commit raw f32 partials
                 # to the tile's workspace and skip the epilogue; the last split waits for
@@ -1499,7 +1498,7 @@ class GemmSm120(GemmSm90):
                 # accumulator (CUTLASS-3.x stream-K fixup semantics).
                 epi_fn = partial(
                     self.epilogue,
-                    epilogue_params,
+                    epi_params,
                     epi_smem_tensors,
                     epi_pipeline,
                     epi_store_pipeline,
@@ -1525,7 +1524,7 @@ class GemmSm120(GemmSm90):
                     is_tma_warp=is_tma_warp,
                 )
                 epi_read_state, epi_producer_state = self.epilogue_split_k(
-                    epilogue_params,
+                    epi_params,
                     epi_fn,
                     load_acc_subtile,
                     tRS_rD,
