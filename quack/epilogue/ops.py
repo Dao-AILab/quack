@@ -2490,6 +2490,10 @@ class RowVecReduce(VecReduce):
     folds_m = True
     epi_m_major_preference = 4
 
+    def _swap_shuffle_stride(self, lane_layout_MN):
+        """Return the flat M-lane stride, or None to use the butterfly reduction."""
+        return _mode_flat_stride(lane_layout_MN, 0)
+
     def host_finalize_varlen(self, partials, cu_seqlens_m, tile_m_cta):
         """Per-sequence fold of a varlen partial buffer into (num_seqs, n).
 
@@ -2567,7 +2571,7 @@ class RowVecReduce(VecReduce):
             # results DISTRIBUTED (M-lane g owns col slice g) so the smem/
             # gmem stores below spread across lanes.
             E = const_expr(cute.size(tDcD_n, mode=[0]))
-            s_m_flat = _mode_flat_stride(lane_layout_MN, 0)
+            s_m_flat = self._swap_shuffle_stride(lane_layout_MN)
             s_m = const_expr(s_m_flat if s_m_flat is not None else 1)
             num_slices = const_expr(min(lanes_in_M, E))
             use_swap_shuffle = const_expr(

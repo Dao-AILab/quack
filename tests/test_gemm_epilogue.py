@@ -3427,42 +3427,19 @@ def test_epi_mod_sink_alloc_ignores_config_device_capacity(route):
     torch.testing.assert_close(colsum, ref, rtol=1e-3, atol=1e-1)
 
 
-# Private to the butterfly test below: these are only ever compiled with the
-# swap-shuffle path disabled, so a cached cubin can't be the swap-path one.
-def _bfly_sum_epi_fn(acc):
-    return {"D": acc, "bfly_sum": acc}
+class _ButterflyRowVecReduce(RowVecReduce):
+    # Current layouts all admit swap shuffles. The override travels with the
+    # op to compile workers, and the subclass gives it a distinct cache key.
+    def _swap_shuffle_stride(self, lane_layout_MN):
+        assert cute.size(lane_layout_MN, mode=[0]) > 1, "need multiple M lanes for butterfly"
+        return None
 
 
-def _bfly_max_epi_fn(acc):
-    return {"D": acc, "bfly_max": acc}
-
-
-_bfly_sum_mod = gemm_epilogue(reduces={"bfly_sum": RowVecReduce("bfly_sum")})(_bfly_sum_epi_fn)
-_bfly_max_mod = gemm_epilogue(reduces={"bfly_max": RowVecReduce("bfly_max", combine="max")})(
-    _bfly_max_epi_fn
-)
-
-
-def test_epi_mod_rowvec_reduce_butterfly_fallback(monkeypatch):
-    """RowVecReduce reduces across M lanes with a swap shuffle when the lanes
-    form a flat power-of-2-strided run, else with a butterfly. Every layout
-    the epilogue builds today takes the swap shuffle, so the butterfly branch
-    never compiles. Making ``_mode_flat_stride`` return None forces it on a
-    real layout, so the branch is checked numerically before the first tiler
-    that needs it. The pool is suppressed so the compile happens in this
-    process, where the patch applies."""
-    import quack.epilogue.ops as ops
-    from quack.cache import async_compile
-
-    traced = []
-    real_swap = ops.swap_shuffle_reduce
-
-    def spy_swap(*args, **kwargs):
-        traced.append(True)
-        return real_swap(*args, **kwargs)
-
-    monkeypatch.setattr(ops, "swap_shuffle_reduce", spy_swap)
-    monkeypatch.setattr(ops, "_mode_flat_stride", lambda layout, mode: None)
+@pytest.mark.parametrize("combine", ["add", "max"])
+def test_epi_mod_rowvec_reduce_butterfly_fallback(combine):
+    @gemm_epilogue(reduces={"bfly": _ButterflyRowVecReduce("bfly", combine=combine)})
+    def bfly_mod(acc):
+        return {"D": acc, "bfly": acc}
 
     cfg = GemmConfig(
         tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=False, cluster_m=_CLUSTER_M
@@ -3473,13 +3450,11 @@ def test_epi_mod_rowvec_reduce_butterfly_fallback(monkeypatch):
     A = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / 8
     B = torch.randn(k, n, device="cuda", dtype=torch.bfloat16) / 8
     ref = A.float() @ B.float()
-    with async_compile.suppress_pool():
-        bfly_sum = _bfly_sum_mod(A, B, config=cfg)["bfly_sum"]
-        bfly_max = _bfly_max_mod(A, B, config=cfg)["bfly_max"]
-    torch.testing.assert_close(bfly_sum, ref.sum(0), rtol=1e-3, atol=1e-1)
-    torch.testing.assert_close(bfly_max, ref.amax(0), rtol=1e-3, atol=1e-2)
-    # A warm cache skips tracing, so the spy can only show the swap path was taken.
-    assert not traced, "override failed: still compiled the swap-shuffle path"
+    out = bfly_mod(A, B, config=cfg)["bfly"]
+    if combine == "add":
+        torch.testing.assert_close(out, ref.sum(0), rtol=1e-3, atol=1e-1)
+    else:
+        torch.testing.assert_close(out, ref.amax(0), rtol=1e-3, atol=1e-2)
 
 
 @pytest.mark.parametrize("last", [False, True])
