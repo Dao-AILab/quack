@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+from quack.cute_dsl_utils import get_device_capacity
 from quack.linear_cross_entropy import (
     chunked_linear_cross_entropy,
     linear_cross_entropy_func_ref,
@@ -13,8 +14,11 @@ from quack.linear_cross_entropy import (
 
 
 def _require_scaled_exp(x, weight, chunk_size, reduction="mean"):
-    if not scaled_exp_lce_supported(x, weight, chunk_size, reduction):
-        pytest.skip("scaled-exp LCE unsupported here (needs SM90 + bf16 + V % 128 == 0)")
+    arch = torch.cuda.get_device_capability(x.device)
+    if arch not in ((9, 0), (12, 0)) or get_device_capacity(x.device) != arch:
+        pytest.skip("scaled-exp LCE requires native SM90 or SM120 dispatch")
+    # These shapes must opt in on both architectures, not silently skip the tests.
+    assert scaled_exp_lce_supported(x, weight, chunk_size, reduction)
 
 
 @pytest.mark.parametrize("input_dtype", [torch.bfloat16])
@@ -57,7 +61,7 @@ def test_chunked_linear_cross_entropy(B_L, d, V, chunk_size, reduction, input_dt
 
 @pytest.mark.parametrize("use_scaled_exp", [False, True])
 @pytest.mark.parametrize("reduction", ["mean", "sum"])
-@pytest.mark.parametrize("V", [1536, 2048])  # full / partial final 192-column tile
+@pytest.mark.parametrize("V", [1536, 2048])  # full / partial final tile on SM90
 @pytest.mark.parametrize("d", [512, 768])  # dx/dw tile_N 256 / 192
 @pytest.mark.parametrize("B_L", [128, 600, 1024])  # single chunk / ragged padded / multi-chunk
 def test_scaled_exp_linear_cross_entropy(B_L, d, V, reduction, use_scaled_exp):
@@ -137,8 +141,7 @@ def test_chunked_linear_cross_entropy_torch_compile_dispatch():
     w0 = torch.randn(V, d, device=device, dtype=torch.bfloat16) / (d**0.5)
     target = torch.randint(0, V, (B_L,), device=device)
     target[::7] = -100
-    if not scaled_exp_lce_supported(x0, w0, 128, "mean"):
-        pytest.skip("shape not scaled-exp eligible; dispatch test needs an eligible shape")
+    _require_scaled_exp(x0, w0, 128)
 
     # sum reduction: no grad_scale scalar, so compiled and eager run byte-
     # identical inputs through identical kernels -> bitwise grads. (mean's
@@ -355,7 +358,7 @@ def test_scaled_exp_negative_ragged_vocab():
     w.requires_grad_()
     _require_scaled_exp(x, w, 128, "sum")
     y = torch.full((1,), len(w) - 1, device=x.device, dtype=torch.long)
-    loss = scaled_exp_linear_cross_entropy(x, w, y, chunk_size=128, reduction="sum")
+    loss = scaled_exp_linear_cross_entropy(x, w, y, chunk_size=128, reduction="sum", tile_n1=192)
     ref = linear_cross_entropy_func_ref(x.double(), w.double(), None, y, reduction="sum")
     torch.testing.assert_close(loss.double(), ref, atol=1e-5, rtol=0)
     (dw,) = torch.autograd.grad(loss, w)

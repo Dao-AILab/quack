@@ -486,9 +486,8 @@ def lce_glue(
 def scaled_exp_lce_supported(
     x: Tensor, weight: Tensor, chunk_size: Optional[int], reduction: str
 ) -> bool:
-    """Eligibility for the scaled-exp pipeline: SM90 hardware and SM90 dispatch
-    (the A-transform RS mainloop), bf16 compute, and 128-divisible vocab and
-    chunk sizes for the dW and dX strip GEMMs. A short last chunk is padded."""
+    """The strip transforms require SM90 or SM120, bf16 compute, and 128-divisible
+    vocab and chunk sizes for dW and dX. A short last chunk is padded."""
     if not (x.is_cuda and weight.is_cuda) or reduction not in ("mean", "sum"):
         return False
     if chunk_size is None or chunk_size % 128 != 0:
@@ -502,13 +501,9 @@ def scaled_exp_lce_supported(
         return False
     if V % 128 != 0 or d % 8 != 0:
         return False
-    # The dispatch arch (QUACK_ARCH-aware) must be SM90 too: under QUACK_ARCH=120 on
-    # an H100 the GEMMs below would build SM120 kernels, which reject the clusters
-    # this pipeline uses (SM120 has no TMA multicast).
-    return (
-        torch.cuda.get_device_capability(x.device) == (9, 0)
-        and get_device_capacity(x.device)[0] == 9
-    )
+    # Don't opt into architecture-specific scheduling via QUACK_ARCH alone.
+    arch = torch.cuda.get_device_capability(x.device)
+    return arch in ((9, 0), (12, 0)) and get_device_capacity(x.device) == arch
 
 
 def scaled_exp_linear_cross_entropy_fwd(
@@ -530,8 +525,11 @@ def scaled_exp_linear_cross_entropy_fwd(
     M, d = x.shape
     V = weight.shape[0]
     device = x.device
+    sm120 = get_device_capacity(device)[0] == 12
+    cluster_size = 1 if sm120 else 2  # SM120 has no TMA multicast
     if tile_n1 is None:
-        tile_n1 = 192
+        # 128x128 pingpong with CLC wins on RTX 5090; H100 prefers 128x192.
+        tile_n1 = 128 if sm120 else 192
     assert tile_n1 > 0 and tile_n1 % 64 == 0  # one scale per 64 vocabulary columns
     assert V % 128 == 0 and chunk_size % 128 == 0 and M > 0
     T = -(-V // tile_n1)
@@ -599,9 +597,10 @@ def scaled_exp_linear_cross_entropy_fwd(
             ),
             tile_M=128,
             tile_N=tile_n1,
-            cluster_M=2,
+            cluster_M=cluster_size,
             cluster_N=1,
             pingpong=g1_pingpong,
+            is_dynamic_persistent=sm120,
         )
         lce_glue(
             kk_c,
@@ -629,7 +628,7 @@ def scaled_exp_linear_cross_entropy_fwd(
                 tile_M=128,
                 tile_N=tile_n2,
                 tile_K=64,
-                cluster_M=2,
+                cluster_M=cluster_size,
                 cluster_N=1,
             )
         if need_dw:
@@ -647,7 +646,7 @@ def scaled_exp_linear_cross_entropy_fwd(
                 tile_N=tile_n2,
                 tile_K=64,
                 cluster_M=1,
-                cluster_N=2,
+                cluster_N=cluster_size,
             )
     return loss, dx, dw
 
@@ -817,9 +816,9 @@ def chunked_linear_cross_entropy(
         reduction: Type of reduction to apply
         tuned: Whether to use tuned kernels
         use_scaled_exp: route through the scaled-exp fused-backward pipeline.
-            None (default) auto-selects it when eligible (SM90, bf16, V % 128
-            == 0, ...; see scaled_exp_lce_supported); True asserts
-            eligibility inside; False forces the base pipeline.
+            None (default) auto-selects it when eligible (SM90 or SM120, bf16,
+            V % 128 == 0, ...; see scaled_exp_lce_supported); True forces the
+            scaled-exp pipeline; False forces the base pipeline.
 
     Returns:
         Loss tensor with specified reduction
