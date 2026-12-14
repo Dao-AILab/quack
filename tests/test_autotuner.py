@@ -157,33 +157,55 @@ def test_nested_tuning_keeps_each_sweeps_inputs(two_configs):
     assert len(tuner.cache) == 3
 
 
-def test_two_threads_share_one_decision_not_inputs(two_configs):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier
+@pytest.mark.parametrize("same_key", [True, False], ids=["same_key", "different_keys"])
+def test_concurrent_sweeps_do_not_interleave(two_configs, same_key):
+    """The second caller must reuse the first decision or run a separate, complete sweep."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from threading import Event
 
-    start = Barrier(2)
+    in_first, release, started = Event(), Event(), Event()
     measured = []
+    a = torch.zeros(5)
+    b = torch.ones(5 if same_key else 6)
 
-    def bench(fn, **kwargs):
-        measured.append(1)
-        return _once(fn)
+    def kernel(x, block):
+        if x is not a and x is not b:  # private trial, not the real launch
+            measured.append((x[0].item(), block))
+            if not in_first.is_set():
+                in_first.set()
+                assert release.wait(10)
+        return x.add_(1)
 
-    tuner = at.Autotuner(lambda x, block: x.add_(1), [], two_configs, do_bench=bench)
+    tuner = at.Autotuner(kernel, [], two_configs, do_bench=_once)
 
-    def run(i):
-        x = torch.full((5,), i)
-        start.wait(timeout=10)
-        return tuner(x)
+    def run_second():
+        started.set()
+        return tuner(b)
 
     with ThreadPoolExecutor(2) as threads:
-        for i, out in enumerate(threads.map(run, range(2))):
-            torch.testing.assert_close(out, torch.full_like(out, i + 1))
-    assert len(measured) == 2
+        first = threads.submit(tuner, a)
+        assert in_first.wait(10)
+        try:
+            second = threads.submit(run_second)
+            assert started.wait(10)
+            # An unprotected second sweep could finish before the first resumes.
+            assert not wait([second], timeout=0.2).done
+        finally:
+            release.set()
+        torch.testing.assert_close(first.result(), torch.ones_like(a))
+        torch.testing.assert_close(second.result(), torch.full_like(b, 2))
+    assert measured == [(0, 1), (0, 2)] + ([] if same_key else [(1, 1), (1, 2)])
 
 
 @pytest.mark.parametrize("graph", [False, True])
-@pytest.mark.parametrize("failure", ["oom", "nonfinite", "reject", "bug"])
+@pytest.mark.parametrize(
+    "failure", ["oom", "runtime_oom", "dialect_oom", "nonfinite", "reject", "bug"]
+)
 def test_trial_outcome_controls_disk_reuse(two_configs, tmp_path, monkeypatch, graph, failure):
+    # CuTe DSL reports some allocation failures outside the torch allocator.
+    class CUDADialectError(Exception):
+        pass
+
     calls = []
     x = torch.arange(4.0)
 
@@ -192,6 +214,12 @@ def test_trial_outcome_controls_disk_reuse(two_configs, tmp_path, monkeypatch, g
         if block == 1:
             if failure == "oom":
                 raise torch.OutOfMemoryError("trial")
+            if failure == "runtime_oom":
+                raise RuntimeError("CUDA error: out of memory")
+            if failure == "dialect_oom":
+                raise CUDADialectError(
+                    "cudaErrorMemoryAllocation (error code: 2)\nCUDA out of memory error."
+                )
             if failure == "reject":
                 raise at.ConfigRejected("unsupported tile")
             if failure == "bug":
@@ -200,7 +228,9 @@ def test_trial_outcome_controls_disk_reuse(two_configs, tmp_path, monkeypatch, g
 
     def timer(fn, **kwargs):
         fn()
-        return [float("nan") if calls[-1] == 1 else 1.0] * 3
+        if failure == "nonfinite" and calls[-1] == 1:
+            return [float("nan")] * 3
+        return [float(calls[-1])] * 3  # block 1 wins when memory is available
 
     def rotate(fn, args, kwargs, extra_kwargs, **kw):
         return timer(lambda: fn(*args[0], **kwargs[0], **extra_kwargs))
@@ -222,14 +252,29 @@ def test_trial_outcome_controls_disk_reuse(two_configs, tmp_path, monkeypatch, g
     torch.testing.assert_close(tuner(x), x * 2)
     assert calls == [1, 2, 2] and tuner.best_config == two_configs[1]
     calls.clear()
-    torch.testing.assert_close(fresh()(x), x * 2)
-    assert calls == ([2] if failure == "reject" else [1, 2, 2])
-    if failure == "reject":
-        record = next(tmp_path.rglob("*.json"))
-        record.write_text('{"configs_timings": [["block: 1", [Infinity, Infinity, Infinity]]]}')
+    if failure != "reject":
+        # A partial sweep is usable locally, but must not pin the slower
+        # config in another process once the transient failure clears.
+        assert not list(tmp_path.rglob("*.json"))
+        failure = None
+        torch.testing.assert_close(tuner(x), x * 2)
+        assert calls == [2]
         calls.clear()
         torch.testing.assert_close(fresh()(x), x * 2)
-        assert calls == [1, 2, 2]
+        assert calls == [1, 2, 1]
+        calls.clear()
+        torch.testing.assert_close(fresh()(x), x * 2)
+        assert calls == [1]
+        return
+
+    # An explicit rejection is permanent. A corrupt record is not a hit.
+    torch.testing.assert_close(fresh()(x), x * 2)
+    assert calls == [2]
+    record = next(tmp_path.rglob("*.json"))
+    record.write_text('{"configs_timings": [["block: 1", [Infinity, Infinity, Infinity]]]}')
+    calls.clear()
+    torch.testing.assert_close(fresh()(x), x * 2)
+    assert calls == [1, 2, 2]
 
 
 def test_total_oom_never_launches_unmeasured_winner(two_configs, tmp_path):
