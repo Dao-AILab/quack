@@ -54,9 +54,11 @@ def clone_oom(request, monkeypatch):
     return request.param
 
 
-def test_plain_gemm_accumulates_once(small_space, monkeypatch, clone_oom):
-    from quack.gemm_interface import gemm_tuned
+@pytest.mark.parametrize("api", ["gemm_tuned", "gemm_add"])
+def test_plain_gemm_accumulates_once(small_space, monkeypatch, clone_oom, api):
+    from quack.gemm_interface import _DEFAULT_GEMM_MOD, gemm_add, gemm_tuned
 
+    monkeypatch.setattr(_DEFAULT_GEMM_MOD, "_call_cache", {})
     monkeypatch.setattr(gemm_tuned, "cache", {})
     monkeypatch.setattr(gemm_tuned, "_retry_after", {})
     monkeypatch.setattr(gemm_tuned, "configs", [AutotuneConfig(config=c) for c in small_space])
@@ -66,9 +68,14 @@ def test_plain_gemm_accumulates_once(small_space, monkeypatch, clone_oom):
     out = storage[:, 8:-8]
     ref = storage.clone()
     ref[:, 8:-8] += a.float() @ b.float()
-    gemm_tuned(a, b, out, C=out)
+    if api == "gemm_add":
+        # C is out and beta=1 dispatches to add_to_output with no separate C operand.
+        assert gemm_add(a, b, C=out, out=out, tuned=True) is out
+    else:
+        gemm_tuned(a, b, out, C=out)
     torch.testing.assert_close(storage, ref, rtol=1e-4, atol=1e-4)
     assert bool(gemm_tuned.cache) != clone_oom
+    assert bool(gemm_tuned._retry_after) == clone_oom
 
 
 def test_tuned_mod_gemm_matches_explicit(small_space, clone_oom):
@@ -156,7 +163,7 @@ def test_tuned_mod_gemm_cache_hit(small_space, monkeypatch):
 
 
 def test_prune_rules(small_space):
-    """acc_pair mods on SM90 with aux outputs only keep tile_N % 32 == 0; a
+    """acc_pair mods on SM90 with half-width outputs only keep tile_N % 32 == 0; a
     too-small caller sink buffer prunes the finer-tile configs."""
     if _cap() != 9:
         pytest.skip("prune-rule assertions are written for SM90")

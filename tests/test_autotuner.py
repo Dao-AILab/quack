@@ -1,6 +1,7 @@
 """Autotuner policy tests run on CPU; the final section exercises real CUDA behavior."""
 
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from functools import partial
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -33,6 +34,15 @@ def two_configs():
 def _once(fn, **kwargs):
     fn()
     return [1.0] * 3
+
+
+@contextmanager
+def _no_compile_pending():
+    # The pytest plugin would swallow a synthetic deferral as a real compile request.
+    try:
+        yield
+    except ac.CompilePending:
+        pytest.fail("CompilePending escaped the autotuner")
 
 
 # Keys and disk records
@@ -323,7 +333,8 @@ def test_private_trials_preserve_aliases_and_reset_after_deferral(
     tuner = at.Autotuner(
         kernel, [], two_configs, do_bench=bench, restore_value=["acc"] if restore else None
     )
-    assert tuner.resolve((original,), {"acc": view}) == two_configs[0]
+    with _no_compile_pending():
+        assert tuner.resolve((original,), {"acc": view}) == two_configs[0]
     assert calls[0] == (1, False) and calls[1] == (2, False) and calls[-1] == (1, False)
     torch.testing.assert_close(original, initial)
     tuner(original, acc=view)
@@ -415,7 +426,8 @@ def test_autotune_bench_loop_defers_and_retries(two_configs, monkeypatch):
 
     tuner = at.Autotuner(kernel, [], two_configs, do_bench=bench)
     x = torch.arange(4)
-    torch.testing.assert_close(tuner(x), x + 1)
+    with _no_compile_pending():
+        torch.testing.assert_close(tuner(x), x + 1)
     assert order == [1, 2, 1, 1]  # defer, ready, retry, real launch with winner
     assert polls == ["f" * 64] * 2
     assert tuner.configs_timings == {cfg: [float(i)] * 3 for i, cfg in enumerate(two_configs, 1)}
@@ -447,7 +459,8 @@ def test_autotune_wedged_pool_falls_back_in_process(two_configs, monkeypatch, re
 
     tuner = at.Autotuner(kernel, [], two_configs, do_bench=_once)
     x = torch.arange(4)
-    torch.testing.assert_close(tuner(x), x + 1)
+    with _no_compile_pending():
+        torch.testing.assert_close(tuner(x), x + 1)
     assert attempts[:-1] == [(1, True), (2, True), (1, ready_late)]
     assert attempts[-1][1]  # the real call sees the enclosing pool again
     assert set(tuner.configs_timings) == set(two_configs)

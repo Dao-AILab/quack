@@ -936,9 +936,10 @@ class TileStore(EpiOp):
     Args:
         name: field name in EpilogueArguments/Params (e.g. "postact")
         epi_tile_fn: optional (gemm, epi_tile) -> epi_tile override
-        gated: half-of-GEMM-N output paired over adjacent accumulator N lanes
-            (implies the halved epi tile; 16-bit n-major only; tile_N % 32 on
-            SM90)
+        paired: in ``mode="acc_pair"``, store a Pair per invocation (full N)
+            instead of a scalar (half N). The two lanes are interleaved like D.
+        gated: low-level half-N store for hand-written epilogues. The function
+            frontend selects this automatically for scalar acc_pair outputs.
         rounding: per-op RoundingMode override; None = the kernel-global
             ``gemm.rounding_mode`` (the legacy mixin behavior)
         store_pred_fn: optional ``(gemm, tile_coord_mnkl) -> Boolean``
@@ -962,12 +963,15 @@ class TileStore(EpiOp):
         store_pred_fn=None,
         quant=None,
         optional=False,
+        *,
+        paired=False,
     ):
         super().__init__(name)
-        if gated and epi_tile_fn is None:
-            epi_tile_fn = _gated_epi_tile_fn
+        if paired and gated:
+            raise ValueError(f"output {name!r}: paired=True conflicts with gated=True")
+        self.paired = paired
         self.epi_tile_fn = epi_tile_fn
-        self.gated = gated
+        self._set_gated(gated)
         self.rounding = rounding
         self.store_pred_fn = store_pred_fn
         if quant is not None:
@@ -976,6 +980,48 @@ class TileStore(EpiOp):
             )
         self.quant = quant
         self.optional = bool(optional)
+
+    def _set_gated(self, gated):
+        self.gated = gated
+        if gated and self.epi_tile_fn is None:
+            self.epi_tile_fn = _gated_epi_tile_fn
+
+    def bind_mode(self, mode):
+        """Lower scalar acc_pair outputs to half-N stores without mutating the declaration."""
+        if mode != "acc_pair":
+            if self.paired or self.gated:
+                raise ValueError(
+                    f"output {self.name!r}: paired or gated stores require mode='acc_pair'"
+                )
+            return self
+        if self.paired or self.gated:
+            return self
+        import copy
+
+        store = copy.copy(self)
+        store._set_gated(True)
+        return store
+
+    def storage_n(self, n, dtype):
+        """Stored columns: apply logical pairing before packing FP4 values into bytes."""
+        if self.gated:
+            n = n // 2
+        return n // 2 if dtype == torch.float4_e2m1fn_x2 else n
+
+    def validate_output(self, aux, D, tile_N, device_major):
+        # Only the half-N store uses the gated register permutation and copy layout.
+        if not self.gated:
+            return
+        if aux.element_size() != 2 and aux.dtype not in (
+            torch.float8_e4m3fn,
+            torch.float8_e5m2,
+            torch.float4_e2m1fn_x2,
+        ):
+            raise TypeError(f"half-width output {self.name!r} must be 16-bit (or fp8/fp4)")
+        if aux.stride(-1) != 1 or (D is not None and D.stride(-1) != 1):
+            raise ValueError(f"half-width output {self.name!r} and D must be N-major")
+        if device_major == 9 and tile_N % 32:
+            raise ValueError("SM90 half-width auxiliary output requires tile_N divisible by 32")
 
     def swapped_op(self):
         if (
@@ -992,6 +1038,7 @@ class TileStore(EpiOp):
         base = (
             _callable_config_key(self.epi_tile_fn),
             self.gated,
+            self.paired,
             self.rounding,
             _callable_config_key(self.store_pred_fn),
             self.quant.cache_key() if self.quant is not None else None,

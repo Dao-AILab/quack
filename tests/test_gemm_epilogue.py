@@ -19,6 +19,7 @@ from quack.epilogue.ops import (
     Scalar,
     ScalarReduce,
     TileLoad,
+    TileStore,
 )
 from quack.epilogue.frontend import gemm_epilogue, pack, unpack
 from quack.gemm_config import GemmConfig, cta_tile_shape_m
@@ -49,7 +50,7 @@ from quack.epilogue.rotary import (
     rotary_cos_sin_load,
     xpos_posfreq_epi,
 )
-from quack.activation import dswiglu_oai_tanh
+from quack.activation import dswiglu_oai_tanh, swiglu
 from quack.epilogue.library import (
     amax_epi,
     dgelu_dbias_mod,
@@ -1315,6 +1316,42 @@ def test_epi_mod_gated_operands_and_d(cluster_M):
     gate, up = x[..., 0::2], x[..., 1::2]
     _rel_check(postact, torch.nn.functional.silu(gate) * up, "postact")
     _rel_check(D, x, "D writeback")
+
+
+@pytest.mark.parametrize("cluster_M", [1, pytest.param(2, marks=_needs_multicast)])
+def test_epi_mod_gated_full_width_output(cluster_M):
+    """A paired store keeps both lanes; a plain TileStore takes one scalar per pair."""
+
+    # Reverse the eager test's output order to catch stores grouped by width.
+    @gemm_epilogue(
+        outputs=(TileStore("preact", paired=True), TileStore("postact")), mode="acc_pair"
+    )
+    def swiglu_preact_mod(acc):
+        gate, up = unpack(acc)
+        return {"D": acc * 2.0, "postact": swiglu(gate, up), "preact": acc}
+
+    torch.manual_seed(6)
+    l, m, n, k = 2, 512, 2048, 736
+    A = torch.randn(l, m, k, dtype=torch.bfloat16, device="cuda") / math.sqrt(k) * 4
+    B = torch.randn(l, n, k, dtype=torch.bfloat16, device="cuda") / math.sqrt(k) * 4
+    D = A.new_empty((l, m, n))
+    postact = A.new_empty((l, m, n // 2))
+    # Only the half-width postact requires N-major storage.
+    preact = A.new_empty((l, n, m)).mT
+    tile = dict(tile_M=128, tile_N=256, cluster_M=cluster_M, cluster_N=1)
+    swiglu_preact_mod.gemm(A, B, D, epi_args=dict(postact=postact, preact=preact), **tile)
+
+    x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
+    gate, up = x[..., 0::2], x[..., 1::2]
+    ref = torch.nn.functional.silu(gate) * up
+    # D is 2 * acc, so a preact store that reused D's registers would not match
+    assert torch.equal(D, preact * 2)
+    _rel_check(preact, x, "preact")
+    _rel_check(postact, ref, "postact")
+
+    postact2 = torch.empty_like(postact)
+    swiglu_mod.gemm(A, B, None, epi_args=dict(postact=postact2), **tile)
+    assert torch.equal(postact, postact2)
 
 
 def _dswiglu_torch_ref(x, y, dout):
@@ -2637,9 +2674,9 @@ def test_epi_mod_scaled_exp_target(n):
     assert target_logit[4] == sentinel, "ignore row must stay untouched"
 
 
-@pytest.mark.parametrize("tma", [True, False])  # TMA-staged (default) vs gmem->rmem table
+@pytest.mark.parametrize("tma,save_preact", [(True, False), (True, True), (False, False)])
 @pytest.mark.parametrize("pingpong", [False, True])
-def test_epi_mod_qknorm_rope_prepass(pingpong, tma):
+def test_epi_mod_qknorm_rope_prepass(pingpong, tma, save_preact):
     _skip_unless_acc_prepass()
     if pingpong and _quack_capability() not in (9, 12):
         pytest.skip("pingpong is an SM90/SM120 schedule")
@@ -2659,11 +2696,15 @@ def test_epi_mod_qknorm_rope_prepass(pingpong, tma):
     table = torch.stack([ang.cos(), ang.sin()], dim=-1).reshape(m, head_dim).contiguous()
 
     mod = qk_rope_epi if tma else qk_rope_ldg_epi
+    epi_args = dict(cs=table, qk=w, w=w.repeat(heads))
+    if save_preact:
+        # A paired output can save both lanes at accumulator precision.
+        epi_args["preact"] = torch.empty_like(D, dtype=torch.float32)
     mod.gemm(
         A,
         B,
         D,
-        epi_args=dict(cs=table, qk=w, w=w.repeat(heads)),
+        epi_args=epi_args,
         tile_M=128,
         tile_N=128,
         cluster_M=1,
@@ -2672,6 +2713,8 @@ def test_epi_mod_qknorm_rope_prepass(pingpong, tma):
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
+    if save_preact:
+        torch.testing.assert_close(epi_args["preact"], x, atol=1e-5, rtol=1e-5)
     y = _qknorm_ref(x, w, 1e-6)
     yp = y.unflatten(-1, (heads, head_dim // 2, 2))
     c = ang.cos()[None, :, None, :]
