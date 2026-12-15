@@ -53,13 +53,19 @@ __all__ = [
     "MXFP4",
     "MXFP4_BYTE",
     "NVFP4",
-    "MXFP6_E2M3",
-    "MXFP6_E3M2",
     "MXFP6_E2M3_PACKED",
     "MXFP6_E3M2_PACKED",
-    "MXFP6_E2M3_BYTE",
-    "MXFP6_E3M2_BYTE",
 ]
+
+
+def _check_format_name(name: str) -> None:
+    # Released byte-per-code names must never silently acquire packed semantics.
+    if name in ("mxfp6_e2m3", "mxfp6_e3m2", "mxfp6_e2m3_byte", "mxfp6_e3m2_byte"):
+        raise ValueError(
+            f"{name} was removed; use {name.removesuffix('_byte')}_packed. "
+            "For byte-format checkpoints, call operand.to_packed() in quack-kernels 0.6.5 "
+            "and re-save, or use pack_uint6 on raw codes along K."
+        )
 
 
 @dataclass(frozen=True)
@@ -80,7 +86,7 @@ class BlockScaledFormat:
     elem_bits: int
     # Keep this field in its original positional slot. Besides preserving the
     # public constructor/pickle contract, it describes legacy container storage
-    # exactly (fp4x2: 2, byte-container fp4/fp6: 1). Fractional dense packing is
+    # exactly (fp4x2: 2, byte-container fp4: 1). Fractional dense packing is
     # selected explicitly by storage_layout below.
     elems_per_container: int
     scale_dtype: torch.dtype
@@ -92,39 +98,22 @@ class BlockScaledFormat:
     storage_layout: Optional[str] = None
 
     def __setstate__(self, state):
-        """Load both current and pre-storage-layout dataclass pickles.
-
-        ``origin/main`` pickles contain ``elems_per_container`` and therefore
-        retain container semantics when ``storage_layout`` is absent. The
-        short-lived packed-FP6 feature schema contains neither field; derive
-        its packing and rename unversioned FP6 to the explicit packed name.
-        Materialize every field on the instance so generated dataclass helpers
-        such as hash/repr/replace remain safe after load.
-        """
+        """Load current and pre-storage-layout dataclass pickles."""
         if not isinstance(state, dict):
             raise TypeError(f"invalid BlockScaledFormat pickle state: {type(state)}")
         values = dict(state)
-        missing_epc = "elems_per_container" not in values
-        missing_layout = "storage_layout" not in values
-        if missing_epc:
+        if "elems_per_container" not in values:
             storage_bits = values["qdata_dtype"].itemsize * 8
             elem_bits = values["elem_bits"]
-            if values.get("storage_layout") == "packed_lsb_v1" or (
-                missing_layout and storage_bits % elem_bits
-            ):
+            if values.get("storage_layout") == "packed_lsb_v1":
                 values["elems_per_container"] = 1
-                values.setdefault("storage_layout", "packed_lsb_v1")
             elif storage_bits % elem_bits == 0:
                 values["elems_per_container"] = storage_bits // elem_bits
             else:
+                _check_format_name(values["name"])
                 raise ValueError("cannot infer elems_per_container from serialized format state")
         values.setdefault("has_per_tensor_scale", False)
         values.setdefault("storage_layout", None)
-        if values["storage_layout"] == "packed_lsb_v1":
-            values["name"] = {
-                "mxfp6_e2m3": "mxfp6_e2m3_packed",
-                "mxfp6_e3m2": "mxfp6_e3m2_packed",
-            }.get(values["name"], values["name"])
         for name in (
             "name",
             "qdata_dtype",
@@ -144,6 +133,7 @@ class BlockScaledFormat:
     def __post_init__(self):
         if not isinstance(self.name, str) or not self.name:
             raise TypeError("format name must be a non-empty str")
+        _check_format_name(self.name)
         if not isinstance(self.qdata_dtype, torch.dtype):
             raise TypeError(f"qdata_dtype must be a torch.dtype, got {self.qdata_dtype!r}")
         if self.cutlass_dtype_name is not None and not isinstance(self.cutlass_dtype_name, str):
@@ -178,6 +168,8 @@ class BlockScaledFormat:
                 f"got {self.storage_layout!r}"
             )
         if self.storage_layout != "packed_lsb_v1":
+            if self.cutlass_dtype_name in ("Float6E2M3FN", "Float6E3M2FN"):
+                raise ValueError(f"{self.name}: FP6 requires packed_lsb_v1; use pack_uint6 along K")
             used_bits = self.elem_bits * self.elems_per_container
             if used_bits > self.storage_elem_bits:
                 raise ValueError(
@@ -249,6 +241,7 @@ class BlockScaledFormat:
 
     @classmethod
     def from_name(cls, name: str) -> "BlockScaledFormat":
+        _check_format_name(name)
         key = _LEGACY_FORMAT_NAMES.get(name, name)
         try:
             return BLOCKSCALED_FORMAT_REGISTRY[key]
@@ -297,24 +290,13 @@ NVFP4 = BlockScaledFormat(
     16,
     has_per_tensor_scale=True,
 )
-# Origin/main's unversioned MXFP6 formats store one 6-bit code per uint8. Keep
-# those names and descriptors byte-for-byte compatible with existing callers,
-# checkpoints, and quantizer outputs. They are host-side compatibility formats:
-# SM100 GEMM consumes the explicitly versioned packed formats below.
-MXFP6_E2M3 = BlockScaledFormat(
-    "mxfp6_e2m3", torch.uint8, "Float6E2M3FN", 6, 1, torch.float8_e8m0fnu, 32
-)
-MXFP6_E3M2 = BlockScaledFormat(
-    "mxfp6_e3m2", torch.uint8, "Float6E3M2FN", 6, 1, torch.float8_e8m0fnu, 32
-)
-
 # Packed MXFP6 qdata is 6-bit storage in uint8 bytes: each row is the K 6-bit
 # codes as a little-endian bit stream (element i occupies bits [6i, 6i+6)), so
 # 4 codes pack into 3 bytes and the storage K extent is 3*K/4 (torch has no fp6
 # dtype, so the bytes are raw uint8). This is the CUTLASS SubbyteReference
-# layout the CU_TENSOR_MAP_DATA_TYPE_16U6 unpack tensormap consumes: TMA
-# expands packed gmem into 8-bit SMEM containers for tcgen05 kind::mxf8f6f4
-# (fp8's SMEM footprint, but 3/4 of its gmem/L2 bandwidth).
+# layout the CU_TENSOR_MAP_DATA_TYPE_16U6_ALIGN16B tensormap consumes: TMA
+# appends 4 bytes of padding per 12 packed bytes in SMEM (fp8's SMEM
+# footprint, but 3/4 of its gmem/L2 payload).
 MXFP6_E2M3_PACKED = BlockScaledFormat(
     "mxfp6_e2m3_packed",
     torch.uint8,
@@ -336,9 +318,7 @@ MXFP6_E3M2_PACKED = BlockScaledFormat(
     storage_layout="packed_lsb_v1",
 )
 
-# Deprecated host-side compatibility formats. They remain quantizable,
-# dequantizable, and serializable, but mma_kind_for_pair rejects them: SM100's
-# mixed path consumes densely packed gmem via TMA unpack, not byte containers.
+# Host-only compatibility format; use to_packed() before GEMM.
 MXFP4_BYTE = BlockScaledFormat(
     "mxfp4_byte",
     torch.uint8,
@@ -348,10 +328,6 @@ MXFP4_BYTE = BlockScaledFormat(
     torch.float8_e8m0fnu,
     32,
 )
-# Names added while packed FP6 was under development remain import aliases,
-# but the public descriptor names are the origin/main unversioned names.
-MXFP6_E2M3_BYTE = MXFP6_E2M3
-MXFP6_E3M2_BYTE = MXFP6_E3M2
 
 BLOCKSCALED_FORMAT_REGISTRY = {
     fmt.name: fmt
@@ -360,8 +336,6 @@ BLOCKSCALED_FORMAT_REGISTRY = {
         MXFP8_E5M2,
         MXFP4,
         NVFP4,
-        MXFP6_E2M3,
-        MXFP6_E3M2,
         MXFP6_E2M3_PACKED,
         MXFP6_E3M2_PACKED,
         MXFP4_BYTE,
@@ -397,17 +371,9 @@ BLOCKSCALED_FORMAT_REGISTRY = {
 # 128x128 grids), a full-extent sf_vec_size sentinel (rowwise / cuBLASLt
 # OUTER_VEC), per-operand scale layouts ("linear"), and per-L batch scales.
 
-# Legacy short names used by blockscaled_quantize / BLOCKSCALED_FORMATS (the
-# inverse is derived - this dict is the single source of the aliasing).
-_LEGACY_FORMAT_NAMES = {
-    "mxfp8": "mxfp8_e4m3",
-    "mxfp6_e2m3_byte": "mxfp6_e2m3",
-    "mxfp6_e3m2_byte": "mxfp6_e3m2",
-}
-# Only mxfp8 has a preferred legacy generator name. The ``*_byte`` spellings
-# above are lookup-only aliases and must not replace origin/main's stable
-# unversioned keys in BLOCKSCALED_FORMATS.
-_CANONICAL_TO_LEGACY = {"mxfp8_e4m3": "mxfp8"}
+# Legacy short name used by blockscaled_quantize / BLOCKSCALED_FORMATS.
+_LEGACY_FORMAT_NAMES = {"mxfp8": "mxfp8_e4m3"}
+_CANONICAL_TO_LEGACY = {v: k for k, v in _LEGACY_FORMAT_NAMES.items()}
 
 
 def legacy_format_name(fmt: "BlockScaledFormat") -> str:
@@ -478,8 +444,7 @@ def mma_kind_for_pair(fmt_a: "BlockScaledFormat", fmt_b: "BlockScaledFormat") ->
             )
     # Everything else - fp8 x fp8 and any mix involving a packed sub-byte
     # operand - runs kind::mxf8f6f4 (all e8m0 scales / vec 32): sub-byte
-    # operands are loaded from packed gmem via TMA unpack into 8-bit smem
-    # containers (the CUTLASS *_unpacksmem_t convention).
+    # operands are loaded from packed gmem via TMA into padded SMEM groups.
     return "mxf8f6f4"
 
 
@@ -496,18 +461,6 @@ def _mma_element_class(fmt: "BlockScaledFormat") -> Optional[str]:
 
 def _coerce_format(format) -> BlockScaledFormat:
     if isinstance(format, BlockScaledFormat):
-        interim_targets = {
-            ("mxfp6_e2m3", "packed_lsb_v1"): MXFP6_E2M3_PACKED,
-            ("mxfp6_e3m2", "packed_lsb_v1"): MXFP6_E3M2_PACKED,
-        }
-        target = interim_targets.get((format.name, getattr(format, "storage_layout", None)))
-        if target is not None:
-            if replace(format, name=target.name) != target:
-                raise ValueError(
-                    f"ambiguous interim packed FP6 descriptor {format.name}: fields do not "
-                    f"match {target.name}"
-                )
-            return target
         return format
     if isinstance(format, str):
         return BlockScaledFormat.from_name(format)
@@ -740,12 +693,8 @@ class BlockScaledOperand:
             xt = x.transpose(-1, -2).contiguous()
             return cls.quantize(xt, fmt, per_tensor_scale=per_tensor_scale).mT
         quantizer_name = fmt.name
-        if fmt.is_byte_container:
-            quantizer_name = {
-                "Float4E2M1FN": "mxfp4_byte",
-                "Float6E2M3FN": "mxfp6_e2m3",
-                "Float6E3M2FN": "mxfp6_e3m2",
-            }.get(fmt.cutlass_dtype_name, fmt.name)
+        if fmt.is_byte_container and fmt.cutlass_dtype_name == "Float4E2M1FN":
+            quantizer_name = "mxfp4_byte"
         quantizer = QUANTIZERS.get(quantizer_name)
         if quantizer is None:
             # Every registered format has a quantizer; this is the path for
@@ -772,8 +721,7 @@ class BlockScaledOperand:
         else:
             q, sc = fn(x_flat, fmt.sf_vec_size)
         # Quantizers emit the descriptor's storage: fp4 as uint8 nibble pairs
-        # (re-viewed to fp4x2), unversioned fp6 as byte codes, packed fp6 as a
-        # uint8 bit stream, and fp8 directly in its storage dtype.
+        # (re-viewed to fp4x2), fp6 as a uint8 bit stream, and fp8 directly.
         if q.dtype != fmt.qdata_dtype:
             q = q.view(fmt.qdata_dtype)
         q = q.reshape(*x.shape[:-1], -1)
@@ -791,70 +739,31 @@ class BlockScaledOperand:
         """
         fmt = self.format
 
-        def check_recipe(target):
-            source_recipe = (
-                fmt.cutlass_dtype_name,
-                fmt.elem_bits,
-                fmt.scale_dtype,
-                fmt.sf_vec_size,
-                fmt.has_per_tensor_scale,
-            )
-            target_recipe = (
-                target.cutlass_dtype_name,
-                target.elem_bits,
-                target.scale_dtype,
-                target.sf_vec_size,
-                target.has_per_tensor_scale,
-            )
-            if source_recipe != target_recipe:
-                raise ValueError(
-                    f"cannot repack {fmt.name} as {target.name}: its element/scale recipe "
-                    "does not match the canonical packed format"
-                )
-
         if not fmt.is_byte_container:
-            # Packed FP6 briefly shipped with the unversioned byte-format name.
-            # Relabel those descriptors so schema-boundary name resolution does
-            # not reinterpret their 3K/4 storage as one-byte-per-code storage.
-            interim_targets = {
-                ("mxfp6_e2m3", "packed_lsb_v1"): MXFP6_E2M3_PACKED,
-                ("mxfp6_e3m2", "packed_lsb_v1"): MXFP6_E3M2_PACKED,
-            }
-            target = interim_targets.get((fmt.name, getattr(fmt, "storage_layout", None)))
-            if target is not None:
-                check_recipe(target)
-                return _construct(
-                    self.qdata,
-                    self.scale,
-                    target,
-                    self.per_tensor_scale,
-                    self.orig_dtype,
-                    self.quant_dim,
-                )
             return self
-        from quack.blockscaled.quantize import _pack_uint4, pack_uint6
+        from quack.blockscaled.quantize import _pack_uint4
 
-        targets = {
-            "Float4E2M1FN": MXFP4,
-            "Float6E2M3FN": MXFP6_E2M3_PACKED,
-            "Float6E3M2FN": MXFP6_E3M2_PACKED,
-        }
-        target = targets.get(fmt.cutlass_dtype_name)
-        if target is None:
+        if fmt.cutlass_dtype_name != MXFP4.cutlass_dtype_name:
             raise NotImplementedError(f"no canonical packed format for {fmt.name}")
-        check_recipe(target)
+        if (
+            fmt.elem_bits != MXFP4.elem_bits
+            or fmt.scale_dtype != MXFP4.scale_dtype
+            or fmt.sf_vec_size != MXFP4.sf_vec_size
+            or fmt.has_per_tensor_scale != MXFP4.has_per_tensor_scale
+        ):
+            raise ValueError(
+                f"cannot repack {fmt.name} as {MXFP4.name}: its element/scale recipe "
+                "does not match the canonical packed format"
+            )
         mn_dim, k_dim = self._mn_k_dims()
         qdata = self.qdata if k_dim == self.ndim - 1 else self.qdata.transpose(mn_dim, k_dim)
-        if target is MXFP4:
-            qdata = _pack_uint4(qdata).view(target.qdata_dtype)
-        else:
-            qdata = pack_uint6(qdata)
+        qdata = _pack_uint4(qdata).view(MXFP4.qdata_dtype)
         if k_dim != self.ndim - 1:
             qdata = qdata.transpose(mn_dim, k_dim)
         return _construct(
             qdata,
             self.scale,
-            target,
+            MXFP4,
             self.per_tensor_scale,
             self.orig_dtype,
             self.quant_dim,

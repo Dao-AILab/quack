@@ -14,7 +14,7 @@ from quack.blockscaled.utils import (
 from quack.blockscaled.operand import (
     BlockScaledFormat,
     MXFP4,
-    MXFP6_E2M3,
+    MXFP4_BYTE,
     MXFP6_E2M3_PACKED,
     MXFP8_E4M3,
     NVFP4,
@@ -298,7 +298,7 @@ def test_mixed_unpack_explicit_tile_k_validation(fmt_a):
         *common,
     )
     assert not GemmDefaultSm100.can_implement(
-        MXFP6_E2M3,
+        MXFP4_BYTE,
         MXFP8_E4M3,
         cutlass.Float32,
         cutlass.BFloat16,
