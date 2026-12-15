@@ -13,36 +13,22 @@ formats (qtip*, int8/fp8 with the per-channel scale left to the caller,
 fn-authored formats) take ``sf=None``. Per-tensor weight scales ride the
 epilogue alpha.
 
-This wrapper is thin sugar over the fn epilogue frontend: both entry points
-are ``EpiMod.gemm(..., transform_a=...)`` calls, so W4 kernels share the plan
-cache, jit/disk cache, async compile, and EpiOp argument machinery with every
-epilogue variant. What remains here is W4's own host surface: the offline
-``prepare`` step, validation, and explicit-tile handling over the measured
-config rules (which live with the transform handles:
-quack.operand_transform.host.pick_w4_cfg).
+Both entry points use the public gemm/scaled_mm paths, including their warm
+plan cache. Only weight preparation and the tile selection policy live here.
 """
 
+from dataclasses import replace
 from typing import Optional
 
 import torch
 from torch import Tensor
 
-from quack.cute_dsl_utils import get_device_capacity
+from quack.epilogue.library import scaled_mm
+from quack.gemm_interface import gemm
 from quack.operand_transform.formats import decode_format
-from quack.epilogue.ops import ColVecLoad, RowVecLoad
-from quack.epilogue.frontend import gemm_epilogue
-from quack.gemm_runtime.host import BoundedPlanCache, run_gemm_epi_plan
-from quack.gemm_tvm_ffi_utils import scalar_mode, tensor_key
-from quack.operand_transform.host import (
-    PackedWeight,
-    pick_w4_cfg as _pick_w4_cfg,
-    pick_w4a8_cfg as _pick_w4a8_cfg,
-)
-from quack.operand_transform.transform import TransformAOperand
+from quack.operand_transform.host import PackedWeight
 
 __all__ = ["gemm_w4a16", "gemm_w4a8", "prepare_w4_weight", "quantize_act_per_token_fp8"]
-
-_w4a16_call_cache = BoundedPlanCache()
 
 
 def prepare_w4_weight(q, sf=None, wformat="qtip2s"):
@@ -53,11 +39,47 @@ def prepare_w4_weight(q, sf=None, wformat="qtip2s"):
     return decode_format(wformat).prepare(q, sf)
 
 
-# Per-tensor weight scale as an exact fp32 epilogue multiply (scalar infers
-# to a Scalar op; alpha == 1.0 is bitwise-identity).
-@gemm_epilogue()
-def _w4a16_alpha(acc, alpha):
-    return {"D": acc * alpha}
+def _weight(blob, sf, wformat, n_out, out):
+    if isinstance(blob, PackedWeight):
+        if sf is not None or n_out is not None:
+            blob = blob._replace(
+                sf=blob.sf if sf is None else sf, n_out=blob.n_out if n_out is None else n_out
+            )
+        weight = blob
+    else:
+        weight = PackedWeight(blob, sf, wformat, n_out)
+    if out is not None:
+        assert out.dtype == torch.bfloat16
+    return weight
+
+
+def _config(act, weight, tile_m, tile_n, cluster_n, max_swizzle_size, use_pdl=True):
+    # No overrides: leave the measured choice to the shared cold path. A
+    # warm call neither queries the GPU nor reconstructs the frozen config.
+    if tile_m is None and tile_n is None and cluster_n == 1 and max_swizzle_size == 8 and use_pdl:
+        return None
+    if not act.numel() or not weight.blob.numel():
+        return None
+    cfg = weight.mod.default_config(act, weight.blob)
+    tm = cfg.tile_m if tile_m is None else tile_m
+    tn = cfg.tile_n if tile_n is None else tile_n
+    sk = cfg.split_k
+    if act.dtype == torch.float8_e4m3fn:
+        if (tm, tn) != (cfg.tile_m, cfg.tile_n):
+            sk = 1
+    elif tile_m is not None or tile_n is not None:
+        # Explicit W4A16 tiles retain the grid-starvation rule.
+        n_ctas = (weight.padded_n // tm) * (-(-act.shape[0] // tn))
+        sk = 2 if n_ctas < 128 and weight.blob.shape[1] >= 32 else 1
+    return replace(
+        cfg,
+        tile_m=tm,
+        tile_n=tn,
+        cluster_n=cluster_n,
+        split_k=sk,
+        max_swizzle_size=max_swizzle_size,
+        use_pdl=use_pdl,
+    )
 
 
 def gemm_w4a16(
@@ -65,7 +87,7 @@ def gemm_w4a16(
     blob: Tensor | PackedWeight,  # (N/64, K/tile_k, 128, 4|8 B * tile_k/64) or PackedWeight
     sf: Optional[Tensor] = None,  # repacked SF blob from fmt.prepare (strip formats)
     tensor_scale: float = 1.0,  # per-tensor weight scale, applied as epilogue alpha
-    out: Optional[Tensor] = None,  # (M, N_out) bf16
+    out: Optional[Tensor] = None,  # (M, padded_n) bf16
     n_out: Optional[int] = None,  # unpadded N (defaults to blob's padded N)
     tile_m: Optional[int] = None,
     tile_n: Optional[int] = None,
@@ -75,118 +97,10 @@ def gemm_w4a16(
     wformat="qtip2s",  # W4_FORMATS name or DecodeFormat instance
     split_k: Optional[int] = None,  # None = auto: 2 when the grid starves the machine
 ) -> Tensor:
-    if isinstance(blob, PackedWeight):
-        if sf is None:
-            sf = blob.sf
-        if n_out is None:
-            n_out = blob.n_out
-        wformat = blob.format
-        blob = blob.blob
-    fmt = decode_format(wformat)
-    # Warm fast path: single metadata key -> 0 view ops, 1 launch_gemm call.
-    # Split-K scratch is allocated per invocation so concurrent CUDA streams never
-    # share live turnstiles or partials.
-    fast_key = (
-        act.device,
-        tensor_key(act),
-        tensor_key(blob),
-        tensor_key(sf),
-        tensor_key(out),
-        n_out,
-        tile_m,
-        tile_n,
-        cluster_n,
-        max_swizzle_size,
-        use_pdl,
-        fmt.semantic_digest,
-        split_k,
-        scalar_mode(tensor_scale),
-    )
-    cached = _w4a16_call_cache.get(fast_key)
-    if cached is not None:
-        plan, n_full, n_out_c = cached
-        if out is None:
-            out = torch.empty(act.shape[0], n_full, dtype=torch.bfloat16, device=act.device)
-        run_gemm_epi_plan(
-            plan,
-            TransformAOperand(blob, sf),
-            act,
-            out,
-            None,
-            {"alpha": tensor_scale},
-        )
-        return out[:, :n_out_c] if n_out_c != n_full else out
-
-    tk = fmt.tile_k
+    weight = _weight(blob, sf, wformat, n_out, out)
     assert act.dtype == torch.bfloat16 and act.is_contiguous()
-    m_act, k = act.shape
-    g, kt = blob.shape[:2]
-    n_full = g * 64
-    assert kt * tk == k, f"K mismatch: act K={k}, blob K={kt * tk}"
-    if n_out is None:
-        n_out = n_full
-    cap = get_device_capacity(act.device)[0]
-    auto_tm, auto_tn, auto_sk = _pick_w4_cfg(
-        m_act,
-        n_full,
-        k // tk,
-        sm120=cap == 12,
-        device=act.device,
-    )
-    if tile_m is None and tile_n is None and split_k is None:
-        tile_m, tile_n, split_k = auto_tm, auto_tn, auto_sk
-    if tile_m is None:
-        tile_m = auto_tm
-    if tile_n is None:
-        tile_n = auto_tn
-    if out is None:
-        out = torch.empty(m_act, n_full, dtype=torch.bfloat16, device=act.device)
-    else:
-        assert out.shape == (m_act, n_out) and out.dtype == torch.bfloat16
-        assert n_out == n_full, "padded N requires an internally allocated out"
-
-    if split_k is None:
-        # Explicitly-tiled callers get the plain grid-starvation rule.
-        n_ctas = (n_full // tile_m) * ((m_act + tile_n - 1) // tile_n)
-        split_k = 2 if (n_ctas < 128 and k // tk >= 32) else 1
-
-    # out crosses caller-oriented (M_act, N_full) row-major; the trace relabels
-    # it to the kernel's (N_full, M_act) m-major D (cd_transposed).
-    plan = _w4a16_alpha.gemm(
-        act,
-        blob,
-        out,
-        epi_args={"alpha": tensor_scale},
-        transform_a=fmt,
-        transform_sf=sf,
-        tile_M=tile_m,
-        tile_N=tile_n,
-        tile_K=tk,
-        cluster_M=1,
-        cluster_N=cluster_n,
-        max_swizzle_size=max_swizzle_size,
-        split_k=split_k,
-        post_init_attrs=() if use_pdl else (("use_pdl", False),),
-    )
-    _w4a16_call_cache[fast_key] = (plan, n_full, n_out)
-    if n_out != n_full:
-        out = out[:, :n_out]
-    return out
-
-
-# The per-token activation scale is a k-invariant per-output-row factor: it
-# commutes out of the GEMM sum and applies as an exact fp32 colvec multiply in
-# the epilogue (the pin flips to the kernel's rowvec — D is transposed).
-@gemm_epilogue(ops={"v": ColVecLoad("v")})
-def _w4a8_token_scale(acc, v):
-    return {"D": acc * v}
-
-
-# Folded (no-drain) W4A8: the group scale rode the decode LUT; what remains is
-# the per-token scale and the fold's per-weight-channel normalizer, both fp32.
-@gemm_epilogue(ops={"v": ColVecLoad("v"), "cs": RowVecLoad("cs")})
-def _w4a8_folded_scale(acc, v, cs):
-    return {"D": acc * v * cs}
+    cfg = _config(act, weight, tile_m, tile_n, cluster_n, max_swizzle_size, use_pdl)
+    return gemm(act, weight, out=out, config=cfg, tuned=False, alpha=tensor_scale, split_k=split_k)
 
 
 def quantize_act_per_token_fp8(act: Tensor):
@@ -203,7 +117,7 @@ def gemm_w4a8(
     sf: Optional[Tensor] = None,  # repacked SF strip from prepare / repack_w4a8_sf
     act_scale: Optional[Tensor] = None,  # (M,) fp32 per-token scales
     chan_scale: Optional[Tensor] = None,  # (N,) fp32 (int4smf: from fold_int4sm_scales)
-    out: Optional[Tensor] = None,  # (M, N_out) bf16
+    out: Optional[Tensor] = None,  # (M, padded_n) bf16
     n_out: Optional[int] = None,
     tile_m: Optional[int] = None,
     tile_n: Optional[int] = None,
@@ -220,69 +134,39 @@ def gemm_w4a8(
     folds into the decode's e4m3 LUT (one e4m3 rounding per weight, ~2^-4
     rel worst case) and the mainloop runs fully pipelined fast-accum fp8 —
     faster at prefill; pass the fold's ``chan_scale``."""
-    if isinstance(blob, PackedWeight):
-        if sf is None:
-            sf = blob.sf
-        if n_out is None:
-            n_out = blob.n_out
-        wformat = blob.format
-        blob = blob.blob
-    fmt = decode_format(wformat)
+    weight = _weight(blob, sf, wformat, n_out, out)
+    fmt = weight.mod
     assert fmt.mma_dtype.width == 8, f"{wformat!r} is not a W4A8 format"
     folded = not fmt.promote
     assert (chan_scale is not None) == folded, "chan_scale iff the folded format"
+    if folded:
+        # A legacy bare blob may have lost the original N. When known, never
+        # substitute ones for scales of real output channels.
+        n_full = weight.padded_n
+        if chan_scale.ndim != 1 or chan_scale.shape[0] > n_full:
+            raise ValueError(f"chan_scale must be a vector of at most {n_full} channels")
+        if weight.n_out is not None and chan_scale.shape[0] < weight.logical_n:
+            raise ValueError(f"chan_scale must cover all {weight.logical_n} output channels")
+        if chan_scale.shape[0] < n_full:
+            chan_scale = torch.cat([chan_scale, chan_scale.new_ones(n_full - chan_scale.shape[0])])
+    if not act.numel() or not weight.blob.numel() or weight.n_out == 0:
+        # No product to rescale. Reuse the linear empty-output contract before
+        # computing amax over K or scoring a grid with no tiles.
+        return gemm(act, weight, out=out, out_dtype=torch.bfloat16, tuned=False, split_k=split_k)
     if act.dtype != torch.float8_e4m3fn:
         assert act_scale is None, "act_scale is derived when act is not already e4m3"
         act, act_scale = quantize_act_per_token_fp8(act)
     assert act.ndim == 2 and act.stride(-1) == 1
     assert act_scale is not None and act_scale.dtype == torch.float32
-    m_act, k = act.shape
-    g, kt = blob.shape[:2]
-    n_full = g * 64
-    assert kt * 128 == k, f"K mismatch: act K={k}, blob K={kt * 128}"
-    if n_out is None:
-        n_out = n_full
-    if folded and m_act > 128:
-        # no promote -> no doubled accumulator: the W4A16 coverage rule holds
-        # (tile_n 256 prefill); decode shapes stay on the measured 64-row
-        # occupancy-2 rule below — both W4A8 variants are weight-BW-bound
-        # there and 128-row tiles + split-k lose the same way
-        auto_tm, auto_tn, auto_sk = _pick_w4_cfg(m_act, n_full, k // 128)
-    else:
-        auto_tm, auto_tn, auto_sk = _pick_w4a8_cfg(m_act, n_full)
-    if tile_m is None:
-        tile_m = auto_tm
-    if tile_n is None:
-        tile_n = auto_tn
-    if split_k is None:
-        split_k = auto_sk if (tile_m, tile_n) == (auto_tm, auto_tn) else 1
-    if out is None:
-        out = torch.empty(m_act, n_full, dtype=torch.bfloat16, device=act.device)
-    else:
-        assert out.shape == (m_act, n_out) and out.dtype == torch.bfloat16
-        assert n_out == n_full, "padded N requires an internally allocated out"
-    epi_args = {"v": act_scale.unsqueeze(0)}
-    mod = _w4a8_token_scale
-    if folded:
-        mod = _w4a8_folded_scale
-        if chan_scale.shape[0] < n_full:  # N was padded to tile granularity
-            chan_scale = torch.cat([chan_scale, chan_scale.new_ones(n_full - chan_scale.shape[0])])
-        epi_args["cs"] = chan_scale.to(torch.float32).unsqueeze(0)
-    mod.gemm(
+    cfg = _config(act, weight, tile_m, tile_n, cluster_n, max_swizzle_size)
+    return scaled_mm(
         act,
-        blob,
-        out,
-        epi_args=epi_args,
-        transform_a=wformat,
-        transform_sf=sf,
-        tile_M=tile_m,
-        tile_N=tile_n,
-        tile_K=128,
-        cluster_M=1,
-        cluster_N=cluster_n,
-        max_swizzle_size=max_swizzle_size,
+        weight,
+        out=None if out is None else {"D": out},
+        out_dtype=torch.bfloat16,
+        config=cfg,
         split_k=split_k,
-    )
-    if n_out != n_full:
-        out = out[:, :n_out]
-    return out
+        tuned=False,
+        sa=act_scale,
+        sb=chan_scale.float() if folded else None,
+    )["D"]
