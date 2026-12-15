@@ -60,7 +60,8 @@ import torch.distributed as dist
 from quack.blockscaled.operand import BlockScaledOperand
 from quack.blockscaled.quantize import pack_scale_2d_to_blocked_contig, to_mx
 from quack.distributed import AllGatherRunner, BlockScaledAllGatherRunner
-from quack.gemm import gemm as quack_gemm
+from quack.epilogue.library import linear
+from quack.gemm_config import GemmConfig
 
 SF_VEC = 32
 ROUNDS, BURST = 10, 10
@@ -222,53 +223,69 @@ def run_shape(rank, ws, device, M, N, K):
 
     # --- mx roof tile sweep -> best cfg
     timer = MethodTimer(device, rank)
-    cfgs = [c for c in MX_ROOF_CFGS if m % (c[0] * c[2]) == 0]
+    cfgs = [
+        GemmConfig(
+            tile_m=tm,
+            tile_n=tn,
+            cluster_m=cm,
+            cluster_n=cn,
+            pingpong=False,
+            is_dynamic_persistent=False,
+        )
+        for tm, tn, cm, cn in MX_ROOF_CFGS
+        if m % (tm * cm) == 0
+    ]
+    b_kn, out = b_q.mT, {"D": d}
 
     def mk_roof(cfg):
-        def fn():
-            quack_gemm(a_q_full, b_q, d, None, None, *cfg, SFA=sfa_static, SFB=sfb, **MX)
+        plan = linear.plan(a_q_full, b_kn, out=out, config=cfg, SFA=sfa_static, SFB=sfb, **MX)
+        return lambda: plan.run(a_q_full, b_kn, out=out, SFA=sfa_static, SFB=sfb)
 
-        return fn
-
-    for c in cfgs:
-        timer.add(f"mx_roof_{c[0]}x{c[1]}x{c[2]}", mk_roof(c))
+    names = [f"mx_roof_{c.tile_m}x{c.tile_n}x{c.cluster_m}" for c in cfgs]
+    for name, cfg in zip(names, cfgs):
+        timer.add(name, mk_roof(cfg))
     roof = timer.run()
     best_i = torch.tensor(
-        [
-            min(
-                range(len(cfgs)),
-                key=lambda i: roof[f"mx_roof_{cfgs[i][0]}x{cfgs[i][1]}x{cfgs[i][2]}"][0],
-            )
-        ],
+        [min(range(len(cfgs)), key=lambda i: roof[names[i]][0])],
         device=device,
         dtype=torch.int64,
     )
     dist.broadcast(best_i, src=0, group=_PG)
-    CFG = cfgs[int(best_i.item())]
-    _print0(rank, f"  mx roof cfg sweep -> {CFG}")
+    cfg = cfgs[int(best_i.item())]
+    _print0(rank, f"  mx roof cfg sweep -> {cfg}")
 
     runner_mx = BlockScaledAllGatherRunner(m, K, "mxfp8_e4m3", group=_PG, device=device)
     runner_bf16 = AllGatherRunner(m, K, torch.bfloat16, group=_PG, device=device)
 
     methods = {}
 
-    def bf16_roof():
-        quack_gemm(a_hp_full, b_hp, d, None, None, 256, 256, 2, 1)
+    bf_cfg = GemmConfig(
+        tile_m=256, tile_n=256, cluster_m=2, pingpong=False, is_dynamic_persistent=False
+    )
+    b_hp_kn = b_hp.mT
+    bf_plan = linear.plan(a_hp_full, b_hp_kn, out=out, config=bf_cfg)
+    mx_roof = mk_roof(cfg)
 
-    def mx_roof():
-        quack_gemm(a_q_full, b_q, d, None, None, *CFG, SFA=sfa_static, SFB=sfb, **MX)
+    def bf16_roof():
+        bf_plan.run(a_hp_full, b_hp_kn, out=out)
 
     def quack_bf16_ag():
         with runner_bf16.gather(a_hp) as (a_full, ag_args):
-            quack_gemm(a_full, b_hp, d, None, None, 256, 256, 2, 1, ag_args=ag_args)
+            linear(a_full, b_hp_kn, out=out, config=bf_cfg, ag_args=ag_args)
 
     def quack_mx_staged():
         packed = pack_scale_2d_to_blocked_contig(a_sc.view(1, m, K // SF_VEC))
         op = BlockScaledOperand(a_q, packed, "mxfp8_e4m3")
         with runner_mx.gather(op) as (a_op, ag_args):
-            quack_gemm(
-                a_op.qdata, b_q, d, None, None, *CFG,
-                SFA=a_op.scale, SFB=sfb, **MX, ag_args=ag_args,
+            linear(
+                a_op.qdata,
+                b_kn,
+                out=out,
+                config=cfg,
+                SFA=a_op.scale,
+                SFB=sfb,
+                ag_args=ag_args,
+                **MX,
             )
 
     sfa_nccl = torch.empty_like(sfa_static)
@@ -281,9 +298,15 @@ def run_shape(rank, ws, device, M, N, K):
             group=_PG,
         )
         with runner_mx.gather(a_q_u8) as (a_full, ag_args):
-            quack_gemm(
-                a_full.view(torch.float8_e4m3fn), b_q, d, None, None, *CFG,
-                SFA=sfa_nccl, SFB=sfb, **MX, ag_args=ag_args,
+            linear(
+                a_full.view(torch.float8_e4m3fn),
+                b_kn,
+                out=out,
+                config=cfg,
+                SFA=sfa_nccl,
+                SFB=sfb,
+                ag_args=ag_args,
+                **MX,
             )
 
     ag_bf16_dst = torch.empty(M, K, dtype=torch.bfloat16, device=device)
@@ -329,10 +352,16 @@ def run_shape(rank, ws, device, M, N, K):
 
     def asynctp_fp8row():
         _, (out,) = torch.ops.symm_mem.fused_all_gather_scaled_matmul(
-            a_fp8r, [b_fp8r.t()], a_rs, [b_cs.view(1, N)],
-            gather_dim=0, group_name=group_name,
-            biases=[None], result_scales=[None],
-            out_dtypes=[torch.bfloat16], use_fast_accum=[False],
+            a_fp8r,
+            [b_fp8r.t()],
+            a_rs,
+            [b_cs.view(1, N)],
+            gather_dim=0,
+            group_name=group_name,
+            biases=[None],
+            result_scales=[None],
+            out_dtypes=[torch.bfloat16],
+            use_fast_accum=[False],
         )
         d.copy_(out)
 
@@ -350,12 +379,16 @@ def run_shape(rank, ws, device, M, N, K):
             group=_PG,
         )
         _, (out,) = torch.ops.symm_mem.fused_all_gather_scaled_matmul(
-            a_q_u8.view(torch.float8_e4m3fn), [b_q.t()],
+            a_q_u8.view(torch.float8_e4m3fn),
+            [b_q.t()],
             sfa_torch.view(torch.float8_e8m0fnu).view(-1, 4 * SF_VEC),
             [sfb.view(torch.float8_e8m0fnu).view(-1, 4 * SF_VEC)],
-            gather_dim=0, group_name=group_name,
-            biases=[None], result_scales=[None],
-            out_dtypes=[torch.bfloat16], use_fast_accum=[False],
+            gather_dim=0,
+            group_name=group_name,
+            biases=[None],
+            result_scales=[None],
+            out_dtypes=[torch.bfloat16],
+            use_fast_accum=[False],
         )
         d.copy_(out)
 

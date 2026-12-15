@@ -12,7 +12,7 @@ half (:class:`AllGatherRunner`) owns buffers/flags/transport and wraps the
 GEMM(s) in a context::
 
     with runner.gather(a_shard) as (a_full, ag_args):
-        d = gemm(a_full, b, ..., ag_args=ag_args)  # any quack GEMM(s)
+        d = gemm(a_full, b, config=cfg, ag_args=ag_args)  # any quack GEMM(s)
 
 Contrast with the ecosystem: TransformerEngine's ub overlap lives INSIDE
 its own GEMM wrapper (cuBLAS can't gate mid-kernel, so TE must chunk the
@@ -643,7 +643,7 @@ class AllGatherRunner:
         """Overlapped all-gather around any GEMM(s) — the primary API::
 
             with runner.gather(a_shard) as (a_full, ag_args):
-                d = gemm(a_full, b, ..., ag_args=ag_args)
+                d = gemm(a_full, b, config=cfg, ag_args=ag_args)
 
         On ENTER: acquire the rotating buffer, stage the local shard, commit
         its arrival flags. a_full is NOT gathered yet — the body's GEMM
@@ -829,10 +829,7 @@ class BlockScaledAllGatherRunner(AllGatherRunner):
         runner = BlockScaledAllGatherRunner(shard_m, k, "mxfp8_e4m3")
         shard = BlockScaledOperand(a_q, sfa_blocked, "mxfp8_e4m3")
         with runner.gather(shard) as (a_op, ag_args):
-            gemm(a_op.qdata, b_q, d, None, None, tm, tn, cm, cn,
-                 SFA=a_op.scale, SFB=sfb, bs_format_a="mxfp8_e4m3",
-                 bs_format_b="mxfp8_e5m2",  # B format independent, as in dense
-                 ag_args=ag_args)
+            gemm(a_op, b_op, out=d, config=cfg, ag_args=ag_args)
 
     Any number of blockscaled GEMMs may share the gather, exactly as with
     the parent. The operand is quack's canonical (qdata, scale, format)

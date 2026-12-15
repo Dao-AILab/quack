@@ -53,7 +53,9 @@ import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 
 from quack.distributed import AllGatherRunner
-from quack.gemm import AllGatherArguments, gemm as quack_gemm
+from quack.epilogue.library import linear
+from quack.gemm import AllGatherArguments
+from quack.gemm_config import GemmConfig
 
 
 def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, args):
@@ -67,39 +69,24 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
     d = torch.empty(m_total, n_local, dtype=dtype, device=device)
 
     ag = AllGatherRunner(shard_m, k, dtype, device=device)
-    gemm_cfg = dict(
-        tile_M=args.tile_m, tile_N=args.tile_n, cluster_M=args.cluster_m, cluster_N=args.cluster_n
+    gemm_cfg = GemmConfig(
+        tile_m=args.tile_m,
+        tile_n=args.tile_n,
+        cluster_m=args.cluster_m,
+        cluster_n=args.cluster_n,
+        max_swizzle_size=args.swizzle,
+        pingpong=False,
+        is_dynamic_persistent=False,
     )
+    bt, out = b.mT, {"D": d}
+    plain = linear.plan(a_full, bt, out=out, config=gemm_cfg)
 
     def run_gemm_only():
-        quack_gemm(
-            a_full,
-            b,
-            d,
-            None,
-            None,
-            gemm_cfg["tile_M"],
-            gemm_cfg["tile_N"],
-            gemm_cfg["cluster_M"],
-            gemm_cfg["cluster_N"],
-            max_swizzle_size=args.swizzle,
-        )
+        plain.run(a_full, bt, out=out)
 
     def ag_gemm(a):
         with ag.gather(a) as (a_buf, ag_args):
-            quack_gemm(
-                a_buf,
-                b,
-                d,
-                None,
-                None,
-                gemm_cfg["tile_M"],
-                gemm_cfg["tile_N"],
-                gemm_cfg["cluster_M"],
-                gemm_cfg["cluster_N"],
-                max_swizzle_size=args.swizzle,
-                ag_args=ag_args,
-            )
+            linear(a_buf, bt, out=out, config=gemm_cfg, ag_args=ag_args)
 
     def run_quack_ag():
         ag_gemm(a_shard)
@@ -126,22 +113,13 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
     # always satisfied.
     pre_epoch = torch.ones(1, dtype=torch.int32, device=device)
 
+    ready = AllGatherArguments(
+        flags=preflags, epoch=pre_epoch, num_shards=world_size, first_shard=rank
+    )
+    gated = linear.plan(a_full, bt, out=out, config=gemm_cfg, ag_args=ready)
+
     def run_quack_ag_noflags():
-        quack_gemm(
-            a_full,
-            b,
-            d,
-            None,
-            None,
-            gemm_cfg["tile_M"],
-            gemm_cfg["tile_N"],
-            gemm_cfg["cluster_M"],
-            gemm_cfg["cluster_N"],
-            max_swizzle_size=args.swizzle,
-            ag_args=AllGatherArguments(
-                flags=preflags, epoch=pre_epoch, num_shards=world_size, first_shard=rank
-            ),
-        )
+        gated.run(a_full, bt, out=out, ag_args=ready)
 
     methods = {
         "gemm_only": run_gemm_only,
@@ -168,18 +146,7 @@ def bench_shape(m_total, n_local, k, dtype, rank, world_size, device, rounds, ar
     torch.cuda.synchronize(device)
     err = (d.float() - ref).abs().max().item()
     d2 = torch.empty_like(d)
-    quack_gemm(
-        a_full,
-        b,
-        d2,
-        None,
-        None,
-        gemm_cfg["tile_M"],
-        gemm_cfg["tile_N"],
-        gemm_cfg["cluster_M"],
-        gemm_cfg["cluster_N"],
-        max_swizzle_size=args.swizzle,
-    )
+    plain.run(a_full, bt, out={"D": d2})
     torch.cuda.synchronize(device)
     tol = (d2.float() - ref).abs().max().item() + 1e-4
     assert err <= 2 * tol, f"rank{rank} quack_ag mismatch: {err} vs tol {tol}"

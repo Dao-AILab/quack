@@ -13,6 +13,8 @@ on NCCL-gathered operands (same tile config): the AG path must be exact,
 not approximately right.
 """
 
+from quack.epilogue.library import linear
+from quack.gemm_config import GemmConfig
 import os
 import subprocess
 import sys
@@ -36,7 +38,6 @@ def _run_rank():
     )
     from quack.cute_dsl_utils import get_device_capacity
     from quack.distributed import BlockScaledAllGatherRunner
-    from quack.gemm import gemm as quack_gemm
 
     rank = int(os.environ["RANK"])
     world_size = int(os.environ["WORLD_SIZE"])
@@ -88,16 +89,18 @@ def _run_rank():
 
     def gated(runner, fmt_a, fmt_b, shard_op, b_q, sfb, d):
         with runner.gather(shard_op) as (a_op, ag_args):
-            quack_gemm(
+            linear(
                 a_op.qdata,
-                b_q,
-                d,
-                None,
-                None,
-                tm,
-                tn,
-                cm,
-                cn,
+                b_q.mT,
+                out={"D": d},
+                config=GemmConfig(
+                    tile_m=tm,
+                    tile_n=tn,
+                    cluster_m=cm,
+                    cluster_n=cn,
+                    pingpong=False,
+                    is_dynamic_persistent=False,
+                ),
                 SFA=a_op.scale,
                 SFB=sfb,
                 bs_format_a=fmt_a,
@@ -126,16 +129,18 @@ def _run_rank():
                 a_q, a_sc = quantize(fmt_a, a_hp)
                 a_q_full, sfa_full = nccl_gathered(fmt_a, a_q, a_sc, m_total, k)
                 d_ref = torch.empty(m_total, n, dtype=torch.bfloat16, device=device)
-                quack_gemm(
+                linear(
                     a_q_full,
-                    b_q,
-                    d_ref,
-                    None,
-                    None,
-                    tm,
-                    tn,
-                    cm,
-                    cn,
+                    b_q.mT,
+                    out={"D": d_ref},
+                    config=GemmConfig(
+                        tile_m=tm,
+                        tile_n=tn,
+                        cluster_m=cm,
+                        cluster_n=cn,
+                        pingpong=False,
+                        is_dynamic_persistent=False,
+                    ),
                     SFA=sfa_full,
                     SFB=sfb,
                     bs_format_a=fmt_a,
@@ -175,16 +180,18 @@ def _run_rank():
     a_q, a_sc = quantize(fmt, a_hp)
     a_q_full, sfa_full = nccl_gathered(fmt, a_q, a_sc, m_total, k)
     d_ref = torch.empty(m_total, n, dtype=torch.bfloat16, device=device)
-    quack_gemm(
+    linear(
         a_q_full,
-        b_q,
-        d_ref,
-        None,
-        None,
-        tm,
-        tn,
-        cm,
-        cn,
+        b_q.mT,
+        out={"D": d_ref},
+        config=GemmConfig(
+            tile_m=tm,
+            tile_n=tn,
+            cluster_m=cm,
+            cluster_n=cn,
+            pingpong=False,
+            is_dynamic_persistent=False,
+        ),
         SFA=sfa_full,
         SFB=sfb,
         bs_format_a=fmt,
@@ -202,16 +209,18 @@ def _run_rank():
     # byte-only gather (SFA supplied statically here).
     d = torch.empty_like(d_ref)
     with ag.gather(a_q.view(torch.uint8).contiguous()) as (a_full_u8, ag_args):
-        quack_gemm(
+        linear(
             a_full_u8.view(a_dtypes[fmt]),
-            b_q,
-            d,
-            None,
-            None,
-            tm,
-            tn,
-            cm,
-            cn,
+            b_q.mT,
+            out={"D": d},
+            config=GemmConfig(
+                tile_m=tm,
+                tile_n=tn,
+                cluster_m=cm,
+                cluster_n=cn,
+                pingpong=False,
+                is_dynamic_persistent=False,
+            ),
             SFA=sfa_full,
             SFB=sfb,
             bs_format_a=fmt,
@@ -259,16 +268,18 @@ def _run_rank():
         torch.cuda.synchronize(device)
         dist.barrier()
         a_q_full, sfa_full = nccl_gathered(fmt, a_q_it, a_sc_it, m_total, k)
-        quack_gemm(
+        linear(
             a_q_full,
-            b_q,
-            d_ref,
-            None,
-            None,
-            tm,
-            tn,
-            cm,
-            cn,
+            b_q.mT,
+            out={"D": d_ref},
+            config=GemmConfig(
+                tile_m=tm,
+                tile_n=tn,
+                cluster_m=cm,
+                cluster_n=cn,
+                pingpong=False,
+                is_dynamic_persistent=False,
+            ),
             SFA=sfa_full,
             SFB=sfb,
             bs_format_a=fmt,
