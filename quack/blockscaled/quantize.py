@@ -259,13 +259,16 @@ def nvfp4_per_tensor_scale(amax: torch.Tensor) -> torch.Tensor:
     return amax.to(torch.float32) / (F8E4M3_MAX * F4_E2M1_MAX)
 
 
-def _quantize_nvfp4(x: torch.Tensor, block_size: int = 16, per_tensor_scale=None):
+def _quantize_nvfp4(
+    x: torch.Tensor, block_size: int = 16, per_tensor_scale=None, *, min_scale=E4M3_EPS
+):
     """NVFP4 quantization: E2M1 data + E4M3 per-block scales + optional fp32 per-tensor scale.
 
     Args:
         x: (..., K) bf16/fp16/fp32, contiguous, K % 16 == 0.
         block_size: must be 16.
         per_tensor_scale: scalar fp32 tensor, or None (uses 1.0 / returns unit).
+        min_scale: use zero for GEMM output to retain subnormal e4m3 scales.
     Returns:
         qdata_packed: uint8, shape (..., K // 2)
         scale: float8_e4m3fn, shape (..., K // 16)
@@ -282,17 +285,20 @@ def _quantize_nvfp4(x: torch.Tensor, block_size: int = 16, per_tensor_scale=None
     block_scale = max_abs / F4_E2M1_MAX
 
     if per_tensor_scale is None:
-        block_scale_fp8 = torch.clamp(block_scale, min=E4M3_EPS, max=F8E4M3_MAX).to(
+        block_scale_fp8 = torch.clamp(block_scale, min=min_scale, max=F8E4M3_MAX).to(
             torch.float8_e4m3fn
         )
         recip = 1.0 / block_scale_fp8.to(torch.float32)
         returned_pts = torch.tensor(1.0, dtype=torch.float32, device=x.device)
     else:
         scaled = block_scale.to(torch.float32) / per_tensor_scale
-        block_scale_fp8 = torch.clamp(scaled, min=E4M3_EPS, max=F8E4M3_MAX).to(torch.float8_e4m3fn)
+        block_scale_fp8 = torch.clamp(scaled, min=min_scale, max=F8E4M3_MAX).to(torch.float8_e4m3fn)
         recip = (1.0 / per_tensor_scale) / block_scale_fp8.to(torch.float32)
         returned_pts = per_tensor_scale.to(torch.float32)
 
+    if min_scale == 0.0:
+        # Like quantize_sf_slots, saturate the reciprocal when SF rounds to zero.
+        recip = recip.clamp_max(torch.finfo(torch.float32).max)
     data_scaled = data_hp * recip.unsqueeze(-1)
     data_scaled = torch.clamp(data_scaled, -F4_E2M1_MAX, F4_E2M1_MAX)
     data_scaled = data_scaled.view(orig_shape)

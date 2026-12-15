@@ -163,6 +163,31 @@ def scale_shape(shape, vec, col, num_varlen_batches=None):
     return (*batch, rm, -(-n // (4 * vec)), 32, 4, 4)
 
 
+def validate_scale_buffer(name, sf, values, cu_seqlens_m, col):
+    """Check blocked output storage, including stores that bypass the planner at K=0."""
+    if sf.ndim != 6 or sf.shape[-3:] != (32, 4, 4) or sf.stride()[-3:] != (16, 4, 1):
+        raise ValueError(f"{name} requires a 6D buffer with contiguous (32, 4, 4) atoms")
+    # Every outer index must own a disjoint 512-byte atom. Allow pitched
+    # and permuted axes, but not expanded batches or overlapping as_strided views.
+    span = 512
+    for stride, size in sorted(zip(sf.stride()[:3], sf.shape[:3])):
+        if stride % 512 or (size > 1 and stride < span):
+            raise ValueError(f"{name} requires non-overlapping, atom-aligned strides")
+        if size > 1:
+            span += (size - 1) * stride
+    if sf.dtype not in (torch.float8_e8m0fnu, torch.float8_e4m3fn):
+        raise ValueError(f"{name} requires e8m0 or e4m3 scale factors")
+    vec = 32 if sf.dtype == torch.float8_e8m0fnu else 16
+    n = values.shape[-1] * (2 if values.dtype == torch.float4_e2m1fn_x2 else 1)
+    batch = values.shape[0] if values.ndim == 3 else 1
+    num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
+    need = scale_shape((batch, values.shape[-2], n), vec, col, num_seqs)
+    if sf.shape[0] != need[0] or sf.shape[1] < need[1] or sf.shape[2] < need[2]:
+        raise ValueError(f"{name} shape {tuple(sf.shape)} does not cover {need}")
+    if col and sf.shape[2] % (128 // (4 * vec)):
+        raise ValueError(f"{name} must pad M to whole 128-row stripes")
+
+
 def alloc_sink(op, lead, n, tile_m, tile_n, num_seqs, device):
     """Allocate one owned partial buffer; only M folds use a sequence prefix."""
     shape = op.sink_alloc_shape(

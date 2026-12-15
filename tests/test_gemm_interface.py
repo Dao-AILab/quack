@@ -44,6 +44,7 @@ from quack.gemm_config import (
     set_default_m_bins,
 )
 from quack.gemm_interface import (
+    QuantizedOut,
     gemm,
     gemm_act,
     gemm_add,
@@ -3468,7 +3469,7 @@ def test_concat_layout_generalized():
         with pytest.raises(ValueError, match="blockscaled GEMM does not support concat_layout"):
             gemm(A_bs, B_bs, concat_layout=("B",), tuned=False)
 
-        # 4b. Quantized output (SFD and out_transposed) with concat on B/bias (SwiGLU fwd)
+        # 4b. Quantized output (SFD and transposed storage) with concat on B/bias (SwiGLU fwd)
         out_q = gemm(
             A, B, bias=bias, out_dtype="mxfp8_e4m3", concat_layout=("B", "bias"), tuned=False
         )
@@ -3487,9 +3488,7 @@ def test_concat_layout_generalized():
         out_qt = gemm(
             A,
             B,
-            out_dtype="mxfp8_e4m3",
-            out_quant_dim=-2,
-            out_transposed=True,
+            out_dtype=QuantizedOut("mxfp8_e4m3", dim=-2, transposed=True),
             concat_layout=("B",),
             tuned=False,
         )
@@ -3509,9 +3508,7 @@ def test_concat_layout_generalized():
         out_qc = gemm(
             A,
             B,
-            out_dtype="mxfp8_e4m3",
-            out_quant_dim=-2,
-            out_transposed=False,
+            out_dtype=QuantizedOut("mxfp8_e4m3", dim=-2),
             concat_layout=("B",),
             tuned=False,
         )

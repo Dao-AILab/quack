@@ -7,6 +7,7 @@ from quack.epilogue.library import linear
 from quack.gemm_config import GemmConfig
 from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
 from quack.gemm_interface import (
+    QuantizedOut,
     gemm,
     gemm_ref,
     gemm_add,
@@ -1280,7 +1281,7 @@ def test_gemm_varlen_m_split_k_blockscaled(mode_name):
 
 
 def test_gemm_varlen_m_sfd_col():
-    """Column-direction quantized output (out_quant_dim=-2) under varlen_m with ragged + empty seqs.
+    """Column-direction quantized output (dim=-2) under varlen_m with ragged + empty seqs.
 
     Scales sequence 2 by 100x and adds a large bias to verify OOB rows past a sequence end are
     zero-masked before the vertical amax reduction (no cross-sequence or bias contamination).
@@ -1304,7 +1305,7 @@ def test_gemm_varlen_m_sfd_col():
     bias = torch.full((L, n), 10.0, device=device, dtype=torch.float32)
     bias[0] = 0.0  # small output on seq 0; non-zero bias on seq 2/3
     out_op = gemm(
-        A, B, bias=bias, out_dtype="mxfp8_e4m3", out_quant_dim=-2, cu_seqlens_m=cu, tuned=False
+        A, B, bias=bias, out_dtype=QuantizedOut("mxfp8_e4m3", dim=-2), cu_seqlens_m=cu, tuned=False
     )
     assert out_op.qdata.shape == (total_m, n)
     assert out_op.quant_dim == -2

@@ -70,8 +70,9 @@ along M, use `linear(..., col_bias=...)`.
   Other overlapping views are unsupported.
 - **Empty dimensions:** `gemm` checks the supplied output shape even when the result is empty.
   For a nonempty result with K=0, it computes the residual and bias terms without a
-  GEMM launch. This case excludes stochastic rounding and blockscaled output. Fused
-  wrappers define their own zero-K behavior: not every epilogue maps zero to zero.
+  GEMM launch. Quantized outputs use those values to compute scales. Stochastic
+  rounding is unsupported at K=0. Fused wrappers define their own zero-K behavior:
+  not every epilogue maps zero to zero.
 - **Return type:** `gemm` returns a tensor or a `BlockScaledOperand` for quantized output.
   Decorated calls name their results so requesting an optional output doesn't change
   the meaning of any other result. Pass `store_d=False` to avoid writing D when only
@@ -278,14 +279,40 @@ also require an elementwise epilogue without [reductions or a prepass](#reductio
 
 ### Quantized outputs
 
-For blockscaled output, pass a format or its name as `out_dtype` to `gemm`. Quantization
-runs **after** the residual and bias additions, so the scale factors cover the final
-values. Scale vectors run along N by default, or along M with `out_quant_dim=-2`.
-The latter stores FP8 values in the original orientation; `out_transposed=True` instead
-computes a row-quantized transpose, which also allows FP4. To preserve the math, the
-wrapper transposes C and treats the N bias as a column vector of the transposed result.
+Pass a format or its name as `out_dtype` for row quantization, or use `QuantizedOut`
+to specify the scale axis and an optional NVFP4 per-tensor scale. Each quantized
+store returns a `BlockScaledOperand`. Quantization runs **after** residual and bias
+additions, so the scale factors cover the final values.
+
+```python
+from quack.gemm_interface import QuantizedOut, gemm, gemm_act
+
+rows = gemm(a, b, out_dtype="mxfp8")  # same as QuantizedOut("mxfp8")
+cols = gemm(a, b, out_dtype=QuantizedOut("mxfp8", dim=-2))
+pre, post = gemm_act(
+    a, b, activation="silu",
+    out_dtype=QuantizedOut("nvfp4", per_tensor_scale=0.5),
+    postact_dtype=QuantizedOut("mxfp8", dim=-2),
+)
+```
+
+`dim` names the axis **before** transposition: `-1` along N or `-2` along M.
+`dim=-2` stores FP8 values in the original orientation. For `gemm` and `gemm_add`,
+`QuantizedOut("nvfp4", dim=-2, transposed=True)` instead returns a row-quantized
+`(N, M)` result, packing pairs along M. This also works for MXFP4 and MXFP8.
+The wrapper computes `B.T @ A.T`, transposes C and treats the N bias as a column
+vector of the transposed result. The returned operand has `quant_dim=-1`.
 Scale buffers use contiguous `(32, 4, 4)` atoms. Ragged M needs padding between sequences;
 column scales need complete 128-row stripes.
+
+When reusing a `BlockScaledOperand` as an output buffer, match its format and scale
+axis. The buffer owns its NVFP4 per-tensor scale: pass `out=buf, out_dtype="nvfp4"`
+to reuse it. A separate scale in `QuantizedOut` is rejected rather than leaving
+`buf` with stale metadata. The same rule applies to `preact_out` and `postact_out`.
+
+`gemm_act` and `gemm_norm_act` accept independent `out_dtype` (saved preactivation)
+and `postact_dtype` specifications. `gemm_rms` uses `out_dtype` for the main result;
+its statistics are computed before quantization. These wrappers do not transpose.
 
 For auxiliary outputs, distinguish the accumulator width, the number of logical
 values and the number of stored bytes. A gated activation produces one value per
@@ -491,7 +518,8 @@ preactivation: request `store_preact=True` or supply `preact_out` when splitting
 `SEPARATE` is specific to the linear epilogue and excludes transforms, blockscaled
 inputs and ragged M. Its reducer must implement the epilogue itself, so it shares
 [`linear_value`](../quack/gemm_default_epi.py) with the generated linear visitor. It
-cannot run an arbitrary decorated function. Quantized D does not support splitting.
+cannot run an arbitrary decorated function. Quantized outputs support `SERIAL` and
+`PARALLEL`, which apply the quantizer only after the last partial is accumulated.
 
 ```python
 split_plan = linear.plan(a, b, out={"D": d}, config=cfg, split_k=2)

@@ -415,7 +415,6 @@ class EpiMod(GemmMod):
         # Resolve width once for allocation, validation, autotuning and device stores.
         self.output_ops = {}
         quant_ops = []
-        self._quant_op_owner = {}
         for out in outputs:
             if not isinstance(out, TileStore):
                 out = TileStore(out)
@@ -424,16 +423,19 @@ class EpiMod(GemmMod):
             self.output_ops[out.name] = out.bind_mode(self.mode)
             if out.quant is not None:
                 quant_ops.append(out.quant)
-                self._quant_op_owner[out.quant.name] = out.name
         self.outputs = tuple(self.output_ops)
         self.optional_outputs = frozenset(
             name for name, op in self.output_ops.items() if op.optional
         )
         # ``extra_ops``: ops the driver consumes that the fn never sees (e.g.
         # Scalar("sr_seed") feeding stochastic-rounding stores). An output's
-        # quantize codec (TileStore(quant=...)) is lifted here so its SF tensor
-        # arg, params, and begin/end lifecycle ride the standard op plumbing.
+        # quantize codec (TileStore(quant=...) or an extra_ops BlockScaleFactorStore
+        # targeting an aux output) is lifted here so its SF tensor arg, params,
+        # and begin/end lifecycle ride the standard op plumbing.
         self.extra_ops = tuple(extra_ops) + tuple(quant_ops)
+        self._quant_op_owner = {
+            op.name: op.quant_output for op in self.extra_ops if op.quant_output not in (None, "D")
+        }
         self.ops = dict(ops or {})
         # Sink-port ops by output name; ``reduces`` is sugar for VecReduce,
         # ``outs`` is the general form (any fn_port == "sink" op).
@@ -1213,8 +1215,10 @@ class EpiMod(GemmMod):
                     if target in quantized:
                         raise ValueError(f"multiple scale-factor stores for {target}")
                     quantized.add(target)
-                    if target == "D" and (split_k != 1 or add_to_output):
-                        raise ValueError("quantized D does not support split_k or add_to_output")
+                    if target == "D" and add_to_output:
+                        raise ValueError("quantized D does not support add_to_output")
+                    if split_k > 1 and split_k_mode == SplitKMode.SEPARATE:
+                        raise ValueError("quantized output does not support SEPARATE split_k")
                     op.validate_scale_buffer(
                         epi_args[op.name],
                         D if target == "D" else epi_args[target],

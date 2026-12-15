@@ -16,9 +16,9 @@ import pytest
 import torch
 
 from quack.epilogue.library import linear
-from quack.gemm_config import GemmConfig
+from quack.gemm_config import GemmConfig, SplitKMode
 from quack.gemm_interface import gemm
-from quack.blockscaled import BlockScaledFormat, BlockScaledOperand
+from quack.blockscaled import BlockScaledFormat, BlockScaledOperand, QuantizedOut
 from quack.blockscaled.quantize import dequant_operand, unpack_scale_blocked_to_2d
 from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
 
@@ -224,7 +224,7 @@ def test_quant_out_nvfp4_per_tensor_scale(device_scale):
     ref = A.float() @ B.float()
     pts = (ref.abs().max() / (448.0 * 6.0)).item()
     scale = torch.tensor(pts, device="cuda") if device_scale else pts
-    res = gemm(A, B, out_dtype="nvfp4", out_per_tensor_scale=scale, tuned=False)
+    res = gemm(A, B, out_dtype=QuantizedOut("nvfp4", per_tensor_scale=scale), tuned=False)
     assert res.per_tensor_scale is not None and res.per_tensor_scale.item() == pytest.approx(pts)
     q_ref, sf_ref, scale_ref = quant_ref(ref, "nvfp4", norm_const=1.0 / pts)
     sf_2d = unpack_scale_blocked_to_2d(res.scale.unsqueeze(0), m, n // vec)[0]
@@ -294,11 +294,47 @@ def test_quant_out_preallocated():
     out = torch.empty(m, n, dtype=torch.float8_e4m3fn, device="cuda")
     out_sf = torch.empty(m // 128, n // 128, 32, 4, 4, dtype=torch.float8_e8m0fnu, device="cuda")
     container = BlockScaledOperand.from_parts(out, out_sf, "mxfp8_e4m3")
-    res = gemm(A, B, out=container, out_dtype="mxfp8_e4m3", tuned=False)
+    res = gemm(A, B, out=container, out_dtype=QuantizedOut("mxfp8"), tuned=False)
     assert res.qdata is out and res.scale is out_sf
     ref = gemm(A, B, out_dtype="mxfp8_e4m3", tuned=False)
     assert torch.equal(out.view(torch.uint8), ref.qdata.view(torch.uint8))
     assert torch.equal(out_sf.view(torch.uint8), ref.scale.view(torch.uint8))
+    with pytest.raises(ValueError, match="quant_dim=-2"):
+        gemm(A, B, out=container, out_dtype=QuantizedOut("mxfp8", dim=-2), tuned=False)
+
+
+@pytest.mark.parametrize("k", [0, 128])
+def test_preallocated_nvfp4_scale(k):
+    """The caller's container and the returned view must decode the same bytes."""
+    from quack.gemm_interface import gemm_act
+
+    a = torch.zeros(128, k, device="cuda", dtype=torch.bfloat16)
+    b = a.T
+    bias = torch.full((128,), 3.0, device=a.device, dtype=a.dtype)
+    spec = QuantizedOut("nvfp4", per_tensor_scale=2.0)
+    buf = gemm(a, b, out_dtype=spec, tuned=False)
+    ref = bias.float().expand(128, 128)
+    result = gemm(a, b, bias=bias, out=buf, out_dtype="nvfp4", tuned=False)
+    for view in (buf, result):
+        torch.testing.assert_close(view.dequantize(torch.float32), ref, rtol=0, atol=0)
+        assert view.per_tensor_scale.item() == 2.0
+
+    # The same contract applies to the auxiliary activation store.
+    _, post = gemm_act(
+        a,
+        b,
+        bias=bias / 2,
+        activation="relu",
+        store_preact=False,
+        postact_out=buf,
+        postact_dtype="nvfp4",
+        tuned=False,
+    )
+    for view in (buf, post):
+        torch.testing.assert_close(view.dequantize(torch.float32), ref / 2, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="per_tensor_scale"):
+        gemm(a, b, out=buf, out_dtype=QuantizedOut("nvfp4", per_tensor_scale=0.5), tuned=False)
+    torch.testing.assert_close(buf.dequantize(torch.float32), ref / 2, rtol=0, atol=0)
 
 
 def test_quant_out_varlen_k():
@@ -418,7 +454,7 @@ def test_quant_out_col_exact():
     _, _, vec = fmt_props(fmt)
     A = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
     B = torch.eye(k, n, dtype=torch.bfloat16, device="cuda")
-    res = gemm(A, B, out_dtype=fmt, out_quant_dim=-2, tuned=False)
+    res = gemm(A, B, out_dtype=QuantizedOut(fmt, dim=-2), tuned=False)
     assert res.quant_dim == -2
     ref = A.float() @ B.float()
     sf_ref, scale_ref = col_quant_ref(ref, fmt)
@@ -442,9 +478,7 @@ def test_transposed_bias_partial_scale_vector():
         b,
         c=c,
         bias=bias,
-        out_dtype="mxfp8_e4m3",
-        out_quant_dim=-2,
-        out_transposed=True,
+        out_dtype=QuantizedOut("mxfp8_e4m3", dim=-2, transposed=True),
         tuned=False,
     )
     ref = (a.float() @ b.float() + c.float() + bias.float()).mT.contiguous()
@@ -461,7 +495,7 @@ def test_quant_out_col_random():
     l, m, n, k = 2, 200, 512, 256
     A = torch.randn(l, m, k, dtype=torch.bfloat16, device="cuda") / 4
     B = torch.randn(l, k, n, dtype=torch.bfloat16, device="cuda") / 4
-    res = gemm(A, B, out_dtype="mxfp8_e4m3", out_quant_dim=-2, tuned=False)
+    res = gemm(A, B, out_dtype=QuantizedOut("mxfp8_e4m3", dim=-2), tuned=False)
     out, out_sf = res.qdata, res.scale
     assert out_sf.shape == (l, n // 128, 2, 32, 4, 4)
     for li in range(l):
@@ -475,7 +509,7 @@ def test_quant_out_col_random():
 @pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "nvfp4"])
 @pytest.mark.parametrize("residual", [False, True])
 def test_quant_out_transposed(fmt, residual):
-    """out_transposed (out_quant_dim=-2): D^T as a (N, M) row-quantized operand
+    """Transposed output (dim=-2): D^T as a (N, M) row-quantized operand
     — the swapped-GEMM route through the ordinary row path, giving values
     contiguous along the consumer's K = M. B = identity makes SF bytes and
     values exact against row-quantizing ref^T. fp4 packs along M here, which
@@ -486,19 +520,19 @@ def test_quant_out_transposed(fmt, residual):
     _, _, vec = fmt_props(fmt)
     A = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
     B = torch.eye(k, n, dtype=torch.bfloat16, device="cuda")
-    kwargs = dict(out_dtype=fmt, tuned=False)
+    kwargs = dict(tuned=False)
     ref = A.float() @ B.float()
     if residual:
         c = torch.randn(m, n, dtype=A.dtype, device=A.device)
         bias = torch.randn(n, dtype=A.dtype, device=A.device)
         kwargs.update(c=c, beta=-0.5, bias=bias)
         ref = ref - 0.5 * c.float() + bias.float()
-        row = gemm(A, B, **kwargs)
+        row = gemm(A, B, out_dtype=fmt, **kwargs)
         q_row, sf_row, _ = quant_ref(ref, fmt)
         sf = unpack_scale_blocked_to_2d(row.scale.unsqueeze(0), m, ceil_div(n, vec))[0]
         assert torch.equal(sf.view(torch.uint8), sf_row)
         torch.testing.assert_close(out_values(row.qdata), q_row, rtol=0, atol=0)
-    res = gemm(A, B, out_quant_dim=-2, out_transposed=True, **kwargs)
+    res = gemm(A, B, out_dtype=QuantizedOut(fmt, dim=-2, transposed=True), **kwargs)
     assert isinstance(res, BlockScaledOperand) and res.qdata.shape[0] == n
     ref_t = ref.T.contiguous()  # (n, m)
     q_ref, sf_ref, _ = quant_ref(ref_t, fmt)
@@ -506,7 +540,7 @@ def test_quant_out_transposed(fmt, residual):
     assert torch.equal(sf_2d.view(torch.uint8), sf_ref), "SF bytes mismatch"
     torch.testing.assert_close(out_values(res.qdata), q_ref, rtol=0, atol=0)
     if fmt == "mxfp8_e4m3":
-        res_col = gemm(A, B, out_quant_dim=-2, **kwargs)
+        res_col = gemm(A, B, out_dtype=QuantizedOut(fmt, dim=-2), **kwargs)
         assert torch.equal(res.scale.view(torch.uint8), res_col.scale.view(torch.uint8))
         assert torch.equal(
             res.qdata.view(torch.uint8).T.contiguous(), res_col.qdata.view(torch.uint8)
@@ -780,7 +814,7 @@ def tile_n_exact_data():
 @pytest.mark.parametrize("tile_n", TILE_N_VALS_DENSE)
 @pytest.mark.parametrize("tile_m,cluster_m", TILE_M_CLUSTER_VALS)
 def test_quant_out_col_exact_tile_n(tile_n_exact_data, tile_n, tile_m, cluster_m):
-    """Column-direction SFD (out_quant_dim=-2): SF bytes must not depend on
+    """Column-direction SFD (dim=-2): SF bytes must not depend on
     the CTA tile. Regression: with tile_n=192, bytes of columns past a
     128-column atom boundary wrapped into the previous atom."""
     skip_unsupported(col=True)
@@ -1110,3 +1144,322 @@ def test_swiglu_quant_mod_gemm_tuned(mode):
     deq = postact.float() * scale
     assert ((deq - post_ref).abs() <= scale * 16.0 * 1.05 + 1e-2).all()
     assert_scales_match(sf_2d, post_ref, fmt)
+
+
+def _assert_quant_matches_ref(res: BlockScaledOperand, ref: torch.Tensor, fmt: str = "mxfp8_e4m3"):
+    """Verify quantized output scales and per-element dequantization error."""
+    _, _, vec = fmt_props(fmt)
+    m, n = ref.shape
+    deq = res.dequantize(torch.float32)
+    if res.quant_dim == -1:
+        sf_2d = unpack_scale_blocked_to_2d(res.scale.unsqueeze(0), m, ceil_div(n, vec))[0].float()
+        scale = sf_2d.repeat_interleave(vec, -1)[:, :n]
+        if res.per_tensor_scale is not None:
+            scale = scale * res.per_tensor_scale.float()
+        if fmt == "mxfp8_e4m3":
+            assert ((deq - ref).abs() <= scale * 16.0 * 1.05 + 1e-2).all()
+            assert_scales_match(sf_2d, ref, fmt)
+        else:
+            # FP4 step at max (6.0) is 2.0 (half-step 1.0); allow slight gemm rounding.
+            assert ((deq - ref).abs() <= scale * 1.15 + 2e-2).all()
+    else:
+        sf_2d = unpack_scale_blocked_to_2d(res.scale.unsqueeze(0), n, ceil_div(m, vec))[0].float()
+        scale = sf_2d.T.repeat_interleave(vec, 0)[:m]
+        assert ((deq - ref).abs() <= scale * 16.0 * 1.05 + 1e-2).all()
+        assert_scales_match(sf_2d, ref.T, fmt)
+
+
+@pytest.mark.parametrize("qdim", [-1, -2])
+@pytest.mark.parametrize("mode", [SplitKMode.SERIAL, SplitKMode.PARALLEL])
+def test_quant_out_split_k(qdim, mode):
+    """SFD and SFDCol compose with SERIAL and PARALLEL split_k (and reject SEPARATE)."""
+    torch.manual_seed(0)
+    m, n, k = 128, 256, 1024
+    A = torch.randn(m, k, dtype=torch.bfloat16, device="cuda") * k**-0.5
+    B = torch.randn(k, n, dtype=torch.bfloat16, device="cuda") * k**-0.5
+    ref = A.float() @ B.float()
+    res = gemm(
+        A,
+        B,
+        out_dtype=QuantizedOut("mxfp8_e4m3", dim=qdim),
+        split_k=2,
+        split_k_mode=mode,
+        tuned=False,
+    )
+    _assert_quant_matches_ref(res, ref, "mxfp8_e4m3")
+    if qdim == -1 and mode == SplitKMode.SERIAL:
+        with pytest.raises(ValueError, match="SEPARATE"):
+            gemm(
+                A,
+                B,
+                out_dtype="mxfp8_e4m3",
+                split_k=2,
+                split_k_mode=SplitKMode.SEPARATE,
+                tuned=False,
+            )
+
+
+@pytest.mark.parametrize("qdim", [-1, -2])
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_quant_out_empty_k(qdim, with_bias):
+    """K == 0 quantized output populates zeros (or quantized bias) instead of asserting."""
+    m, n = 128, 256
+    A = torch.empty(m, 0, dtype=torch.bfloat16, device="cuda")
+    B = torch.empty(0, n, dtype=torch.bfloat16, device="cuda")
+    bias = torch.randn(n, dtype=torch.bfloat16, device="cuda") if with_bias else None
+    res = gemm(A, B, bias=bias, out_dtype=QuantizedOut("mxfp8_e4m3", dim=qdim), tuned=False)
+    assert isinstance(res, BlockScaledOperand) and res.quant_dim == qdim
+    expected = bias.float().expand(m, n) if with_bias else torch.zeros(m, n, device="cuda")
+    if with_bias:
+        _assert_quant_matches_ref(res, expected, "mxfp8_e4m3")
+    else:
+        assert (res.dequantize(torch.float32) == 0).all()
+
+
+@pytest.mark.parametrize("qdim", [-1, -2])
+def test_quant_out_empty_k_ragged(qdim):
+    """Bias must not leak between sequences that share a partial 128-row stripe."""
+    cu = torch.tensor([0, 33, 33, 159], device="cuda", dtype=torch.int32)
+    bias = torch.tensor([1.0, 0.0, 64.0], device="cuda")[:, None].expand(-1, 128).contiguous()
+    a = torch.empty(159, 0, dtype=torch.bfloat16, device="cuda")
+    b = torch.empty(3, 0, 128, dtype=a.dtype, device="cuda")
+    res = gemm(a, b, cu_seqlens_m=cu, bias=bias, out_dtype=QuantizedOut("mxfp8", dim=qdim))
+    for i, lo, hi in [(0, 0, 33), (2, 33, 159)]:
+        ref = bias[i].expand(hi - lo, -1)
+        if qdim == -1:
+            sf = res.scale[0, i : i + 1]
+        else:
+            sf = res.scale[0, :, i : i + 1]
+        part = BlockScaledOperand.from_parts(res.qdata[lo:hi], sf, "mxfp8", quant_dim=qdim)
+        torch.testing.assert_close(part.dequantize(torch.float32), ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("k", [0, 128])
+def test_quant_out_concat_bias_transposed(k):
+    from quack.gemm_interface import gemm_act
+
+    a = torch.zeros(128, k, device="cuda", dtype=torch.bfloat16)
+    b = torch.zeros(256, k, device=a.device, dtype=a.dtype).T
+    bias = torch.tensor([1.0, 4.0], device=a.device, dtype=a.dtype).repeat_interleave(128)
+    spec = QuantizedOut("mxfp8", dim=-2, transposed=True)
+    result = gemm(a, b, bias=bias, concat_layout=("bias",), out_dtype=spec, tuned=False)
+    expected = bias.float().view(2, 128).T.reshape(256, 1).expand(256, 128)
+    torch.testing.assert_close(result.dequantize(torch.float32), expected, atol=0, rtol=0)
+
+    with pytest.raises(ValueError, match="quantized output does not support concat_layout"):
+        gemm(a, b, out_dtype="mxfp8", concat_layout=("out",), tuned=False)
+    with pytest.raises(ValueError, match="quantized epilogue output 'mAuxOut'"):
+        gemm_act(
+            a, b, activation="relu", postact_dtype="mxfp8", concat_layout=("mAuxOut",), tuned=False
+        )
+
+
+def test_compiled_empty_k_preallocated_transpose():
+    """Interleave batched bias before broadcasting it down the transposed output."""
+
+    @torch.compile(fullgraph=True)
+    def run(a, b, bias, buf):
+        return gemm(
+            a,
+            b,
+            bias=bias,
+            concat_layout=("bias",),
+            out=buf,
+            out_dtype=QuantizedOut("nvfp4", dim=-2, transposed=True),
+            tuned=False,
+        )
+
+    a = torch.empty(2, 128, 0, device="cuda", dtype=torch.bfloat16)
+    b = torch.empty(2, 0, 256, device=a.device, dtype=a.dtype)
+    bias = torch.tensor([[3.0, 1.5], [-1.5, 6.0]], device=a.device).repeat_interleave(128, -1)
+    expected = bias.view(2, 2, 128).mT.reshape(2, 256, 1).expand(2, 256, 128)
+    for scale in (0.5, 2.0):
+        buf = gemm(
+            a, b, out_dtype=QuantizedOut("nvfp4", dim=-2, transposed=True, per_tensor_scale=scale)
+        )
+        result = run(a, b, bias, buf)
+        for view in (buf, result):
+            torch.testing.assert_close(view.dequantize(torch.float32), expected, atol=0, rtol=0)
+            assert view.per_tensor_scale.item() == scale
+
+
+def test_quantized_out_compiled_dual_store():
+    """The spec is host metadata, but the NVFP4 scale must remain a live graph input."""
+    from quack.blockscaled import MXFP8_E4M3
+    from quack.gemm_interface import gemm_act
+
+    post_spec = QuantizedOut(MXFP8_E4M3, dim=-2)
+
+    @torch.compile(fullgraph=True)
+    def run(a, b, scale):
+        return gemm_act(
+            a,
+            b,
+            activation="relu",
+            tuned=False,
+            out_dtype=QuantizedOut("nvfp4", per_tensor_scale=scale),
+            postact_dtype=post_spec,
+        )
+
+    torch.manual_seed(0)
+    a = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
+    b = torch.eye(256, device="cuda", dtype=a.dtype)
+    for scale in (0.5, 2.0):
+        pre, post = run(a, b, torch.tensor([scale], device=a.device))
+        assert pre.per_tensor_scale.item() == scale and post.quant_dim == -2
+        q, sf, _ = quant_ref(a.float(), "nvfp4", norm_const=1.0 / scale)
+        actual = unpack_scale_blocked_to_2d(pre.scale.unsqueeze(0), 128, 16)[0]
+        assert torch.equal(actual.view(torch.uint8), sf)
+        torch.testing.assert_close(out_values(pre.qdata), q, rtol=0, atol=0)
+        _assert_quant_matches_ref(post, a.float().relu())
+
+
+def test_quant_out_wrappers():
+    """Quantized outputs on gemm_add, gemm_act (row + col aux, gated & non-gated),
+    gemm_norm_act, and gemm_rms."""
+    from quack.gemm_interface import gemm_act, gemm_add, gemm_norm_act, gemm_rms
+
+    torch.manual_seed(0)
+    m, n, k = 128, 256, 256
+    A = torch.randn(m, k, dtype=torch.bfloat16, device="cuda") * k**-0.5
+    B = torch.randn(k, n, dtype=torch.bfloat16, device="cuda") * k**-0.5
+    C = torch.randn(m, n, dtype=torch.bfloat16, device="cuda") * 0.1
+    bias = torch.randn(n, dtype=torch.bfloat16, device="cuda") * 0.1
+    d_ab = A.float() @ B.float()
+
+    # gemm_add: row and transposed storage with bias
+    ra = gemm_add(A, B, C, bias=bias, out_dtype="mxfp8_e4m3", tuned=False)
+    ref_add = d_ab + C.float() + bias.float()
+    _assert_quant_matches_ref(ra, ref_add, "mxfp8_e4m3")
+    rat = gemm_add(
+        A,
+        B,
+        C,
+        bias=bias,
+        out_dtype=QuantizedOut("mxfp8_e4m3", dim=-2, transposed=True),
+        tuned=False,
+    )
+    _assert_quant_matches_ref(rat, ref_add.T.contiguous(), "mxfp8_e4m3")
+
+    # gemm_act: gated row + col (B3), plus non-gated dual quant with independent pts
+    _, post_g = gemm_act(
+        A, B, activation="swiglu", store_preact=False, postact_dtype="mxfp8_e4m3", tuned=False
+    )
+    _, post_gc = gemm_act(
+        A,
+        B,
+        activation="swiglu",
+        store_preact=False,
+        postact_dtype=QuantizedOut("mxfp8_e4m3", dim=-2),
+        tuned=False,
+    )
+    ref_swiglu = torch.nn.functional.silu(d_ab[:, ::2]) * d_ab[:, 1::2]
+    _assert_quant_matches_ref(post_g, ref_swiglu, "mxfp8_e4m3")
+    _assert_quant_matches_ref(post_gc, ref_swiglu, "mxfp8_e4m3")
+
+    pre_q, post_q = gemm_act(
+        A,
+        B,
+        activation="silu",
+        out_dtype="mxfp8_e4m3",
+        postact_dtype=QuantizedOut("nvfp4", per_tensor_scale=0.5),
+        tuned=False,
+    )
+    ref_silu = torch.nn.functional.silu(d_ab)
+    _assert_quant_matches_ref(pre_q, d_ab, "mxfp8_e4m3")
+    _assert_quant_matches_ref(post_q, ref_silu, "nvfp4")
+
+    # gemm_norm_act: col aux quant
+    rstd = torch.full((m,), 0.5, dtype=torch.float32, device="cuda")
+    _, pn = gemm_norm_act(
+        A,
+        B,
+        rstd=rstd,
+        activation="relu",
+        postact_dtype=QuantizedOut("mxfp8_e4m3", dim=-2),
+        tuned=False,
+    )
+    ref_na = torch.relu(d_ab * 0.5)
+    _assert_quant_matches_ref(pn, ref_na, "mxfp8_e4m3")
+
+    # gemm_rms: quantized D_out
+    w_rms = torch.full((n,), 1.5, dtype=torch.bfloat16, device="cuda")
+    d_rms, rstd_out = gemm_rms(A, B, norm_weight=w_rms, out_dtype="mxfp8_e4m3", tuned=False)
+    ref_rms = d_ab * 1.5
+    _assert_quant_matches_ref(d_rms, ref_rms, "mxfp8_e4m3")
+    ref_rstd = torch.rsqrt(d_ab.square().mean(dim=-1) + 1e-6)
+    torch.testing.assert_close(rstd_out, ref_rstd, rtol=1e-2, atol=1e-2)
+
+
+def test_quant_out_edge_case_regressions():
+    """Verify quantized-output edge cases:
+    1. Independent norm_const: preact NVFP4 pts=0.5 must NOT leak into postact MXFP8.
+    2. SM120 gated preact row SFD + dense gated postact must keep mma_n_warp_run=16.
+    3. Undersized preallocated SF on gemm_act is rejected.
+    4. K=0 NVFP4 preserves e4m3 subnormal scales (bias=3/256 -> SF=1/512, q=6)."""
+    from quack.gemm_interface import gemm_act
+
+    torch.manual_seed(0)
+    m, n, k = 128, 256, 256
+    A = torch.randn(m, k, dtype=torch.bfloat16, device="cuda") * k**-0.5
+    B = torch.randn(k, n, dtype=torch.bfloat16, device="cuda") * k**-0.5
+    d_ab = A.float() @ B.float()
+
+    # 1. preact NVFP4 pts=0.5, postact MXFP8 (no norm_const leak)
+    pre_nv, post_mx = gemm_act(
+        A,
+        B,
+        activation="silu",
+        out_dtype=QuantizedOut("nvfp4", per_tensor_scale=0.5),
+        postact_dtype="mxfp8_e4m3",
+        tuned=False,
+    )
+    _assert_quant_matches_ref(pre_nv, d_ab, "nvfp4")
+    _assert_quant_matches_ref(post_mx, torch.nn.functional.silu(d_ab), "mxfp8_e4m3")
+    with pytest.raises(ValueError, match="stored preactivation"):
+        gemm_act(
+            A,
+            B,
+            activation="silu",
+            store_preact=False,
+            out_dtype=QuantizedOut("nvfp4", per_tensor_scale=0.5),
+        )
+    with pytest.raises(ValueError, match="only supported by gemm and gemm_add"):
+        gemm_act(
+            A, B, activation="relu", postact_dtype=QuantizedOut("mxfp8", dim=-2, transposed=True)
+        )
+    with pytest.raises(ValueError, match="per_tensor_scale"):
+        QuantizedOut("mxfp8", per_tensor_scale=0.5)
+    with pytest.raises(ValueError, match="requires dim=-2"):
+        QuantizedOut("mxfp8", transposed=True)
+
+    # 2. gated preact row SFD + dense bf16 postact (must not permute 8-col groups on SM120)
+    pre_g, post_bf16 = gemm_act(
+        A,
+        B,
+        activation="swiglu",
+        out_dtype="mxfp8_e4m3",
+        postact_dtype=torch.bfloat16,
+        tuned=False,
+    )
+    _assert_quant_matches_ref(pre_g, d_ab, "mxfp8_e4m3")
+    ref_sw = torch.nn.functional.silu(d_ab[:, ::2]) * d_ab[:, 1::2]
+    torch.testing.assert_close(post_bf16.float(), ref_sw, rtol=2e-2, atol=2e-2)
+
+    # 3. Undersized preallocated SF rejected on gemm_act
+    bad_q = torch.empty(m, n, dtype=torch.float8_e4m3fn, device="cuda")
+    bad_sf = torch.empty(1, 1, 32, 4, 4, dtype=torch.float8_e8m0fnu, device="cuda")
+    bad_op = BlockScaledOperand.from_parts(bad_q, bad_sf, "mxfp8_e4m3")
+    with pytest.raises(ValueError, match="does not cover"):
+        gemm_act(
+            A, B, activation="relu", postact_out=bad_op, postact_dtype="mxfp8_e4m3", tuned=False
+        )
+
+    # 4. K=0 NVFP4 subnormal e4m3 scale matches hardware cvt (3/256 -> SF=1/512, q=6)
+    A0 = torch.empty(128, 0, dtype=torch.bfloat16, device="cuda")
+    B0 = torch.empty(0, 128, dtype=torch.bfloat16, device="cuda")
+    b_sub = torch.full((128,), 3.0 / 256.0, dtype=torch.bfloat16, device="cuda")
+    r0 = gemm(A0, B0, bias=b_sub, out_dtype="nvfp4", tuned=False)
+    sf0 = unpack_scale_blocked_to_2d(r0.scale.unsqueeze(0), 128, 8)[0].float()
+    torch.testing.assert_close(sf0, torch.full_like(sf0, 1.0 / 512.0), rtol=0, atol=0)
+    torch.testing.assert_close(out_values(r0.qdata), torch.full((128, 128), 6.0, device="cuda"))

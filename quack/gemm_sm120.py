@@ -497,21 +497,18 @@ class GemmSm120(GemmSm90):
         # fragments are permutation-insensitive constants. tile_n that the
         # 32 * atom_n permutation period does not divide falls back to the
         # sExch exchange, correct for any layout.
-        from quack.epilogue.quantize_out import BlockScaleFactorStore
-
         ops = getattr(type(self), "_epi_ops", ())
         sfd_vec_acc, sfd_epi_n_min = self._sfd_row_reqs(epilogue_args)
-        gated_aux_quant = any(
-            isinstance(op, BlockScaleFactorStore)
-            and op.direction == "row"
-            and op.quant_output != "D"
-            and getattr(epilogue_args, op.name, None) is not None
-            and next(o for o in ops if o.is_tile_store() and o.name == op.quant_output).gated
+        # Any active gated TileStore (whether quantized or dense) rides the
+        # dummy-MMA STSM contract encoding mma_n_warp_run == 16; keep run=16
+        # whenever a gated store is active, even if D itself has row SFD.
+        has_gated_store = any(
+            op.is_tile_store() and op.gated and getattr(epilogue_args, op.name, None) is not None
             for op in ops
         )
         if (
             sfd_vec_acc > 16
-            and not gated_aux_quant
+            and not has_gated_store
             and self.atom_layout_mnk[1] > 1
             and self.cta_tile_shape_mnk[1] % (32 * self.atom_layout_mnk[1]) == 0
         ):

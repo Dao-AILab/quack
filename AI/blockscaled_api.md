@@ -282,12 +282,12 @@ packed fp6 at the boundary.
 
 All other kernel `sf_*` plumbing is input-side; blockscaled D adds the output side.
 
-**Status: shipped for `gemm`** (`quack.epilogue.quantize_out.BlockScaleFactorStore`
-+ `quack::gemm_quant_out`; tests/test_gemm_quant_out.py). `out_dtype` takes a
-format name, `out_quant_dim=-1|-2` is the direction knob (-2 is fp8-only: fp4
-packs along N, which no consumer contracting over M can use), and the call
-returns a `BlockScaledOperand`. gemm_add / act-mod postact quantization still
-reject via `_reserve_blockscaled_out`. Both directions run on SM100/SM110
+**Status:** `gemm`, `gemm_add`, `gemm_act`, `gemm_norm_act` and `gemm_rms` use
+`quack.epilogue.quantize_out.BlockScaleFactorStore` (tests/test_gemm_quant_out.py).
+Pass `out_dtype=QuantizedOut(format, dim=-1)` or the format name alone for row
+scaling. `dim=-2` scales along M (FP8, or FP4 with `transposed=True` on linear
+GEMMs). Activation wrappers can quantize `postact_dtype` independently. Each
+quantized result is a `BlockScaledOperand`. Both directions run on SM100/SM110
 and SM120 (row: all three formats, plain and blockscaled inputs, k- and
 n-major B; col: fp8 values). On SM120 a vec-32 row SFD widens the tiled-MMA
 warp run to 32 contiguous N columns (`GemmSm120.mma_n_warp_run`; ~1.5% over

@@ -603,6 +603,18 @@ def rms_bwd_entry_epi(acc, c, y, rstd, w):
 # never traces through @lru_cache or exec().
 
 _SR_OPS = (Scalar("sr_seed", dtype=Int32),)
+_D_QUANT_OPS = (
+    BlockScaleFactorStore("mSFD"),
+    BlockScaleFactorStore("mSFDCol", direction="col"),
+    Scalar("sfd_norm_const", neutral=1.0),
+)
+_AUX_QUANT_OPS = (
+    BlockScaleFactorStore("mAuxSFD", output="mAuxOut", norm_const_name="aux_sfd_norm_const"),
+    BlockScaleFactorStore(
+        "mAuxSFDCol", direction="col", output="mAuxOut", norm_const_name="aux_sfd_norm_const"
+    ),
+    Scalar("aux_sfd_norm_const", neutral=1.0),
+)
 
 
 def _make_linear_act_mod(activation, gated: bool, sr: bool):
@@ -647,18 +659,11 @@ def _make_linear_act_mod(activation, gated: bool, sr: bool):
     return gemm_epilogue(
         outputs=("mAuxOut",),
         mode="acc_pair" if gated else None,
-        extra_ops=_SR_OPS if sr else (),
+        extra_ops=(_SR_OPS if sr else ()) + _D_QUANT_OPS + _AUX_QUANT_OPS,
     )(linear_act_epi)
 
 
-@gemm_epilogue(
-    extra_ops=(
-        Scalar("sr_seed", dtype=Int32),
-        BlockScaleFactorStore("mSFD"),
-        Scalar("sfd_norm_const", neutral=1.0),
-        BlockScaleFactorStore("mSFDCol", direction="col"),
-    ),
-)
+@gemm_epilogue(extra_ops=_SR_OPS + _D_QUANT_OPS)
 def linear(
     acc,
     c=Tile(),
@@ -713,7 +718,7 @@ def _make_norm_act_mod(activation, gated: bool, sr: bool):
     return gemm_epilogue(
         outputs=("mAuxOut",),
         mode="acc_pair" if gated else None,
-        extra_ops=_SR_OPS if sr else (),
+        extra_ops=(_SR_OPS if sr else ()) + _D_QUANT_OPS + _AUX_QUANT_OPS,
     )(norm_act_epi)
 
 
@@ -823,7 +828,11 @@ def _make_sq_reduce_mod(has_aux: bool, optional_aux: bool = False):
         if optional_aux
         else (("mAuxOut",) if has_aux else ())
     )
-    return gemm_epilogue(outputs=outputs, reduces={"mColVecReduce": reduce_op})(sq_reduce_epi)
+    return gemm_epilogue(
+        outputs=outputs,
+        reduces={"mColVecReduce": reduce_op},
+        extra_ops=_D_QUANT_OPS,
+    )(sq_reduce_epi)
 
 
 def _make_ln_affine_act_mod(activation):

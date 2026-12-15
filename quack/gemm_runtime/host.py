@@ -700,6 +700,28 @@ def _resolve_concat_layout(
     return tuple(sorted(resolved))
 
 
+def validate_empty_k_concat(
+    mod, concat_layout, A, B, D, C, epi_values, cu_seqlens_m, cu_seqlens_k, blockscaled
+):
+    """Apply the planner's concat rules without minting a kernel for the host epilogue."""
+    _resolve_concat_layout(
+        concat_layout,
+        A=A,
+        B=B,
+        D=D,
+        C=C,
+        epi_values=epi_values,
+        ops={**mod.ops, **mod.output_ops, **{op.name: op for op in mod.extra_ops}},
+        a_major=_get_major(A, "m", "k"),
+        b_major=_get_major(B, "k", "n"),
+        d_major=_get_major(D, "m", "n") if D is not None else None,
+        c_major=_get_major(C, "m", "n") if C is not None else None,
+        varlen_m=cu_seqlens_m is not None,
+        varlen_k=cu_seqlens_k is not None,
+        blockscaled=blockscaled,
+    )
+
+
 def build_gemm_epi_plan(
     GemmCls,
     device_capacity,

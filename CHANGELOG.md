@@ -28,6 +28,12 @@ MXFP4 and MXFP6 now default to `scaling_mode="rceil"`, like MXFP8. Pass
 
 ### GEMM interface
 
+- Replace `gemm`'s `out_quant_dim`, `out_per_tensor_scale` and `out_transposed`
+  keywords with `QuantizedOut` from `quack.gemm_interface`. For example, use
+  `out_dtype=QuantizedOut("nvfp4", per_tensor_scale=scale)` or
+  `out_dtype=QuantizedOut("mxfp8", dim=-2, transposed=True)`. The shorthand
+  `out_dtype="mxfp8"` still works. Activation wrappers also accept a separate
+  `postact_dtype=QuantizedOut(...)`.
 - `quack.gemm_interface.gemm` now takes only `A` and `B` positionally. Replace
   `gemm(A, B, D)` with `gemm(A, B, out=D)`. Use `c=C` for a residual input:
   `gemm(A, B, c=C, out=D, beta=beta)` writes `A @ B + beta * C` to `D`.

@@ -16,6 +16,7 @@ from torch import Tensor
 from quack.blockscaled.operand import (
     BlockScaledFormat,
     BlockScaledOperand,
+    QuantizedOut,
 )
 
 # SplitKMode lives in the config leaf because the kernel layer needs it at import time.
@@ -43,8 +44,14 @@ from quack.gemm_runtime.geometry import (
     scale_shape,
     storage_shape as _fp4_storage_shape,
     validate_blockscaled_pair,
+    validate_scale_buffer,
 )
-from quack.gemm_runtime.host import BoundedPlanCache, interleave_concat, run_gemm_epi_plan
+from quack.gemm_runtime.host import (
+    BoundedPlanCache,
+    interleave_concat,
+    run_gemm_epi_plan,
+    validate_empty_k_concat,
+)
 from quack.gemm_runtime.identity import GemmMod
 from quack.gemm_runtime.torch_op import compile_call
 from quack.gemm_tvm_ffi_utils import tensor_key, scalar_mode
@@ -85,6 +92,7 @@ def _empty_k_matmul_into(
     out: Tensor,
     *,
     bias: Optional[Tensor] = None,
+    bias_name: str = "bias",
     C: Optional[Tensor] = None,
     beta: float | Tensor = 1.0,
     cu_seqlens_m: Optional[Tensor] = None,
@@ -97,7 +105,7 @@ def _empty_k_matmul_into(
     remaining terms are the C term and the (broadcast) bias.
     """
     if concat_layout:
-        if "bias" in concat_layout and bias is not None:
+        if bias_name in concat_layout and bias is not None:
             bias = interleave_concat(bias, is_vec=True)
         if "C" in concat_layout and C is not None:
             C = interleave_concat(C)
@@ -118,7 +126,9 @@ def _empty_k_matmul_into(
         else torch.zeros(logical_shape, dtype=torch.float32, device=out.device)
     )
     if bias is not None:
-        if cu_seqlens_m is not None and bias.ndim == 2:
+        if bias_name == "col_bias":
+            acc = acc + bias.float().unsqueeze(-1)
+        elif cu_seqlens_m is not None and bias.ndim == 2:
             seq_idx = torch.searchsorted(
                 cu_seqlens_m[1:-1],
                 torch.arange(acc.shape[0], device=acc.device, dtype=cu_seqlens_m.dtype),
@@ -180,25 +190,22 @@ GatedActivation = Literal[
 Activation = ActActivation | GatedActivation
 
 
+_OutputDtype = torch.dtype | BlockScaledFormat | str | QuantizedOut
+_Output = Tensor | BlockScaledOperand
+
+
 def _reserve_blockscaled_out(out_dtype) -> None:
-    """``out_dtype`` may name a BlockScaledFormat to request a blockscaled output
-    (the call then returns a BlockScaledOperand). ``gemm`` implements it via the
-    SF-generation epilogue (quack.epilogue.quantize_out); the other entry points
-    still reject it here."""
     if _resolve_blockscaled_out(out_dtype) is not None:
         raise NotImplementedError(
-            f"blockscaled output (out_dtype={out_dtype}) is only supported by quack.gemm "
-            f"for now - see AI/blockscaled_api.md section 7"
+            f"blockscaled output {out_dtype} is not supported by this wrapper"
         )
 
 
-def _resolve_blockscaled_out(out_dtype) -> Optional[BlockScaledFormat]:
-    """``out_dtype`` naming a BlockScaledFormat requests a quantized (blockscaled)
-    output; returns the descriptor, or None for plain-dtype outputs."""
-    if isinstance(out_dtype, BlockScaledFormat):
-        return out_dtype
-    if isinstance(out_dtype, str):
-        return BlockScaledFormat.from_name(out_dtype)
+def _resolve_blockscaled_out(dtype) -> QuantizedOut | None:
+    if isinstance(dtype, QuantizedOut):
+        return dtype
+    if isinstance(dtype, (str, BlockScaledFormat)):
+        return QuantizedOut(dtype)
     return None
 
 
@@ -219,6 +226,92 @@ def _alloc_blockscaled_out(
         ),
         torch.empty(shape, dtype=fmt.scale_dtype, device=device),
     )
+
+
+def _values(out):
+    return out.qdata if isinstance(out, BlockScaledOperand) else out
+
+
+def _output(name, out, shape, dtype, device, cu_m, operands):
+    """Bind the value buffer and optional scale stores for D or the activation."""
+    spec = _resolve_blockscaled_out(dtype)
+    if spec is None:
+        if isinstance(out, BlockScaledOperand):
+            raise ValueError(f"{name} requires a blockscaled dtype for a quantized output")
+        return output_buffer(name, out, shape, dtype, device)
+    if spec.transposed:
+        raise ValueError("transposed=True is only supported by gemm and gemm_add")
+    fmt, dim, pts = spec.format, spec.dim, spec.per_tensor_scale
+    if out is None:
+        batches = cu_m.shape[0] - 1 if cu_m is not None else None
+        values, sf = _alloc_blockscaled_out(shape, fmt, device, batches, col=dim == -2)
+    else:
+        if not isinstance(out, BlockScaledOperand) or out.format != fmt or out.quant_dim != dim:
+            raise ValueError(
+                f"{name} requires a {fmt.name} BlockScaledOperand with quant_dim={dim}"
+            )
+        values, sf = out.qdata, out.scale
+        require_shape(name, values, _fp4_storage_shape(shape, fmt.qdata_dtype))
+        # A caller-owned container must still decode its buffers after the write.
+        # Never compare device scale values or replace the caller's scale tensor.
+        if pts is not None and pts is not out.per_tensor_scale:
+            raise ValueError(f"set per_tensor_scale on preallocated {name}, not on QuantizedOut")
+        pts = out.per_tensor_scale
+    aux = name == "postact_out"
+    key = "mAuxSFD" if aux else "mSFD"
+    operands[key + ("Col" if dim == -2 else "")] = sf.unsqueeze(0) if sf.ndim == 5 else sf
+    if pts is not None:
+        if isinstance(pts, Tensor):
+            pts = pts.float().reshape(1)
+            norm_const = pts.reciprocal()
+        else:
+            norm_const = 1.0 / pts
+            pts = torch.full((1,), float(pts), dtype=torch.float32, device=device)
+        operands["aux_sfd_norm_const" if aux else "sfd_norm_const"] = norm_const
+    if out is not None:
+        return out
+    return BlockScaledOperand(values, sf, fmt, per_tensor_scale=pts, quant_dim=dim)
+
+
+def _store_empty_k(out, val, cu_m):
+    """Store the fp32 epilogue result when there was no MMA or device epilogue."""
+    if not isinstance(out, BlockScaledOperand):
+        _store_logical_into(out, val)
+        return
+    from quack.blockscaled.quantize import (
+        _quantize_nvfp4,
+        pack_scale_2d_to_blocked_contig,
+        quantize_mx,
+    )
+
+    fmt, dim = out.format, out.quant_dim
+    vec = fmt.sf_vec_size
+    sf = out.scale.unsqueeze(0) if out.scale.ndim == 5 else out.scale
+    validate_scale_buffer("out", sf, out.qdata, cu_m, dim == -2)
+    if cu_m is not None:
+        # Give each sequence its own 128-row stripes before reducing. Keep
+        # offsets on device even for a graph with a zero contraction extent.
+        rows = torch.arange(val.shape[0], device=val.device)
+        seq = torch.searchsorted(cu_m[1:-1], rows, right=True)
+        start = cu_m[seq]
+        padded_rows = rows - start + (start // 128 + seq) * 128
+        rm = scale_shape(val.shape, vec, False, cu_m.shape[0] - 1)[1]
+        val = val.new_zeros((rm * 128, val.shape[1])).index_copy_(0, padded_rows, val)
+    pad = -val.shape[dim] % vec
+    if pad:
+        val = F.pad(val, (0, pad) if dim == -1 else (0, 0, 0, pad))
+    val = val.contiguous()
+    if fmt.has_per_tensor_scale:
+        q, sc, _ = _quantize_nvfp4(val, vec, out.per_tensor_scale, min_scale=0.0)
+    else:
+        q, sc = quantize_mx(val, fmt.name, dim=dim, scaling_mode="rceil")
+    dst = out.qdata.view(torch.uint8)
+    q = q.view(torch.uint8)
+    if cu_m is not None:
+        q = q.index_select(0, padded_rows)
+    dst.copy_(q[..., : dst.shape[-2], : dst.shape[-1]])
+    packed = pack_scale_2d_to_blocked_contig(sc if dim == -1 else sc.mT.contiguous())
+    sf[:, : packed.shape[1], : packed.shape[2]].copy_(packed)
 
 
 def _gemm_inputs(A, B, c=None):
@@ -267,28 +360,10 @@ def gemm(
     ag_args=None,
     # (M, N) or (L, M, N) or (total_M, N) if varlen_m; a BlockScaledOperand
     # container for a quantized output (matching the out_dtype format).
-    out: Optional[Tensor | BlockScaledOperand] = None,
+    out: Optional[_Output] = None,
     bias: Optional[Tensor] = None,  # (N,) or (L, N)
     alpha: float | Tensor = 1.0,
-    # A BlockScaledFormat (or its name) requests a quantized (blockscaled) output:
-    # the kernel writes fp8/fp4 values plus blocked scale factors (SF-generation
-    # epilogue) and the call returns a BlockScaledOperand.
-    out_dtype: Optional[torch.dtype | BlockScaledFormat | str] = None,
-    # Quantized output only. out_quant_dim: which logical dim the SF vectors run
-    # along — -1 (default: along N, the next GEMM's contraction dim) or -2 (along
-    # M, for backward consumers contracting over this output's M; fp8 only,
-    # values stay (M, N) n-major). out_transposed (with out_quant_dim=-2):
-    # return D^T instead — a (N, M) / (L, N, M) row-quantized BlockScaledOperand
-    # (quant_dim -1 in its own frame) whose values are contiguous along the
-    # consumer's K = this GEMM's M, i.e. a directly loadable k-major operand
-    # for the backward GEMM. Implemented as the swapped GEMM D^T = B^T A^T
-    # riding the ordinary row-direction path, so it is fp4-capable (nvfp4/mxfp4
-    # pack along M) and pays no cross-warp exchange on SM120.
-    out_quant_dim: int = -1,
-    out_transposed: bool = False,
-    # out_per_tensor_scale: NVFP4 second-level scale — dequant = q * sf * scale;
-    # its reciprocal is folded into the stored scale factors.
-    out_per_tensor_scale: Optional[float | Tensor] = None,
+    out_dtype: Optional[_OutputDtype] = None,
     cu_seqlens_m: Optional[Tensor] = None,
     cu_seqlens_k: Optional[Tensor] = None,
     A_idx: Optional[Tensor] = None,  # (total_M,) or (total_K,) indices for gather_A when varlen
@@ -302,16 +377,19 @@ def gemm(
     split_k_mode: int = SplitKMode.SERIAL,  # SERIAL/SEPARATE deterministic; PARALLEL fastest (arrival-order)
     config: Optional[GemmConfig] = None,
     m_bins: Optional[tuple[int, ...]] = None,
-) -> Tensor | BlockScaledOperand:
+) -> _Output:
     """Return alpha * (A @ B) + beta * c + bias. Only A and B are positional.
 
     Use out=c for in-place addition. Other overlapping views are unsupported.
     With staged split-K bias must not overlap the destination.
+    Pass a format name, BlockScaledFormat or QuantizedOut as out_dtype to return
+    a BlockScaledOperand. For example, QuantizedOut("mxfp8", dim=-2) scales along M.
     """
     has_beta = scalar_mode(beta) != 0
     if c is None and has_beta:
         raise ValueError("beta requires c")
-    fmt_d = _resolve_blockscaled_out(out_dtype)
+    spec = _resolve_blockscaled_out(out_dtype)
+    out_transposed = spec is not None and spec.transposed
     transformed = isinstance(A, TransformedOperand) or isinstance(B, PackedWeight)
     if transformed and (
         cu_seqlens_m is not None
@@ -319,7 +397,7 @@ def gemm(
         or A_idx is not None
         or batch_idx_permute is not None
         or concat_layout
-        or fmt_d is not None
+        or spec is not None
         or ag_args is not None
         or (split_k not in (1, None) and split_k_mode == SplitKMode.SEPARATE)
     ):
@@ -327,15 +405,18 @@ def gemm(
     if out_transposed:
         # Compute D.T directly so its rows are contiguous along the consumer's K.
         # All epilogue inputs follow the same coordinate change as the product.
-        assert fmt_d is not None, "out_transposed requires a blockscaled out_dtype"
-        assert out_quant_dim == -2, "out_transposed requires out_quant_dim=-2"
-        assert cu_seqlens_m is None and A_idx is None, (
-            "out_transposed quantized output does not support varlen_m/gather"
-        )
-        assert batch_idx_permute is None and ag_args is None
+        if (
+            cu_seqlens_m is not None
+            or A_idx is not None
+            or batch_idx_permute is not None
+            or ag_args is not None
+        ):
+            raise ValueError(
+                "transposed output does not support ragged M, gather, batch permutation or AllGather"
+            )
         A, B = B.mT, A.mT
         c = c.mT if c is not None else None
-        out_quant_dim = -1
+        spec = QuantizedOut(spec.format, per_tensor_scale=spec.per_tensor_scale)
         if concat_layout:
             swap = {"A": "B", "B": "A", "bias": "col_bias"}
             concat_layout = tuple(swap.get(key, key) for key in concat_layout)
@@ -349,59 +430,44 @@ def gemm(
         n_out = None
     operands = {}
     out_op = None
-    if fmt_d is not None:
+    bias_name = "col_bias" if out_transposed else "bias"
+    if spec is not None:
         out_shape = _gemm_out_shape(a, b, cu_seqlens_m, cu_seqlens_k, A_idx)
-        assert out_quant_dim in (-1, -2), f"out_quant_dim must be -1 or -2, got {out_quant_dim}"
         split_k = split_k_request(split_k, split_k_mode, True, config)
-        assert split_k in (1, None), "quantized output does not support split_k yet"
-        split_k = 1
-        out_sf = None
-        if isinstance(out, BlockScaledOperand):
-            assert out.format == fmt_d, (
-                f"out container format {out.format.name} != out_dtype {fmt_d.name}"
-            )
-            # A wrong-direction container has a differently-shaped SF buffer; the
-            # kernel derives its store bounds from that shape, so this would
-            # silently truncate/corrupt instead of erroring later.
-            assert out.quant_dim == out_quant_dim, (
-                f"out container quant_dim {out.quant_dim} != out_quant_dim {out_quant_dim}"
-            )
-            out_sf, out = out.scale, out.qdata
-        elif out is None:
-            num_varlen_batches = cu_seqlens_m.shape[0] - 1 if cu_seqlens_m is not None else None
-            out, out_sf = _alloc_blockscaled_out(
-                out_shape, fmt_d, A.device, num_varlen_batches, col=out_quant_dim == -2
-            )
-        assert out_sf is not None, (
-            "quantized output requires out as a BlockScaledOperand (or out=None to allocate)"
-        )
-        pts = None
-        sfd_norm_const = None
-        if out_per_tensor_scale is not None:
-            assert fmt_d.has_per_tensor_scale, f"{fmt_d.name} does not take out_per_tensor_scale"
-            if isinstance(out_per_tensor_scale, Tensor):
-                pts = out_per_tensor_scale.float().reshape(1)
-                sfd_norm_const = pts.reciprocal()
-            else:
-                pts = torch.full(
-                    (1,), float(out_per_tensor_scale), dtype=torch.float32, device=out.device
-                )
-                sfd_norm_const = 1.0 / out_per_tensor_scale
-        out_op = BlockScaledOperand(
-            qdata=out, scale=out_sf, format=fmt_d, per_tensor_scale=pts, quant_dim=out_quant_dim
-        )
-        if out.numel() == 0:
-            require_shape("out", out, _fp4_storage_shape(out_shape, out.dtype))
+        out_op = _output("out", out, out_shape, spec, a.device, cu_seqlens_m, operands)
+        out = out_op.qdata
+        if not out.numel():
             return out_op
-        assert a.numel() != 0 and b.numel() != 0, "quantized output does not support K == 0"
-        operands["mSFD" if out_quant_dim == -1 else "mSFDCol"] = (
-            out_sf.unsqueeze(0) if out_sf.ndim == 5 else out_sf
-        )
-        if sfd_norm_const is not None:
-            operands["sfd_norm_const"] = sfd_norm_const
+        if not a.numel() or not b.numel():
+            if rounding_mode == RoundingMode.RS:
+                raise NotImplementedError("K=0 GEMM does not support stochastic rounding")
+            if concat_layout:
+                validate_empty_k_concat(
+                    linear,
+                    concat_layout,
+                    a,
+                    b,
+                    out,
+                    c,
+                    {**operands, bias_name: bias},
+                    cu_seqlens_m,
+                    cu_seqlens_k,
+                    isinstance(A, BlockScaledOperand),
+                )
+            val = torch.empty(out_shape, dtype=torch.float32, device=a.device)
+            _empty_k_matmul_into(
+                val,
+                C=c,
+                beta=beta,
+                bias=bias,
+                bias_name=bias_name,
+                cu_seqlens_m=cu_seqlens_m,
+                concat_layout=concat_layout,
+            )
+            _store_empty_k(out_op, val, cu_seqlens_m)
+            return out_op
         out_dtype = out.dtype
     else:
-        assert out_per_tensor_scale is None, "out_per_tensor_scale requires a blockscaled out_dtype"
         assert not isinstance(out, BlockScaledOperand), (
             "a BlockScaledOperand out requires a blockscaled out_dtype"
         )
@@ -461,7 +527,6 @@ def gemm(
         operands["alpha"] = alpha
     if has_beta:
         operands["beta"] = beta
-    bias_name = "col_bias" if out_transposed else "bias"
     if bias is not None:
         operands[bias_name] = bias
     elif concat_layout and bias_name in concat_layout:
@@ -828,6 +893,21 @@ def gemm_add_inplace(A, B, out, **kwargs) -> None:
     gemm(A, B, c=out, out=out, **kwargs)
 
 
+def _activation_outputs(shape, device, cu_m, gated, store_d, pre, post):
+    """Bind the two independent stores shared by activation and norm-activation."""
+    operands = {}
+    aux_shape = (*shape[:-1], shape[-1] // 2) if gated else shape
+    pre_buf, pre_dtype = pre
+    post_buf, post_dtype = post
+    pre_out = None
+    if store_d:
+        pre_out = _output("preact_out", pre_buf, shape, pre_dtype, device, cu_m, operands)
+    elif _resolve_blockscaled_out(pre_dtype) is not None:
+        raise ValueError("quantized out_dtype requires a stored preactivation")
+    post_out = _output("postact_out", post_buf, aux_shape, post_dtype, device, cu_m, operands)
+    return pre_out, post_out, operands
+
+
 def gemm_act(
     # For blockscaled: a BlockScaledOperand container - see gemm().
     # (M, K) or (L, M, K) or (total_M, K) if varlen_m or (whatever, K) if gather_A with varlen_m
@@ -837,10 +917,10 @@ def gemm_act(
     bias: Optional[Tensor] = None,  # (N,) or (L, N)
     activation: Activation = None,
     alpha: float | Tensor = 1.0,  # pre-activation accumulator scale
-    preact_out: Optional[Tensor] = None,  # (M, N) or (L, M, N) or (total_M, N) if varlen_m
-    postact_out: Optional[Tensor] = None,  # (M, N) or (L, M, N) or (total_M, N) if varlen_m
-    out_dtype: Optional[torch.dtype] = None,
-    postact_dtype: Optional[torch.dtype] = None,
+    preact_out: Optional[_Output] = None,
+    postact_out: Optional[_Output] = None,  # gated activations halve logical N
+    out_dtype: Optional[_OutputDtype] = None,
+    postact_dtype: Optional[_OutputDtype] = None,
     cu_seqlens_m: Optional[Tensor] = None,
     A_idx: Optional[Tensor] = None,  # (total_M,) or (total_K,) if gather_A with varlen
     store_preact: bool = True,
@@ -853,31 +933,52 @@ def gemm_act(
     m_bins: Optional[tuple[int, ...]] = None,
     *,
     cu_seqlens_k: Optional[Tensor] = None,
-) -> Tuple[Optional[Tensor], Tensor]:
+) -> Tuple[Optional[_Output], _Output]:
     """GEMM with activation (or gated activation) and optional output tensors.
 
     ``alpha`` scales the accumulator before the activation
     (``postact = act(alpha * A @ B + C + bias)``). It is applied in fp32 and
     may be a float or a 1-element CUDA tensor; 1.0 keeps the alpha-free
-    epilogue."""
+    epilogue. Pass ``QuantizedOut`` as ``out_dtype`` or ``postact_dtype`` to
+    quantize the saved preactivation or activation independently."""
     from quack.epilogue.library import linear_act_mod
 
-    _reserve_blockscaled_out(out_dtype)
-    _reserve_blockscaled_out(postact_dtype)
     a, b, default_dtype = _gemm_inputs(A, B)
     is_gated = activation in gated_to_pytorch_fn_map
     out_dtype = default_dtype if out_dtype is None else out_dtype
     postact_dtype = default_dtype if postact_dtype is None else postact_dtype
     out_shape = _gemm_out_shape(a, b, cu_seqlens_m, cu_seqlens_k, A_idx)
-    postact_shape = (*out_shape[:-1], out_shape[-1] // 2) if is_gated else out_shape
     store_d = store_preact or preact_out is not None
     split_k = split_k_request(split_k, split_k_mode, store_d, config)
-    if store_d:
-        preact_out = output_buffer("preact_out", preact_out, out_shape, out_dtype, a.device)
-    postact_out = output_buffer("postact_out", postact_out, postact_shape, postact_dtype, a.device)
-    if postact_out.numel() == 0:
+    preact_out, postact_out, operands = _activation_outputs(
+        out_shape,
+        a.device,
+        cu_seqlens_m,
+        is_gated,
+        store_d,
+        (preact_out, out_dtype),
+        (postact_out, postact_dtype),
+    )
+    if _values(postact_out).numel() == 0:
         return preact_out, postact_out
+    mod = linear_act_mod(activation, gated=is_gated)
+    if bias is not None:
+        operands["mRowVecBroadcast"] = bias
+    concat_layout = _resolve_bias_concat_key(bias, concat_layout)
     if a.numel() == 0 or b.numel() == 0:
+        if concat_layout:
+            validate_empty_k_concat(
+                mod,
+                concat_layout,
+                a,
+                b,
+                _values(preact_out),
+                C,
+                {**operands, "mAuxOut": _values(postact_out)},
+                cu_seqlens_m,
+                cu_seqlens_k,
+                isinstance(A, BlockScaledOperand),
+            )
         preact = torch.empty(out_shape, dtype=torch.float32, device=a.device)
         base_concat = (
             tuple(k for k in concat_layout if k not in ("out", "mAuxOut"))
@@ -888,37 +989,34 @@ def gemm_act(
             preact,
             C=C,
             bias=bias,
+            bias_name="mRowVecBroadcast",
             cu_seqlens_m=cu_seqlens_m,
             concat_layout=base_concat,
         )
         if preact_out is not None:
             preact_save = (
-                _deinterleave_concat(preact, preact_out)
+                _deinterleave_concat(preact, _values(preact_out))
                 if (concat_layout and "out" in concat_layout)
                 else preact
             )
-            _store_logical_into(preact_out, preact_save)
+            _store_empty_k(preact_out, preact_save, cu_seqlens_m)
         if is_gated:
             postact = gated_to_pytorch_fn_map[activation](preact[..., ::2], preact[..., 1::2])
         else:
             postact = act_to_pytorch_fn_map[activation](preact)
         if concat_layout and "mAuxOut" in concat_layout:
-            postact = _deinterleave_concat(postact, postact_out)
-        _store_logical_into(postact_out, postact)
+            postact = _deinterleave_concat(postact, _values(postact_out))
+        _store_empty_k(postact_out, postact, cu_seqlens_m)
         return preact_out, postact_out
-    mod = linear_act_mod(activation, gated=is_gated)
-    operands = {}
-    if bias is not None:
-        operands["mRowVecBroadcast"] = bias
     if scalar_mode(alpha) != 0:
         operands["alpha"] = alpha
     mod(
         A,
         B,
         c=C,
-        out={"D": preact_out, "mAuxOut": postact_out},
+        out={"D": _values(preact_out), "mAuxOut": _values(postact_out)},
         store_d=preact_out is not None,
-        concat_layout=_resolve_bias_concat_key(bias, concat_layout),
+        concat_layout=concat_layout,
         config=config,
         tuned=tuned,
         dynamic_scheduler=dynamic_scheduler,
@@ -1528,8 +1626,8 @@ def gemm_rms(
     B: Tensor | BlockScaledOperand,  # (K, N) or (L, K, N) or varlen_k
     C: Optional[Tensor] = None,  # (M, N) or (L, M, N) or (total_M, N) if varlen_m
     norm_weight: Optional[Tensor] = None,  # (N,) or (L, N)
-    out: Optional[Tensor] = None,  # (M, N) or (L, M, N) or (total_M, N) if varlen_m
-    out_dtype: Optional[torch.dtype] = None,
+    out: Optional[_Output] = None,
+    out_dtype: Optional[_OutputDtype] = None,
     premult_out: Optional[Tensor] = None,  # (M, N) or (L, M, N) — pre-norm_weight snapshot
     eps: float = 1e-6,
     dynamic_scheduler: bool = False,
@@ -1542,27 +1640,28 @@ def gemm_rms(
     cu_seqlens_m: Optional[Tensor] = None,
     cu_seqlens_k: Optional[Tensor] = None,
     A_idx: Optional[Tensor] = None,
-) -> Tuple[Tensor, Tensor]:
+) -> Tuple[_Output, Tensor]:
     """GEMM + RMS statistics + optional rowvec scaling.
 
     ``D_raw = A @ B (+ C)``, ``rstd = rsqrt(mean(D_raw^2) + eps)``,
     ``D_out = D_raw * norm_weight``. If ``premult_out`` is provided, ``D_raw``
-    (the pre-``norm_weight`` value) is also written to it. Returns ``(D_out, rstd)``."""
+    (the pre-``norm_weight`` value) is also written to it. ``QuantizedOut`` applies
+    to ``D_out`` only. Returns ``(D_out, rstd)``."""
     from quack.epilogue.library import sq_reduce_mod
 
-    _reserve_blockscaled_out(out_dtype)
     a, b, default_dtype = _gemm_inputs(A, B)
     out_dtype = default_dtype if out_dtype is None else out_dtype
     logical_shape = _gemm_out_shape(a, b, cu_seqlens_m, cu_seqlens_k, A_idx)
     rstd_shape = logical_shape[:-1]
     N = logical_shape[-1]
     split_k = split_k_request(split_k, split_k_mode, True, config)
-    out = output_buffer("out", out, logical_shape, out_dtype, a.device)
+    operands = {} if norm_weight is None else {"mRowVecBroadcast": norm_weight}
+    out = _output("out", out, logical_shape, out_dtype, a.device, cu_seqlens_m, operands)
     if premult_out is not None:
         require_shape(
             "premult_out", premult_out, _fp4_storage_shape(logical_shape, premult_out.dtype)
         )
-    if out.numel() == 0:
+    if _values(out).numel() == 0:
         # When M > 0 and N == 0, mean over 0 features is NaN (matching gemm_rms_ref);
         # when M == 0 / L == 0, torch.full returns a 0-element tensor.
         return out, torch.full(rstd_shape, float("nan"), dtype=torch.float32, device=a.device)
@@ -1587,13 +1686,12 @@ def gemm_rms(
                 d_out = d_raw * _broadcast_bias(norm_weight.float(), out.ndim)
         else:
             d_out = d_raw
-        _store_logical_into(out, d_out)
+        _store_empty_k(out, d_out, cu_seqlens_m)
         return out, rstd
     mod = sq_reduce_mod(has_aux=premult_out is not None)
-    outputs = {"D": out}
+    outputs = {"D": _values(out)}
     if premult_out is not None:
         outputs["mAuxOut"] = premult_out
-    operands = {} if norm_weight is None else {"mRowVecBroadcast": norm_weight}
     partials = mod(
         A,
         B,
@@ -1627,10 +1725,10 @@ def gemm_norm_act(
     rstd: Optional[Tensor] = None,  # (M,) or (L, M) or (total_M,) if varlen_m
     C: Optional[Tensor] = None,  # (M, N) or (L, M, N) or (total_M, N) — residual
     activation: Activation = None,
-    preact_out: Optional[Tensor] = None,
-    postact_out: Optional[Tensor] = None,
-    out_dtype: Optional[torch.dtype] = None,
-    postact_dtype: Optional[torch.dtype] = None,
+    preact_out: Optional[_Output] = None,
+    postact_out: Optional[_Output] = None,
+    out_dtype: Optional[_OutputDtype] = None,
+    postact_dtype: Optional[_OutputDtype] = None,
     store_preact: bool = False,
     dynamic_scheduler: bool = False,
     tuned: bool = True,
@@ -1642,28 +1740,32 @@ def gemm_norm_act(
     cu_seqlens_m: Optional[Tensor] = None,
     cu_seqlens_k: Optional[Tensor] = None,
     A_idx: Optional[Tensor] = None,
-) -> Tuple[Optional[Tensor], Tensor]:
+) -> Tuple[Optional[_Output], _Output]:
     """GEMM + normalize + activation: PostAct = act((A @ B + C) * rstd).
 
     ``rstd`` is a column vector ``(M,)`` or ``(L, M)``. Returns
     ``(preact, postact)`` where ``preact`` is the normalized value before
-    activation (or ``None`` if ``store_preact=False`` and ``preact_out=None``)."""
+    activation (or ``None`` if ``store_preact=False`` and ``preact_out=None``).
+    As in ``gemm_act``, either stored output can use ``QuantizedOut``."""
     from quack.epilogue.library import norm_act_mod
 
-    _reserve_blockscaled_out(out_dtype)
-    _reserve_blockscaled_out(postact_dtype)
     a, b, default_dtype = _gemm_inputs(A, B)
     is_gated = activation in gated_to_pytorch_fn_map
     out_dtype = default_dtype if out_dtype is None else out_dtype
     postact_dtype = default_dtype if postact_dtype is None else postact_dtype
     out_shape = _gemm_out_shape(a, b, cu_seqlens_m, cu_seqlens_k, A_idx)
-    postact_shape = (*out_shape[:-1], out_shape[-1] // 2) if is_gated else out_shape
     store_d = store_preact or preact_out is not None
     split_k = split_k_request(split_k, split_k_mode, store_d, config)
-    if store_d:
-        preact_out = output_buffer("preact_out", preact_out, out_shape, out_dtype, a.device)
-    postact_out = output_buffer("postact_out", postact_out, postact_shape, postact_dtype, a.device)
-    if postact_out.numel() == 0:
+    preact_out, postact_out, operands = _activation_outputs(
+        out_shape,
+        a.device,
+        cu_seqlens_m,
+        is_gated,
+        store_d,
+        (preact_out, out_dtype),
+        (postact_out, postact_dtype),
+    )
+    if _values(postact_out).numel() == 0:
         return preact_out, postact_out
     if a.numel() == 0 or b.numel() == 0:
         d_f = (
@@ -1674,20 +1776,21 @@ def gemm_norm_act(
         if rstd is not None:
             d_f = d_f * rstd.float().unsqueeze(-1)
         if preact_out is not None:
-            _store_logical_into(preact_out, d_f)
+            _store_empty_k(preact_out, d_f, cu_seqlens_m)
         if is_gated:
             postact = gated_to_pytorch_fn_map[activation](d_f[..., ::2], d_f[..., 1::2])
         else:
             postact = act_to_pytorch_fn_map[activation](d_f)
-        _store_logical_into(postact_out, postact)
+        _store_empty_k(postact_out, postact, cu_seqlens_m)
         return preact_out, postact_out
     mod = norm_act_mod(activation, gated=is_gated)
-    operands = {} if rstd is None else {"mColVecBroadcast": rstd}
+    if rstd is not None:
+        operands["mColVecBroadcast"] = rstd
     mod(
         A,
         B,
         c=C,
-        out={"D": preact_out, "mAuxOut": postact_out},
+        out={"D": _values(preact_out), "mAuxOut": _values(postact_out)},
         store_d=preact_out is not None,
         config=config,
         tuned=tuned,

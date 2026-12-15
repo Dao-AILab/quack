@@ -31,8 +31,8 @@ lazily.
 """
 
 import copy as _copy
-from dataclasses import dataclass, replace
-from typing import Optional, Tuple
+from dataclasses import KW_ONLY, dataclass, replace
+from typing import Literal, Optional, Tuple
 
 import torch
 import torch.utils._pytree as _pytree
@@ -48,6 +48,7 @@ from quack.blockscaled.quantize import (
 __all__ = [
     "BlockScaledFormat",
     "BlockScaledOperand",
+    "QuantizedOut",
     "BLOCKSCALED_FORMAT_REGISTRY",
     "mma_kind_for_pair",
     "MXFP8_E4M3",
@@ -413,6 +414,35 @@ def _coerce_format(format) -> BlockScaledFormat:
     if isinstance(format, str):
         return BlockScaledFormat.from_name(format)
     raise TypeError(f"format must be a BlockScaledFormat or str, got {type(format)}")
+
+
+@dataclass(frozen=True, eq=False)
+class QuantizedOut:
+    """Quantization for one GEMM output, passed as ``out_dtype`` or ``postact_dtype``.
+
+    ``dim`` is the scale-vector axis of the logical result: -1 along N, -2 along M.
+    With ``dim=-2``, ``gemm`` and ``gemm_add`` can store a row-quantized transpose
+    by setting ``transposed=True``. NVFP4 dequantizes as q * scale * per_tensor_scale.
+    For preallocated outputs, set ``per_tensor_scale`` on the buffer instead.
+    """
+
+    format: BlockScaledFormat | str
+    _: KW_ONLY
+    dim: Literal[-1, -2] = -1
+    per_tensor_scale: float | torch.Tensor | None = None
+    transposed: bool = False
+
+    def __post_init__(self):
+        fmt = _coerce_format(self.format)
+        object.__setattr__(self, "format", fmt)
+        if self.dim not in (-1, -2):
+            raise ValueError(f"QuantizedOut dim must be -1 or -2, got {self.dim}")
+        if self.transposed and self.dim != -2:
+            raise ValueError("transposed=True requires dim=-2")
+        if fmt.elem_bits == 6 or (self.dim == -2 and not self.transposed and fmt.elem_bits != 8):
+            raise ValueError(f"unsupported quantized output {fmt.name} with dim={self.dim}")
+        if self.per_tensor_scale is not None and not fmt.has_per_tensor_scale:
+            raise ValueError(f"{fmt.name} does not take a per_tensor_scale")
 
 
 def _normalize_quant_dim(dim: int, ndim: int) -> int:

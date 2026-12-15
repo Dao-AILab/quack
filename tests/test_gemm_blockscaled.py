@@ -1526,9 +1526,9 @@ def test_fp6_k_granule_rejected():
 
 
 def test_blockscaled_out_dtype_reserved():
-    """out_dtype accepting a BlockScaledFormat (blockscaled D output) is shipped
-    for `gemm` (returns a BlockScaledOperand, tested in test_gemm_quant_out.py);
-    the other entry points still reserve it, and unknown format names raise."""
+    """out_dtype accepting a BlockScaledFormat is supported on gemm/gemm_add/
+    gemm_act/gemm_norm_act/gemm_rms; gemm_dact and gemm_symmetric still reserve
+    it, and unknown format names raise ValueError."""
     m, n, k = 256, 256, 512
     A, B = _quantized_operands("mxfp8_e4m3", m, n, k, batched=False)
     from quack.blockscaled.operand import MXFP8_E4M3
@@ -1536,8 +1536,11 @@ def test_blockscaled_out_dtype_reserved():
     for out_dtype in (MXFP8_E4M3, "mxfp8_e4m3"):
         res = gemm(A, B, out_dtype=out_dtype, tuned=False)
         assert isinstance(res, BlockScaledOperand) and res.format.name == "mxfp8_e4m3"
-    with pytest.raises(NotImplementedError, match="only supported by quack.gemm"):
-        gemm_act(A, B, activation="relu", postact_dtype="mxfp8_e4m3", tuned=False)
+    preact = torch.randn(m, n, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(NotImplementedError, match="not supported by this wrapper"):
+        gemm_dact(A, B, preact, activation="relu", out_dtype="mxfp8_e4m3", tuned=False)
+    with pytest.raises(NotImplementedError, match="not supported by this wrapper"):
+        gemm_symmetric(A, A.mT, out_dtype="mxfp8_e4m3")
     with pytest.raises(ValueError, match="unknown blockscaled format"):
         gemm(A, B, out_dtype="fp8", tuned=False)
 

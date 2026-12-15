@@ -24,6 +24,7 @@ from quack.blockscaled.operand import (  # noqa: F401
     NVFP4,
     BlockScaledFormat,
     BlockScaledOperand,
+    QuantizedOut,
     mma_kind_for_pair,
 )
 from quack.blockscaled.quantize import (  # noqa: F401

@@ -6,6 +6,7 @@ import torch
 from quack.gemm_config import GemmConfig
 from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
 from quack.gemm_interface import (
+    QuantizedOut,
     gemm,
     gemm_ref,
     gemm_add,
@@ -666,7 +667,7 @@ def test_gemm_varlen_k_pingpong_small_grid():
 
 
 def test_gemm_varlen_k_sfd_col():
-    """Column-direction quantized output (out_quant_dim=-2) under varlen_k (dense (L, M, N) D)."""
+    """Column-direction quantized output (dim=-2) under varlen_k (dense (L, M, N) D)."""
     device = "cuda"
     cap = get_device_capacity(torch.device(device))[0]
     if cap not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
@@ -683,7 +684,7 @@ def test_gemm_varlen_k_sfd_col():
         .T
     )
     B = torch.randn((total_k, n), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
-    out_op = gemm(A, B, out_dtype="mxfp8_e4m3", out_quant_dim=-2, cu_seqlens_k=cu, tuned=False)
+    out_op = gemm(A, B, out_dtype=QuantizedOut("mxfp8_e4m3", dim=-2), cu_seqlens_k=cu, tuned=False)
     assert out_op.qdata.shape == (len(seqlens), m, n)
     assert out_op.quant_dim == -2
     # Column-direction scale factors are blocked over (L, rn, rm_k, 32, 4, 4)
@@ -705,8 +706,7 @@ def test_gemm_varlen_k_sfd_col():
         A_s,
         B_s,
         bias=bias_s,
-        out_dtype="mxfp8_e4m3",
-        out_quant_dim=-2,
+        out_dtype=QuantizedOut("mxfp8_e4m3", dim=-2),
         cu_seqlens_k=cu,
         tuned=False,
     )
@@ -757,7 +757,7 @@ def test_gemm_varlen_k_swap_ab():
 
 
 def test_gemm_varlen_k_out_transposed():
-    """out_transposed=True quantized output under varlen_k on SM100+."""
+    """transposed=True quantized output under varlen_k on SM100+."""
     device = "cuda"
     cap = get_device_capacity(torch.device(device))[0]
     if cap not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
@@ -777,9 +777,7 @@ def test_gemm_varlen_k_out_transposed():
     out_op = gemm(
         A,
         B,
-        out_dtype="mxfp8_e4m3",
-        out_quant_dim=-2,
-        out_transposed=True,
+        out_dtype=QuantizedOut("mxfp8_e4m3", dim=-2, transposed=True),
         cu_seqlens_k=cu,
         tuned=False,
     )
