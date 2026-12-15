@@ -7,20 +7,16 @@ from triton.testing import do_bench
 import cutlass
 
 from quack.cute_dsl_utils import get_device_capacity, torch2cute_dtype_map
-from quack.gemm import gemm as quack_gemm
-from quack.gemm_default_epi import GemmDefaultSm100
-
-# SplitKMode from gemm_config, not gemm_interface (same object): gemm_interface
-# pulls in the blockscaled modules, which would defeat the deferred import in
-# _run_blockscaled and cost every dense run ~0.5s of startup.
-from quack.gemm_config import SplitKMode
+from quack.epilogue.library import linear
+from quack.gemm import GemmDefaultSm100
+from quack.gemm_config import GemmConfig, SplitKMode
 
 """
-GEMM benchmark using quack.gemm.gemm() for both the dense path and the SM100
+GEMM benchmark using linear.plan() for both the dense path and the SM100
 blockscaled path (mx/nv fp8/fp6/fp4, mixed A/B formats), including blockscaled
 varlen_m. Blockscaled is selected by passing --sf_dtype, --sf_vec_size and/or
 per-operand --bs_format_a/--bs_format_b registry names; everything
-runs through the same unified quack.gemm.gemm() dispatch (with SFA/SFB), so
+runs through the same unified linear.plan() dispatch (with SFA/SFB), so
 the tile/cluster flags apply identically and the timings include the real
 dispatch overhead users pay.
 
@@ -112,7 +108,7 @@ def parse_cluster_shape_mnk(s: str):
 
 
 def parse_arguments() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="GEMM benchmark using quack.gemm.gemm()")
+    parser = argparse.ArgumentParser(description="GEMM benchmark using linear.plan()")
 
     parser.add_argument(
         "--mnkl",
@@ -272,7 +268,7 @@ def _quantize_dense_operand(l, mn, k, mn_major, fmt):
 def _run_blockscaled(args):
     """Blockscaled (mx/nv fp8/fp6/fp4) path; A and B may carry different formats.
 
-    Both dense and varlen_m run through the unified quack.gemm.gemm() dispatch
+    Both dense and varlen_m run through the unified linear.plan() dispatch
     (SFA/SFB tensors, dynamic-shape compile cache).
     """
     # Deferred on purpose: the only blockscaled-only module here that the top of
@@ -425,31 +421,8 @@ def _run_blockscaled(args):
         )
         mSFA, mSFB = a_sc_contig, b_sc_contig  # (1, padded_rm, rk, 32, 4, 4), (l, rn, rk, 32, 4, 4)
         mD = torch.empty(total_m, n, dtype=torch_dtype_for_cutlass(d_dtype), device="cuda")
-        # Unified dispatch takes a (l, n, k) B view (zero-copy permute of the
-        # (n, k_storage, l) kernel-layout tensor); A/D stay 2D.
-        B = mB.permute(2, 0, 1)
-
-        def fn():
-            quack_gemm(
-                mA,
-                B,
-                mD,
-                None,
-                tile_count_semaphore=None,
-                tile_M=mma_tiler_mnk[0],
-                tile_N=mma_tiler_mnk[1],
-                cluster_M=cluster_shape_mn[0],
-                cluster_N=cluster_shape_mn[1],
-                pingpong=args.pingpong,
-                persistent=True,
-                is_dynamic_persistent=args.dynamic_persistent,
-                max_swizzle_size=args.max_swizzle_size,
-                cu_seqlens_m=cu_seqlens_m,
-                SFA=mSFA,
-                SFB=mSFB,
-                bs_format_a=fmt_a.name,
-                bs_format_b=fmt_b.name,
-            )
+        A, B = mA, mB.permute(2, 1, 0)
+        dest, mSFD = mD, None
     else:
         # Each operand is quantized with its own format; the unified dispatch
         # takes the (l, m, k_storage) / (l, n, k_storage) qdata tensors and
@@ -477,27 +450,26 @@ def _run_blockscaled(args):
                 l, m, n, dtype=torch_dtype_for_cutlass(d_dtype), device="cuda"
             ).permute(1, 2, 0)
 
-        def fn():
-            quack_gemm(
-                A,
-                B,
-                mD.permute(2, 0, 1) if quant_fmt is None else mD,
-                None,
-                tile_count_semaphore=None,
-                tile_M=mma_tiler_mnk[0],
-                tile_N=mma_tiler_mnk[1],
-                cluster_M=cluster_shape_mn[0],
-                cluster_N=cluster_shape_mn[1],
-                pingpong=args.pingpong,
-                persistent=True,
-                is_dynamic_persistent=args.dynamic_persistent,
-                max_swizzle_size=args.max_swizzle_size,
-                SFA=mSFA,
-                SFB=mSFB,
-                bs_format_a=fmt_a.name,
-                bs_format_b=fmt_b.name,
-                SFD=mSFD,
-            )
+        dest = mD.permute(2, 0, 1) if quant_fmt is None else mD
+        cu_seqlens_m = None
+
+    cfg = GemmConfig(
+        tile_m=mma_tiler_mnk[0],
+        tile_n=mma_tiler_mnk[1],
+        cluster_m=cluster_shape_mn[0],
+        cluster_n=cluster_shape_mn[1],
+        pingpong=args.pingpong,
+        is_dynamic_persistent=args.dynamic_persistent,
+        max_swizzle_size=args.max_swizzle_size,
+    )
+    b_kn = B if args.varlen_m else B.mT
+    inputs = dict(out={"D": dest}, cu_seqlens_m=cu_seqlens_m, SFA=mSFA, SFB=mSFB, mSFD=mSFD)
+    plan = linear.plan(
+        A, b_kn, config=cfg, bs_format_a=fmt_a.name, bs_format_b=fmt_b.name, **inputs
+    )
+
+    def fn():
+        plan.run(A, b_kn, **inputs)
 
     if not args.skip_ref_check:
         fn()
@@ -694,16 +666,11 @@ def run(args):
     device = "cuda"
 
     # ── Tensor creation ───────────────────────────────────────────────────────
-    # quack.gemm.gemm() conventions:
+    # linear.plan() conventions:
     #   A: (l, m, k) or (total_m, k) if varlen_m
     #   B: (l, n, k)
     #   D: (l, m, n) or (total_m, n) if varlen_m — n-major
     cu_seqlens_m, cu_seqlens_k, A_idx = None, None, None
-    tile_count_semaphore = (
-        torch.zeros(1, dtype=torch.int32, device=device)
-        if args.dynamic_persistent and torch.cuda.get_device_capability()[0] == 9
-        else None
-    )
 
     def _make_a_non_varlen(l_, m_, k_, major):
         """(l, m, k) with requested major. k-major: contig; m-major: transposed."""
@@ -755,32 +722,34 @@ def run(args):
         C = torch.randn(c_shape, dtype=c_dtype_torch, device=device) / (k**0.5)
 
     # ── Run / ref check ───────────────────────────────────────────────────────
+    cfg = GemmConfig(
+        tile_m=tile_M,
+        tile_n=tile_N,
+        tile_k=tile_K,
+        cluster_m=cluster_M,
+        cluster_n=cluster_N,
+        cluster_k=cluster_K,
+        pingpong=args.pingpong,
+        persistent=persistent,
+        is_dynamic_persistent=args.dynamic_persistent,
+        max_swizzle_size=args.max_swizzle_size,
+        use_tma_gather=args.use_tma_gather,
+    )
+    b_kn = B.mT
+    inputs = dict(
+        out={"D": D}, c=C, cu_seqlens_m=cu_seqlens_m, cu_seqlens_k=cu_seqlens_k, A_idx=A_idx
+    )
+    plan = linear.plan(
+        A,
+        b_kn,
+        config=cfg,
+        split_k=args.split_k,
+        split_k_mode=SplitKMode[args.split_k_mode.upper()],
+        **inputs,
+    )
+
     def fn():
-        quack_gemm(
-            A,
-            B,
-            D,
-            C=C,
-            tile_count_semaphore=tile_count_semaphore,
-            tile_M=tile_M,
-            tile_N=tile_N,
-            tile_K=tile_K,
-            cluster_M=cluster_M,
-            cluster_N=cluster_N,
-            cluster_K=cluster_K,
-            pingpong=args.pingpong,
-            persistent=persistent,
-            is_dynamic_persistent=args.dynamic_persistent,
-            max_swizzle_size=args.max_swizzle_size,
-            cu_seqlens_m=cu_seqlens_m,
-            cu_seqlens_k=cu_seqlens_k,
-            A_idx=A_idx,
-            use_tma_gather=args.use_tma_gather,
-            split_k=args.split_k,
-            split_k_mode=SplitKMode[args.split_k_mode.upper()],
-        )
-        if tile_count_semaphore is not None:
-            tile_count_semaphore.zero_()
+        plan.run(A, b_kn, **inputs)
 
     if not args.skip_ref_check:
         fn()

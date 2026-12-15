@@ -5,7 +5,7 @@ Designed for both wall-clock benchmarking and Nsight Compute profiling of
 GEMM epilogue-heavy kernels. The mod is named by dotted path (``--mod
 package.module:attr``); factory-minted mods are called inline in the
 module's namespace (``--mod "quack.epilogue.library:norm_act_mod(activation='relu',
-gated=False, has_c=False, has_rowvec=False, has_colvec=False)"``).
+gated=False)"``).
 
 Buffers: A (m, k) and B (n, k) are randn (B scaled 1/sqrt(k)); reduce-sink
 partials are auto-allocated f32 from the mod's declaration at the config's
@@ -256,34 +256,25 @@ def run_mod(args, config: GemmConfig):
     d = torch.empty(*lead, args.m, args.n, device="cuda", dtype=out_dtype)
     c = torch.randn(*lead, args.m, args.n, device="cuda", dtype=args.dtype) if args.with_c else None
 
-    epi_args = {}
-    for name, op in mod.sinks.items():
-        if getattr(op, "dim", None) is None:
-            continue
-        inner = (args.m, n_tiles) if op.dim == 0 else (m_tiles, args.n)
-        epi_args[name] = torch.empty(*lead, *inner, device="cuda", dtype=torch.float32)
-    for name in mod.outputs:
-        epi_args[name] = torch.empty_like(d)
-    epi_args.update(_parse_epi_args(args.epi_arg, dims))
+    epi_args = _parse_epi_args(args.epi_arg, dims)
+    out = {"D": d}
+    for name, op in mod.output_ops.items():
+        out[name] = (
+            epi_args.pop(name)
+            if name in epi_args
+            else d.new_empty((*lead, args.m, op.storage_n(args.n, d.dtype)))
+        )
     missing = [op.name for op in mod.extra_ops if op.name not in epi_args]
     if missing:
         print(f"  note: mod ops without an --epi-arg (fine if optional): {missing}")
     alloc = {k: tuple(v.shape) if torch.is_tensor(v) else v for k, v in sorted(epi_args.items())}
     print(f"  epi_args={alloc}")
 
-    fn = lambda: mod.gemm(
-        a,
-        b,
-        d,
-        c,
-        epi_args=epi_args,
-        tile_M=tile_m,
-        tile_N=tile_n,
-        tile_K=config.tile_k,
-        cluster_M=config.cluster_m,
-        cluster_N=config.cluster_n,
-        pingpong=config.pingpong,
-    )
+    bt = b.mT
+    plan = mod.plan(a, bt, c=c, out=out, config=config, want_sinks=tuple(mod.sinks), **epi_args)
+    if plan.scratch:
+        print(f"  sink scratch={ {name: tuple(t.shape) for name, t in plan.scratch.items()} }")
+    fn = lambda: plan.run(a, bt, c=c, out=out, **epi_args)
     if args.profile:
         profile_once(fn, args.profile_warmup)
         return {"ms": None}
@@ -291,7 +282,6 @@ def run_mod(args, config: GemmConfig):
     ms, samples = benchmark(fn, args.repeats, args.warmup, args.stat)
     result = {"ms": ms, "samples": samples}
     if not args.no_baseline:
-        bt = b.mT  # same output buffer + data so the comparison is honest
         plain = lambda: torch.matmul(a, bt, out=d)
         base_ms, _ = benchmark(plain, args.repeats, args.warmup, args.stat)
         tflops = 2 * args.m * args.n * args.k * (args.l or 1) / (ms * 1e-3) / 1e12

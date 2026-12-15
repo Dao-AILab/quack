@@ -40,7 +40,6 @@ from quack.gemm_interface import (
     gemm,
     gemm_act,
     gemm_dgated,
-    gemm_tuned,
     gated_to_pytorch_fn_map,
 )
 
@@ -75,7 +74,7 @@ def benchmark_gemm(m, n, k, dtype=torch.bfloat16, repeats=30, config=None):
         fn = lambda: gemm(a, b, out_dtype=dtype)
     else:
         out = torch.empty(m, n, device="cuda", dtype=dtype)
-        fn = lambda: gemm_tuned.fn(a, b, out, config=config)
+        fn = lambda: gemm(a, b, out=out, config=config)
     fn()  # warmup / autotune
     time.sleep(0.5)
     ms = do_bench(fn, warmup=5, rep=repeats)
