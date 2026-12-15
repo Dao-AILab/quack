@@ -1416,6 +1416,10 @@ class EpiMod(GemmMod):
         rounding_mode=RoundingMode.RN,
         split_k=1,
         split_k_mode=0,
+        SFA=None,
+        SFB=None,
+        bs_format_a=None,
+        bs_format_b=None,
     ):
         from quack.gemm_runtime.autotune import sink_arg_shapes, tuned_mod_gemm
 
@@ -1441,6 +1445,10 @@ class EpiMod(GemmMod):
             split_k=split_k,
             split_k_mode=split_k_mode,
             add_to_output=add_to_output,
+            SFA=SFA,
+            SFB=SFB,
+            bs_format_a=bs_format_a,
+            bs_format_b=bs_format_b,
             resolve_only=True,
         )
         return cfg, cfg.split_k if split_k is None else split_k
@@ -1879,7 +1887,8 @@ class EpiMod(GemmMod):
                 cu_seqlens_k=cu_seqlens_k,
                 A_idx=A_idx,
                 batch_idx_permute=batch_idx_permute,
-                SFA=SFA,
+                bs_format_a=bs_format_a,
+                bs_format_b=bs_format_b,
                 rounding_mode=rounding_mode,
                 operands=operands,
                 add_to_output=add_to_output,

@@ -41,6 +41,115 @@ def _check_dispatch(d, calls, misses=None):
     assert d.get("body", 0) == 0 and d.get("hits", 0) + d.get("misses", 0) == calls, d
 
 
+@pytest.mark.parametrize(
+    "fmt_a,fmt_b,swap",
+    [
+        ("mxfp8_e4m3", "mxfp8_e4m3", False),
+        ("mxfp8_e4m3", "mxfp8_e5m2", True),
+        ("mxfp4", "mxfp4", False),
+        ("nvfp4", "nvfp4", False),
+        ("mxfp8_e4m3", "mxfp4", False),
+        ("mxfp6_e3m2_packed", "mxfp8_e4m3", True),
+    ],
+)
+def test_blockscaled_dispatch(fmt_a, fmt_b, swap):
+    """The native recipe binds live packed values and scales, including swapped slots."""
+    from quack.blockscaled import BlockScaledOperand
+
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap < 10:
+        pytest.skip("blockscaled MMA requires SM100+")
+    cfg = GemmConfig(tile_m=128, tile_n=128, cluster_m=1, swap_ab=swap, device_capacity=cap)
+    fn = torch.compile(lambda a, b: gemm(a, b, config=cfg), fullgraph=True, dynamic=False)
+    op = _gemm_op()
+    before = op.stats()
+    for _ in range(2):
+        a = BlockScaledOperand.quantize(_g(192, 512), fmt_a)
+        b = BlockScaledOperand.quantize(_g(256, 512), fmt_b).mT
+        if swap:
+            a = BlockScaledOperand.from_parts(a.qdata, a.scale.unsqueeze(0), fmt_a)
+        ref = a.dequantize(torch.float32) @ b.dequantize(torch.float32)
+        got = fn(a, b)
+        assert (got.float() - ref).abs().max() < 5e-3 * ref.abs().max()
+        assert torch.equal(got, gemm(a, b, config=cfg))
+    _check_dispatch(_delta(op, before), 2)
+
+
+def test_blockscaled_varlen_dispatch():
+    """The raw mod binds padded A scales and one B scale grid per sequence."""
+    import cutlass
+    from quack.blockscaled.utils import create_blockscaled_varlen_m_operands
+    from quack.epilogue.library import identity_epi
+
+    if get_device_capacity(torch.device("cuda"))[0] < 10:
+        pytest.skip("blockscaled MMA requires SM100+")
+    lengths = [96, 160, 64]
+    ar, br, a, b, sa, sb, cu = create_blockscaled_varlen_m_operands(
+        len(lengths),
+        0,
+        256,
+        256,
+        32,
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E8M0FNU,
+        seqlens_m=lengths,
+        b_major="k",
+    )
+
+    def run(a, b, sa, sb, cu):
+        return identity_epi(
+            a,
+            b,
+            SFA=sa,
+            SFB=sb,
+            bs_format_a="mxfp8_e4m3",
+            bs_format_b="mxfp8_e4m3",
+            cu_seqlens_m=cu,
+            tuned=False,
+            out_dtype=BF,
+        )["D"]
+
+    before = _gemm_op().stats()
+    got = torch.compile(run, fullgraph=True)(a, b.permute(2, 1, 0), sa, sb, cu)
+    ref = torch.cat([x @ w.T for x, w in zip(ar.split(lengths), br)])
+    assert (got.float() - ref).abs().max() < 5e-3 * ref.abs().max()
+    _check_dispatch(_delta(_gemm_op(), before), 1)
+
+
+def test_blockscaled_bucketed_tuning(monkeypatch, tmp_path):
+    """Eager and native calls share one tuning decision per logical K and format pair."""
+    from quack.blockscaled import BlockScaledOperand
+    from quack.gemm_runtime import autotune
+    from quack.gemm_runtime.torch_op import _COMPILE_TUNE_CACHE
+
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap < 10:
+        pytest.skip("blockscaled MMA requires SM100+")
+    configs = [
+        GemmConfig(tile_n=128, cluster_m=1, swap_ab=swap, device_capacity=cap)
+        for swap in (False, True)
+    ]
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(autotune, "_config_space", lambda mod, device: configs)
+    monkeypatch.setattr(autotune, "_MOD_TUNERS", {})
+    fn = lambda a, b: gemm(a, b, tuned=True, m_bins=(128, 256), split_k=1)
+    compiled = torch.compile(fn, fullgraph=True)
+    b = BlockScaledOperand.quantize(_g(256, 512), "mxfp8_e4m3").mT
+    _COMPILE_TUNE_CACHE.clear()
+    try:
+        before = _gemm_op().stats()
+        for fmt in ("mxfp6_e3m2_packed", "mxfp6_e2m3_packed"):
+            for m, run in ((148, fn), (192, compiled)):
+                a = BlockScaledOperand.quantize(_g(m, 512), fmt)
+                ref = a.dequantize(torch.float32) @ b.dequantize(torch.float32)
+                assert (run(a, b).float() - ref).abs().max() < 5e-3 * ref.abs().max()
+        _check_dispatch(_delta(_gemm_op(), before), 2)
+        assert len(_COMPILE_TUNE_CACHE) == 2
+        assert {k[3:6] for k in _COMPILE_TUNE_CACHE} == {(256, 256, 512)}
+    finally:
+        _COMPILE_TUNE_CACHE.clear()
+
+
 def _gemm_cases(M=192, N=512, K=384):
     A, B, C, bias, W = _g(M, K), _g(K, N), _g(M, N), _g(N), _g(N, K)
     cfg = default_config(A.device)

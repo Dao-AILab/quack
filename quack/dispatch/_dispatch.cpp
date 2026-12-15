@@ -97,7 +97,7 @@ enum ArgKind : int32_t {
 // Launch recipe node kinds (shared with quack/dispatch/native.py).
 enum Kind : int32_t {
   kNone = 0,
-  kTensor = 1,      // idx = flat tensor slot
+  kTensor = 1,      // idx = flat tensor slot, bits = optional one-byte dtype view
   kScalar = 2,      // idx = op argument, aux = list element or -1: forwarded at launch
   kOutTensor = 3,   // idx = which freshly allocated output (functional ops)
   kConstFloat = 5,
@@ -774,6 +774,10 @@ struct NativeOp {
       const auto idx = static_cast<size_t>(n.idx);
       if (n.kind == kTensor && (n.idx < 0 || idx >= c.n_slots || c.slots[idx].h == nullptr)) {
         fail("quack: recipe binds a tensor the call does not have");
+      } else if (n.kind == kTensor && n.bits != 0 &&
+                 (c.slots[idx].dt->code != ((1 << 8) | 8) ||
+                  (n.bits != ((14 << 8) | 8) && n.bits != ((17 << 8) | 4)))) {
+        fail("quack: invalid uint8 tensor view");
       } else if (n.kind == kOutTensor && (n.idx < 0 || idx >= n_returns)) {
         fail("quack: recipe binds an output the op does not return");
       } else if (n.kind == kScalar) {
@@ -886,11 +890,12 @@ struct NativeOp {
       }
       return c.slots[n.idx];
     };
-    auto dl_of = [&](const Slot& s) {
+    auto dl_of = [&](const Slot& s, const Node& n) {
       if (dev >= 0 && dev != s.dev) fail("quack: mixed devices");
       dev = s.dev;
       return DLTensor{s.ptr, DLDevice{kDLCUDA, s.dev}, static_cast<int32_t>(s.ndim),
-                      dl_type(s.dt->code), s.sizes, s.strides, 0};
+                      dl_type(n.kind == kTensor && n.bits ? n.bits : s.dt->code),
+                      s.sizes, s.strides, 0};
     };
     auto set_scalar = [&](const Node& n, auto& dst) {
       const ArgVal& v = c.args[n.idx];
@@ -917,7 +922,7 @@ struct NativeOp {
         case kNone: a[i] = nullptr; break;
         case kTensor:
         case kOutTensor:
-          dls[i] = dl_of(slot_of(n));
+          dls[i] = dl_of(slot_of(n), n);
           a[i] = &dls[i];
           break;
         case kScalar: set_scalar(n, a[i]); break;
@@ -934,7 +939,7 @@ struct NativeOp {
               case kTensor:
               case kOutTensor: {
                 const Slot& s = slot_of(cn);
-                const DLTensor dl = dl_of(s);
+                const DLTensor dl = dl_of(s, cn);
                 AtenTensorHandle keep;
                 QK_OK(aoti_torch_new_tensor_handle(s.h, &keep));
                 elems[j] = tvm::ffi::Tensor::FromNDAllocStrided(

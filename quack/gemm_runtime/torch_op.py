@@ -12,7 +12,7 @@ Key invariants:
 2. ``gemm_epi_f`` invokes ``_gemm_epi_impl`` directly (no boxed custom-op re-dispatch).
 3. All writable tensors (caller ``D``, caller ``aux``, caller sink partials,
    mutated extra_ops like ``postact_sf`` / ``rstd_out``, and ``C is D`` aliases)
-   ride ``outs`` (``mutates_args``); ``float8_e8m0fnu`` views as ``uint8`` on
+   ride ``outs`` (``mutates_args``); E8M0 and packed FP4 travel as ``uint8`` on
    both ``ins`` and ``outs`` and restores on entry.
 4. Runtime scalar immediates ride typed ``float_scalars`` / ``int_scalars`` lists
    so ``meta`` stays constant across scalar values and 64-bit integers preserve
@@ -106,8 +106,13 @@ def _synthetic_tensor(shape, dtype, device, last_contig=True):
     width = shape[-1]
     align = 16 // dtype.itemsize
     pitch = -(-width // align) * align
-    gen_dtype = torch.float32 if dtype.itemsize == 1 else dtype
-    t = torch.randn((*shape[:-1], pitch), device=device, dtype=gen_dtype).mul_(0.1).to(dtype)
+    padded = (*shape[:-1], pitch)
+    if dtype in (torch.float4_e2m1fn_x2, torch.uint8):
+        # Every bit pattern is finite for packed FP4 and FP6.
+        t = torch.randint(256, padded, device=device, dtype=torch.uint8).view(dtype)
+    else:
+        gen_dtype = torch.float32 if dtype.itemsize == 1 else dtype
+        t = torch.randn(padded, device=device, dtype=gen_dtype).mul_(0.1).to(dtype)
     t = t[..., :width]
     return t if last_contig else t.mT
 
@@ -236,25 +241,23 @@ def _parse_meta(meta: str) -> dict:
     return ast.literal_eval(meta)
 
 
-def _encode_tensors(tensors: list[torch.Tensor]) -> tuple[list[torch.Tensor], tuple[int, ...]]:
-    """View float8_e8m0fnu tensors as uint8 across custom_op boundaries."""
-    encoded = []
-    e8m0_idxs = []
+def _encode_tensors(tensors):
+    """Inductor's auto-functionalization does not handle these one-byte dtypes."""
+    encoded, views = [], []
     for idx, t in enumerate(tensors):
-        if t.dtype == torch.float8_e8m0fnu:
-            encoded.append(t.view(torch.uint8))
-            e8m0_idxs.append(idx)
-        else:
-            encoded.append(t)
-    return encoded, tuple(e8m0_idxs)
+        if t.dtype in (torch.float8_e8m0fnu, torch.float4_e2m1fn_x2):
+            views.append((idx, _DTYPE_TO_STR[t.dtype]))
+            t = t.view(torch.uint8)
+        encoded.append(t)
+    return encoded, tuple(views)
 
 
-def _decode_tensors(tensors: list[torch.Tensor], e8m0_idxs: tuple[int, ...]) -> list[torch.Tensor]:
-    if not e8m0_idxs:
+def _decode_tensors(tensors, views):
+    if not views:
         return tensors
     out = list(tensors)
-    for idx in e8m0_idxs:
-        out[idx] = out[idx].view(torch.float8_e8m0fnu)
+    for idx, dtype in views:
+        out[idx] = out[idx].view(getattr(torch, dtype))
     return out
 
 
@@ -314,6 +317,8 @@ def _cold_resolve_config(
     rounding_i: int = 0,
     split_k_req: int = 1,
     split_k_mode_i: int = 0,
+    bs_format_a=None,
+    bs_format_b=None,
 ) -> Optional[tuple]:
     """Resolve (or L2-cold autotune on clean synthetic fixtures) a
     ``(GemmConfig, split_k)`` pair outside Dynamo / FakeTensorMode."""
@@ -338,8 +343,25 @@ def _cold_resolve_config(
             def _mk(shape, dtype, last_contig):
                 return _synthetic_tensor(shape, dtype, dev, last_contig)
 
-            A_syn = _mk((*lead, k_b), a_dt, a_kmaj)
-            B_syn = _mk((*b_lead, k_b, n_b), b_dt, b_nmaj)
+            ka = kb = k_b
+            sfa = sfb = None
+            if bs_format_a is not None:
+                from quack.gemm_runtime.geometry import scale_shape
+                from quack.gemm_tvm_ffi_utils import resolve_blockscaled_formats
+
+                fa, fb = resolve_blockscaled_formats(bs_format_a, bs_format_b)
+                ka, kb = fa.storage_k(k_b), fb.storage_k(k_b)
+
+                def unit_scales(rows):
+                    shape = scale_shape((*b_lead, rows, k_b), fa.sf_vec_size, False)
+                    one = 127 if fa.scale_dtype == torch.float8_e8m0fnu else 0x38
+                    return torch.full(shape, one, device=dev, dtype=torch.uint8).view(
+                        fa.scale_dtype
+                    )
+
+                sfa, sfb = unit_scales(m_b), unit_scales(n_b)
+            A_syn = _mk((*lead, ka), a_dt, a_kmaj)
+            B_syn = _mk((*b_lead, kb, n_b), b_dt, b_nmaj)
             C_syn = None
             if c_dt_s and not add_to_out:
                 c_dt = getattr(torch, c_dt_s)
@@ -386,6 +408,10 @@ def _cold_resolve_config(
                 rounding_mode=rounding_i,
                 split_k=None if split_k_req <= 0 else split_k_req,
                 split_k_mode=split_k_mode_i,
+                SFA=sfa,
+                SFB=sfb,
+                bs_format_a=bs_format_a,
+                bs_format_b=bs_format_b,
             )
             return (*_cfg_to_tuple(cfg_win), int(sk_win))
         except (TuningUnavailable, torch.OutOfMemoryError, MemoryError) as exc:
@@ -424,8 +450,8 @@ def _gemm_epi_impl(
 ) -> None:
     m = _parse_meta(meta)
     mod = _resolve(digest, m["locator"])
-    ins_dec = _decode_tensors(ins, m["e8m0_ins"])
-    outs_dec = outs if outs_decoded else _decode_tensors(outs, m["e8m0_outs"])
+    ins_dec = _decode_tensors(ins, m["in_views"])
+    outs_dec = outs if outs_decoded else _decode_tensors(outs, m["out_views"])
     named = dict(zip(m["ins_names"], ins_dec))
     operands = {k[4:]: v for k, v in named.items() if k.startswith("op__")}
     operands.update(m["const_ops"])
@@ -535,7 +561,7 @@ def _alloc_outs_from_meta(digest: str, ins: list[torch.Tensor], meta: str) -> li
     fakes, so the two sides cannot drift."""
     m = _parse_meta(meta)
     mod = _resolve(digest, m["locator"])
-    ins_dec = _decode_tensors(ins, m["e8m0_ins"])
+    ins_dec = _decode_tensors(ins, m["in_views"])
     named = dict(zip(m["ins_names"], ins_dec))
     A, B, C = named["A"], named["B"], named.get("C")
     cu, cu_k, A_idx = named.get("cu_seqlens_m"), named.get("cu_seqlens_k"), named.get("A_idx")
@@ -652,7 +678,8 @@ def resolve_bucketed_config(
     cu_seqlens_k=None,
     A_idx=None,
     batch_idx_permute=None,
-    SFA=None,
+    bs_format_a=None,
+    bs_format_b=None,
     rounding_mode=RoundingMode.RN,
     operands=None,
     transform_a=None,
@@ -703,7 +730,7 @@ def resolve_bucketed_config(
             transform_a=transform_a,
             transform_operands=transform_operands,
             m_bins=m_bins,
-            blockscaled=SFA is not None,
+            blockscaled=bs_format_a is not None,
             gather_A=A_idx is not None,
             varlen_m=cu_seqlens_m is not None,
             varlen_k=cu_seqlens_k is not None,
@@ -729,7 +756,7 @@ def resolve_bucketed_config(
         )
         return cfg_fb, eff_sk
 
-    if SFA is not None or not tuned:
+    if not tuned:
         return _fallback()
     from quack.dsl.dynamo_compat import in_strict_backward_trace
 
@@ -756,7 +783,13 @@ def resolve_bucketed_config(
 
     m_b = bucket_dim(lead[-1], m_bins)
     n_b = bucket_dim(n_gemm, _NK_BINS) if bucket_nk else _realize_int(n_gemm)
-    k_b = bucket_dim(A.shape[-1], _NK_BINS) if bucket_nk else _realize_int(A.shape[-1])
+    k = A.shape[-1]
+    if bs_format_a is not None:
+        from quack.blockscaled.operand import BlockScaledFormat
+
+        # Bucket logical K before deriving the independent packed extents.
+        k = BlockScaledFormat.from_name(bs_format_a).logical_k(k)
+    k_b = bucket_dim(k, _NK_BINS) if bucket_nk else _realize_int(k)
     l_b = (
         (bucket_dim(lead[0], _L_BINS) if bucket_nk else _realize_int(lead[0]))
         if len(lead) == 2
@@ -823,6 +856,8 @@ def resolve_bucketed_config(
         _realize_int(rounding_mode),
         sk_req,
         _realize_int(split_k_mode),
+        bs_format_a,
+        bs_format_b,
     )
     if res_t is None:
         return _fallback()
@@ -893,7 +928,9 @@ def _bucket_config(mod, m, A, B, C, D, epi_out, operands, cu, m_bins) -> tuple:
         dynamic_scheduler=bool(m.get("dynamic_scheduler", False)),
         cu_seqlens_m=cu,
         operands=operands,
-        m_bins=m_bins,
+        m_bins=m.get("bs_bins", m_bins),
+        bs_format_a=m["bs_format_a"],
+        bs_format_b=m["bs_format_b"],
         active_outputs=tuple(m["out_names"]),
         split_k=m.get("split_k", 1),
         split_k_mode=m.get("split_k_mode", SplitKMode.SERIAL),
@@ -901,7 +938,7 @@ def _bucket_config(mod, m, A, B, C, D, epi_out, operands, cu, m_bins) -> tuple:
     )
 
 
-_NATIVE_INS = ("A", "B", "C", "cu_seqlens_m")  # besides the epilogue operands (op__*)
+_NATIVE_INS = ("A", "B", "C", "cu_seqlens_m", "SFA", "SFB")  # besides the epilogue operands (op__*)
 
 
 def _gemm_epi_n_resolve(k):
@@ -925,8 +962,7 @@ def _gemm_epi_n_resolve(k):
         or mod.mode != "element"
         or len(k.outs) != len(outs_order)
         or any(n not in _NATIVE_INS and not n.startswith("op__") for n in m["ins_names"])
-        or m["e8m0_ins"]
-        or m["e8m0_outs"]
+        or m["out_views"]
         or m["mut_op_names"]
         or m["c_aliases_d"]
         or m["concat_layout"]
@@ -939,6 +975,10 @@ def _gemm_epi_n_resolve(k):
     outs = dict(zip(outs_order, k.outs))
     ins_idx = {n: i for i, n in enumerate(ins)}
     A, B, C, cu, D = ins["A"], ins["B"], ins.get("C"), ins.get("cu_seqlens_m"), outs.get("D")
+    blockscaled = "SFA" in ins
+    views = {m["ins_names"][i]: getattr(torch, dt) for i, dt in m["in_views"]}
+    if views and (not blockscaled or not views.keys() <= {"A", "B", "SFA", "SFB"}):
+        return BODY
     operands = {n[4:]: t for n, t in ins.items() if n.startswith("op__")}
     epi_outs = {n: outs[n] for n in (*out_names, *sink_names)}
     tensors = (*k.ins, *k.outs)
@@ -956,8 +996,7 @@ def _gemm_epi_n_resolve(k):
             lds[id(t)] is None or not t.fits(max(1, 16 // t.dtype.itemsize), lds[id(t)])
             for t in core
         )
-        or A.dtype not in _GEMM_NATIVE_DTYPES
-        or B.dtype != A.dtype
+        or (not blockscaled and (A.dtype not in _GEMM_NATIVE_DTYPES or B.dtype != A.dtype))
         or (C is not None and C.dtype not in _GEMM_NATIVE_DTYPES)
         or any(
             t.dtype not in _DTYPE_TO_STR or t.dtype == torch.float4_e2m1fn_x2
@@ -983,7 +1022,9 @@ def _gemm_epi_n_resolve(k):
             return BODY
     elif A.ndim not in (2, 3) or B.ndim != A.ndim or (batched and A.size(0) != B.size(0)):
         return BODY
-    if not A.same_size(-1, B, -2) or any(
+    if not blockscaled and not A.same_size(-1, B, -2):
+        return BODY
+    if any(
         t.ndim != A.ndim
         or not t.same_size(-2, A, -2)
         or not t.same_size(-1, B, -1)
@@ -1000,6 +1041,33 @@ def _gemm_epi_n_resolve(k):
     cfg = _tuple_to_cfg(m["config"]) if m["config"] is not None else None
     if cap < 9 or (cfg is None and sink_names):  # partials are shaped by the config
         return BODY
+    bs_args = {}
+    if blockscaled:
+        # The planner checks logical K, scale extents and batch counts. Only
+        # the key can prove the live tensor addresses and strides. Contiguity
+        # proves the fixed inner atom and 512-byte pitch; sliced SF uses BODY.
+        if m_dyn or "SFB" not in ins or cap not in (10, 11, 12):
+            return BODY
+        from quack.gemm_tvm_ffi_utils import resolve_blockscaled_formats
+
+        fa, fb = resolve_blockscaled_formats(m["bs_format_a"], m["bs_format_b"])
+        both_fp4 = fa.elem_bits == fb.elem_bits == 4
+        for name, fmt, ld in (("A", fa, -1), ("B", fb, -2)):
+            q, sf = ins[name], ins["SF" + name]
+            if (
+                views.get(name, q.dtype) != fmt.qdata_dtype
+                or views.get("SF" + name, sf.dtype) != fmt.scale_dtype
+                or sf.ndim not in (5, 6)
+                or not sf.contiguous
+                or sf.align < 16
+                or any(sf.is_dynamic(d) for d in range(sf.ndim))
+            ):
+                return BODY
+            if fmt.is_packed and (lds[id(q)] != ld or not q.fits(16 if both_fp4 else 32, ld)):
+                return BODY
+        if (fa.is_packed or fb.is_packed) and fa.logical_k(A.size(-1)) % (32 if both_fp4 else 128):
+            return BODY
+        bs_args = dict(bs_format_a=fa.name, bs_format_b=fb.name)
     dyn_sched = bool(m.get("dynamic_scheduler", False))
     const_ops, float_names, int_names = m["const_ops"], m["float_names"], m["int_names"]
     all_ops = {**mod.ops, **{o.name: o for o in mod.extra_ops}}
@@ -1017,7 +1085,10 @@ def _gemm_epi_n_resolve(k):
         cu_s = None
         if varlen:
             cu_s = torch.linspace(0, m_syn, cu.size(0), device=dev).to(torch.int32)
-        return mk(A), mk(B), mk(C), mk(D), cu_s, epi, {n: mk(t) for n, t in epi_outs.items()}
+        a, b = mk(A), mk(B)
+        if blockscaled:
+            a, b = a.view(fa.qdata_dtype), b.view(fb.qdata_dtype)
+        return a, b, mk(C), mk(D), cu_s, epi, {n: mk(t) for n, t in epi_outs.items()}
 
     with torch.no_grad(), _disable_current_modes(), torch.cuda.device(dev):
         if cfg is None:
@@ -1039,6 +1110,7 @@ def _gemm_epi_n_resolve(k):
                     A=A_s,
                     B=B_s,
                     varlen_m=varlen,
+                    blockscaled=blockscaled,
                     lead=lead,
                     num_seqs=cu.size(0) - 1 if varlen else None,
                     operands=epi,
@@ -1067,6 +1139,13 @@ def _gemm_epi_n_resolve(k):
             tile_outs = {name: epi_out[name] for name in out_names}
             if D_s is not None:
                 tile_outs["D"] = D_s
+            if blockscaled:
+                for name in ("SFA", "SFB"):
+                    sf = ins[name]
+                    # Planning reads only shape and the inner atom strides.
+                    shape = tuple(sf.size(d) for d in range(sf.ndim))
+                    atom = torch.empty((32, 4, 4), dtype=fa.scale_dtype, device=dev)
+                    bs_args[name] = atom.expand(shape)
             plan = build_plan(
                 A_s,
                 B_s,
@@ -1076,6 +1155,7 @@ def _gemm_epi_n_resolve(k):
                 split_k=1,
                 cu_seqlens_m=cu_s,
                 dynamic_scheduler=dyn_sched,
+                **bs_args,
                 **epi,
                 **{name: epi_out[name] for name in sink_names},
             ).gemm_plan
@@ -1114,7 +1194,11 @@ def _gemm_epi_n_resolve(k):
                 epi_args.append(want(slot[2]))
             else:
                 return BODY
-    a_b, b_b = op_arg("ins", ins_idx["A"]), op_arg("ins", ins_idx["B"])
+
+    def bind(name):
+        return op_arg("ins", ins_idx[name], views.get(name)) if name in ins else None
+
+    a_b, b_b = bind("A"), bind("B")
     return Launch(
         plan.compiled_fn,
         (
@@ -1125,8 +1209,8 @@ def _gemm_epi_n_resolve(k):
             tuple(epi_args),
             tuple(sched_static),
             (op_arg("ins", ins_idx["cu_seqlens_m"]), None, None) if varlen else None,
-            None,
-            None,
+            bind("SFB" if cfg.swap_ab else "SFA"),
+            bind("SFA" if cfg.swap_ab else "SFB"),
         ),
     )
 
@@ -1166,6 +1250,8 @@ def _gemm_native_ports(
     C,
     *,
     cu_seqlens_m,
+    SFA,
+    SFB,
     operands,
     all_ops_by_name,
     lead,
@@ -1182,7 +1268,9 @@ def _gemm_native_ports(
     if getattr(mod, "plan", None) is None:
         return None
     varlen = cu_seqlens_m is not None
-    if mod.mode != "element" or A.dtype not in _GEMM_NATIVE_DTYPES or B.dtype != A.dtype:
+    if mod.mode != "element" or (
+        SFA is None and (A.dtype not in _GEMM_NATIVE_DTYPES or B.dtype != A.dtype)
+    ):
         return None
     if (A.ndim, B.ndim) not in (((2, 3),) if varlen else ((2, 2), (3, 3))):
         return None
@@ -1195,7 +1283,7 @@ def _gemm_native_ports(
         return None
     tensors = {k: v for k, v in operands.items() if isinstance(v, torch.Tensor)}
     if torch.is_grad_enabled() and any(
-        t.requires_grad for t in (A, B, C, *tensors.values()) if t is not None
+        t.requires_grad for t in (A, B, C, SFA, SFB, *tensors.values()) if t is not None
     ):
         return None  # keep the functional op's autograd error
     ports = {}
@@ -1340,8 +1428,7 @@ def compile_call(
     plain = (
         not concat_layout
         and transform_a is None
-        and SFA is None
-        and SFB is None
+        and (SFA is None) == (SFB is None)
         and cu_seqlens_k is None
         and A_idx is None
         and batch_idx_permute is None
@@ -1357,6 +1444,8 @@ def compile_call(
             B,
             C,
             cu_seqlens_m=cu_seqlens_m,
+            SFA=SFA,
+            SFB=SFB,
             operands=operands,
             all_ops_by_name=all_ops_by_name,
             lead=lead,
@@ -1370,7 +1459,7 @@ def compile_call(
     # M's policy is recorded once per dim that is M (at most two: -1 and -2).
     # Stay on the ordinary ops when the bins or slot masks cannot be encoded.
     m_policy = _gemm_m_policy(config, m_bins) or ()
-    n_core = 2 + (C is not None) + (cu_seqlens_m is not None)
+    n_core = 2 + (C is not None) + (cu_seqlens_m is not None) + 2 * (SFA is not None)
     n_out = store_d + len(out_names) + len(all_active_sinks)
     # A synthetic M cannot stand in for the actual sequence lengths when tuning.
     # Without a graph-pinned config, let the ordinary op tune on the real inputs.
@@ -1402,7 +1491,8 @@ def compile_call(
             cu_seqlens_k=cu_seqlens_k,
             A_idx=A_idx,
             batch_idx_permute=batch_idx_permute,
-            SFA=SFA,
+            bs_format_a=bs_format_a,
+            bs_format_b=bs_format_b,
             rounding_mode=rounding_mode,
             operands=operands,
             transform_a=transform_a,
@@ -1474,7 +1564,7 @@ def compile_call(
         if t is not None:
             raw_ins_names.append(name)
             raw_ins.append(t)
-    ins_enc, e8m0_ins = _encode_tensors(raw_ins)
+    ins_enc, in_views = _encode_tensors(raw_ins)
 
     const_ops = {}
     float_names = []
@@ -1513,15 +1603,15 @@ def compile_call(
         else:
             const_ops[k] = v
 
-    def _make_meta(sink_names_t, mut_names_t, e8m0_outs_t, c_alias: bool) -> str:
+    def _make_meta(sink_names_t, mut_names_t, out_views_t, c_alias: bool) -> str:
         return repr(
             dict(
                 ins_names=tuple(raw_ins_names),
                 out_names=out_names,
                 sink_names=sink_names_t,
                 mut_op_names=mut_names_t,
-                e8m0_ins=e8m0_ins,
-                e8m0_outs=e8m0_outs_t,
+                in_views=in_views,
+                out_views=out_views_t,
                 c_aliases_d=True if c_alias else False,
                 store_d=True if store_d else False,
                 tuned=True if tuned else False,
@@ -1539,6 +1629,7 @@ def compile_call(
                 locator=mod._module_locator_const(),
                 transform=transform_meta,
                 add_to_output=True if add_to_output else False,
+                **({"bs_bins": m_policy} if SFA is not None and native else {}),
                 **split_k_meta,
             )
         )
@@ -1566,8 +1657,8 @@ def compile_call(
             for name in all_sink_order
         )
         raw_outs.extend(operands[name] for name in mut_op_names)
-        outs_enc, e8m0_outs = _encode_tensors(raw_outs)
-        meta = _make_meta(all_sink_order, mut_op_names, e8m0_outs, c_aliases_d)
+        outs_enc, out_views = _encode_tensors(raw_outs)
+        meta = _make_meta(all_sink_order, mut_op_names, out_views, c_aliases_d)
         if native:
             dyn = _gemm_dim_policies(
                 mod,
@@ -1575,7 +1666,8 @@ def compile_call(
                 raw_ins_names,
                 len(raw_outs) - len(all_sink_order),
                 all_sink_order,
-                _gemm_m_policy(cfg, m_bins),
+                # SFA has ceil(M / 128) rows: validate at exact M, tune by bucket.
+                None if SFA is not None else _gemm_m_policy(cfg, m_bins),
             )
             _GEMM_EPI_N(
                 mod.semantic_digest, ins_enc, outs_enc, float_scalars, int_scalars, meta, dyn

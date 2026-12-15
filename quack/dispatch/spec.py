@@ -62,10 +62,12 @@ BODY = Sentinel("BODY")  # this key is for the op's Python body, not for a recor
 
 class arg(NamedTuple):
     """Kernel argument: the op's tensor argument ``name`` (or element ``index`` of a tensor
-    list). An optional tensor that is absent from the call becomes ``None``."""
+    list). An optional tensor that is absent from the call becomes ``None``.
+    ``view_dtype`` restores a one-byte format carried as uint8 through Inductor."""
 
     name: str
     index: Optional[int] = None
+    view_dtype: Optional[torch.dtype] = None
 
 
 class scalar(NamedTuple):

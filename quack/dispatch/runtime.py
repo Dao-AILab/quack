@@ -543,7 +543,18 @@ class DispatchOp:
                     raise ValueError(f"{self.qualname}: {b} is not a tensor argument of this call")
                 if b.index is None and view[b.name] is None:
                     return (wire.N_NONE, 0, 0, 0)  # an absent optional tensor
-                return (wire.N_TENSOR, slots[(p, b.index)], 0, 0)
+                code = 0
+                if b.view_dtype is not None:
+                    key = view[b.name] if b.index is None else view[b.name][b.index]
+                    if key.dtype != torch.uint8 or b.view_dtype not in (
+                        torch.float8_e8m0fnu,
+                        torch.float4_e2m1fn_x2,
+                    ):
+                        raise ValueError(
+                            f"unsupported dispatch view: {key.dtype} -> {b.view_dtype}"
+                        )
+                    code = DTYPE_CODE[b.view_dtype]
+                return (wire.N_TENSOR, slots[(p, b.index)], 0, code)
             if isinstance(b, scalar):
                 v = view[b.name]  # a list is a tuple here; an absent optional is None
                 listed = isinstance(v, tuple)
@@ -609,6 +620,9 @@ class DispatchOp:
             kind, idx, aux, bits = node
             if kind == wire.N_TENSOR:
                 p, j = where[idx]
+                if bits:
+                    dtype = CODE_DTYPE[bits]
+                    return lambda a, o: (a[p] if j is None else a[p][j]).view(dtype)
                 return (lambda a, o: a[p]) if j is None else (lambda a, o: a[p][j])
             if kind == wire.N_OUT:
                 return lambda a, o: o[idx]

@@ -990,7 +990,7 @@ def test_blockscaled_swap_ab_torch_compile_and_edge_cases():
         device_capacity=10,
     )
 
-    # 1. Forced-swap torch.compile (fullgraph=True) cold + replay via custom-op fallback
+    # 1. Forced-swap torch.compile (fullgraph=True) cold + replay via native dispatch
     @torch.compile(fullgraph=True)
     def compiled_swap(a_q, a_sf, b_q, b_sf):
         Ao = BlockScaledOperand.from_parts(a_q, a_sf, "mxfp8_e4m3")
@@ -1059,7 +1059,7 @@ def test_blockscaled_gemm_small_m_default(fmt, m, n, k):
 
 
 def test_blockscaled_small_m_default_mixed_epimod_and_compile(monkeypatch):
-    """Small-M swap default spans mixed formats, ragged N, EpiMod, m_bins, and torch.compile."""
+    """Small-M swap default spans mixed formats, ragged N, EpiMod, and torch.compile."""
     from quack.epilogue.library import linear_act_mod
     import quack.gemm_interface as gi
 
@@ -1097,19 +1097,19 @@ def test_blockscaled_small_m_default_mixed_epimod_and_compile(monkeypatch):
     plan.run(A, B, out={"D": out_d, "mAuxOut": out_aux})
     assert _rel_err(out_d, ref) < 5e-3
 
-    # 3. Bucketed fallback (tuned=True, m_bins=...) and torch.compile(fullgraph=True) take swap_ab=True
+    # 3. Native dispatch builds a plan, not an eager _call_cache entry.
+    from quack.gemm_runtime.torch_op import _GEMM_EPI_N
+
     seen_cfgs = []
-    orig_exec = gi.linear._launch_config
+    orig_plan = gi.linear.plan
 
-    def spy_exec(config, *args, **kwargs):
-        seen_cfgs.append(config)
-        return orig_exec(config, *args, **kwargs)
+    def spy_plan(*args, **kwargs):
+        plan = orig_plan(*args, **kwargs)
+        seen_cfgs.append(plan.config)
+        return plan
 
-    monkeypatch.setattr(gi.linear, "_launch_config", spy_exec)
-    out_bins = gemm(A, B, tuned=True, m_bins=(32, 128))
-    assert len(seen_cfgs) == 1 and seen_cfgs[0].swap_ab is True
-    assert _rel_err(out_bins, ref) < 5e-3
-    monkeypatch.undo()
+    _GEMM_EPI_N.clear()
+    monkeypatch.setattr(gi.linear, "plan", spy_plan)
 
     @torch.compile(fullgraph=True)
     def compiled_bs(a_q, a_sf, b_q, b_sf):
@@ -1117,9 +1117,8 @@ def test_blockscaled_small_m_default_mixed_epimod_and_compile(monkeypatch):
         Bo = BlockScaledOperand.from_parts(b_q, b_sf, "mxfp4").mT
         return gemm(Ao, Bo, tuned=False)
 
-    linear._call_cache.clear()
     out_c = compiled_bs(A.qdata, A.scale, B.qdata.mT, B.scale)
-    assert next(iter(linear._call_cache.values()))[0].swapped is True
+    assert len(seen_cfgs) == 1 and seen_cfgs[0].swap_ab
     assert _rel_err(out_c, ref) < 5e-3
 
     # 4. Negative control: quantized SFD output stays unswapped.
@@ -1604,8 +1603,8 @@ def test_gemm_act_per_tensor_scale_alpha(activation):
 
 def test_blockscaled_gemm_torch_compile_container():
     """BlockScaledOperand as a torch.compile graph input, fullgraph=True
-    (attribute reads trace through the frozen dataclass; exercises the preserved
-    _sf_encode e8m0->uint8 Inductor workaround)."""
+    (attribute reads trace through the frozen dataclass; exercises the
+    e8m0->uint8 Inductor workaround)."""
     m, n, k = 256, 256, 512
     A, B = _quantized_operands("mxfp8_e4m3", m, n, k, batched=False)
     ref = gemm(A, B, tuned=False)

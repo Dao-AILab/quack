@@ -207,9 +207,9 @@ that does not load on this machine is replaced, not reported.
 
 ## GEMM
 
-`quack::gemm_epi_n` serves *plain* element-mode calls: 2D and batched, `varlen_m`,
-row / column / tile operands, aux outputs and reduce sinks. Other calls (operand
-transforms, blockscaled inputs, `varlen_k`, gather, split-K, in-place `C is D`, mutated
+`quack::gemm_epi_n` serves element-mode calls: 2D and batched, `varlen_m`, blockscaled
+inputs, row / column / tile operands, aux outputs and reduce sinks. Other calls (operand
+transforms, `varlen_k`, gather, split-K, in-place `C is D`, mutated
 operands) stay Python custom ops. A tuned `varlen_m` call with no config, sinks or
 explicit `m_bins` also uses the ordinary op: it needs the real sequence lengths to tune.
 
@@ -224,6 +224,11 @@ checks only what planning cannot see:
 * every bound tensor meets its slot's layout contract (`TensorKey.fits`);
 * the only reduced size is M, planned at a value no exact size of the call equals, so a
   dim that should have been M cannot pass for it.
+
+For blockscaled inputs the planner checks logical K and both scale shapes using one
+expanded scale atom per operand. A contiguous scale tensor proves the atom layout;
+pitched scales use the Python body. Packed FP4 and E8M0 cross Inductor as `uint8` views.
+`arg.view_dtype` restores their DLPack types without copying the data.
 
 An epilogue op states the layout of its tensor once, in `host_layout`, next to the fake
 tensor it is compiled for (`host_fake_arg`), which is built from it. The launch binds
@@ -248,6 +253,9 @@ valid for every M in the bucket; `m_bins=()` keeps M exact. Exceptions:
   its buffer are M (`sink_m_dims`); one that does not say is treated the same way.
 * A custom `host_validate` hook may require, for example, that M be a multiple of 64.
   These calls keep M exact rather than validating a stand-in size.
+* Blockscaled A has `ceil(M / 128)` scale rows (plus padding for ragged sequences).
+  Dispatch keeps M exact to validate this relation. Tuning still shares decisions
+  across M buckets, keyed by logical K and both format names, not just storage dtypes.
 
 The batch size and the `varlen_m` sequence count are exact in the key: a new value costs
 one `resolve`, never a recompile.
