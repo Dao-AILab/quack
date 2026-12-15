@@ -12,6 +12,7 @@ import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 from cutlass.cute.nvgpu import warp
 
+from quack.cute_dsl_utils import per_cta_smem_capacity
 from quack.gemm_base import GemmBase, NamedBarrierGemm
 from quack.tile_scheduler import TileSchedulerOptions
 from quack.varlen_utils import VarlenArguments
@@ -93,7 +94,7 @@ class GemmSm80(GemmBase):
         ab_bytes_per_stage = (tile_m + tile_n) * tile_k * a_dtype.width // 8
         if (
             3 * ab_bytes_per_stage
-            > self.smem_capacity // default_occupancy - self.buffer_align_bytes
+            > per_cta_smem_capacity(self.smem_capacity, default_occupancy) - self.buffer_align_bytes
         ):
             default_occupancy = 1
         self.occupancy = occupancy if occupancy is not None else default_occupancy
@@ -120,7 +121,7 @@ class GemmSm80(GemmBase):
         # but this CUTLASS helper build does not accept "sm_87".
         if arch == 87:
             arch = 80
-        return cutlass.utils.get_smem_capacity_in_bytes(f"sm_{arch}")
+        return cutlass.memory.get_smem_capacity_in_bytes(f"sm_{arch}")
 
     def _setup_tiled_mma(self):
         op = warp.MmaF16BF16Op(self.a_dtype, self.acc_dtype, self.mma_inst_mnk)

@@ -4,7 +4,7 @@
 # writes per-tile partial sums of squares.
 
 import math
-from typing import Type
+from typing import Optional, Type
 
 import cuda.bindings.driver as cuda
 
@@ -16,22 +16,25 @@ import torch
 from torch import Tensor
 
 import quack.copy_utils as copy_utils
-from quack.compile_utils import make_fake_tensor as fake_tensor
+from quack.compile_utils import KernelSpec, Layout, compile_kernel, validate_writable_output
 from quack.reduce import row_reduce
 from quack.reduction_base import ReductionBase
 from quack.cache import jit_cache
 from quack.cute_dsl_utils import torch2cute_dtype_map
+from quack.dispatch import FREE, BODY, Dispatch, Launch, key_vecsize
+from quack.dispatch import arg as op_arg, scalar as op_scalar
 from quack.dsl import cute_op
 
 
-class RmsFinalReduce(ReductionBase):
+class RmsFinalReduce(ReductionBase, KernelSpec):
     """Reduce partial squared sums and compute rstd: rstd[m] = rsqrt(sum_n(x[m,n]) * scale + eps).
 
     Inherits from ReductionBase for tiled copy, reduction buffer, and cluster support.
     """
 
-    def __init__(self, dtype: Type[cutlass.Numeric], N: int):
+    def __init__(self, dtype: Type[cutlass.Numeric], N: int, vecsize: Optional[int] = None):
         super().__init__(dtype, N, stage=1)
+        self.vecsize = math.gcd(N, 128 // dtype.width) if vecsize is None else vecsize
 
     def _threads_per_row(self):
         N = self.N
@@ -54,8 +57,7 @@ class RmsFinalReduce(ReductionBase):
     ):
         assert mX.element_type == self.dtype
         self._set_cluster_n()
-        vecsize = math.gcd(self.N, 128 // self.dtype.width)
-        tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
+        tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=self.vecsize)
         num_threads = tiled_copy.size
         self.kernel(mX, mRstd, scale, eps, tiler_mn, tiled_copy, threads_per_row).launch(
             grid=[cute.ceil_div(mX.shape[0], tiler_mn[0]), 1, 1],
@@ -78,7 +80,7 @@ class RmsFinalReduce(ReductionBase):
         bidx, _, _ = cute.arch.block_idx()
         tv_layout = tiled_copy.layout_tv_tiled
 
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         reduction_buffer, mbar_ptr = self._allocate_reduction_buffer_and_mbar(smem, tv_layout)
 
         shape = mX.shape
@@ -117,28 +119,45 @@ class RmsFinalReduce(ReductionBase):
         if tXcX[0][1] == 0 and row < shape[0]:
             mRstd[row] = rstd
 
+    @staticmethod
+    def signature(dtype, N, vecsize):
+        """(x, rstd, scale, eps): rows of N read ``vecsize`` elements at a time, and one
+        rstd a row."""
+        row = Layout(div=vecsize)
+        return row.of(dtype, ("M", N)), Layout().of(Float32, ("M",)), Float32(0), Float32(0)
 
-@jit_cache
-def _compile_rms_final_reduce(dtype, N):
-    batch_sym = cute.sym_int()
-    div = math.gcd(N, 128 // dtype.width)
-    x_cute = fake_tensor(dtype, (batch_sym, N), div)
-    rstd_cute = fake_tensor(Float32, (batch_sym,))
-    return cute.compile(
-        RmsFinalReduce(dtype, N),
-        x_cute,
-        rstd_cute,
-        Float32(0),  # scale
-        Float32(0),  # eps
-        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options="--enable-tvm-ffi",
-    )
+    @staticmethod
+    @jit_cache
+    def compile(dtype, N, vecsize):
+        params = RmsFinalReduce.signature(dtype, N, vecsize)
+        return compile_kernel(RmsFinalReduce(dtype, N, vecsize=vecsize), params)
+
+
+_SUPPORTED_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+
+
+def _rms_final_reduce_resolve(k):
+    """Kernel choice from the call's key alone; a call that is not one the kernel computes
+    takes the Python body."""
+    x, rstd = k.x, k.rstd
+    if x.dtype not in _SUPPORTED_DTYPES or x.ndim != 2 or x.empty:
+        return BODY
+    if rstd.ndim != 1 or rstd.dtype != torch.float32 or not rstd.same_size(0, x, 0):
+        return BODY
+    N = x.size(1)
+    kernel = RmsFinalReduce.handle(torch2cute_dtype_map[x.dtype], N, key_vecsize(N, x))
+    return Launch(kernel, (op_arg("x"), op_arg("rstd"), op_scalar("scale"), op_scalar("eps")))
 
 
 @cute_op(
     "quack::rms_final_reduce_out",
     mutates_args=("rstd",),
     device_types="cuda",
+    dispatch=Dispatch(
+        _rms_final_reduce_resolve,
+        dims={"x": {0: FREE}, "rstd": {0: FREE}},
+        pass_scalars=("scale", "eps"),
+    ),
 )
 def _rms_final_reduce_out(
     x: Tensor,
@@ -147,10 +166,25 @@ def _rms_final_reduce_out(
     eps: float,
 ) -> None:
     """Compute rstd[m] = rsqrt(sum_n(x[m, n]) * scale + eps)."""
-    x_dtype = torch2cute_dtype_map[x.dtype]
+    if not x.is_cuda or rstd.device != x.device:
+        raise ValueError(
+            f"x and rstd must be on the same CUDA device, got {x.device} and {rstd.device}"
+        )
+    if x.dtype not in _SUPPORTED_DTYPES:
+        raise TypeError(f"rms_final_reduce supports {_SUPPORTED_DTYPES}, got {x.dtype}")
+    if rstd.ndim != 1 or rstd.shape[0] != x.shape[0]:
+        raise ValueError(
+            f"rstd must be a 1D tensor of length {x.shape[0]}, got shape={tuple(rstd.shape)}"
+        )
+    validate_writable_output(rstd, "rstd")
+    if x.shape[0] == 0:
+        return
     N = x.shape[1]
-    compiled_fn = _compile_rms_final_reduce(x_dtype, N)
-    compiled_fn(x, rstd, scale, eps)
+    if N == 0:
+        fill_val = float("inf") if eps == 0.0 else (float("nan") if eps < 0.0 else eps**-0.5)
+        rstd.fill_(fill_val)
+        return
+    _rms_final_reduce_out.launch(x, rstd, scale, eps)
 
 
 def rms_final_reduce(

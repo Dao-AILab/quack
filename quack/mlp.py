@@ -10,7 +10,7 @@ from einops import rearrange
 
 from quack.linear import linear_act_func, act_linear_func
 from quack.linear import linear_gated_func, gated_linear_func
-from quack.linear import linear_fwd_convert_type
+from quack.linear import _bwd_disable_autocast, linear_fwd_convert_type
 from quack.linear import _recompute_act_postact, _recompute_gated_postact
 from quack.activation import gate_fn_map
 from quack.gemm_interface import (
@@ -138,7 +138,7 @@ class MLPRecomputeFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout):
-        with torch.amp.autocast("cuda", enabled=False):
+        with _bwd_disable_autocast():
             ops = ctx.ops
             x, weight1, weight2, weight1_og, weight2_og = ctx.saved_tensors
             batch_shape = dout.shape[:-1]

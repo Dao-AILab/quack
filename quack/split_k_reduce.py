@@ -8,7 +8,6 @@
 # reduction order is deterministic, so results are bitwise reproducible run to run. The
 # epilogue math is shared with the GEMM mixin via gemm_default_epi.apply_linear_epilogue.
 
-import math
 from typing import Optional, Type
 
 import cuda.bindings.driver as cuda
@@ -22,7 +21,12 @@ from torch import Tensor
 
 import quack.copy_utils as copy_utils
 import quack.utils as utils
-from quack.compile_utils import make_fake_tensor as fake_tensor
+from quack.compile_utils import (
+    common_vecsize,
+    ensure_last_dim_contiguous,
+    make_fake_tensor as fake_tensor,
+    validate_writable_output,
+)
 from quack.cache import jit_cache
 from quack.cute_dsl_utils import torch2cute_dtype_map
 from quack.dsl import cute_op
@@ -37,9 +41,9 @@ class SplitKReduce:
 
     mWs has shape (M, N, L * split_k) with the combined (l * split_k + s) batch mode the
     staged split-K GEMM stored to; mOut has shape (M, N, L); mC (M, N, L), mRowVec (N, L)
-    and mColVec (M, L) are the optional epilogue operands. All matrix views must be
-    M-row/N-contiguous (the host wrapper transposes M/N views — and swaps the vector
-    roles — for m-major outputs). With add_to_output, the prior value of D is added once
+    and mColVec (M, L) are the optional epilogue operands. mWs and mOut must be
+    N-contiguous; a strided mC uses scalar copies. The host wrapper transposes M/N
+    and swaps the vector roles for m-major outputs. With add_to_output, D is added once
     (after the epilogue terms, unscaled).
 
     vec_elems must divide N: predicate_k gates whole vectors by their first element's
@@ -244,18 +248,21 @@ def _compile_split_k_reduce(
     c_dtype,
     rowvec_dtype,
     colvec_dtype,
+    c_n_major=True,
 ):
     m_sym, n_sym, l_sym = cute.sym_int(), cute.sym_int(), cute.sym_int()
     ls_sym = cute.sym_int()
-    # Workspace rows are padded to a multiple of 4 f32 elements (16 bytes) by the host.
-    ws_cute = fake_tensor(Float32, (m_sym, n_sym, ls_sym), divisibility=4, leading_dim=1)
-    out_cute = fake_tensor(
-        out_dtype, (m_sym, n_sym, l_sym), divisibility=128 // out_dtype.width, leading_dim=1
-    )
-    # The epilogue operands only need vec_elems-granular alignment (we vectorize by at
-    # most vec_elems); C/rowvec rows can be unpadded user tensors.
+    # All vectorized operands only require vec_elems-granular pointer/stride alignment
+    # (the kernel loads/stores at most vec_elems elements per copy instruction).
+    ws_cute = fake_tensor(Float32, (m_sym, n_sym, ls_sym), divisibility=vec_elems, leading_dim=1)
+    out_cute = fake_tensor(out_dtype, (m_sym, n_sym, l_sym), divisibility=vec_elems, leading_dim=1)
     c_cute = (
-        fake_tensor(c_dtype, (m_sym, n_sym, l_sym), divisibility=vec_elems, leading_dim=1)
+        fake_tensor(
+            c_dtype,
+            (m_sym, n_sym, l_sym),
+            divisibility=vec_elems if c_n_major else 1,
+            leading_dim=1 if c_n_major else None,
+        )
         if c_dtype is not None
         else None
     )
@@ -264,11 +271,7 @@ def _compile_split_k_reduce(
         if rowvec_dtype is not None
         else None
     )
-    colvec_cute = (
-        fake_tensor(colvec_dtype, (m_sym, l_sym), divisibility=1, leading_dim=0)
-        if colvec_dtype is not None
-        else None
-    )
+    colvec_cute = fake_tensor(colvec_dtype, (m_sym, l_sym), leading_dim=None)
 
     def fake_scalar(mode):
         if mode == 0:
@@ -276,7 +279,7 @@ def _compile_split_k_reduce(
         elif mode == 1:
             return Float32(1.0)
         else:
-            return make_ptr(Float32, 0, cute.AddressSpace.gmem, assumed_align=4)
+            return make_ptr(Float32, 0, cutlass.AddressSpace.gmem, assumed_align=4)
 
     return cute.compile(
         SplitKReduce(
@@ -313,12 +316,19 @@ def _split_k_reduce_out(
     colvec_bias: Optional[Tensor],
 ) -> None:
     """out[l] = convert(alpha * sum_s ws[l*split_k+s] + beta*C + rowvec + colvec (+ out))."""
+    if out.numel() == 0:
+        return
+    validate_writable_output(out, "out")
+    ws = ensure_last_dim_contiguous(ws)
+    rowvec_bias = ensure_last_dim_contiguous(rowvec_bias)
     out_dtype = torch2cute_dtype_map[out.dtype]
-    # Vectors must not straddle the N boundary (predicate granularity is per vector); a
-    # non-N-contiguous C cannot be vector-loaded with the shared column predicate.
-    vec_elems = math.gcd(out.shape[-1], 4)
-    if C is not None and C.stride(-1) != 1:
-        vec_elems = 1
+    # Vectors must not straddle the N boundary (predicate granularity is per vector) and
+    # must divide every vectorized operand's pointer and non-leading stride alignment.
+    # A non-N-contiguous C cannot be vector-loaded with the shared column predicate.
+    c_n_major = C is None or C.shape[-1] <= 1 or C.stride(-1) == 1
+    vec_elems = (
+        1 if not c_n_major else common_vecsize(out.shape[-1], ws, out, C, rowvec_bias, max_vec=4)
+    )
     alpha_mode = 2 if alpha_t is not None else (1 if alpha != 1.0 else 0)
     beta_mode = 2 if beta_t is not None else (1 if beta != 1.0 else 0)
     compiled_fn = _compile_split_k_reduce(
@@ -331,6 +341,7 @@ def _split_k_reduce_out(
         torch2cute_dtype_map[C.dtype] if C is not None else None,
         torch2cute_dtype_map[rowvec_bias.dtype] if rowvec_bias is not None else None,
         torch2cute_dtype_map[colvec_bias.dtype] if colvec_bias is not None else None,
+        c_n_major=c_n_major,
     )
 
     def scalar_arg(mode, imm, tens):
@@ -364,12 +375,28 @@ def split_k_reduce(
     colvec_bias: Optional[Tensor] = None,  # (L, M)
     add_to_output: bool = False,
 ) -> None:
-    """Deterministically reduce staged split-K partials and apply the linear epilogue."""
+    """Deterministically reduce staged split-K partials and apply the linear epilogue.
+
+    ``ws``, ``rowvec_bias`` and ``colvec_bias`` must not overlap ``out``. ``C`` may
+    overlap ``out`` only if corresponding elements refer to the same location.
+    Views such as ``colvec_bias=out[:, :, 0]`` or ``C=out.mT`` can race with writes
+    from other thread blocks. Clone such inputs before calling.
+    """
     assert ws.ndim == 3 and out.ndim == 3
     assert ws.shape[0] == out.shape[0] * split_k
     assert ws.shape[1:] == out.shape[1:]
     alpha_t = alpha if isinstance(alpha, Tensor) else None
     beta_t = beta if isinstance(beta, Tensor) else None
+    for name, t in (("alpha", alpha_t), ("beta", beta_t)):
+        if t is not None:
+            if t.numel() != 1:
+                raise ValueError(f"scalar '{name}' tensor must contain exactly one element")
+            if not t.is_cuda:
+                raise ValueError(f"scalar '{name}' tensor must be on CUDA")
+            if torch2cute_dtype_map.get(t.dtype) != Float32:
+                raise TypeError(
+                    f"scalar '{name}' tensor must have dtype torch.float32, got {t.dtype}"
+                )
     # Dispatch through the cute_op so torch.compile sees a registered custom op (the
     # fake is a pure no-op; compilation is owned by jit_cache + the async compile pool).
     _split_k_reduce_out(

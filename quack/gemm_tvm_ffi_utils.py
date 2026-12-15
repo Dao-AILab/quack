@@ -5,6 +5,7 @@ from functools import partial
 
 import torch
 
+import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Float32, Float4E2M1FN
 from cutlass.cute.runtime import make_ptr
@@ -68,7 +69,18 @@ def _validate_tma_unpack_operands(A, B):
 
 
 def validate_blockscaled_sf(
-    A, B, SFA, SFB, device_capacity, num_batches=None, varlen_k=False, b_kn=False, *, fmt_a, fmt_b
+    A,
+    B,
+    SFA,
+    SFB,
+    device_capacity,
+    num_batches=None,
+    varlen_k=False,
+    b_kn=False,
+    a_kn=False,
+    *,
+    fmt_a,
+    fmt_b,
 ):
     """Validate blockscaled scale factors against kernel-layout operands.
 
@@ -106,6 +118,7 @@ def validate_blockscaled_sf(
     Returns (sf_dtype, sf_vec_size) as (cutlass dtype, int).
     """
     varlen_m = num_batches is not None and not varlen_k
+    assert not (a_kn and varlen_m), "a_kn (swap_ab) is incompatible with varlen_m"
     assert not varlen_k or num_batches is not None, "varlen_k requires num_batches"
     assert SFB is not None, "SFA and SFB must be provided together"
     assert device_capacity[0] in [10, 11, 12], "Blockscaled GEMM requires SM100/SM110/SM120"
@@ -136,12 +149,13 @@ def validate_blockscaled_sf(
     # Operand shapes carry the storage K extent (fp4x2: K/2; packed fp6: 3K/4
     # bytes) while dlpack presents the logical extent to the kernel, so validate
     # rk against logical K, and cross-check that A and B agree on it (their
-    # packings may differ). Under b_kn, B crosses as (k, n[, l]).
+    # packings may differ). Under a_kn / b_kn, the operand crosses as (k, mn[, l]).
+    a_storage_k = A.shape[-2] if a_kn else A.shape[-1]
     b_storage_k = B.shape[-2] if b_kn else B.shape[-1]
-    k_logical = fmt_a.logical_k(A.shape[-1])
+    k_logical = fmt_a.logical_k(a_storage_k)
     k_logical_b = fmt_b.logical_k(b_storage_k)
     assert k_logical == k_logical_b, (
-        f"logical K mismatch: A storage K {A.shape[-1]} ({fmt_a.name}) => {k_logical} "
+        f"logical K mismatch: A storage K {a_storage_k} ({fmt_a.name}) => {k_logical} "
         f"vs B storage K {b_storage_k} ({fmt_b.name}) => {k_logical_b}"
     )
     # Packed fp6 is TMA-unpacked through the 16U6_ALIGN16B tensormap, whose
@@ -176,7 +190,9 @@ def validate_blockscaled_sf(
         # rk here = ceil(total_k/128); K-padded buffers need one extra atom
         # column per additional batch.
         min_rk = rk + (num_batches - 1)
-        for name, SF, mn in (("SFA", SFA, A.shape[0]), ("SFB", SFB, B.shape[0])):
+        a_m = A.shape[-1] if a_kn else A.shape[0]
+        b_n = B.shape[-1] if b_kn else B.shape[0]
+        for name, SF, mn in (("SFA", SFA, a_m), ("SFB", SFB, b_n)):
             r_mn = (mn + 127) // 128
             assert SF.shape[0] == 1 and SF.shape[1] == r_mn and tuple(SF.shape[3:]) == (32, 4, 4), (
                 f"{name} shape {tuple(SF.shape)} != (1, {r_mn}, total_padded_rk, 32, 4, 4)"
@@ -197,14 +213,16 @@ def validate_blockscaled_sf(
         assert SFA.shape[1] >= min_rm, (
             f"SFA padded rm {SFA.shape[1]} < ceil(total_m/128) + (L-1) = {min_rm}"
         )
-        shapes = [("SFB", SFB, (num_batches, (B.shape[-2] + 127) // 128, rk, 32, 4, 4))]
+        b_n = B.shape[-1] if b_kn else B.shape[-2]
+        shapes = [("SFB", SFB, (num_batches, (b_n + 127) // 128, rk, 32, 4, 4))]
     else:
         # Dense: 2D operands may carry unbatched 5-D SFs (the kernel prepends
         # the trivial batch mode at trace time) or single-batch 6-D ones.
         l = A.shape[0] if A.ndim == 3 else 1
+        a_m = A.shape[-1] if a_kn else A.shape[-2]
         n = B.shape[-1] if b_kn else B.shape[-2]
         shapes = []
-        for name, SF, mn in (("SFA", SFA, A.shape[-2]), ("SFB", SFB, n)):
+        for name, SF, mn in (("SFA", SFA, a_m), ("SFB", SFB, n)):
             core = ((mn + 127) // 128, rk, 32, 4, 4)
             if SF.ndim == 5:
                 assert A.ndim == 2, (
@@ -221,33 +239,6 @@ def validate_blockscaled_sf(
             f"got {SF.stride()[-3:]}"
         )
     return sf_dtype, sf_vec_size
-
-
-def get_major(t, dim0, dim1):
-    """Major of the trailing two logical dims: (l, x, y) or (x, y) — batch first.
-
-    Equivalent to the old ``stride(1) == 1`` check on a (x, y, l)-permuted
-    view: batched tensors now stay (l, x, y) on the host (the kernel rotates
-    them at trace time, see GemmBase.permute_batch_last), and for the 2D
-    varlen-flattened case ``stride(-1)`` is the same ``stride(1)``.
-    """
-    return dim1 if t.stride(-1) == 1 else dim0
-
-
-def get_majors(A, B, D, C):
-    a_major = get_major(A, "m", "k")
-    b_major = get_major(B, "n", "k")
-    d_major = get_major(D, "m", "n")
-    c_major = get_major(C, "m", "n") if C is not None else None
-    return a_major, b_major, d_major, c_major
-
-
-def get_dtypes(A, B, D, C):
-    a_dtype = torch2cute_dtype_map[A.dtype]
-    b_dtype = torch2cute_dtype_map[B.dtype]
-    d_dtype = torch2cute_dtype_map[D.dtype]
-    c_dtype = torch2cute_dtype_map[C.dtype] if C is not None else None
-    return a_dtype, b_dtype, d_dtype, c_dtype
 
 
 def make_scheduler_args(
@@ -284,7 +275,9 @@ def make_fake_scheduler_args(has_semaphore, has_batch_idx_permute, l_sym, has_ag
         max_active_clusters=Int32(1),
         max_swizzle_size=Int32(8),
         tile_count_semaphore=(
-            make_ptr(Int32, 0, cute.AddressSpace.gmem, assumed_align=4) if has_semaphore else None
+            make_ptr(Int32, 0, cutlass.AddressSpace.gmem, assumed_align=4)
+            if has_semaphore
+            else None
         ),
         ag=(
             AgSchedulerArguments(
@@ -301,55 +294,31 @@ def make_fake_scheduler_args(has_semaphore, has_batch_idx_permute, l_sym, has_ag
             else None
         ),
         batch_idx_permute=(
-            fake_tensor(Int32, (l_sym,), leading_dim=0, divisibility=4)
-            if has_batch_idx_permute
-            else None
+            fake_tensor(Int32, (l_sym,), leading_dim=None) if has_batch_idx_permute else None
         ),
     )
 
 
-def make_varlen_args(cu_seqlens_m, cu_seqlens_k, A_idx, cu_tiles_m=None):
+def make_varlen_args(cu_seqlens_m, cu_seqlens_k, A_idx):
     if cu_seqlens_m is None and cu_seqlens_k is None:
         return None
     return VarlenArguments(
         mCuSeqlensM=cu_seqlens_m,
         mCuSeqlensK=cu_seqlens_k,
         mAIdx=A_idx,
-        mCuTilesM=cu_tiles_m,
     )
 
 
-def compute_cu_tiles_m(cu_seqlens_m, tile_m_cta):
-    """Per-sequence M-tile prefix for varlen M-fold reduce sinks:
-    cumsum of ceil(seqlen / tile_m_cta), zero-padded, (num_seqs + 1,) int32.
-    Device-only ops (graph-safe); recomputed per launch from the live
-    cu_seqlens values."""
-    import torch
-
-    seqlens = cu_seqlens_m[1:] - cu_seqlens_m[:-1]
-    tiles = torch.div(seqlens + (tile_m_cta - 1), tile_m_cta, rounding_mode="floor")
-    return torch.cat([tiles.new_zeros(1), tiles.cumsum(0, dtype=torch.int32)])
-
-
-def make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len, has_cu_tiles_m=False):
+def make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len):
     if not varlen_m and not varlen_k:
         return None
+    # Sequence offsets are scalar-indexed; the gather kernel reinterprets A_idx as dense.
     num_seqlens = cute.sym_int()
     return VarlenArguments(
-        mCuSeqlensM=(
-            fake_tensor(Int32, (num_seqlens,), leading_dim=0, divisibility=4) if varlen_m else None
-        ),
-        mCuSeqlensK=(
-            fake_tensor(Int32, (num_seqlens,), leading_dim=0, divisibility=4) if varlen_k else None
-        ),
+        mCuSeqlensM=fake_tensor(Int32, (num_seqlens,), leading_dim=None) if varlen_m else None,
+        mCuSeqlensK=fake_tensor(Int32, (num_seqlens,), leading_dim=None) if varlen_k else None,
         mAIdx=(
             fake_tensor(Int32, (aidx_len,), leading_dim=0, divisibility=4) if gather_A else None
-        ),
-        # cu_tiles_m has num_seqs + 1 entries, same as cu_seqlens_m — share the sym.
-        mCuTilesM=(
-            fake_tensor(Int32, (num_seqlens,), leading_dim=0, divisibility=4)
-            if has_cu_tiles_m
-            else None
         ),
     )
 
@@ -403,50 +372,34 @@ def make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len, has_cu_tiles_m
 #    static scheduler template, FFI). ~8us of that is the FFI + cudaLaunch
 #    floor; everything else is ~1-2us items.
 #
-# Deliberate deviations / rejected alternatives (do not revisit):
-#  * The execute helper re-derives routing flags (b_kn/dense_2d/swap) per call
-#    (~0.5us) instead of storing them in the plan: one routing body shared by
-#    the cold and warm paths means the two can never drift. Threading flags
-#    through return chains was tried on paper and costs more than it saves.
+# Deliberate design rules (do not revisit):
 #  * Views cannot be cached (they freeze data pointers) — don't try.
 #  * Per-call EpilogueArguments construction is REQUIRED (it carries pointers);
 #    only an all-absent epilogue may cache a static instance (epi_static).
 #  * Per-call torch.zeros/empty scratch (split-K, SM90 semaphore) is the
 #    stream-correct design for free (the caching allocator is stream-aware).
-#    Plan-owned scratch would need kernel self-reset protocols + per-stream
-#    slabs; that is the (deferred) CUDA-graphs prerequisite, not a cleanup.
-#  * An explicit zero-key handle API ("plan = gemm.plan(...); plan(...)") was
-#    rejected as user-hostile; implicit metadata keys are the contract.
-#
-# The helpers below rely only on the common plan field names (compiled_fn,
-# is_sm100_family, max_active_clusters, max_swizzle_size,
-# scheduler_uses_semaphore, scheduler_static), so each entry point defines its
-# own plan NamedTuple with whatever extra fields it needs.
+#  * Every dispatch entry point shares GemmEpiPlan / _compile_gemm_epi /
+#    run_gemm_epi_plan in quack.gemm_runtime.host; interface-level caches
+#    (_DefaultGemmMod._call_cache, EpiMod._call_cache, EpiPlan) compose over GemmEpiPlan.
 # ---------------------------------------------------------------------------
 
 
 def tensor_key(t):
     """Metadata key of one tensor for the plan cache: everything a plan build
-    reads from it except the data pointer."""
-    return (t.dtype, tuple(t.shape), t.stride()) if t is not None else None
+    reads from it except the data pointer (torch.Size is already an immutable
+    tuple subclass with C-level hash/eq)."""
+    return (t.dtype, t.shape, t.stride()) if t is not None else None
 
 
 def scalar_mode(scalar, neutral=1.0):
     """Compile-time mode of an epilogue scalar: 0 = absent (neutral value, the
     epilogue op is compiled out), 1 = host constant, 2 = device pointer. Part
     of every plan key — the modes select different compiled epilogues."""
-    return 2 if isinstance(scalar, torch.Tensor) else (1 if scalar != neutral else 0)
-
-
-def scalar_arg(scalar, mode, dtype=Float32):
-    """Per-call epilogue scalar matching the compiled signature: mode 0 = absent,
-    1 = host constant, 2 = device pointer."""
-    if mode == 0:
-        return None
-    elif mode == 1:
-        return dtype(scalar)
-    else:
-        return scalar.data_ptr()
+    if isinstance(scalar, torch.Tensor):
+        return 2
+    if isinstance(scalar, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+        return 1
+    return 1 if scalar != neutral else 0
 
 
 def validate_ag_geometry(A, ag_args, tile_M, cluster_M):
@@ -539,19 +492,18 @@ def make_fake_gemm_tensors(
     appends a trivial batch mode at trace time (GemmBase.permute_batch_last),
     so hosts pass unbatched torch tensors without .unsqueeze() views.
     ``b_kn`` builds mB as (l, k, n) / (k, n) — B crosses the boundary in the
-    caller's (K, N) orientation and the kernel transposes it to (n, k, l) at
-    trace time (GemmBase.rotate_batch_last), saving a .mT view. Supported for
-    dense and varlen_m (B is batched rank-3 there, so the same trace-time
-    select applies); varlen_k keeps the host relabel (its B is the rank-2
-    flattened operand, outside rotate_batch_last's transpose path).
+    caller's (K, N) orientation and the kernel transposes it to (n, k[, l]) at
+    trace time (GemmBase.rotate_batch_last), saving a .mT view across dense,
+    varlen_m, and rank-2 varlen_k.
     ``a/b_mma_dtype``: blockscaled MMA element types when they differ from the
     storage dtypes - a width-6 MMA dtype marks a packed-fp6 operand whose
     storage tensor is raw bytes.
     """
     assert batched or not (varlen_m or varlen_k), "varlen operands are 2D already"
-    assert not (b_kn and varlen_k), "b_kn does not support varlen_k"
-    assert not (swap_ab and (varlen_m or varlen_k or b_kn)), "swap_ab: dense, b_kn folded in"
-    assert packed_cd is None or (not swap_ab and not varlen_k), "packed_cd: dense/varlen_m only"
+    assert not (swap_ab and (varlen_m or gather_A or b_kn)), (
+        "swap_ab: dense or non-gather varlen_k, b_kn folded in"
+    )
+    assert packed_cd is None or not swap_ab, "packed_cd: non-swapped only"
     assert packed_cd != "m" or not varlen_m, "varlen packed C/D is n-major"
     a_leading = 1 if a_major == "k" else 0
     b_leading = 1 if b_major == "k" else 0
@@ -608,11 +560,24 @@ def make_fake_gemm_tensors(
     elif varlen_k:
         # k is total_k in this case: the flattened K dimension of A/B
         k = cute.sym_int()
+        if swap_ab:
+            # Swap-at-trace (dims are KERNEL m/n; m = caller n). Slot-A is
+            # caller's (total_k, m_k) B crossing natively -> a_transposed;
+            # slot-B is caller's (n_k, total_k) A; D/C cross (l, n_k, m_k) -> cd_transposed.
+            mA = fake_batched(a_dtype, k, m, None, 1 - a_leading, div_a)
+            mB = fake_batched(b_dtype, n, k, None, b_leading, div_b)
+            mD = fake_batched(d_dtype, n, m, l, 1 - d_leading, div_d)
+            mC = fake_batched(c_dtype, n, m, l, 1 - c_leading, div_c)
+            return mA, mB, mD, mC, m, n, k, l
         a_k = cute.sym_int() if gather_A else k
         mA = fake_batched(a_dtype, m, a_k, None, a_leading, div_a)
-        mB = fake_batched(b_dtype, n, k, None, b_leading, div_b)
-        mD = fake_batched(d_dtype, m, n, l, d_leading, div_d)
-        mC = fake_batched(c_dtype, m, n, l, c_leading, div_c)
+        if b_kn:
+            mB = fake_batched(b_dtype, k, n, None, 1 - b_leading, div_b)
+        else:
+            mB = fake_batched(b_dtype, n, k, None, b_leading, div_b)
+        dc_x, dc_y = (m, pd) if packed_cd == "n" else (pd, n) if packed_cd == "m" else (m, n)
+        mD = fake_batched(d_dtype, dc_x, dc_y, l, d_leading, div_d)
+        mC = fake_batched(c_dtype, dc_x, dc_y, l, c_leading, div_c)
     else:
         bl = l if batched else None
         if swap_ab:

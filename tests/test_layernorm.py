@@ -1,14 +1,22 @@
 # tests/test_layernorm.py
 
+import math
+
 import pytest
 import torch
 
+from quack.cute_dsl_utils import get_device_capacity
 from quack.rmsnorm import (
     layernorm_bwd,
     layernorm_fwd,
     layernorm_mean_ref,
     layernorm_ref,
     layernorm_rstd_ref,
+)
+from quack.rmsnorm_config import (
+    RmsNormBwdConfig,
+    RmsNormFwdConfig,
+    _max_dynamic_smem_bytes,
 )
 
 # (atol, rtol) per dtype: fwd is a single normalization, bwd chains two
@@ -42,23 +50,53 @@ def test_layernorm_forward_backward(M, N, input_dtype, eps, has_bias):
     training step would. Where the bwd kernel doesn't support the shape, the
     fwd is still validated (skip_bwd), mirroring test_rmsnorm_forward_backward.
     """
+    # Skip shapes that exceed per-CTA opt-in dynamic SMEM on lower-SMEM / smaller-cluster GPUs.
+    # For the power-of-2 N grid above (all N <= 262144 fit on SM90/SM100 227 KB, max cluster 16):
+    # - SM120 (99 KB, max cluster 8): skips fwd for N > 131072 (fp32); skips bwd for
+    #   N > 131072 (bf16/fp16) and N > 65536 (fp32).
+    # - SM80 (163 KB, no clusters): skips fwd for N > 65536 (bf16/fp16) / N > 32768 (fp32);
+    #   skips bwd for N > 32768 (bf16/fp16) / N > 16384 (fp32).
+    # - SM86/SM89 (99 KB, no clusters): skips fwd for N > 32768 (bf16/fp16) / N > 16384 (fp32);
+    #   skips bwd for N > 16384 (bf16/fp16) / N > 8192 (fp32).
     device = "cuda"
-    skip_bwd = N > 128 * 1024 and input_dtype == torch.float32  # bwd: not enough smem for fp32
-    major, _ = torch.cuda.get_device_capability()
-    if major == 12:
-        # SM12x 99 KB SMEM: fwd holds input tile in smem; fp32 exceeds when N/cluster_n > ~25K
-        fwd_smem_n_limit = 131072 if input_dtype == torch.float32 else 262144
-        if N > fwd_smem_n_limit:
-            pytest.skip("SM12x: exceeds 99 KB SMEM")
-        # bwd double-buffers x and dout tiles, so its limit is tighter; run fwd-only above it.
-        bwd_smem_n_limit = 32768 if input_dtype == torch.float32 else 65536
-        skip_bwd = skip_bwd or N > bwd_smem_n_limit
+    major, _ = get_device_capacity()
+    cap = _max_dynamic_smem_bytes()
+    x_bits = input_dtype.itemsize * 8
+    vecsize = math.gcd(N, 128 // max(x_bits, 32))  # weight is fp32
+    fwd_cfg = RmsNormFwdConfig.from_analytical_heuristic(
+        N, x_bits, is_layernorm=True, vecsize=vecsize
+    )
+    if (
+        cap
+        and fwd_cfg.smem_bytes(N, x_bits, vecsize=vecsize, arch_major=major, is_layernorm=True)
+        > cap
+    ):
+        pytest.skip(f"sm_{major}x: fwd exceeds {cap} B opt-in SMEM")
+    bwd_cfg = RmsNormBwdConfig.from_analytical_heuristic(
+        N,
+        x_bits,
+        x_bits,
+        T_hint=M,
+        num_acc=1 + int(has_bias),
+        vecsize=vecsize,
+        is_layernorm=True,
+    )
+    skip_bwd = bool(
+        cap
+        and bwd_cfg.smem_bytes(
+            N, x_bits, x_bits, vecsize=vecsize, arch_major=major, is_layernorm=True
+        )
+        > cap
+    )
 
     fwd_atol, fwd_rtol = TOLERANCES_FWD[input_dtype]
     bwd_atol, bwd_rtol = TOLERANCES_BWD[input_dtype]
 
     torch.random.manual_seed(0)
-    x = torch.randn(M, N, device=device, dtype=input_dtype)
+    # Per-row scale and shift: rstd and mean differ per row and are far from 1 and 0, so bwd
+    # bugs in how they enter dx/dw (wrong row, uncentered x_hat) are not hidden.
+    row = lambda lo, hi: torch.empty(M, 1, device=device).uniform_(lo, hi)
+    x = (torch.randn(M, N, device=device) * row(1, 4) + row(-2, 2)).to(input_dtype)
     weight = torch.randn(N, device=device, dtype=torch.float32)
 
     # fp32 ground truth: same (dtype-rounded) inputs, all math in fp32.
@@ -69,7 +107,12 @@ def test_layernorm_forward_backward(M, N, input_dtype, eps, has_bias):
 
     out, rstd, mean = layernorm_fwd(x, weight, eps=eps, return_rstd=True, return_mean=True)
     if not skip_bwd:
-        dout = torch.randn_like(x)
+        # +-0.5 x (out + w) = +-0.5 x w * (1 + x_hat) per row makes both correction terms,
+        # mean(x_hat * w * dout) and mean(w * dout), O(1); with independent randn they are
+        # O(1/sqrt(N)) and dropping one passes the bf16/fp16 tolerances for large N.
+        sign = torch.randn(M, 1, device=device).sign()
+        dout = torch.randn(M, N, device=device) + 0.5 * sign * (out_ref.detach() + weight)
+        dout = dout.to(input_dtype)
         dx, dw, db = layernorm_bwd(x, weight, dout, rstd, mean, has_bias=has_bias)
         out_ref.backward(dout.float())
 
@@ -154,16 +197,17 @@ def test_layernorm_input_validation():
     x = torch.randn(32, 1024, device=device, dtype=torch.float16)
     weight_wrong = torch.randn(512, device=device, dtype=torch.float32)
 
-    with pytest.raises(ValueError, match="Mismatched mW.shape[0]*"):
+    with pytest.raises(
+        ValueError, match=r"no kernel for x: float16\[32, 1024\].* weight: float32\[512\]"
+    ):
         layernorm_fwd(x, weight_wrong)
 
     # Test CPU tensors (should fail)
     x_cpu = torch.randn(32, 1024, dtype=torch.float16)
     weight_cpu = torch.randn(1024, dtype=torch.float32)
 
-    # Eager calls bypass the torch.library dispatcher, so TVM-FFI performs the
-    # device validation directly.
-    with pytest.raises(ValueError, match="expected device_type=cuda"):
+    # The dispatch key describes CUDA tensors only: there is no kernel for these.
+    with pytest.raises(ValueError, match=r"no kernel for x: float16\[32, 1024\] on cpu"):
         layernorm_fwd(x_cpu, weight_cpu)
 
     # Test unsupported dtype

@@ -5,14 +5,27 @@ norm_gelu case additionally against the hand-written GemmNormAct kernel — the
 fn frontend must produce the same math the mixin produces.
 """
 
+import contextlib
+import dataclasses
+import functools
+
 import pytest
-from quack.epilogue.ops import ColVecReduce, OnlineLSEReduce, RowVecReduce, Scalar, TileLoad
+from quack.epilogue.ops import (
+    ColVecLoad,
+    ColVecReduce,
+    ColVecReduceExclude,
+    OnlineLSEReduce,
+    RowVecReduce,
+    Scalar,
+    ScalarReduce,
+    TileLoad,
+    TileStore,
+)
 from quack.epilogue.frontend import gemm_epilogue, pack, unpack
-from quack.gemm_config import cta_tile_shape_m
-from quack.gemm_runtime.host import resolve_gemm_class
+from quack.gemm_config import GemmConfig, cta_tile_shape_m
 import math
-import pickle
 import torch
+import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32
 from quack.epilogue.library import (
@@ -34,9 +47,10 @@ from quack.epilogue.rotary import (
     rope_posfreq_scaled_epi,
     rope_table_epi,
     rope_table_ldg_epi,
+    rotary_cos_sin_load,
     xpos_posfreq_epi,
 )
-from quack.activation import dswiglu_oai_tanh
+from quack.activation import dswiglu_oai_tanh, swiglu
 from quack.epilogue.library import (
     amax_epi,
     dgelu_dbias_mod,
@@ -66,15 +80,48 @@ from quack.epilogue.library import (
     rms_partial_epi,
     rope_epi,
     rstd_swiglu_epi,
+    scaled_mm,
     scaled_residual,
     swiglu_mod,
 )
+
+from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
+
+# SM120 has no TMA multicast, so its GEMM takes only 1x1 clusters. QUACK_ARCH-aware: the
+# H100 CI leg with QUACK_ARCH=120 builds the SM120 kernel too.
+_SM120 = torch.cuda.is_available() and get_device_capacity(torch.device("cuda"))[0] == 12
+_CLUSTER_M = 1 if _SM120 else 2  # cluster_M for these tests: 2, or 1 on SM120
+_needs_multicast = pytest.mark.skipif(_SM120, reason="SM120 has no TMA multicast (1x1 clusters)")
 
 
 def _rel_check(out, ref, name, tol=2e-2):
     err = (out.float() - ref).abs().max().item()
     scale = ref.abs().max().item()
     assert err < tol * scale + 1e-2, f"{name}: err {err} vs scale {scale}"
+
+
+def test_rowwise_fp8_scaled_mm():
+    # M == N so the scale axes must come from the epilogue, not shape inference.
+    m = n = 256
+    k = 512
+    torch.manual_seed(0)
+    a = (torch.randn(m, k, device="cuda") / math.sqrt(k)).to(torch.float8_e4m3fn)
+    w = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
+    sa = torch.rand(m, device="cuda") + 0.5
+    sb = torch.rand(n, device="cuda") + 0.5
+
+    # Dequantize the actual FP8 operands before the reference matmul.
+    ref = (a.float() * sa[:, None]) @ (w.float() * sb[:, None]).T
+    for sa_arg, sb_arg in ((sa, sb), (sa[None, :], sb[None, :])):
+        out = scaled_mm(a, w.T, sa=sa_arg, sb=sb_arg, out_dtype=torch.bfloat16, tuned=False)
+        torch.testing.assert_close(out["D"], ref.bfloat16(), atol=1e-3, rtol=8e-3)
+    out_c = torch.compile(
+        lambda x, wt, s_a, s_b: scaled_mm(
+            x, wt, sa=s_a, sb=s_b, out_dtype=torch.bfloat16, tuned=False
+        )["D"],
+        fullgraph=True,
+    )(a, w.T, sa, sb)
+    torch.testing.assert_close(out_c, ref.bfloat16(), atol=1e-3, rtol=8e-3)
 
 
 def _cache_config_epi_fn(acc):
@@ -87,47 +134,556 @@ _cache_max_mod = gemm_epilogue(reduces={"stat": ColVecReduce("stat", combine="ma
 )
 
 
-def test_epi_mod_semantic_cache_key_and_resolver():
-    """Static op config changes identity; a pickled class recipe remints locally."""
+def test_compile_calls_a_sink_mod_bound_in_the_callers_module():
+    """``torch.compile`` of a function that lives in the module of the sink mod it calls
+    (``_cache_add_mod`` here: bound under a name that is not its fn's, so the mod's import
+    name is found by searching this module's globals). A sink fixes the config while the
+    call is traced, which leaves one of Dynamo's trace constants in those same globals:
+    the search must not run under the trace, where reading them back raised
+    ``NameError: name 'default_config' is not defined``."""
+    torch.manual_seed(0)
+    m, n, k = 96, 256, 128
+    a = (torch.randn(m, k, device="cuda") / math.sqrt(k)).bfloat16()
+    b = torch.randn(k, n, device="cuda").bfloat16()
+    fn = lambda x, y: tuple(_cache_add_mod(x, y, tuned=False)[key] for key in ("D", "stat"))  # noqa: E731
+    assert _cache_add_mod._module_locator() == (__name__, "_cache_add_mod")
+    d_c, stat_c = torch.compile(fn, fullgraph=True)(a, b)
+    d_e, stat_e = fn(a, b)
+    ref = a.float() @ b.float()
+    assert torch.equal(d_c, d_e)
+    torch.testing.assert_close(stat_c, stat_e, atol=1e-4, rtol=1e-5)
+    torch.testing.assert_close(d_c.float(), ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(stat_c, ref.sum(dim=-1), atol=5e-2, rtol=1e-2)
+
+
+@cute.jit
+def _trace_state_probe(x, doubled: bool):
+    if cutlass.const_expr(doubled):
+        x = x * 2
+    return x
+
+
+def test_semantic_key_is_independent_of_trace_state():
+    """A function's fingerprint must not depend on whether this process has
+    traced it yet. The DSL swaps a traced ``@cute.jit`` function for a
+    rewritten one that starts at the ``def`` line, so ``inspect.getsource``
+    stops returning the decorator lines: a mod built after the trace then had
+    a different digest from one built before it. Seen as a kernel recompiled
+    on the second run of a warm cache, and as a digest mismatch when an
+    async-compile worker rebuilt a mod it had already traced a helper of."""
+    import inspect
+
+    from quack.gemm_runtime.identity import function_semantic_key
+    from quack.testing.trace import run_traced
+
+    first_line = lambda: inspect.unwrap(_trace_state_probe).__code__.co_firstlineno  # noqa: E731
+    before, line_before = function_semantic_key(_trace_state_probe), first_line()
+    run_traced(lambda: _trace_state_probe(Int32(3), True))
+    if first_line() == line_before:
+        pytest.skip("this DSL version does not swap in a rewritten function on trace")
+    assert function_semantic_key(_trace_state_probe) == before
+
+
+def _mul_by(k):
+    def mul(x):
+        return x * k
+
+    return mul
+
+
+def test_semantic_key_tells_sibling_closures_apart():
+    """Two closures of one factory share a module and a qualname and differ
+    in what they captured. A fn that uses two of them must change identity
+    when either changes: the cycle guard used to go by name, so the second
+    one was recorded as a back-reference and its capture never read."""
+    from quack.gemm_runtime.identity import function_semantic_key
+
+    def build(a, b):
+        left, right = _mul_by(a), _mul_by(b)
+
+        def epi(acc):
+            return {"D": left(acc) + right(acc)}
+
+        return epi
+
+    assert function_semantic_key(build(2, 3)) != function_semantic_key(build(2, 5))
+    assert function_semantic_key(build(2, 3)) == function_semantic_key(build(2, 3))
+
+
+_TOOLCHAIN_DECORATOR_SRC = """
+import functools, threading
+_lock = threading.RLock()
+
+def jit(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _lock:
+            return fn(*args, **kwargs)
+    return wrapper
+
+def jit_default_lock(fn):
+    @functools.wraps(fn)
+    def wrapper(x, _lock=_lock, *, _kw_lock=_lock):
+        with _lock:
+            with _kw_lock:
+                return fn(x)
+    return wrapper
+
+class JitCallable:
+    def __init__(self, fn):
+        self._lock = _lock
+        functools.update_wrapper(self, fn)
+
+    def __call__(self, *args, **kwargs):
+        with self._lock:
+            return self.__wrapped__(*args, **kwargs)
+
+class JitNoUpdate:
+    def __init__(self, fn):
+        self._lock = _lock
+        self.__wrapped__ = fn
+
+    def __call__(self, *args, **kwargs):
+        with self._lock:
+            return self.__wrapped__(*args, **kwargs)
+"""
+
+
+def _scaled_by(k):
+    def decorate(fn):
+        @functools.wraps(fn)
+        def wrapper(*args):
+            return fn(*args) * k
+
+        return wrapper
+
+    return decorate
+
+
+class _ScaleInstance:
+    def __init__(self, fn, k):
+        self.k = k
+        functools.update_wrapper(self, fn)
+
+    def __call__(self, x):
+        return self.__wrapped__(x) * self.k
+
+
+def _plus_one(x):
+    return x + 1
+
+
+@dataclasses.dataclass
+class _ScaleWhileCalled(contextlib.ContextDecorator):
+    k: float
+
+    def __enter__(self):
+        return None
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _make_toolchain_decorators():
+    ns = {"__name__": "cutlass._quack_semantic_key_probe"}
+    exec(_TOOLCHAIN_DECORATOR_SRC, ns)
+    return ns["jit"], ns["jit_default_lock"], ns["JitCallable"], ns["JitNoUpdate"]
+
+
+def test_semantic_key_skips_toolchain_wrapper_state(tmp_path, monkeypatch):
+    """Bare toolchain decorator wrappers (cute.jit, dsl_user_op, stacked
+    toolchain wrappers, or callable toolchain wrapper classes) skip wrapper
+    globals/closures/defaults (e.g. RLock) and hash only the unwrapped leaf's
+    source. Sibling packages under symlinked nvidia_cutlass_dsl/dsl_packages/
+    also match while prefix-colliding directories outside it fail closed."""
+    import sys
+    import types
+
+    from quack.gemm_runtime.identity import function_semantic_key, semantic_value_key
+
+    jit, jit_default_lock, JitCallable, JitNoUpdate = _make_toolchain_decorators()
+
+    for deco in (jit, jit_default_lock, lambda f: jit(jit_default_lock(f))):
+        assert function_semantic_key(deco(_plus_one))[0] == "function"
+        assert function_semantic_key(deco(_plus_one)) == function_semantic_key(deco(_plus_one))
+        assert deco(_plus_one)(1) == 2
+
+    wrapped_callable = JitCallable(_plus_one)
+    assert wrapped_callable(1) == 2
+    assert semantic_value_key(wrapped_callable, set())[0] == "function"
+    assert semantic_value_key(wrapped_callable, set()) == semantic_value_key(
+        JitCallable(_plus_one), set()
+    )
+
+    ext_a, ext_b = {"__name__": "cutlass._probe_a"}, {"__name__": "cutlass._probe_b"}
+    exec("def fn(x): return x", ext_a)
+    exec("def fn(x): return x", ext_b)
+    assert semantic_value_key(JitNoUpdate(ext_a["fn"]), set()) != semantic_value_key(
+        JitNoUpdate(ext_b["fn"]), set()
+    )
+
+    # Sibling package under symlinked nvidia_cutlass_dsl/dsl_packages/ matches;
+    # a prefix-similar sibling directory outside dsl_packages/ fails closed.
+    real_root = tmp_path / "real" / "nvidia_cutlass_dsl" / "dsl_packages"
+    fake_cutlass_init = real_root / "cutlass" / "__init__.py"
+    fake_sibling_file = real_root / "future_dsl_pkg" / "deco.py"
+    outside_file = tmp_path / "real" / "nvidia_cutlass_dsl" / "dsl_packages_other" / "deco.py"
+    for path in (fake_cutlass_init, fake_sibling_file, outside_file):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    fake_cutlass_init.write_text("")
+    fake_sibling_file.write_text(_TOOLCHAIN_DECORATOR_SRC)
+    outside_file.write_text(_TOOLCHAIN_DECORATOR_SRC)
+    link_root = tmp_path / "link_dsl"
+    link_root.symlink_to(tmp_path / "real" / "nvidia_cutlass_dsl")
+
+    sibling_ns = {"__name__": "future_dsl_pkg.deco", "__file__": str(fake_sibling_file)}
+    exec(compile(_TOOLCHAIN_DECORATOR_SRC, str(fake_sibling_file), "exec"), sibling_ns)
+    outside_ns = {"__name__": "outside_pkg.deco", "__file__": str(outside_file)}
+    exec(compile(_TOOLCHAIN_DECORATOR_SRC, str(outside_file), "exec"), outside_ns)
+
+    fake_cutlass_mod = types.ModuleType("cutlass")
+    fake_cutlass_mod.__file__ = str(link_root / "dsl_packages" / "cutlass" / "__init__.py")
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "cutlass", fake_cutlass_mod)
+        assert function_semantic_key(sibling_ns["jit"](_plus_one))[0] == "function"
+        with pytest.raises(TypeError, match="no fail-closed semantic key"):
+            function_semantic_key(outside_ns["jit"](_plus_one))
+
+
+def test_semantic_key_rejects_custom_wrappers_and_keys_receivers():
+    """Custom decorator wrappers (@functools.wraps, ContextDecorator,
+    @lru_cache, non-toolchain callable instances), wrapped bound methods, and
+    malformed __wrapped__ cycles fail closed, while plain bound methods with
+    keyable receivers and C-builtin bound methods preserve receiver identity."""
+    from cutlass.cute.runtime import from_dlpack
+
+    from quack.gemm_runtime.identity import function_semantic_key, semantic_value_key
+
+    jit, _, JitCallable, _ = _make_toolchain_decorators()
+
+    @dataclasses.dataclass
+    class _DataclassWrap:
+        k: float
+
+        def __call__(self, x):
+            return self.__wrapped__(x) * self.k
+
+    @functools.lru_cache(maxsize=None)
+    def _cached(x):
+        return x + 1
+
+    # Custom decorators (including above or below @cute.jit, above externs),
+    # non-DSL library decorators (torch.no_grad/enable_grad), ContextDecorator,
+    # @lru_cache, and non-toolchain callable wrappers all fail closed.
+    for bad in (
+        _scaled_by(2.0)(_plus_one),
+        _scaled_by(2.0)(jit(_plus_one)),
+        jit(_scaled_by(2.0)(_plus_one)),
+        _scaled_by(2.0)(from_dlpack),
+        torch.no_grad()(_plus_one),
+        torch.enable_grad()(_plus_one),
+        _ScaleWhileCalled(2.0)(_plus_one),
+        _ScaleWhileCalled(2.0)(jit(_plus_one)),
+        _ScaleInstance(_plus_one, 2.0),
+        functools.update_wrapper(_DataclassWrap(2.0), _plus_one),
+        _cached,
+    ):
+        with pytest.raises(TypeError, match="no fail-closed semantic key"):
+            semantic_value_key(bad, set())
+
+    # Stateful callable instances in extern packages (e.g. torch.nn.Module)
+    # fail closed both directly and as leaves under a DSL wrapper.
+    for bad_callable in (torch.nn.LeakyReLU(0.1), JitCallable(torch.nn.LeakyReLU(0.1))):
+        with pytest.raises(TypeError, match="cannot fingerprint epilogue callable"):
+            function_semantic_key(bad_callable)
+
+    # Open PEP 420 namespaces like `nvidia` are not blanket-extern.
+    nv_factory = {"__name__": "nvidia.downstream_probe"}
+    exec("def make(k):\n    def f(x): return x * k\n    return f\n", nv_factory)
+    assert function_semantic_key(nv_factory["make"](2.0)) != function_semantic_key(
+        nv_factory["make"](3.0)
+    )
+
+    # Malformed __wrapped__ cycles fail closed.
+    def _cyc_a(x):
+        return x
+
+    def _cyc_b(x):
+        return x
+
+    _cyc_a.__wrapped__ = _cyc_b
+    _cyc_b.__wrapped__ = _cyc_a
+    with pytest.raises(TypeError, match="cyclic __wrapped__"):
+        function_semantic_key(_cyc_a)
+
+    # Plain bound methods key their receiver fail-closed; wrapped bound methods
+    # (both wrap-after-bind and bind-after-decoration) fail closed; C-builtin
+    # bound methods distinguish receivers; a stray __self__ on a plain function
+    # does not recurse infinitely.
+    @dataclasses.dataclass
+    class _Op:
+        k: float
+
+        def f(self, x):
+            return self.k * x
+
+        @jit
+        def jit_f(self, x):
+            return self.k * x
+
+    class _UnkeyableOp:
+        def __init__(self, k):
+            self.k = k
+
+        def f(self, x):
+            return self.k * x
+
+    assert function_semantic_key(_Op(2.0).f) != function_semantic_key(_Op(3.0).f)
+    assert function_semantic_key(_Op(2.0).f) == function_semantic_key(_Op(2.0).f)
+    assert semantic_value_key(_Op(2.0).f, set()) != semantic_value_key(_Op(3.0).f, set())
+    with pytest.raises(TypeError, match="no fail-closed semantic key"):
+        function_semantic_key(_UnkeyableOp(2.0).f)
+
+    for bad_wrapped in (
+        _Op(2.0).jit_f,
+        jit(_Op(2.0).f),
+        JitCallable(_Op(2.0).f),
+        jit((2).__mul__),
+        JitCallable((2).__mul__),
+        JitCallable({1: 2}.get),
+    ):
+        with pytest.raises(TypeError, match="no fail-closed semantic key"):
+            semantic_value_key(bad_wrapped, set())
+        with pytest.raises(TypeError, match="no fail-closed semantic key"):
+            function_semantic_key(bad_wrapped)
+
+    # A plain function carrying a non-module __self__ attribute fails closed
+    # instead of silently ignoring __self__ or recursing infinitely.
+    def _make_stray_self(k):
+        def f(x):
+            return x * f.__self__
+
+        f.__self__ = k
+        return f
+
+    assert _make_stray_self(2)(4) == 8 and _make_stray_self(3)(4) == 12
+    with pytest.raises(TypeError, match="no fail-closed semantic key"):
+        function_semantic_key(_make_stray_self(2))
+    with pytest.raises(TypeError, match="no fail-closed semantic key"):
+        semantic_value_key(_make_stray_self(2), set())
+
+    assert semantic_value_key((2).__mul__, set()) != semantic_value_key((3).__mul__, set())
+    assert semantic_value_key({1: 2}.get, set()) != semantic_value_key({1: 3}.get, set())
+
+
+def test_semantic_key_graph_invariants():
+    """Recursive helpers stay disambiguated and order-invariant, unscanned
+    toolchain leaves do not suppress sibling scans, strong-ref memo prevents
+    address reuse, bytecode fallback distinguishes calling conventions, and
+    shared DAGs stay compact."""
+    from quack.gemm_runtime.identity import function_semantic_key, semantic_value_key
+
+    _, _, JitCallable, _ = _make_toolchain_decorators()
+
+    # Unscanned leaf under a toolchain wrapper must not suppress sibling scans.
+    def _make_shared_leaf(k):
+        def b_plain(x):
+            return x * k
+
+        a_decorated = JitCallable(b_plain)
+
+        def epilogue(x):
+            return a_decorated(x) + b_plain(x)
+
+        return epilogue
+
+    assert function_semantic_key(_make_shared_leaf(2.0)) != function_semantic_key(
+        _make_shared_leaf(3.0)
+    )
+
+    # Fallback bytecode fingerprint distinguishes calling conventions (*x vs x).
+    ns1, ns2 = {}, {}
+    exec("def f(x): return len(x)", ns1)
+    exec("def f(*x): return len(x)", ns2)
+    assert function_semantic_key(ns1["f"]) != function_semantic_key(ns2["f"])
+
+    # Strong refs in _memo prevent address reuse on temporary closures.
+    class _TempClosureFactor:
+        def __init__(self, k):
+            self.k = k
+
+        def __quack_semantic_key__(self):
+            k = self.k
+            return lambda x: x * k
+
+    assert semantic_value_key(
+        (_TempClosureFactor(2), _TempClosureFactor(3)), set()
+    ) != semantic_value_key((_TempClosureFactor(2), _TempClosureFactor(7)), set())
+
+    # Recursive helpers (like pexp2) work cleanly, mutually recursive dicts are
+    # insertion-order invariant, and same-qualname recursive graphs don't alias.
+    def _mut_f(x):
+        return _mut_g(x)
+
+    def _mut_g(x):
+        return _mut_f(x)
+
+    assert semantic_value_key({"f": _mut_f, "g": _mut_g}, set()) == semantic_value_key(
+        {"g": _mut_g, "f": _mut_f}, set()
+    )
+
+    def _make_rec_node(k):
+        succ = [None]
+
+        def f(n):
+            return k if n == 0 else succ[0](n - 1)
+
+        return f, succ
+
+    a1, sa1 = _make_rec_node(2)
+    b1, sb1 = _make_rec_node(3)
+    sa1[0], sb1[0] = b1, a1  # A -> B -> A
+
+    a2, sa2 = _make_rec_node(2)
+    b2, sb2 = _make_rec_node(3)
+    sa2[0], sb2[0] = b2, b2  # A -> B -> B
+
+    assert a1(2) == 2 and a2(2) == 3
+    assert function_semantic_key(a1) != function_semantic_key(a2)
+
+    @dataclasses.dataclass
+    class _Node:
+        left: object
+        right: object
+
+    cyc_node = _Node(None, None)
+    cyc_node.left = cyc_node
+    assert semantic_value_key(cyc_node, set())[0] == "dataclass"
+
+    # Shared dependency DAGs (functions and dataclasses) stay fast and compact.
+    def _build_diamond(k, depth=20):
+        fn = lambda x: x * k  # noqa: E731
+        for _ in range(depth):
+            a = b = fn
+
+            def layer(x, _a=a, _b=b):
+                return _a(x) if x > 0 else _b(x)
+
+            fn = layer
+        return fn
+
+    k2 = function_semantic_key(_build_diamond(2.0))
+    k3 = function_semantic_key(_build_diamond(3.0))
+    assert k2 != k3 and len(repr(k2)) < 512
+
+    def _build_dc_diamond(val, depth=20):
+        node = _Node(val, val)
+        for _ in range(depth):
+            node = _Node(node, node)
+        return node
+
+    dc2 = semantic_value_key(_build_dc_diamond(2), set())
+    dc3 = semantic_value_key(_build_dc_diamond(3), set())
+    assert dc2 != dc3 and len(repr(dc2)) < 512
+
+
+def test_semantic_key_reads_installed_user_code(tmp_path, monkeypatch):
+    """A downstream package installed in site-packages is user code: two
+    closures of its epilogue factory are two epilogues. Installed code used
+    to be fingerprinted by name alone, which is right only for the toolchain
+    (cutlass, torch, ...) and the standard library."""
+    import importlib
+    import sys
+
+    from cutlass.cute.runtime import from_dlpack
+
+    from quack.gemm_runtime.identity import function_semantic_key
+
+    pkg = tmp_path / "site-packages" / "quack_downstream_probe"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text(
+        "def make_scale(s):\n    def epi(acc):\n        return {'D': acc * s}\n    return epi\n"
+    )
+    monkeypatch.syspath_prepend(str(pkg.parent))
+    probe = importlib.import_module("quack_downstream_probe")
+    monkeypatch.setitem(sys.modules, "quack_downstream_probe", probe)  # removed again at teardown
+    assert function_semantic_key(probe.make_scale(0.5)) != function_semantic_key(
+        probe.make_scale(2.0)
+    )
+    assert function_semantic_key(from_dlpack)[0] == "extern_function"
+
+
+def test_epi_mod_sink_order_is_identity():
+    """Sinks are minted into the kernel's EpilogueArguments in declaration
+    order, so two mods that differ only in that order are two kernels with
+    different launch ABIs. The digest used to sort them."""
+
+    def fn(acc):
+        return {"D": acc, "lo": acc, "hi": acc}
+
+    lo, hi = ColVecReduce("lo"), ColVecReduce("hi", combine="max")
+    ab = gemm_epilogue(reduces={"lo": lo, "hi": hi})(fn)
+    ba = gemm_epilogue(reduces={"hi": hi, "lo": lo})(fn)
+    assert ab.semantic_digest != ba.semantic_digest
+    assert ab.semantic_digest == gemm_epilogue(reduces={"lo": lo, "hi": hi})(fn).semantic_digest
+
+
+def test_epi_mod_identity_is_its_content():
+    """Static op config changes a mod's identity; a by-value copy keeps it.
+    The jit cache's disk key sees the digest and not the object, so a copy
+    in another process asks for, and mints, the same kernel."""
+    import cloudpickle
+
+    from quack.cache.jit import _key_to_hash
     from quack.rounding import RoundingMode
 
     assert _cache_add_mod.semantic_digest != _cache_max_mod.semantic_digest
     # trailing (): arg_forms; trailing False: add_to_output
     mint_key = ((), 10, False, False, (), RoundingMode.RN, (), False)
-    ref = pickle.loads(pickle.dumps(_cache_add_mod._class_ref(mint_key)))
-    cls = resolve_gemm_class(ref)
+    copy = cloudpickle.loads(cloudpickle.dumps(_cache_add_mod))
+    assert copy is not _cache_add_mod and copy.semantic_digest == _cache_add_mod.semantic_digest
+    # equal by content, so the in-memory jit cache (keyed by the arguments)
+    # holds one entry and one mod per digest however often a mod is rebuilt
+    assert copy == _cache_add_mod != _cache_max_mod
+    assert {(_cache_add_mod, mint_key): "kernel"}[(copy, mint_key)] == "kernel"
+
+    def key(mod):  # shaped like _compile_gemm_epi's: (epi_mod, mint_key) first
+        return _key_to_hash(("_compile_gemm_epi", (mod, mint_key), (128, 128)))
+
+    assert key(copy) == key(_cache_add_mod) != key(_cache_max_mod)
+    cls = copy._mint(*mint_key)
     assert cls._epi_mod_class_semantic_key == (_cache_add_mod.semantic_digest, mint_key)
 
 
-def test_epi_mod_local_payload_identity_and_consumption():
-    cloudpickle = pytest.importorskip("cloudpickle")  # noqa: F841
-    from quack.cache.async_compile import PoolPayload
-    from quack.gemm_runtime.identity import LOCAL_EPI_MODS, install_epi_mod_payload
-    from quack.rounding import RoundingMode
+def test_epi_mod_ships_by_value_after_eager_call():
+    """An eager call leaves compiled launch plans in the mod's process-local
+    caches. They hold tvm-ffi functions, which do not pickle, so the copy an
+    async-compile worker receives must drop them: with one left in, the pool
+    refused the mod's next cold kernel and it compiled in-process."""
+    import cloudpickle
 
     def build():
         @gemm_epilogue()
-        def local_epi(acc):
-            return {"D": acc}
+        def local_scaled(acc, alpha):
+            return {"D": acc * alpha}
 
-        return local_epi
+        return local_scaled
 
     mod = build()
-    mint_key = ((), 10, False, False, (), RoundingMode.RN, (), False)
-    ref = mod._class_ref(mint_key)
-    payload = ref.__quack_pool_payload__()
-    assert isinstance(payload, PoolPayload)
-    assert payload.identity == mod.semantic_digest
+    torch.manual_seed(31)
+    m, n, k = 256, 384, 512
+    A = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / math.sqrt(k) * 4
+    B = torch.randn(k, n, device="cuda", dtype=torch.bfloat16) / math.sqrt(k) * 4
+    # Populate this instance's caches. The digest-keyed autotuner can hold an
+    # equal mod from an earlier async attempt and cache the plan on that one.
+    out = mod(A, B, alpha=2.0, tuned=False)["D"]
+    _rel_check(out, 2.0 * (A.float() @ B.float()), "eager")
+    assert mod._plan_cache and mod._call_cache, "precondition: the eager call cached its plan"
 
-    # Model the separate worker: it starts without the submitter's registry.
-    assert LOCAL_EPI_MODS.resolve(mod.semantic_digest) is mod  # consumes (pops)
-    with pytest.raises(ValueError, match="digest mismatch"):
-        install_epi_mod_payload("wrong-digest", payload.data)
-    assert LOCAL_EPI_MODS.resolve(mod.semantic_digest) is None
-
-    install_epi_mod_payload(payload.identity, payload.data)
-    resolve_gemm_class(ref)  # consumes the installed payload
-    assert LOCAL_EPI_MODS.resolve(mod.semantic_digest) is None
+    shipped = cloudpickle.loads(cloudpickle.dumps(mod))  # what the pool sends a worker
+    assert shipped.semantic_digest == mod.semantic_digest
+    assert not any(getattr(shipped, name) for name in mod._PROCESS_LOCAL_CACHES)
+    assert mod._plan_cache and mod._call_cache, "the submitter keeps its own caches"
 
 
 def test_epi_scalar_fixed_abi():
@@ -215,7 +771,7 @@ def test_epi_mod_norm_gelu(batched):
         epi_args=dict(rstd=rstd, weight=weight, postact=postact),
         tile_M=128,
         tile_N=256,
-        cluster_M=2,
+        cluster_M=_CLUSTER_M,
         cluster_N=1,
     )
 
@@ -241,7 +797,7 @@ def test_epi_mod_norm_gelu(batched):
             epi_args=dict(mAuxOut=postact2, mRowVecBroadcast=weight, mColVecBroadcast=rstd),
             tile_M=128,
             tile_N=256,
-            cluster_M=2,
+            cluster_M=_CLUSTER_M,
             cluster_N=1,
         )
         _rel_check(D, D2.float(), "D vs handwritten", tol=1e-3)
@@ -256,19 +812,52 @@ def async_probe_epi(acc, alpha):
     return {"D": acc * alpha}
 
 
-def test_epi_mod_async_compile(tmp_path, monkeypatch):
+def test_epi_mod_compile_key_has_one_spelling(monkeypatch):
+    """``rounding_mode`` reaches EpiMod.gemm as the enum from eager callers
+    and as a plain int from the torch custom op: one kernel, so one disk key
+    (the same check as test_gemm_compile_key_has_one_spelling, for the
+    epilogue compile path)."""
+    import quack.gemm_runtime.host as host
+    from quack.cache.jit import _key_to_hash
+    from quack.rounding import RoundingMode
+
+    class _Seen(Exception):
+        pass
+
+    keys = []
+
+    def spy(*args, **kwargs):
+        keys.append(_key_to_hash(("_compile_gemm_epi", args, tuple(sorted(kwargs.items())))))
+        raise _Seen  # the key is all we need: no compile, no launch
+
+    monkeypatch.setattr(host, "_compile_gemm_epi", spy)
+    A = torch.randn(1, 256, 256, device="cuda", dtype=torch.bfloat16)
+    B = torch.randn(1, 256, 256, device="cuda", dtype=torch.bfloat16)
+    D = torch.empty(1, 256, 256, device="cuda", dtype=torch.bfloat16)
+    for mode in (RoundingMode.RN, 0):
+        monkeypatch.setattr(async_probe_epi, "_plan_cache", {})
+        with pytest.raises(_Seen):
+            async_probe_epi.gemm(
+                A,
+                B,
+                D,
+                epi_args=dict(alpha=2.0),
+                tile_M=128,
+                tile_N=128,
+                cluster_M=1,
+                cluster_N=1,
+                rounding_mode=mode,
+            )
+    assert keys[0] == keys[1]
+
+
+def test_epi_mod_async_compile(through_pool):
     """Async-compile pool end-to-end for minted epilogue kernels: a
-    module-anchored mod resolves by import in the worker, a factory-local mod
-    ships by value (cloudpickle payload side-channel). A fresh CACHE_DIR
-    forces cold misses through the pool; the test fails if the pool was
-    bypassed (no submission) or a worker failed (in-process fallback warns)."""
-    import time
-    import warnings
+    module-level mod and one made inside a function both reach the worker by
+    value (cloudpickle). Fails if the pool was bypassed (no submission) or
+    a kernel compiled in-process (see ``through_pool``)."""
+    import cloudpickle  # noqa: F401
 
-    import quack.cache as cache_state
-    from quack.cache import async_compile
-
-    pytest.importorskip("cloudpickle")
     device = "cuda"
     torch.random.manual_seed(25)
 
@@ -284,49 +873,84 @@ def test_epi_mod_async_compile(tmp_path, monkeypatch):
     B = torch.randn((l, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
     ref = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
     cases = [
-        ("by-import", async_probe_epi, dict(alpha=2.0), 2.0 * ref),
-        ("payload", build(0.25), dict(alpha=3.0), 3.0 * ref + 0.25),
+        ("module-level", async_probe_epi, dict(alpha=2.0), 2.0 * ref),
+        ("function-local", build(0.25), dict(alpha=3.0), 3.0 * ref + 0.25),
     ]
-
-    monkeypatch.setattr(cache_state, "CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(cache_state, "CACHE_ENABLED", True)
-    with async_compile.pool_scope() as pool:
-        submitted_before = pool.n_submitted
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            for label, mod, eargs, expected in cases:
-                D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
-                deadline = time.monotonic() + 180
-                while True:
-                    try:
-                        mod.gemm(
-                            A,
-                            B,
-                            D,
-                            epi_args=eargs,
-                            tile_M=128,
-                            tile_N=128,
-                            cluster_M=1,
-                            cluster_N=1,
-                        )
-                        break
-                    except async_compile.CompilePending:
-                        assert time.monotonic() < deadline, f"{label}: compile never completed"
-                        time.sleep(0.2)
-                _rel_check(D, expected, label)
-        fallbacks = [str(w.message) for w in caught if "async compile failed" in str(w.message)]
-        assert not fallbacks, f"pool worker failed, compiled in-process instead: {fallbacks}"
-        assert pool.n_submitted - submitted_before == 2, (
-            f"expected both epilogue compiles to go through the pool, "
-            f"got {pool.n_submitted - submitted_before} submissions"
+    for label, mod, eargs, expected in cases:
+        D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
+        _, compiled = through_pool(
+            lambda: mod.gemm(
+                A, B, D, epi_args=eargs, tile_M=128, tile_N=128, cluster_M=1, cluster_N=1
+            )
         )
+        assert compiled == 1, f"{label}: the compile did not go through the pool"
+        _rel_check(D, expected, label)
+
+
+@pytest.mark.long_running  # ~5 s: starts a fresh interpreter
+def test_library_mods_ship_to_a_fresh_process(tmp_path):
+    """The epilogues of quack.epilogue.{library,rotary,scaled_exp}, a few
+    factory products and four transforms survive the trip to an async-compile
+    worker: pickled by value here, unpickled in a fresh process, and able to
+    mint their classes there. It checks that a mod ships and mints, not that
+    the worker traces the same math. A library mod that holds something
+    unpicklable would otherwise show up only as an in-process compile, on
+    the one arch whose tests use it."""
+    import subprocess
+    import sys
+    import textwrap
+
+    import cloudpickle
+
+    from quack.epilogue import library, rotary, scaled_exp
+    from quack.epilogue.frontend import EpiMod
+    from quack.linear_cross_entropy import _lce_dw_scale, _lce_dx_scale
+    from quack.operand_transform import dropout_a
+    from quack.operand_transform.formats import W4_FORMATS
+    from quack.rounding import RoundingMode
+
+    epi_mods = {
+        f"{module.__name__}.{name}": value
+        for module in (library, rotary, scaled_exp)
+        for name, value in vars(module).items()
+        if isinstance(value, EpiMod)
+    }
+    epi_mods["linear_act_mod"] = library.linear_act_mod(
+        "gelu_tanh_approx", gated=False, has_c=True, has_rowvec=False, has_colvec=True
+    )
+    epi_mods["dact_mod"] = library.dact_mod("relu", has_scale=True, has_reduce=True)
+    epi_mods["sq_reduce_mod"] = library.sq_reduce_mod(has_c=False, has_rowvec=True, has_aux=True)
+    epi_mods["gated_quant_mod"] = library.gated_quant_mod("geglu")
+    transforms = [_lce_dx_scale, _lce_dw_scale, dropout_a(0.3), W4_FORMATS["qtip2s"]]
+
+    mint_key = ((), 10, False, False, (), RoundingMode.RN, (), False)
+    digests = [mod.semantic_digest for mod in (*epi_mods.values(), *transforms)]
+    shipped = tmp_path / "shipped.pkl"
+    # exactly how the pool serializes a compile request's arguments
+    shipped.write_bytes(cloudpickle.dumps((epi_mods, transforms, mint_key, digests)))
+    child = textwrap.dedent(
+        """
+        import pickle, sys
+
+        epi_mods, transforms, mint_key, digests = pickle.load(open(sys.argv[1], "rb"))
+        assert [m.semantic_digest for m in (*epi_mods.values(), *transforms)] == digests
+        for name, mod in epi_mods.items():
+            cls = mod._mint(*mint_key)  # what _compile_gemm_epi does with (epi_mod, mint_key)
+            assert cls._epi_mod_class_semantic_key == (mod.semantic_digest, mint_key), name
+        print("received", len(epi_mods), "epilogues", len(transforms), "transforms")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", child, str(shipped)], capture_output=True, text=True, timeout=600
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"received {len(epi_mods)} epilogues {len(transforms)} transforms" in result.stdout
 
 
 def test_epi_mod_factory_local():
     """An EpiMod never bound to a module global (factory-local, closure-
-    carrying) must still plan/compile: it gets an ``epi_mod_local`` ref
-    resolved through the process registry, and under --async-compile the
-    pool ships it by value (cloudpickle payload side-channel)."""
+    carrying) must still plan/compile, and under --async-compile the pool
+    ships it by value (cloudpickle)."""
     device = "cuda"
     torch.random.manual_seed(24)
 
@@ -492,7 +1116,7 @@ def test_epi_mod_dact():
         epi_args=dict(postact=postact),
         tile_M=128,
         tile_N=256,
-        cluster_M=2,
+        cluster_M=_CLUSTER_M,
         cluster_N=1,
     )
 
@@ -514,7 +1138,7 @@ def test_epi_mod_dact():
         epi_args=dict(mAuxOut=postact2),
         tile_M=128,
         tile_N=256,
-        cluster_M=2,
+        cluster_M=_CLUSTER_M,
         cluster_N=1,
     )
     _rel_check(dx, dx2.float(), "dx vs handwritten", tol=1e-3)
@@ -530,7 +1154,7 @@ def test_epi_mod_dgelu_dbias(m):
     device = "cuda"
     torch.random.manual_seed(4)
     l, n, k = 2, 1024, 736
-    tile_M, tile_N, cluster_M = 128, 256, 2
+    tile_M, tile_N, cluster_M = 128, 256, _CLUSTER_M
     cta_tile_M = cta_tile_shape_m(tile_M, cluster_M, torch.cuda.get_device_capability()[0])
     dout = torch.randn((l, m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
     W = torch.randn((l, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
@@ -622,7 +1246,7 @@ def test_epi_mod_rms_fused(tile_N):
 # cluster_M=2 with tile_M=128 gives cta_tile_m=64 + 2-CTA on SM100, i.e. the
 # (2, 2) epilogue warp shape. The half-N gated aux store used to corrupt warp 1's
 # smem there (~27% of postact wrong); see TileStore._make_tiled_copy_r2s.
-@pytest.mark.parametrize("cluster_M", [1, 2])
+@pytest.mark.parametrize("cluster_M", [1, pytest.param(2, marks=_needs_multicast)])
 def test_epi_mod_gated_swiglu(cluster_M):
     """GemmGated as a mod, cross-checked against the hand-written kernel."""
     device = "cuda"
@@ -663,7 +1287,7 @@ def test_epi_mod_gated_swiglu(cluster_M):
     _rel_check(postact, postact2.float(), "postact vs handwritten", tol=1e-3)
 
 
-@pytest.mark.parametrize("cluster_M", [1, 2])
+@pytest.mark.parametrize("cluster_M", [1, pytest.param(2, marks=_needs_multicast)])
 def test_epi_mod_gated_operands_and_d(cluster_M):
     """Gated mod with rowvec (per-lane tuple), colvec (scalar), and D writeback."""
     device = "cuda"
@@ -692,6 +1316,42 @@ def test_epi_mod_gated_operands_and_d(cluster_M):
     gate, up = x[..., 0::2], x[..., 1::2]
     _rel_check(postact, torch.nn.functional.silu(gate) * up, "postact")
     _rel_check(D, x, "D writeback")
+
+
+@pytest.mark.parametrize("cluster_M", [1, pytest.param(2, marks=_needs_multicast)])
+def test_epi_mod_gated_full_width_output(cluster_M):
+    """A paired store keeps both lanes; a plain TileStore takes one scalar per pair."""
+
+    # Reverse the eager test's output order to catch stores grouped by width.
+    @gemm_epilogue(
+        outputs=(TileStore("preact", paired=True), TileStore("postact")), mode="acc_pair"
+    )
+    def swiglu_preact_mod(acc):
+        gate, up = unpack(acc)
+        return {"D": acc * 2.0, "postact": swiglu(gate, up), "preact": acc}
+
+    torch.manual_seed(6)
+    l, m, n, k = 2, 512, 2048, 736
+    A = torch.randn(l, m, k, dtype=torch.bfloat16, device="cuda") / math.sqrt(k) * 4
+    B = torch.randn(l, n, k, dtype=torch.bfloat16, device="cuda") / math.sqrt(k) * 4
+    D = A.new_empty((l, m, n))
+    postact = A.new_empty((l, m, n // 2))
+    # Only the half-width postact requires N-major storage.
+    preact = A.new_empty((l, n, m)).mT
+    tile = dict(tile_M=128, tile_N=256, cluster_M=cluster_M, cluster_N=1)
+    swiglu_preact_mod.gemm(A, B, D, epi_args=dict(postact=postact, preact=preact), **tile)
+
+    x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
+    gate, up = x[..., 0::2], x[..., 1::2]
+    ref = torch.nn.functional.silu(gate) * up
+    # D is 2 * acc, so a preact store that reused D's registers would not match
+    assert torch.equal(D, preact * 2)
+    _rel_check(preact, x, "preact")
+    _rel_check(postact, ref, "postact")
+
+    postact2 = torch.empty_like(postact)
+    swiglu_mod.gemm(A, B, None, epi_args=dict(postact=postact2), **tile)
+    assert torch.equal(postact, postact2)
 
 
 def _dswiglu_torch_ref(x, y, dout):
@@ -815,8 +1475,10 @@ def _dgated_moe_torch_ref(x, y, dout_scaled, activation):
     if activation == "swiglu":
         out = torch.nn.functional.silu(xg) * yg
     else:  # swiglu_oai (gpt-oss, limit=7): gate clamped above, up two-sided
-        xc = xg.clamp(max=7.0)
-        yc = yg.clamp(-7.0, 7.0)
+        # Zero gradient at equality, matching scalar clamp in PyTorch 2.14+.
+        # Spell it explicitly so the reference also works on older PyTorch.
+        xc = torch.where(xg >= 7.0, 7.0, xg)
+        yc = torch.where(yg <= -7.0, -7.0, torch.where(yg >= 7.0, 7.0, yg))
         out = xc * torch.sigmoid(1.702 * xc) * (yc + 1)
     out.backward(dout_scaled)
     return xg.grad, yg.grad, out.detach()
@@ -850,6 +1512,15 @@ def test_epi_mod_dgated_moe(tile_N, activation):
     preact = torch.randn((l, m, 2 * n), device=device, dtype=torch.bfloat16) * preact_scale
     if activation != "swiglu":
         assert (preact.abs() > 7.0).float().mean() > 0.05
+        # Exact clamp bounds and their adjacent BF16 values, with a nonzero
+        # partner so both boundary gradients are exercised deterministically.
+        bounds = torch.tensor(
+            [-7.03125, -7.0, -6.96875, 6.96875, 7.0, 7.03125],
+            device=device,
+            dtype=preact.dtype,
+        )
+        preact[..., :12:2], preact[..., 1:12:2] = bounds, 1.0
+        preact[..., 12:24:2], preact[..., 13:24:2] = 1.0, bounds
     score = torch.rand((l, m), device=device, dtype=torch.float32) + 0.5
     out_mod = torch.empty_like(preact)
     postact = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
@@ -1062,6 +1733,50 @@ _rawmax_col_nooob_mod = gemm_epilogue(
 _rawmax_row_nooob_mod = gemm_epilogue(
     reduces={"stat": RowVecReduce("stat", combine="max", check_oob=False)}
 )(_cache_config_epi_fn)
+
+
+_omit = ColVecLoad("omit")
+
+
+@gemm_epilogue(
+    reduces={
+        "lo": ColVecReduceExclude("lo", idx_op=_omit, combine="min"),
+        "hi": ColVecReduceExclude("hi", idx_op=_omit, combine="max"),
+        "ss": ColVecReduceExclude("ss", idx_op=_omit, scaled=True),
+    },
+    extra_ops=(_omit,),
+)
+def _exclude_epi(acc):
+    return {"D": acc, "lo": acc, "hi": acc, "ss": (acc, acc)}
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_epi_mod_colvec_exclude(dtype):
+    # Exact negative integer logits: both extrema can change, and zero is not
+    # a valid replacement for the excluded column in either min or max.
+    m, n, k = 128, 240, 64
+    a = torch.ones(m, k, device="cuda", dtype=torch.bfloat16) / k
+    b = -torch.arange(1, n + 1, device="cuda", dtype=a.dtype)[:, None].expand(n, k).contiguous()
+    idx = torch.arange(m, device="cuda", dtype=dtype)
+    idx[:6] = torch.tensor([0, 127, 128, n - 1, n, -1], device=a.device, dtype=dtype)
+    if dtype == torch.int64:
+        idx[6] = 2**32 + 127  # low 32 bits alone would exclude the first tile's min
+    d = torch.empty(m, n, device=a.device, dtype=a.dtype)
+    out = {name: torch.empty(m, 2, device=a.device) for name in ("lo", "hi", "ss")}
+    _exclude_epi.gemm(
+        a, b, d, epi_args=dict(omit=idx, **out), tile_M=128, tile_N=128, cluster_M=1, cluster_N=1
+    )
+    ref = a.float() @ b.float().T
+    torch.testing.assert_close(d.float(), ref, atol=0, rtol=0)
+    masked = idx[:, None] == torch.arange(n, device=a.device)[None, :]
+    for name, identity, reduce in [
+        ("lo", math.inf, torch.amin),
+        ("hi", -math.inf, torch.amax),
+        ("ss", 0.0, torch.sum),
+    ]:
+        vals = (ref.square() if name == "ss" else ref).masked_fill(masked, identity)
+        expected = torch.stack([reduce(t, dim=1) for t in vals.split(128, dim=1)], dim=1)
+        torch.testing.assert_close(out[name], expected, atol=0, rtol=0)
 
 
 def test_epi_mod_max_reduce_ragged_oob():
@@ -1352,6 +2067,23 @@ def test_epi_mod_lse_target(n, target_dtype):
     ignore[:, 8:16] = True
     ignore[:, -3:] = True
     target[ignore] = -100
+    # Mix out-of-range labels into ignored rows (negative != -100, exact N, ragged
+    # last-tile tail [N, ceil(N/tile_N)*tile_N), int32 min, and int64 values whose
+    # low 32 bits alias valid classes): ColVecSelect must leave all of them untouched.
+    oob_vals = [
+        -100,
+        -1,
+        n,
+        n + 10,
+        -(1 << 31),
+        (1 << 32) + 3 if target_dtype == torch.int64 else (1 << 31) - 1,
+        (1 << 33) + n - 1 if target_dtype == torch.int64 else -100,
+        -100,
+    ]
+    for offset, val in enumerate(oob_vals):
+        target[:, 8 + offset] = val
+    target[:, -2] = -1
+    target[:, -1] = n
     sentinel = -12345.0
     target_logit = torch.full((l, m), sentinel, device=device, dtype=torch.float32)
 
@@ -1372,7 +2104,7 @@ def test_epi_mod_lse_target(n, target_dtype):
     logits_p = torch.nn.functional.pad(logits, (0, pad), value=-math.inf) if pad else logits
     ref_tiles = torch.logsumexp(logits_p.unflatten(-1, (n_tiles, tile_N)), dim=-1)
     assert (lse - ref_tiles).abs().max().item() < 1e-2
-    ref_tl = logits.gather(-1, target.clamp(min=0).long().unsqueeze(-1)).squeeze(-1)
+    ref_tl = logits.gather(-1, target.clamp(0, n - 1).long().unsqueeze(-1)).squeeze(-1)
     valid = ~ignore
     err = (target_logit[valid] - ref_tl[valid]).abs().max().item()
     assert err < 1e-2, f"target_logit err {err}"
@@ -1883,7 +2615,8 @@ def test_epi_mod_scaled_exp_prepass_stats_out():
     _rel_check(D.unflatten(-1, (-1, tile_N)), e_ref, "D")
 
 
-def test_epi_mod_scaled_exp_target():
+@pytest.mark.parametrize("n", [512, 456])
+def test_epi_mod_scaled_exp_target(n):
     """scaled_exp_target_epi: the two-phase stable-exp epilogue composed with
     the target-logit ColVecSelect — the raw f32 accumulator at each row's
     target column (the linear-CE glue's exact Zy, no per-row dot recompute)
@@ -1893,11 +2626,14 @@ def test_epi_mod_scaled_exp_target():
     _skip_unless_acc_prepass()
     device = "cuda"
     torch.random.manual_seed(42)
-    m, n, k, tile_N = 256, 512, 96, 128
+    m, k, tile_N = 256, 96, 128
     A = torch.randn((m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
     B = torch.randn((n, k), device=device, dtype=torch.bfloat16)
+    if n % tile_N:
+        # A zero-filled OOB logit must neither win the max nor enter the sum.
+        A[:, 0], B[:, 0] = 1, -128
     D = torch.empty((m, n), device=device, dtype=torch.bfloat16)
-    n_tiles = n // tile_N
+    n_tiles = -(-n // tile_N)
     sum_exp = torch.empty((m, n_tiles), device=device, dtype=torch.float32)
     max_log2_out = torch.empty_like(sum_exp)
     target = torch.randint(0, n, (m,), device=device, dtype=torch.int64)
@@ -1924,12 +2660,13 @@ def test_epi_mod_scaled_exp_target():
     )
 
     x = torch.einsum("mk,nk->mn", A.float(), B.float())
-    xt = x.unflatten(-1, (-1, tile_N))
+    xt = torch.nn.functional.pad(x, (0, n_tiles * tile_N - n), value=-math.inf)
+    xt = xt.unflatten(-1, (-1, tile_N))
     max_log2_ref = torch.round(xt.amax(-1) * LOG2E)
     e_ref = torch.exp2(xt * LOG2E - max_log2_ref[..., None])
     assert torch.equal(max_log2_out, max_log2_ref)
     _rel_check(sum_exp, e_ref.sum(-1), "sum_exp", tol=2e-3)
-    _rel_check(D.unflatten(-1, (-1, tile_N)), e_ref, "D")
+    _rel_check(D, e_ref.flatten(1)[:, :n], "D")
     zy_ref = x.gather(-1, target.clamp(min=0).unsqueeze(-1)).squeeze(-1)
     valid = target >= 0
     err = (target_logit[valid] - zy_ref[valid]).abs().max().item()
@@ -1937,9 +2674,9 @@ def test_epi_mod_scaled_exp_target():
     assert target_logit[4] == sentinel, "ignore row must stay untouched"
 
 
-@pytest.mark.parametrize("tma", [True, False])  # TMA-staged (default) vs gmem->rmem table
+@pytest.mark.parametrize("tma,save_preact", [(True, False), (True, True), (False, False)])
 @pytest.mark.parametrize("pingpong", [False, True])
-def test_epi_mod_qknorm_rope_prepass(pingpong, tma):
+def test_epi_mod_qknorm_rope_prepass(pingpong, tma, save_preact):
     _skip_unless_acc_prepass()
     if pingpong and _quack_capability() not in (9, 12):
         pytest.skip("pingpong is an SM90/SM120 schedule")
@@ -1959,11 +2696,15 @@ def test_epi_mod_qknorm_rope_prepass(pingpong, tma):
     table = torch.stack([ang.cos(), ang.sin()], dim=-1).reshape(m, head_dim).contiguous()
 
     mod = qk_rope_epi if tma else qk_rope_ldg_epi
+    epi_args = dict(cs=table, qk=w, w=w.repeat(heads))
+    if save_preact:
+        # A paired output can save both lanes at accumulator precision.
+        epi_args["preact"] = torch.empty_like(D, dtype=torch.float32)
     mod.gemm(
         A,
         B,
         D,
-        epi_args=dict(cs=table, qk=w, w=w.repeat(heads)),
+        epi_args=epi_args,
         tile_M=128,
         tile_N=128,
         cluster_M=1,
@@ -1972,6 +2713,8 @@ def test_epi_mod_qknorm_rope_prepass(pingpong, tma):
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
+    if save_preact:
+        torch.testing.assert_close(epi_args["preact"], x, atol=1e-5, rtol=1e-5)
     y = _qknorm_ref(x, w, 1e-6)
     yp = y.unflatten(-1, (heads, head_dim // 2, 2))
     c = ang.cos()[None, :, None, :]
@@ -2315,10 +3058,9 @@ def test_epi_mod_varlen_rms_partial():
     _rel_check(sqsum, (y * y).unflatten(-1, (n_tiles, tile_N)).sum(-1), "sqsum", tol=1e-3)
 
 
-def test_epi_mod_varlen_rope():
-    """Varlen RoPE — the epirope capability: table indexed by global flattened
-    row (per the op's contract), pre-gathered here to per-segment positions.
-    Uses the LDG table op (rope_table_ldg_epi): TMA loads have no varlen path."""
+@pytest.mark.parametrize("use_tma", [False, True])
+def test_epi_mod_varlen_rope(use_tma):
+    """Varlen RoPE — both LDG (rope_table_ldg_epi) and TMA (rope_table_epi) ops."""
     device = "cuda"
     seqlens, k, head_dim, heads = [200, 184], 736, 128, 4
     n = head_dim * heads
@@ -2332,7 +3074,8 @@ def test_epi_mod_varlen_rope():
     ang = pos[:, None] * inv_freq[None, :]  # (total_m, head_dim/2)
     table = torch.stack([ang.cos(), ang.sin()], dim=-1).reshape(total_m, head_dim).contiguous()
 
-    rope_table_ldg_epi.gemm(
+    mod = rope_table_epi if use_tma else rope_table_ldg_epi
+    mod.gemm(
         A,
         B,
         D,
@@ -2354,6 +3097,99 @@ def test_epi_mod_varlen_rope():
     ref[..., 0] = xp[..., 0] * c - xp[..., 1] * s
     ref[..., 1] = xp[..., 0] * s + xp[..., 1] * c
     _rel_check(D, ref.reshape(total_m, n), "D")
+
+
+def _rope_ldg_sink_fn(acc, cs):
+    # Return cs itself in the sink so any stale non-zero OOB cos/sin from an
+    # earlier epi_m subtile (buf0/buf1 reuse on SM90) immediately contaminates the sum.
+    return {"D": acc * cs, "cs_sum": cs}
+
+
+_rope_ldg_sink_mod = gemm_epilogue(
+    ops={"cs": rotary_cos_sin_load("cs", tma=False)},
+    reduces={"cs_sum": RowVecReduce("cs_sum")},
+)(_rope_ldg_sink_fn)
+
+
+def test_epi_mod_varlen_rope_ldg_rezero_oob():
+    """Ragged varlen_m tile with 3 M subtiles on SM90 (tile_M=192, epi_M=64, limit_m=140):
+    reused buf0 (epi_m=0 -> epi_m=2) must re-zero OOB rows instead of leaking epi_m=0's cos/sin."""
+    from quack.gemm_config import GemmConfig
+
+    device = "cuda"
+    cap = _quack_capability()
+    seqlens, k, head_dim, heads = [140, 80], 256, 128, 2
+    n = head_dim * heads
+    total_m, cu, A, B = _varlen_setup(seqlens, k, n, device, 24)
+    # Non-zero cos/sin everywhere so any leaked OOB row changes the column sum unmistakably.
+    table = torch.full((total_m, head_dim), 1.5, device=device, dtype=torch.float32)
+    cfg = (
+        GemmConfig(
+            tile_m=192,
+            tile_n=128,
+            cluster_m=1,
+            cluster_n=1,
+            pingpong=True,
+            is_dynamic_persistent=False,
+            device_capacity=9,
+        )
+        if cap == 9
+        else None
+    )
+    res = _rope_ldg_sink_mod(A, B.mT, cu_seqlens_m=cu, config=cfg, tuned=False, cs=table)
+    torch.testing.assert_close(
+        res["cs_sum"][0],
+        torch.full((n,), 140 * 1.5, device=device, dtype=torch.float32),
+        atol=1e-3,
+        rtol=1e-3,
+    )
+    torch.testing.assert_close(
+        res["cs_sum"][1],
+        torch.full((n,), 80 * 1.5, device=device, dtype=torch.float32),
+        atol=1e-3,
+        rtol=1e-3,
+    )
+
+
+def test_epi_mod_varlen_k_rope_tma_and_plan_default():
+    """RotaryCosSinTMALoad with varlen_k (shared rank-2 table) and EpiMod.plan(config=None)."""
+    device = "cuda"
+    torch.random.manual_seed(25)
+    seqlens_k = [96, 160]
+    L, m, head_dim, heads = len(seqlens_k), 128, 128, 2
+    n = head_dim * heads
+    total_k = sum(seqlens_k)
+    cu_k = torch.tensor([0, 96, 256], dtype=torch.int32, device=device)
+    A = (
+        (torch.randn((m, total_k), device=device, dtype=torch.bfloat16) / math.sqrt(total_k))
+        .T.contiguous()
+        .T
+    )
+    B = torch.randn((total_k, n), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
+    inv_freq = 10000.0 ** (
+        -torch.arange(head_dim // 2, device=device, dtype=torch.float32) / (head_dim // 2)
+    )
+    ang = torch.arange(m, device=device, dtype=torch.float32)[:, None] * inv_freq[None, :]
+    table = torch.stack([ang.cos(), ang.sin()], dim=-1).reshape(m, head_dim).contiguous()
+    bias = torch.zeros((L, n), device=device, dtype=torch.float32)
+    out = torch.empty((L, m, n), device=device, dtype=torch.bfloat16)
+
+    # plan(config=None) must use select_valid_config (respecting tile_n_valid on SM90)
+    plan = rope_table_epi.plan(A, B, out={"D": out}, cu_seqlens_k=cu_k, cs=table, bias=bias)
+    plan.run(A, B, out={"D": out}, cu_seqlens_k=cu_k, cs=table, bias=bias)
+
+    x = torch.stack(
+        [
+            A[:, s:e].float() @ B[s:e, :].float()
+            for s, e in zip(cu_k[:-1].tolist(), cu_k[1:].tolist())
+        ]
+    )
+    xp = x.unflatten(-1, (heads, head_dim // 2, 2))
+    c, s = ang.cos()[None, :, None, :], ang.sin()[None, :, None, :]
+    ref = torch.empty_like(xp)
+    ref[..., 0] = xp[..., 0] * c - xp[..., 1] * s
+    ref[..., 1] = xp[..., 0] * s + xp[..., 1] * c
+    _rel_check(out, ref.reshape(L, m, n), "D")
 
 
 # ── Fail-closed semantic keying ──────────────────────────────────────────────
@@ -2463,7 +3299,14 @@ def test_epi_mod_multi_output_mixed_dtype():
     y1 = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
     y2 = torch.empty((l, m, n), device=device, dtype=torch.float32)  # mixed dtype
     dual_out.gemm(
-        A, B, D, epi_args=dict(y1=y1, y2=y2), tile_M=128, tile_N=256, cluster_M=2, cluster_N=1
+        A,
+        B,
+        D,
+        epi_args=dict(y1=y1, y2=y2),
+        tile_M=128,
+        tile_N=256,
+        cluster_M=_CLUSTER_M,
+        cluster_N=1,
     )
     ref = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
     _rel_check(D, ref, "D")
@@ -2480,17 +3323,22 @@ _rowsum_mod = gemm_epilogue(reduces={"colsum": RowVecReduce("colsum", scaled=Tru
 
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize(
-    "m,tile_M,tile_N,pingpong",
+    "m,tile_M,tile_N,pingpong,cluster_M",
     [
-        (384, 128, 256, False),
-        (440, 128, 192, False),  # ragged last M tile: OOB rows are add-identity zeros
-        (384, 192, 128, True),
-        (384, 128, 128, True),
+        (384, 128, 256, False, 1),
+        (440, 128, 192, False, 1),  # ragged last M tile: OOB rows are add-identity zeros
+        (384, 192, 128, True, 1),
+        (384, 128, 128, True, 1),
+        # SM100 2-CTA MMA: each CTA of the pair owns half of tile_M, and that
+        # per-CTA tile is the unit the partial rows count in.
+        pytest.param(440, 128, 256, False, 2, marks=_needs_multicast),
     ],
 )
-def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong):
+def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong, cluster_M):
     """First RowVecReduce consumer: per-column partials (l, m_tiles, n) of a
-    scaled (acc, y) fold — the dgamma building block."""
+    scaled (acc, y) fold — the dgamma building block. Every partial row is
+    checked against its own per-CTA M tile, and the buffer starts NaN, so a
+    row the kernel never writes fails instead of reading stale memory."""
     if tile_M == 192 and _quack_capability() in (10, 11):
         pytest.skip("tile_M=192 has no SM100/SM110 tcgen05 MMA M-mode (64/128 only)")
     device = "cuda"
@@ -2501,8 +3349,9 @@ def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong):
     B = torch.randn(shape3(l, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
     y = torch.randn(shape3(l, m, n), device=device, dtype=torch.bfloat16)
     D = torch.empty(shape3(l, m, n), device=device, dtype=torch.bfloat16)
-    m_tiles = (m + tile_M - 1) // tile_M
-    colsum = torch.empty(shape3(l, m_tiles, n), device=device, dtype=torch.float32)
+    cta_tile_M = cta_tile_shape_m(tile_M, cluster_M, _quack_capability())
+    m_tiles = (m + cta_tile_M - 1) // cta_tile_M
+    colsum = torch.full(shape3(l, m_tiles, n), float("nan"), device=device)
 
     _rowsum_mod.gemm(
         A,
@@ -2511,7 +3360,7 @@ def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong):
         epi_args=dict(y=y, colsum=colsum),
         tile_M=tile_M,
         tile_N=tile_N,
-        cluster_M=1,
+        cluster_M=cluster_M,
         cluster_N=1,
         pingpong=pingpong,
     )
@@ -2519,12 +3368,93 @@ def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong):
     eq = "lmk,lnk->lmn" if batched else "mk,nk->mn"
     x = torch.einsum(eq, A.float(), B.float())
     prod = x * y.float()
-    pad = m_tiles * tile_M - m
+    pad = m_tiles * cta_tile_M - m
     if pad:
         prod = torch.nn.functional.pad(prod, (0, 0, 0, pad))
-    ref = prod.unflatten(-2, (m_tiles, tile_M)).sum(-2)
+    ref = prod.unflatten(-2, (m_tiles, cta_tile_M)).sum(-2)
     _rel_check(D, x, "D")
     _rel_check(colsum, ref, "colsum", tol=1e-3)
+
+
+def _colsum_epi_fn(acc):
+    return {"D": acc, "colsum": acc}
+
+
+_colsum_mod = gemm_epilogue(reduces={"colsum": RowVecReduce("colsum")})(_colsum_epi_fn)
+
+
+@_needs_multicast
+@pytest.mark.parametrize("route", ["eager", "compile", "compile_out"])
+def test_epi_mod_sink_alloc_ignores_config_device_capacity(route):
+    """Sink partials the frontend allocates are counted in per-CTA M tiles,
+    and those depend on the device. ``GemmConfig.device_capacity`` only says
+    which arch a config was tuned for: it defaults to 9 and a caller's config
+    is used as-is. Sizing from it on SM100 with cluster_M=2 allocated half the
+    rows the kernel writes, and the call failed before launch with
+    ``ValueError: colsum must have shape (8, 768), got (4, 768)``.
+
+    The tag here is set to an arch whose per-CTA tile differs from the
+    device's, so a site that reads it fails on SM90 and SM100 alike. Routes:
+    eager (``EpiMod._alloc_sinks``), torch.compile with graph-owned partials
+    (``_alloc_outs_from_meta``), and torch.compile with ``out=``, where
+    ``compile_call`` allocates the partials itself."""
+    cap = _quack_capability()
+    tile_M, cluster_M = 128, 2
+    tag = 9 if cap in (10, 11) else 10
+    assert cta_tile_shape_m(tile_M, cluster_M, tag) != cta_tile_shape_m(tile_M, cluster_M, cap)
+    cfg = GemmConfig(
+        tile_m=tile_M,
+        tile_n=256,
+        pingpong=False,
+        is_dynamic_persistent=False,
+        cluster_m=cluster_M,
+        device_capacity=tag,
+    )
+    torch.manual_seed(0)
+    m, n, k = 391, 768, 256  # M ragged against both candidate per-CTA tiles
+    A = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / 8
+    B = torch.randn(k, n, device="cuda", dtype=torch.bfloat16) / 8
+    if route == "eager":
+        colsum = _colsum_mod(A, B, config=cfg)["colsum"]
+    elif route == "compile":
+        fn = lambda a, b: _colsum_mod(a, b, config=cfg)["colsum"]  # noqa: E731
+        colsum = torch.compile(fn, fullgraph=True)(A, B)
+    else:
+        fn = lambda a, b, d: _colsum_mod(a, b, config=cfg, out={"D": d})["colsum"]  # noqa: E731
+        D = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+        colsum = torch.compile(fn, fullgraph=True)(A, B, D)
+    ref = (A.float() @ B.float()).sum(0)
+    torch.testing.assert_close(colsum, ref, rtol=1e-3, atol=1e-1)
+
+
+class _ButterflyRowVecReduce(RowVecReduce):
+    # Current layouts all admit swap shuffles. The override travels with the
+    # op to compile workers, and the subclass gives it a distinct cache key.
+    def _swap_shuffle_stride(self, lane_layout_MN):
+        assert cute.size(lane_layout_MN, mode=[0]) > 1, "need multiple M lanes for butterfly"
+        return None
+
+
+@pytest.mark.parametrize("combine", ["add", "max"])
+def test_epi_mod_rowvec_reduce_butterfly_fallback(combine):
+    @gemm_epilogue(reduces={"bfly": _ButterflyRowVecReduce("bfly", combine=combine)})
+    def bfly_mod(acc):
+        return {"D": acc, "bfly": acc}
+
+    cfg = GemmConfig(
+        tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=False, cluster_m=_CLUSTER_M
+    )
+    cta = cta_tile_shape_m(cfg.tile_m, cfg.cluster_m, _quack_capability())
+    torch.manual_seed(0)
+    m, n, k = 4 * cta + 13, 704, 256
+    A = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / 8
+    B = torch.randn(k, n, device="cuda", dtype=torch.bfloat16) / 8
+    ref = A.float() @ B.float()
+    out = bfly_mod(A, B, config=cfg)["bfly"]
+    if combine == "add":
+        torch.testing.assert_close(out, ref.sum(0), rtol=1e-3, atol=1e-1)
+    else:
+        torch.testing.assert_close(out, ref.amax(0), rtol=1e-3, atol=1e-2)
 
 
 @pytest.mark.parametrize("last", [False, True])
@@ -3018,7 +3948,7 @@ def test_epi_mod_ln_bwd_apply(sinks):
 
 def test_epi_mod_varlen_rowvec_sink():
     """varlen_m + M-fold (rowvec) sink: per-sequence tile-prefix partials via
-    the cu_tiles_m protocol, zero-filled ragged A/C loads (rows past a
+    closed-form per-sequence row offsets, zero-filled ragged A/C loads (rows past a
     sequence end must not leak into the fold), per-sequence host finalize.
     Regression: this combination used to be silently accepted with
     sequence-local tile indices colliding in a global partial buffer."""
@@ -3072,9 +4002,467 @@ def test_epi_mod_varlen_rowvec_sink():
     _rel_check(dwb_seq[0], dz[:200].sum(0), "dwb seq0", tol=1e-3)
     _rel_check(dwb_seq[1], dz[200:].sum(0), "dwb seq1", tol=1e-3)
 
-    # Non-add M-fold combines are rejected under varlen (zero-filled OOB rows
-    # are only an identity for add).
+    # Verify zero_is_identity classification (signed max masks OOB explicitly; add/abs use 0).
     from quack.epilogue.library import identity_epi  # noqa: F401  (import check)
     from quack.epilogue.ops import RowVecReduce
 
-    assert RowVecReduce("x", combine="max_abs").combine != "add"
+    assert not RowVecReduce("x", combine="max").zero_is_identity()
+    assert RowVecReduce("x", combine="max", transform="abs").zero_is_identity()
+
+
+def _colsum_epi_fn(acc):
+    return {"D": acc, "colsum": acc}
+
+
+_colsum_mod = gemm_epilogue(reduces={"colsum": RowVecReduce("colsum")})(_colsum_epi_fn)
+
+
+@pytest.mark.parametrize("cluster_M", [1, 2])
+@pytest.mark.parametrize("use_tma_gather", [False, True])
+def test_epi_mod_varlen_gather_rowvec_sink(use_tma_gather, cluster_M):
+    """varlen_m + gather_A + M-fold sink: OOB rows of a ragged tile must read
+    as zero, not A row 0 (cp.async loaded row 0 / TMA gather used the
+    zero-filled index), or the unpredicated fold adds copies of A[0] @ B.
+    Row 0 is poisoned with NaN and never gathered, and the last seq has len=4
+    (< cta_m) right at the end of A_idx so 2-CTA CTA 1 sees m_limit < 0."""
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if use_tma_gather and cap not in (10, 11):
+        pytest.skip("TMA gather is SM100/SM110 only")
+    if cluster_M > 1 and cap not in (9, 10, 11):
+        pytest.skip("cluster_M > 1 requires SM90/SM100/SM110")
+    device = "cuda"
+    torch.random.manual_seed(34)
+    lens = [200, 184, 4]
+    m, n, k = sum(lens), 1024, 512
+    tile_M = 256 if (cluster_M == 2 and cap in (10, 11)) else 128
+    tile_N = 256
+    cu = torch.tensor([0, 200, 384, 388], device=device, dtype=torch.int32)
+    A_src = torch.randn((m * 2, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    A_src[0] = float("nan")
+    A_idx = torch.arange(1, m + 1, device=device, dtype=torch.int32)
+    A = A_src[A_idx]
+    B = torch.randn((len(lens), n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    D = torch.empty((m, n), device=device, dtype=torch.bfloat16)
+    op = _colsum_mod.sinks["colsum"]
+    cta_m = cta_tile_shape_m(tile_M, cluster_M, cap)
+    colsum = torch.empty(
+        op.sink_alloc_shape((m,), n, cta_m, tile_N, num_seqs=len(lens)),
+        device=device,
+        dtype=torch.float32,
+    )
+    _colsum_mod.gemm(
+        A_src,
+        B,
+        D,
+        epi_args=dict(colsum=colsum),
+        cu_seqlens_m=cu,
+        A_idx=A_idx,
+        tile_M=tile_M,
+        tile_N=tile_N,
+        cluster_M=cluster_M,
+        cluster_N=1,
+        use_tma_gather=use_tma_gather,
+    )
+    seq = op.host_finalize_varlen(colsum, cu, cta_m)
+    refD = torch.cat(
+        [A[cu[i].item() : cu[i + 1].item()].float() @ B[i].float().mT for i in range(len(lens))]
+    )
+    _rel_check(D, refD, "D")
+    for i in range(len(lens)):
+        s, e = cu[i].item(), cu[i + 1].item()
+        _rel_check(seq[i], refD[s:e].sum(0), f"colsum seq{i}", tol=1e-3)
+
+
+def _varlen_tile_load_fn(acc, extra):
+    y = acc + extra
+    return {"D": y, "colsum": y}
+
+
+_varlen_tile_load_mod = gemm_epilogue(
+    ops={"extra": TileLoad("extra")},
+    reduces={"colsum": RowVecReduce("colsum", optional=True)},
+)(_varlen_tile_load_fn)
+
+
+@pytest.mark.parametrize("with_sink", [False, True])
+def test_epi_mod_varlen_m_tile_load(with_sink):
+    """TileLoad under varlen_m: plain (offset_batch_epi) and ragged zero_fill (with M-fold sink)."""
+    device = "cuda"
+    seqlens, k, n = [200, 0, 184], 256, 512
+    total_m, cu, A, B = _varlen_setup(seqlens, k, n, device, 35)
+    extra = torch.randn((total_m, n), device=device, dtype=torch.bfloat16) * 0.5
+    want_sinks = ("colsum",) if with_sink else ()
+    res = _varlen_tile_load_mod(
+        A, B.mT, cu_seqlens_m=cu, tuned=False, want_sinks=want_sinks, extra=extra
+    )
+    ref = _varlen_ref_x(A, B, cu) + extra.float()
+    _rel_check(res["D"], ref, "D")
+    if with_sink:
+        _rel_check(res["colsum"][0], ref[:200].sum(0), "colsum seq0", tol=1e-3)
+        assert torch.all(res["colsum"][1] == 0)
+        _rel_check(res["colsum"][2], ref[200:].sum(0), "colsum seq2", tol=1e-3)
+
+
+def test_epi_mod_varlen_m_acc_prepass():
+    """acc_prepass (GroupedColStatsBase + GroupedColStatsOut) under varlen_m."""
+    _skip_unless_acc_prepass()
+    device = "cuda"
+    seqlens, k, head_dim, heads = [200, 0, 184], 256, 128, 4
+    n = head_dim * heads
+    total_m, cu, A, B = _varlen_setup(seqlens, k, n, device, 36)
+    w = torch.randn(head_dim, device=device, dtype=torch.float32).abs() + 0.5
+    D = torch.empty((total_m, n), device=device, dtype=torch.bfloat16)
+    rstd_out = torch.empty((total_m, heads), device=device, dtype=torch.float32)
+    qknorm_epi.gemm(
+        A,
+        B,
+        D,
+        epi_args=dict(qk=w, w=w.repeat(heads), rstd_out=rstd_out),
+        tile_M=128,
+        tile_N=128,
+        cluster_M=1,
+        cluster_N=1,
+        cu_seqlens_m=cu,
+    )
+    x = _varlen_ref_x(A, B, cu)
+    _rel_check(D, _qknorm_ref(x, w, 1e-6), "D")
+    rstd_ref = torch.rsqrt(x.unflatten(-1, (heads, head_dim)).pow(2).mean(-1) + 1e-6)
+    _rel_check(rstd_out, rstd_ref, "rstd_out", tol=1e-3)
+
+
+def _signed_max_min_varlen_fn(acc):
+    return {
+        "D": acc,
+        "rmax": acc,
+        "rmin": acc,
+        "smax": acc,
+        "smin": acc,
+        "smax_at": acc,
+    }
+
+
+_signed_max_min_varlen_mod = gemm_epilogue(
+    reduces={
+        "rmax": RowVecReduce("rmax", combine="max"),
+        "rmin": RowVecReduce("rmin", combine="min"),
+        "smax": ScalarReduce("smax", combine="max"),
+        "smin": ScalarReduce("smin", combine="min"),
+        "smax_at": ScalarReduce("smax_at", combine="max", atomic=True),
+    }
+)(_signed_max_min_varlen_fn)
+
+
+def test_epi_mod_varlen_m_signed_max_min_sinks():
+    """Signed max/min RowVecReduce & ScalarReduce under varlen_m with ragged + empty sequences."""
+    device = "cuda"
+    torch.random.manual_seed(37)
+    seqlens = [150, 0, 140]
+    total_m, k, n = sum(seqlens), 128, 312
+    cu = torch.tensor([0, 150, 150, 290], dtype=torch.int32, device=device)
+    # seq 0: strictly negative outputs (catches 0-clamping on signed max)
+    # seq 2: strictly positive outputs (catches 0-clamping on signed min)
+    A = torch.empty((total_m, k), device=device, dtype=torch.bfloat16)
+    A[:150] = -(torch.rand((150, k), device=device, dtype=torch.bfloat16) + 0.5) / math.sqrt(k)
+    A[150:] = (torch.rand((140, k), device=device, dtype=torch.bfloat16) + 0.5) / math.sqrt(k)
+    B = (torch.rand((3, n, k), device=device, dtype=torch.bfloat16) + 0.5) / math.sqrt(k)
+
+    res = _signed_max_min_varlen_mod(A, B.mT, cu_seqlens_m=cu, tuned=False)
+    ref = _varlen_ref_x(A, B, cu)
+    _rel_check(res["D"], ref, "D")
+    # seq 0 (negative)
+    assert res["smax"][0].item() < 0 and res["smax_at"][0].item() < 0
+    torch.testing.assert_close(res["rmax"][0], ref[:150].amax(0), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["rmin"][0], ref[:150].amin(0), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["smax"][0], ref[:150].amax(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["smax_at"][0], ref[:150].amax(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["smin"][0], ref[:150].amin(), atol=2e-2, rtol=2e-2)
+    # seq 1 (empty)
+    assert torch.all(res["rmax"][1] == float("-inf"))
+    assert torch.all(res["rmin"][1] == float("inf"))
+    assert res["smax"][1].item() == float("-inf")
+    assert res["smax_at"][1].item() == float("-inf")
+    assert res["smin"][1].item() == float("inf")
+    # seq 2 (positive)
+    assert res["smin"][2].item() > 0
+    torch.testing.assert_close(res["rmax"][2], ref[150:].amax(0), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["rmin"][2], ref[150:].amin(0), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["smax"][2], ref[150:].amax(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["smax_at"][2], ref[150:].amax(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["smin"][2], ref[150:].amin(), atol=2e-2, rtol=2e-2)
+
+
+def _stats_only_varlen_fn(acc):
+    return {"sqsum": acc}
+
+
+_stats_only_varlen_mod = gemm_epilogue(reduces={"sqsum": ScalarReduce("sqsum", transform="sq")})(
+    _stats_only_varlen_fn
+)
+
+
+@pytest.mark.parametrize("gather_A", [False, True])
+def test_epi_mod_varlen_m_stats_only_no_d(gather_A):
+    """varlen_m with store_d=False and no aux tile outputs (stats-only GEMM)."""
+    device = "cuda"
+    torch.random.manual_seed(38)
+    seqlens = [150, 0, 140]
+    total_m, k, n = sum(seqlens), 128, 256
+    cu = torch.tensor([0, 150, 150, 290], dtype=torch.int32, device=device)
+    if gather_A:
+        A_src = torch.randn((total_m * 2, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+        A_idx = torch.randperm(total_m * 2, device=device, dtype=torch.int32)[:total_m]
+        A_eff = A_src[A_idx]
+    else:
+        A_src, A_idx = (
+            torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k),
+            None,
+        )
+        A_eff = A_src
+    B = torch.randn((3, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    res = _stats_only_varlen_mod(
+        A_src, B.mT, store_d=False, cu_seqlens_m=cu, A_idx=A_idx, tuned=False
+    )
+    assert "D" not in res
+    ref = _varlen_ref_x(A_eff, B, cu)
+    torch.testing.assert_close(res["sqsum"][0], ref[:150].pow(2).sum(), atol=2e-2, rtol=1e-2)
+    assert res["sqsum"][1].item() == 0.0
+    torch.testing.assert_close(res["sqsum"][2], ref[150:].pow(2).sum(), atol=2e-2, rtol=1e-2)
+
+
+def test_epi_mod_varlen_m_blockscaled():
+    """EpiMod with BlockScaledOperand (MXFP8) + varlen_m on SM100/SM120."""
+    if _quack_capability() not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
+        pytest.skip("Blockscaled GEMM requires an SM100/SM110/SM120 compile target")
+    from quack.blockscaled.operand import BlockScaledOperand
+    from quack.blockscaled.utils import create_blockscaled_varlen_m_operands
+
+    seqlens = [100, 200, 150]
+    n, k = 512, 256
+    torch.manual_seed(39)
+    a_ref_dq, b_ref_dq, qa, qb, sfa, sfb, cu = create_blockscaled_varlen_m_operands(
+        len(seqlens),
+        0,
+        n,
+        k,
+        32,
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E8M0FNU,
+        seqlens_m=seqlens,
+        b_major="k",
+    )
+    B = qb.permute(2, 1, 0)  # (n, k, L) -> (L, k, n)
+    A_op = BlockScaledOperand.from_parts(qa, sfa, "mxfp8_e4m3")
+    B_op = BlockScaledOperand.from_parts(B, sfb, "mxfp8_e4m3", quant_dim=-2)
+    mod = linear_act_mod("silu")
+    res = mod(A_op, B_op, cu_seqlens_m=cu, store_d=False, tuned=False)
+    ref = torch.cat(
+        [
+            torch.nn.functional.silu(a_ref_dq[s:e] @ b_ref_dq[i].mT)
+            for i, (s, e) in enumerate(zip(cu[:-1].tolist(), cu[1:].tolist()))
+        ]
+    )
+    _rel_check(res["mAuxOut"], ref, "postact", tol=2e-2)
+
+
+def _varlen_k_stats_fn(acc, bias):
+    y = acc + bias
+    return {"D": y, "sqsum": y}
+
+
+_varlen_k_stats_mod = gemm_epilogue(reduces={"sqsum": ScalarReduce("sqsum", transform="sq")})(
+    _varlen_k_stats_fn
+)
+
+
+@pytest.mark.parametrize("gather_A", [False, True])
+def test_epi_mod_varlen_k_and_plan(gather_A):
+    """EpiMod.__call__ and EpiMod.plan/EpiPlan.run with cu_seqlens_k (including empty + ragged K)."""
+    device = "cuda"
+    torch.random.manual_seed(40)
+    seqlens_k = [100, 0, 184]
+    total_k, m, n = sum(seqlens_k), 256, 384
+    L = len(seqlens_k)
+    cu_k = torch.tensor([0, 100, 100, 284], dtype=torch.int32, device=device)
+    if gather_A:
+        cu_k = torch.stack((torch.zeros_like(cu_k), cu_k), dim=1)[:, 1]
+        A_src = (
+            (
+                torch.randn((m, total_k * 2), device=device, dtype=torch.bfloat16)
+                / math.sqrt(total_k)
+            )
+            .T.contiguous()
+            .T
+        )
+        A_idx = torch.randperm(total_k * 2, device=device, dtype=torch.int32)[:total_k]
+        A_eff = A_src[:, A_idx]
+    else:
+        A_src = (
+            (torch.randn((m, total_k), device=device, dtype=torch.bfloat16) / math.sqrt(total_k))
+            .T.contiguous()
+            .T
+        )
+        A_idx = None
+        A_eff = A_src
+    B = torch.randn((total_k, n), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
+    bias = torch.randn((L, n), device=device, dtype=torch.float32) * 0.25
+
+    res = _varlen_k_stats_mod(A_src, B, cu_seqlens_k=cu_k, A_idx=A_idx, tuned=False, bias=bias)
+    ref = torch.stack(
+        [
+            A_eff[:, s:e].float() @ B[s:e, :].float() + bias[i]
+            for i, (s, e) in enumerate(zip(cu_k[:-1].tolist(), cu_k[1:].tolist()))
+        ]
+    )
+    _rel_check(res["D"], ref, "D")
+    torch.testing.assert_close(res["sqsum"], ref.pow(2).sum(dim=(-2, -1)), atol=2e-2, rtol=1e-2)
+
+    # EpiMod.plan() + EpiPlan.run() with cu_seqlens_k (and swap_ab=True when non-gather)
+    from quack.gemm_config import GemmConfig
+
+    cap = _quack_capability()
+    act_mod = linear_act_mod("silu")
+    out_buf = torch.empty((L, m, n), device=device, dtype=torch.bfloat16)
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=(cap >= 10),
+        swap_ab=(not gather_A),
+        device_capacity=cap,
+    )
+    plan = act_mod.plan(
+        A_src,
+        B,
+        out={"mAuxOut": out_buf},
+        config=cfg,
+        cu_seqlens_k=cu_k,
+        A_idx=A_idx,
+        mRowVecBroadcast=bias,
+    )
+    plan.run(
+        A_src,
+        B,
+        out={"mAuxOut": out_buf},
+        cu_seqlens_k=cu_k,
+        A_idx=A_idx,
+        mRowVecBroadcast=bias,
+    )
+    _rel_check(out_buf, torch.nn.functional.silu(ref), "plan postact")
+
+
+def test_epi_mod_varlen_k_blockscaled():
+    """EpiMod with BlockScaledOperand (MXFP8) + varlen_k on SM100/SM120."""
+    if _quack_capability() not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
+        pytest.skip("Blockscaled GEMM requires an SM100/SM110/SM120 compile target")
+    from quack.blockscaled.operand import BlockScaledOperand
+    from quack.blockscaled.utils import create_blockscaled_varlen_k_operands
+
+    seqlens_k = [96, 160, 65]
+    m, n = 256, 256
+    torch.manual_seed(41)
+    a_ref_list, b_ref_list, qa, qb, sfa, sfb, cu_k = create_blockscaled_varlen_k_operands(
+        len(seqlens_k),
+        0,
+        m,
+        n,
+        32,
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E8M0FNU,
+        seqlens_k=seqlens_k,
+        sf_pad_byte=0xFF,
+    )
+    A_op = BlockScaledOperand.from_parts(qa, sfa, "mxfp8_e4m3")
+    B_op = BlockScaledOperand.from_parts(qb.mT, sfb, "mxfp8_e4m3", quant_dim=-2)
+    mod = linear_act_mod("silu")
+    res = mod(A_op, B_op, cu_seqlens_k=cu_k, store_d=False, tuned=False)
+    ref = torch.stack([torch.nn.functional.silu(a @ b.T) for a, b in zip(a_ref_list, b_ref_list)])
+    _rel_check(res["mAuxOut"], ref, "postact", tol=2e-2)
+
+
+def _bs_mfold_fn(acc):
+    return {"D": acc, "rsum": acc, "sq": acc}
+
+
+_bs_mfold_mod = gemm_epilogue(
+    reduces={
+        "rsum": RowVecReduce("rsum", combine="add"),
+        "sq": ScalarReduce("sq", transform="sq"),
+    }
+)(_bs_mfold_fn)
+
+
+def test_epi_mod_blockscaled_varlen_m_poisoned_sfa_mfold():
+    """Blockscaled varlen_m + M-fold sinks with 0xFF-poisoned SFA padding must mask OOB lanes."""
+    if _quack_capability() not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
+        pytest.skip("Blockscaled GEMM requires an SM100/SM110/SM120 compile target")
+    from quack.blockscaled.operand import BlockScaledOperand
+    from quack.blockscaled.utils import create_blockscaled_varlen_m_operands
+
+    seqlens = [100, 180]
+    n, k = 256, 256
+    torch.manual_seed(42)
+    a_ref_dq, b_ref_dq, qa, qb, sfa, sfb, cu = create_blockscaled_varlen_m_operands(
+        len(seqlens),
+        0,
+        n,
+        k,
+        32,
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E8M0FNU,
+        seqlens_m=seqlens,
+        b_major="k",
+    )
+    # Poison unused SFA rows inside each expert's last 128-row atom with 0xFF (e8m0 NaN).
+    sfa_u8 = sfa.view(torch.uint8)
+    for b, (s, e) in enumerate(zip(cu[:-1].tolist(), cu[1:].tolist())):
+        m_b = e - s
+        rem = m_b % 128
+        if rem > 0:
+            last_tile = s // 128 + b + m_b // 128
+            for r in range(rem, 128):
+                sfa_u8[0, last_tile, :, r % 32, r // 32, :] = 0xFF
+    B = qb.permute(2, 1, 0)
+    A_op = BlockScaledOperand.from_parts(qa, sfa, "mxfp8_e4m3")
+    B_op = BlockScaledOperand.from_parts(B, sfb, "mxfp8_e4m3", quant_dim=-2)
+    res = _bs_mfold_mod(A_op, B_op, cu_seqlens_m=cu, tuned=False)
+    assert torch.isfinite(res["rsum"]).all() and torch.isfinite(res["sq"]).all()
+    for b, (s, e) in enumerate(zip(cu[:-1].tolist(), cu[1:].tolist())):
+        ref_b = a_ref_dq[s:e] @ b_ref_dq[b].T
+        torch.testing.assert_close(res["rsum"][b], ref_b.sum(0), atol=5e-2, rtol=2e-2)
+        torch.testing.assert_close(res["sq"][b], ref_b.pow(2).sum(), atol=5e-2, rtol=2e-2)
+
+
+def test_epi_mod_varlen_m_signed_rowvec_nan_propagation():
+    """Valid NaN must propagate through signed RowVecReduce(max/min) under varlen_m."""
+    device = "cuda"
+    seqlens = [100, 140]
+    total_m, k, n = sum(seqlens), 128, 256
+    cu = torch.tensor([0, 100, 240], dtype=torch.int32, device=device)
+    A = torch.ones((total_m, k), device=device, dtype=torch.bfloat16) * 0.1
+    A[10, 0] = float("nan")
+    B = torch.ones((2, n, k), device=device, dtype=torch.bfloat16) * 0.1
+    res = _signed_max_min_varlen_mod(A, B.mT, cu_seqlens_m=cu, tuned=False)
+    assert torch.isnan(res["rmax"][0]).all() and torch.isnan(res["rmin"][0]).all()
+    assert torch.isfinite(res["rmax"][1]).all() and torch.isfinite(res["rmin"][1]).all()
+
+
+def test_epi_mod_prepass_rejects_tile_load():
+    """Prepass runs before epi_tile_load_s2r; TileLoad/C in prepass must fail loudly."""
+
+    def _bad_prepass(acc, extra):
+        return {"qk": (acc + extra) * (acc + extra)}
+
+    bad_mod = gemm_epilogue(
+        ops={"qk": HeadRstd("qk"), "extra": TileLoad("extra")},
+        prepass=_bad_prepass,
+        prepass_outs=("qk",),
+    )(lambda acc, qk, extra: {"D": (acc + extra) * qk})
+
+    device = "cuda"
+    A = torch.randn((128, 128), device=device, dtype=torch.bfloat16)
+    B = torch.randn((128, 128), device=device, dtype=torch.bfloat16)
+    extra = torch.randn((128, 128), device=device, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="TileLoad / C inputs are not staged"):
+        bad_mod(A, B, tuned=False, qk=128, extra=extra)

@@ -14,24 +14,31 @@ from cutlass import Int32, Float32, const_expr
 
 import quack.utils as utils
 import quack.copy_utils as copy_utils
-from quack.compile_utils import make_fake_tensor as fake_tensor
+from quack.compile_utils import KernelSpec, Layout, compile_kernel, default_vecsize
 from quack.reduction_base import ReductionBase
 from quack.reduce import row_reduce
 from quack.cache import jit_cache
 from quack.cute_dsl_utils import torch2cute_dtype_map
+from quack.dispatch import FREE, BODY, Dispatch, Launch
+from quack.dispatch import arg as op_arg
 from quack.dsl import cute_op
 from quack.sort.bitonic_sort import bitonic_topk
 
 
-class TopK:
+def _result_vecsize(N, k):
+    # Values and int32 indices share a vector. Backward also uses it for the N-wide dx.
+    return math.gcd(N, k, 128 // Int32.width)
+
+
+class TopK(KernelSpec):
     def __init__(self, dtype: Type[cutlass.Numeric], N: int, k: int, softmax: bool = False):
         self.dtype = dtype
         self.N = N
-        self.vecsize = 128 // dtype.width
+        self.vecsize = default_vecsize(N, dtype)
         self.k = k
         self.softmax = softmax
         assert N == 2 ** int(math.log2(N)), "N must be a power of 2"
-        assert k == 2 ** int(math.log2(k)), "N must be a power of 2"
+        assert k == 2 ** int(math.log2(k)), "k must be a power of 2"
         assert k <= 128
         assert N <= 4096
 
@@ -64,7 +71,6 @@ class TopK:
         stream: cuda.CUstream,
     ):
         assert mX.element_type == self.dtype
-        assert mValues.element_type == self.dtype
         assert mIndices.element_type == Int32
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy()
         num_threads = tiled_copy.size
@@ -133,7 +139,7 @@ class TopK:
         topk_vals = bitonic_topk(tXrX_f32, self.k, warp_width=threads_per_row)
 
         # Thread 0 in each row contains all the top-k values, so we split those into multiple threads
-        vecsize_out = const_expr(min(self.k, vecsize, 128 // mIndices.element_type.width))
+        vecsize_out = const_expr(_result_vecsize(self.N, self.k))
         assert self.k % vecsize_out == 0
         nvec_per_thread = const_expr(cute.ceil_div(self.k, vecsize_out * threads_per_row))
         # 1 -> 0b11111, 2 -> 0b11110, 4 -> 0b11100, 8 -> 0b11000, 16 -> 0b10000, 32 -> 0b00000
@@ -162,7 +168,7 @@ class TopK:
             # Check if original value was positive by looking at the cleaned value
             topk_vals_i32[i] = topk_vals_i32[i] & ~idx_mask  # Clear last log_N bits
             # If positive, we need to invert the bits back to get original index
-            col_idx = ~encoded_idx if topk_vals[i] >= 0 else encoded_idx
+            col_idx = ~encoded_idx if topk_vals_split[i] >= 0 else encoded_idx
             topk_indices[i] = Int32(col_idx & idx_mask)
 
         # Compute softmax if requested
@@ -176,9 +182,8 @@ class TopK:
             # Get max from thread 0 (topk_vals[0] is the max since sorted descending)
             max_val = cute.arch.shuffle_sync(topk_vals[0], offset=0, mask_and_clamp=mask_and_clamp)
             log2_e = math.log2(math.e)
-            exp_x = cute.math.exp2(
-                topk_vals_split.load() * log2_e - (max_val * log2_e), fastmath=True
-            )
+            # Subtract before scaling (see online_softmax_reduce).
+            exp_x = cute.math.exp2((topk_vals_split.load() - max_val) * log2_e, fastmath=True)
             denom = cute.arch.warp_reduction_sum(
                 exp_x.reduce(cute.ReductionOp.ADD, init_val=0.0, reduction_profile=0),
                 threads_in_group=threads_per_row,
@@ -214,24 +219,52 @@ class TopK:
                     cute.autovec_copy(topk_indices[None, i], mIndices_store[None, col])
 
     @staticmethod
-    @jit_cache
-    def compile(dtype, N, k, softmax):
-        batch_sym = cute.sym_int()
-        div = math.gcd(128 // dtype.width, N)
-        x_cute = fake_tensor(dtype, (batch_sym, N), div)
-        values_cute = fake_tensor(dtype, (batch_sym, k), div)
-        indices_cute = fake_tensor(Int32, (batch_sym, k), div)
-        return cute.compile(
-            TopK(dtype, N, k, softmax=softmax),
-            x_cute,
-            values_cute,
-            indices_cute,
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--enable-tvm-ffi",
+    def signature(dtype, out_dtype, N, k, softmax):
+        """(x, values, indices): rows of N read a 16-byte vector at a time; the k values
+        and their int32 indices share a narrower one."""
+        found = Layout(div=_result_vecsize(N, k))
+        return (
+            Layout(div=default_vecsize(N, dtype)).of(dtype, ("M", N)),
+            found.of(out_dtype, ("M", k)),
+            found.of(Int32, ("M", k)),
         )
 
+    @staticmethod
+    @jit_cache
+    def compile(dtype, out_dtype, N, k, softmax):
+        params = TopK.signature(dtype, out_dtype, N, k, softmax)
+        return compile_kernel(TopK(dtype, N, k, softmax=softmax), params)
 
-@cute_op("quack::_topk_fwd", mutates_args={"values", "indices"})
+
+_TOPK_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+def _topk_fwd_resolve(k):
+    """Kernel choice for ``_topk_fwd`` from the call's key alone (batch FREE)."""
+    x, values, indices = k.x, k.values, k.indices
+    if x.ndim != 2 or x.dtype not in _TOPK_DTYPES or x.empty:
+        return BODY
+    N, kk = x.size(1), k.k
+    if not 0 < kk <= N or values.ndim != 2 or not indices.same_shape(values):
+        return BODY
+    if not values.same_size(0, x, 0) or values.size(1) != kk:
+        return BODY
+    if values.dtype not in _TOPK_DTYPES or indices.dtype != torch.int32:
+        return BODY
+    kernel = TopK.handle(
+        torch2cute_dtype_map[x.dtype], torch2cute_dtype_map[values.dtype], N, kk, k.softmax
+    )
+    return Launch(kernel, (op_arg("x"), op_arg("values"), op_arg("indices")))
+
+
+_TOPK_BATCH = {0: FREE}
+
+
+@cute_op(
+    "quack::_topk_fwd",
+    mutates_args={"values", "indices"},
+    dispatch=Dispatch(_topk_fwd_resolve, dims={n: _TOPK_BATCH for n in ("x", "values", "indices")}),
+)
 def _topk_fwd(
     x: torch.Tensor, k: int, softmax: bool, values: torch.Tensor, indices: torch.Tensor
 ) -> None:
@@ -244,35 +277,40 @@ def _topk_fwd(
         Tuple of (values tensor of shape (M, k), indices tensor of shape (M, k))
     """
     assert x.dim() == 2, "Input must be 2D"
-    assert x.dtype in [torch.float16, torch.bfloat16, torch.float32], "Unsupported dtype"
+    assert x.dtype in _TOPK_DTYPES, "Unsupported dtype"
+    assert values.dtype in _TOPK_DTYPES, "Unsupported values dtype"
     assert k > 0 and k <= x.shape[1], "k must be positive and <= N"
     if x.numel() == 0:
         return
-
-    N = x.size(1)
-    dtype = torch2cute_dtype_map[x.dtype]
-    TopK.compile(dtype, N, k, softmax)(x, values, indices)
+    _topk_fwd.launch(x, k, softmax, values, indices)
 
 
-def topk_fwd(x: torch.Tensor, k: int, softmax: bool = False):
+def topk_fwd(
+    x: torch.Tensor, k: int, softmax: bool = False, values_dtype: Optional[torch.dtype] = None
+):
     """Top-k operation.
 
     Args:
         x: Input tensor of shape (M, N)
         k: Number of top elements to return
         softmax: Whether to apply softmax to the top-k values
+        values_dtype: Dtype of the returned values (default: ``x.dtype``). Any of
+            ``float16``, ``bfloat16``, or ``float32`` is supported independently of
+            ``x.dtype``; the kernel computes in FP32 and converts only on the final
+            store. With FP32 inputs, values can differ from the logits by about
+            1e-5 because the index is packed into the low mantissa bits.
 
     Returns:
         Tuple of (values tensor of shape (M, k), indices tensor of shape (M, k))
     """
     M = x.size(0)
-    values = torch.empty((M, k), dtype=x.dtype, device=x.device)
+    values = torch.empty((M, k), dtype=values_dtype or x.dtype, device=x.device)
     indices = torch.empty((M, k), dtype=torch.int32, device=x.device)
     _topk_fwd(x, k, softmax, values, indices)
     return values, indices
 
 
-class TopKBackward(ReductionBase):
+class TopKBackward(ReductionBase, KernelSpec):
     def __init__(self, dtype: Type[cutlass.Numeric], N: int, k: int, softmax: bool = False):
         super().__init__(dtype, N, stage=1, reduction_dtype=Float32)
         self.dtype = dtype
@@ -282,8 +320,24 @@ class TopKBackward(ReductionBase):
         assert k <= N
         assert k <= 32768
 
+    @staticmethod
+    def _num_threads_for(N: int) -> int:
+        return 128 if N <= 16384 else 256
+
     def _num_threads(self):
-        return 128 if self.N <= 16384 else 256
+        return self._num_threads_for(self.N)
+
+    @classmethod
+    def smem_bytes(cls, dx_width: int, N: int, vecsize: int) -> int:
+        """Exact per-CTA dynamic SMEM bytes allocated by ``TopKBackward.kernel``."""
+        num_threads = cls._num_threads_for(N)
+        tpr = min(N // vecsize, num_threads)
+        cols_per_block = num_threads // tpr
+        num_blocks_N = (N // vecsize + tpr - 1) // tpr
+        tiler_n = vecsize * num_blocks_N * tpr
+        smem = cols_per_block * tiler_n * (dx_width // 8)
+        smem = ((smem + 7) // 8) * 8 + (num_threads // 32) * 4
+        return smem
 
     def _get_tiled_copy(self, N: int, vecsize: Optional[int] = None):
         if vecsize is None:
@@ -313,12 +367,7 @@ class TopKBackward(ReductionBase):
             assert mValues.element_type == self.dtype
         assert mIndices.element_type == Int32
         self._set_cluster_n()
-        largest_dtype_width = const_expr(
-            max(
-                *(t.element_type.width for t in [mdValues, mValues, mIndices, mdX] if t is not None)
-            )
-        )
-        vecsize = math.gcd(self.N, 128 // largest_dtype_width)
+        vecsize = const_expr(_result_vecsize(self.N, self.k))
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(self.N, vecsize=vecsize)
         num_threads = tiled_copy.size
         self.kernel(
@@ -361,7 +410,7 @@ class TopKBackward(ReductionBase):
         ]
 
         # Allocate smem for output gradients
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         sdX = smem.allocate_tensor(
             mdX.element_type, cute.make_ordered_layout(tiler_mn, order=(1, 0)), byte_alignment=16
         )
@@ -439,26 +488,57 @@ class TopKBackward(ReductionBase):
             copy_dx(tXrdX, tXgdX)
 
     @staticmethod
-    @jit_cache
-    def compile(dtype, val_dtype, dx_dtype, N, k, softmax):
-        batch_sym = cute.sym_int()
-        div = math.gcd(128 // dtype.width, N)
-        dvalues_cute = fake_tensor(dtype, (batch_sym, k), div)
-        values_cute = fake_tensor(val_dtype, (batch_sym, k), div) if val_dtype is not None else None
-        indices_cute = fake_tensor(Int32, (batch_sym, k), div)
-        dx_cute = fake_tensor(dx_dtype, (batch_sym, N), div)
-        return cute.compile(
-            TopKBackward(dtype, N, k, softmax=softmax),
-            dvalues_cute,
-            values_cute,
-            indices_cute,
-            dx_cute,
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--enable-tvm-ffi",
+    def signature(dtype, val_dtype, dx_dtype, N, k, softmax):
+        """(dvalues, values, indices, dx): one vector width for the k-wide tensors and the
+        N-wide dx they are scattered into."""
+        vec = Layout(div=_result_vecsize(N, k))
+        return (
+            vec.of(dtype, ("M", k)),
+            vec.of(val_dtype, ("M", k)),
+            vec.of(Int32, ("M", k)),
+            vec.of(dx_dtype, ("M", N)),
         )
 
+    @staticmethod
+    @jit_cache
+    def compile(dtype, val_dtype, dx_dtype, N, k, softmax):
+        params = TopKBackward.signature(dtype, val_dtype, dx_dtype, N, k, softmax)
+        return compile_kernel(TopKBackward(dtype, N, k, softmax=softmax), params)
 
-@cute_op("quack::_topk_bwd", mutates_args={"dx"})
+
+def _topk_bwd_resolve(k):
+    """Kernel choice for ``_topk_bwd`` from the call's key alone (batch FREE)."""
+    dvalues, values, indices, dx = k.dvalues, k.values, k.indices, k.dx
+    if dvalues.ndim != 2 or dx.ndim != 2 or dvalues.empty or dx.empty:
+        return BODY
+    if dvalues.dtype not in _TOPK_DTYPES or dx.dtype not in _TOPK_DTYPES:
+        return BODY
+    if values is not None and (not values.same_shape(dvalues) or values.dtype != dvalues.dtype):
+        return BODY
+    N, kk = dx.size(1), k.k
+    if indices.dtype != torch.int32 or not indices.same_shape(dvalues):
+        return BODY
+    if not dx.same_size(0, dvalues, 0) or dvalues.size(1) != kk:
+        return BODY
+    kernel = TopKBackward.handle(
+        torch2cute_dtype_map[dvalues.dtype],
+        torch2cute_dtype_map[values.dtype] if values is not None else None,
+        torch2cute_dtype_map[dx.dtype],
+        N,
+        kk,
+        k.softmax,
+    )
+    return Launch(kernel, (op_arg("dvalues"), op_arg("values"), op_arg("indices"), op_arg("dx")))
+
+
+@cute_op(
+    "quack::_topk_bwd",
+    mutates_args={"dx"},
+    dispatch=Dispatch(
+        _topk_bwd_resolve,
+        dims={n: _TOPK_BATCH for n in ("dvalues", "values", "indices", "dx")},
+    ),
+)
 def _topk_bwd(
     dvalues: torch.Tensor,
     values: Optional[torch.Tensor],
@@ -483,12 +563,7 @@ def _topk_bwd(
     assert dvalues.dtype in [torch.float16, torch.bfloat16, torch.float32], "Unsupported dtype"
     if dvalues.numel() == 0:
         return
-
-    N = dx.size(1)
-    dtype = torch2cute_dtype_map[dvalues.dtype]
-    val_dtype = torch2cute_dtype_map[values.dtype] if values is not None else None
-    dx_dtype = torch2cute_dtype_map[dx.dtype]
-    TopKBackward.compile(dtype, val_dtype, dx_dtype, N, k, softmax)(dvalues, values, indices, dx)
+    _topk_bwd.launch(dvalues, values, indices, k, softmax, dx)
 
 
 def topk_bwd(
@@ -497,6 +572,7 @@ def topk_bwd(
     indices: torch.Tensor,
     N: int,
     softmax: bool = False,
+    dx_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """Top-k backward pass.
 
@@ -506,23 +582,32 @@ def topk_bwd(
         indices: Indices tensor of shape (M, k) from forward pass
         N: Size of the original input dimension
         softmax: Whether softmax was applied in forward
+        dx_dtype: Dtype of the returned input gradient (default: ``dvalues.dtype``)
 
     Returns:
         Input gradients tensor of shape (M, N)
     """
     M, k = dvalues.shape
-    dx = torch.zeros((M, N), dtype=dvalues.dtype, device=dvalues.device)
+    allocate = torch.empty if k else torch.zeros
+    dx = allocate((M, N), dtype=dx_dtype or dvalues.dtype, device=dvalues.device)
     _topk_bwd(dvalues, values, indices, k, softmax, dx)
     return dx
 
 
 class TopKFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor, k: int, softmax: bool = False):
-        values, indices = topk_fwd(x, k, softmax=softmax)
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        k: int,
+        softmax: bool = False,
+        values_dtype: Optional[torch.dtype] = None,
+    ):
+        values, indices = topk_fwd(x, k, softmax=softmax, values_dtype=values_dtype)
         ctx.save_for_backward(values if softmax else None, indices)
         ctx.k = k
         ctx.N = x.shape[1]
+        ctx.x_dtype = x.dtype
         ctx.softmax = softmax
         ctx.mark_non_differentiable(indices)
         ctx.set_materialize_grads(False)
@@ -531,19 +616,27 @@ class TopKFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dvalues: torch.Tensor, dindices_: Optional[torch.Tensor] = None):
         values, indices = ctx.saved_tensors
-        dx = topk_bwd(dvalues, values, indices, N=ctx.N, softmax=ctx.softmax)
-        return dx, None, None
+        dx = topk_bwd(dvalues, values, indices, N=ctx.N, softmax=ctx.softmax, dx_dtype=ctx.x_dtype)
+        return dx, None, None, None
 
 
-def topk(x: torch.Tensor, k: int, softmax: bool = False):
+def topk(
+    x: torch.Tensor,
+    k: int,
+    softmax: bool = False,
+    values_dtype: Optional[torch.dtype] = None,
+):
     """Top-k operation.
 
     Args:
         x: Input tensor of shape (M, N)
         k: Number of top elements to return
         softmax: Whether to apply softmax to the top-k values
+        values_dtype: Dtype of the returned values (default: ``x.dtype``). Any of
+            ``float16``, ``bfloat16``, or ``float32`` is supported independently of
+            ``x.dtype``.
 
     Returns:
         Tuple of (values tensor of shape (M, k), indices tensor of shape (M, k))
     """
-    return TopKFunction.apply(x, k, softmax)
+    return TopKFunction.apply(x, k, softmax, values_dtype)

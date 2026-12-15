@@ -38,15 +38,13 @@ import cutlass.pipeline as pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.cute.nvgpu.warp import mma as _warp_mma
-from cutlass import Int32, Float32, Boolean, const_expr
-from cutlass.experimental import primitives as prims
-from cutlass.utils import SmemPartition
+from cutlass import Arch, Int32, Float32, Boolean, const_expr
+from cutlass.memory import SmemPartition
 
 import cutlass.utils.blackwell_helpers as blackwell_helpers
 from cutlass.utils import blockscaled_layout
 
 from quack.varlen_utils import VarlenManager
-from quack.pipeline import make_pipeline_state
 from quack import copy_utils
 from quack.gemm_sm90 import GemmSm90, NamedBarrierGemm
 from quack.gemm_config import SplitKMode
@@ -210,21 +208,32 @@ def _sf_group_vmk(t, k_atoms):
     return cute.group_modes(t, 1, i)
 
 
+def _nmajor_fp8_ldmatrix_atom(dtype: Type[cutlass.Numeric]):
+    """Byte-granularity transposing ldmatrix (m16n16.x2.trans.b8, sm_100a/120a+)
+    used by MN-major fp8 A and B loads."""
+    mma_arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+    assert mma_arch >= Arch.sm_100, (
+        "SM120 MN-major fp8 operands require an sm_100+/sm_120+ compile target "
+        "(ldmatrix.m16n16.trans.b8 has no Hopper equivalent)"
+    )
+    return cute.make_copy_atom(warp.LdMatrix16x16x8bOp(transpose=True, num_matrices=2), dtype)
+
+
 class GemmSm120(GemmSm90):
     """SM120-style GEMM using warp-level MMA instead of WGMMA.
 
     Key differences from SM90:
-    - Uses warp-level MMA (MmaF16BF16Op m16n8k16, or MmaFP8Op m16n8k32 for
-      8-bit operands) instead of WGMMA (warp-group, 128 threads)
+    - Uses warp-level MMA (MmaF16BF16Op m16n8k16, or MmaMXF8Op / MmaFP8Op
+      m16n8k32 for 8-bit operands) instead of WGMMA (warp-group, 128 threads)
     - Requires explicit SMEM→RMEM copy via ldmatrix before MMA
     - Thread config: num_mma_warps regular warps + 1 DMA warp
     - Pingpong: 2 warp groups of (2,2,1), each processing alternating tiles
-    - fp8 (e4m3/e5m2): k-major A and B only (ldmatrix has no 8-bit
-      transpose that matches the fp8 fragment). No slow-accum path: unlike
-      Hopper's ~fp13 QGMMA accumulator, SM120's fp8 mma.sync f32 accumulate
-      keeps ~21-22 mantissa bits (measured on RTX 5090: +1 onto 2^n survives
-      through n=20, one bit short of the bf16 datapath; truncating add), so
-      the per-k-tile promotion buys nothing.
+    - fp8 (e4m3/e5m2): supports both K-major (via 16-bit ldmatrix) and MN-major
+      (via transposing m16n16.trans.b8 ldmatrix on sm_100+/sm_120+). No
+      slow-accum path: unlike Hopper's ~fp13 QGMMA accumulator, SM120's fp8
+      mma.sync f32 accumulate keeps ~21-22 mantissa bits (measured on RTX 5090:
+      +1 onto 2^n survives through n=20, one bit short of the bf16 datapath;
+      truncating add), so the per-k-tile promotion buys nothing.
 
     A-operand transforms (quack/operand_transform/) are supported through the
     same ``copy_block(stage_idx, b, k_tile)`` produce seam as GemmSm90's RS
@@ -236,7 +245,8 @@ class GemmSm120(GemmSm90):
 
     Warp roles and pipeline schedule: inherited from GemmSm90 (see its docstring),
     including the quack.pipeline_checks arrive-count validation at construction.
-    SM120 deltas to the facts: no thread-block clusters, so the A/B multicast peer
+    SM120 deltas to the facts: no TMA multicast, so the cluster shape must be
+    (1, 1, 1) (rejected in __init__ otherwise) and the A/B multicast peer
     set is always 1 (ab empty barrier gets one arrive per mma warp, CTA-local) and
     the scheduler barrier routes within a single CTA; the ab-pipeline consumers are
     mma.sync warps fed by ldmatrix rather than WGMMA warpgroups (same per-warp
@@ -336,6 +346,14 @@ class GemmSm120(GemmSm90):
             assert cluster_shape_mnk[1] == 1
         self._init_split_k(split_k, split_k_mode)
 
+        # SM120 has no TMA multicast. A cluster's multicast A/B loads would compile to
+        # driver syscalls (__cuda_syscall_cp_async_bulk_tensor_*_tile_multicast) that
+        # save no bandwidth and fail on 4-bit tensormaps (emulate_tma assertion).
+        if any(c != 1 for c in cluster_shape_mnk):
+            raise ValueError(
+                "SM120 GEMM requires cluster shape (1, 1, 1) (SM120 has no TMA multicast), "
+                f"got {tuple(cluster_shape_mnk)}"
+            )
         self.cluster_shape_mnk = cluster_shape_mnk
         assert len(tile_shape_mnk) in [2, 3], "CTA tile shape must be (M, N) or (M, N, K)"
         # K dimension: if user provides 3 values, use their K; otherwise default in _setup_tiled_mma.
@@ -400,7 +418,7 @@ class GemmSm120(GemmSm90):
         self.is_b_mcast = self.num_mcast_ctas_b > 1
 
         self.occupancy = 1
-        self.smem_capacity = cutlass.utils.get_smem_capacity_in_bytes(f"sm_{self.arch}")
+        self.smem_capacity = cutlass.memory.get_smem_capacity_in_bytes(f"sm_{self.arch}")
 
         # In pingpong, only 1 warp group (4 warps) participates in epilogue at a time
         self.num_epi_warps = (self.mma_warp_groups if not self.pingpong else 1) * 4
@@ -715,10 +733,9 @@ class GemmSm120(GemmSm90):
         ldmatrix seam as SM90 RS (identical fragment atoms), with the smem
         major passed explicitly — the warp MMA ops carry no major mode
         (operand layout is fixed K-major; the smem major only picks LDSM vs
-        LDSM.T). fp8 A rides the same 16-bit LDSM atom typed at the fp8
-        element (a k-major byte pair is one 16-bit unit; the m16n8k32 fp8
-        fragment is the m16n8k16 16-bit fragment at twice the k density), so
-        it is k-major only — enforced by the inherited __call__ checks."""
+        LDSM.T). K-major fp8 A rides the 16-bit LDSM atom typed at fp8 (a
+        k-major byte pair is one 16-bit unit); M-major fp8 A uses the
+        transposing m16n16.trans.b8 atom (sm_100+/sm_120+)."""
         atom = None
         position_independent = True
         if const_expr(self.use_mxf8f6f4_op and self.mma_a_dtype.width < 8):
@@ -730,11 +747,7 @@ class GemmSm120(GemmSm90):
             atom = _subbyte_ldmatrix_atom(self.mma_a_dtype)
             position_independent = False
         elif const_expr(self.mma_a_dtype.width == 8 and self.a_layout.is_m_major_a()):
-            # M-major fp8: the byte-granularity transposing ldmatrix
-            # (m16n16.trans.b8, sm_100a/sm_120a)
-            atom = cute.make_copy_atom(
-                warp.LdMatrix16x16x8bOp(transpose=True, num_matrices=2), self.mma_a_dtype
-            )
+            atom = _nmajor_fp8_ldmatrix_atom(self.mma_a_dtype)
             position_independent = False
         elif const_expr(self.mma_a_dtype.width < 16):
             # K-major fp8, and the packed same-dtype fp4 kinds (a k-major
@@ -795,6 +808,7 @@ class GemmSm120(GemmSm90):
 
         varlen_m = const_expr(varlen_params.cu_seqlens_m is not None)
         varlen_k = const_expr(varlen_params.cu_seqlens_k is not None)
+        sched_reads_gmem = const_expr(TileSchedulerCls.work_decode_reads_gmem(tile_sched_params))
         if const_expr(self.gather_A):
             assert varlen_m or varlen_k
         has_D = const_expr(mD_mnl is not None)
@@ -817,7 +831,7 @@ class GemmSm120(GemmSm90):
                     cpasync.prefetch_descriptor(tma_atom)
 
         # Allocate shared memory
-        smem = cutlass.utils.SmemAllocator()
+        smem = cutlass.memory.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
         ab_pipeline = self.make_ab_pipeline(
@@ -844,10 +858,8 @@ class GemmSm120(GemmSm90):
         if const_expr(self.is_persistent):
             sched_pipeline = self.make_sched_pipeline(
                 cluster_layout_mnk,
-                # one-at-a-time consumption whenever pingpong is NOT in skip
-                # mode (the flag name is historical: varlen_k was the first
-                # such mode)
-                varlen_k=varlen_k
+                # one-at-a-time consumption whenever pingpong is NOT in skip mode
+                consume_every_slot=varlen_k
                 or self.split_k > 1
                 or (self.pingpong and not pingpong_sched_skip),
             )
@@ -931,19 +943,27 @@ class GemmSm120(GemmSm90):
                 # (inherited from GemmSm90) sets the PDL attribute whenever
                 # use_pdl=True, so the kernel must gate its first gmem reads.
                 if const_expr(self.use_pdl):
-                    prims.griddepcontrol(prims.GridDepAction.WAIT)
-                # block_copy's lowering wants the coordinate held fixed by the
-                # multicast mask: A is same-M across N peers, while B is
-                # same-N across M peers. Degenerate cluster dimensions are
-                # left for the compiler lowering to simplify.
-                a_tma_multicast = {
-                    "cluster_shape": self.cluster_shape_mnk[:2],
-                    "multicast_dim": "M",
-                }
-                b_tma_multicast = {
-                    "cluster_shape": self.cluster_shape_mnk[:2],
-                    "multicast_dim": "N",
-                }
+                    cute.arch.griddepcontrol_wait()
+                # Multicast geometry for the load TMA copies (mirrors
+                # GemmSm90): the atoms carry the multicast op + box split, and
+                # each copy site partitions over its operand's CTA layout with
+                # the matching mask. A-side operands are same-M across N
+                # peers, B-side same-N across M peers. The cluster is 1x1
+                # (asserted in __init__: no TMA multicast on SM120), so every
+                # layout here is size 1 and the masks are 0 — which is also
+                # what the non-multicast SF atoms require.
+                cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+                block_in_cluster_coord_mnk = cluster_layout_mnk.get_flat_coord(cta_rank_in_cluster)
+                a_mcast_mask = cute.make_layout_image_mask(
+                    cluster_layout_mnk, block_in_cluster_coord_mnk, mode=1
+                )
+                b_mcast_mask = cute.make_layout_image_mask(
+                    cluster_layout_mnk, block_in_cluster_coord_mnk, mode=0
+                )
+                a_mcast_mask = a_mcast_mask if self.is_a_mcast else 0
+                b_mcast_mask = b_mcast_mask if self.is_b_mcast else 0
+                a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_mnk, (0, None, 0)).shape)
+                b_cta_layout = cute.make_layout(cute.slice_(cluster_layout_mnk, (None, 0, 0)).shape)
 
                 # Persistent tile scheduling loop
                 is_scheduler_warp = self.num_ab_load_warps == 1 or warp_idx == self.ab_load_warp_id
@@ -952,7 +972,7 @@ class GemmSm120(GemmSm90):
                 tile_scheduler = TileSchedulerCls()
                 work_tile = tile_scheduler.initial_work_tile_info()
                 ag_last_gate = Int32(-1)  # 1-entry satisfied-gate cache (see ag_wait_m_tile)
-                ab_producer_state = make_pipeline_state(
+                ab_producer_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Producer, self.ab_stage
                 )
                 while work_tile.is_valid_tile:
@@ -977,11 +997,13 @@ class GemmSm120(GemmSm90):
                     if const_expr(a_owned):
                         # the transform owns A's gmem interpretation
                         gA_owned = self.transform_a.a_gmem_slice(mA_mkl, tile_coord_mnkl, batch_idx)
-                        copy_A = copy_utils.tma_get_block_copy_fn(
+                        copy_A, _, _ = copy_utils.tma_get_copy_fn(
                             tma_atom_a,
+                            cta_coord=block_in_cluster_coord_mnk[1],
+                            cta_layout=a_cta_layout,
                             src_tensor=gA_owned,
                             dst_tensor=sA,
-                            tma_multicast=a_tma_multicast,
+                            mcast_mask=a_mcast_mask,
                         )
                     elif const_expr(not self.gather_A):
                         mA_mk = varlen_manager.offset_batch_A(mA_mkl, batch_idx)
@@ -992,11 +1014,13 @@ class GemmSm120(GemmSm90):
                             (tile_coord_mnkl[0], None),
                         )
                         #  TMA load A partition_S/D
-                        copy_A = copy_utils.tma_get_block_copy_fn(
+                        copy_A, _, _ = copy_utils.tma_get_copy_fn(
                             tma_atom_a,
+                            cta_coord=block_in_cluster_coord_mnk[1],
+                            cta_layout=a_cta_layout,
                             src_tensor=gA_mk,
                             dst_tensor=sA,
-                            tma_multicast=a_tma_multicast,
+                            mcast_mask=a_mcast_mask,
                         )
                     else:
                         copy_A, prefetch_A = self._make_gather_A_copy(
@@ -1004,18 +1028,20 @@ class GemmSm120(GemmSm90):
                         )
                     copy_AuxA = None
                     if const_expr(self.aux_a is not None):
-                        # aux A-side operand: one box per k-tile alongside A/B
+                        # aux A-side operand: one box per k-tile alongside A/B.
+                        # Small-box aux operands (e.g. 128 B scale strips) may
+                        # opt out of the A-side multicast: each CTA loads its
+                        # own copy instead of splitting the box, matching the
+                        # non-multicast atom its make_tma built.
                         gAux = self.aux_a.gmem_slice(mAuxA_mkl, tile_coord_mnkl, batch_idx)
-                        copy_AuxA = copy_utils.tma_get_block_copy_fn(
+                        aux_multicast = const_expr(getattr(self.aux_a, "multicast", True))
+                        copy_AuxA, _, _ = copy_utils.tma_get_copy_fn(
                             tma_atom_aux_a,
+                            cta_coord=block_in_cluster_coord_mnk[1] if aux_multicast else 0,
+                            cta_layout=a_cta_layout if aux_multicast else cute.make_layout(1),
                             src_tensor=gAux,
                             dst_tensor=sAuxA,
-                            # small-box aux operands (e.g. 128 B scale strips)
-                            # may opt out of the A-side multicast: each CTA
-                            # loads its own copy instead of splitting the box
-                            tma_multicast=a_tma_multicast
-                            if const_expr(getattr(self.aux_a, "multicast", True))
-                            else None,
+                            mcast_mask=a_mcast_mask if aux_multicast else 0,
                         )
                     # (bN, bK, RestK)
                     gB_nk = cute.local_tile(
@@ -1024,11 +1050,13 @@ class GemmSm120(GemmSm90):
                         (tile_coord_mnkl[1], None),
                     )
                     # TMA load B partition_S/D
-                    copy_B = copy_utils.tma_get_block_copy_fn(
+                    copy_B, _, _ = copy_utils.tma_get_copy_fn(
                         tma_atom_b,
+                        cta_coord=block_in_cluster_coord_mnk[0],
+                        cta_layout=b_cta_layout,
                         src_tensor=gB_nk,
                         dst_tensor=sB,
-                        tma_multicast=b_tma_multicast,
+                        mcast_mask=b_mcast_mask,
                     )
                     copy_SFA, copy_SFB = None, None
                     if const_expr(self.blockscaled):
@@ -1040,28 +1068,34 @@ class GemmSm120(GemmSm90):
                             cute.select(self.cta_tile_shape_mnk, [0, 2]),
                             (tile_coord_mnkl[0], None),
                         )
-                        copy_SFA = copy_utils.tma_get_block_copy_fn(
+                        # filter_zeros: the SF layouts' stride-0 broadcast
+                        # modes must be dropped from the TMA partition (same
+                        # as SM100's SFA copy and the CUTLASS SM120 example).
+                        copy_SFA, _, _ = copy_utils.tma_get_copy_fn(
                             tma_atom_sfa,
+                            cta_coord=block_in_cluster_coord_mnk[1],
+                            cta_layout=a_cta_layout,
                             src_tensor=gSFA_mk,
                             dst_tensor=sSFA,
-                            tma_multicast=a_tma_multicast,
+                            filter_zeros=True,
+                            mcast_mask=a_mcast_mask,
                         )
                         # (bN, bK, RestK). SFB is K-padded for varlen_k (same
                         # tile-offset formula as SFA); per-batch otherwise.
-                        if const_expr(varlen_k):
-                            mSFB_nk = varlen_manager.offset_batch_SFA(mSFB_nkl, batch_idx)
-                        else:
-                            mSFB_nk = mSFB_nkl[None, None, batch_idx]
+                        mSFB_nk = varlen_manager.offset_batch_SFB(mSFB_nkl, batch_idx)
                         gSFB_nk = cute.local_tile(
                             mSFB_nk,
                             cute.select(self.cta_tile_shape_mnk, [1, 2]),
                             (tile_coord_mnkl[1], None),
                         )
-                        copy_SFB = copy_utils.tma_get_block_copy_fn(
+                        copy_SFB, _, _ = copy_utils.tma_get_copy_fn(
                             tma_atom_sfb,
+                            cta_coord=block_in_cluster_coord_mnk[0],
+                            cta_layout=b_cta_layout,
                             src_tensor=gSFB_nk,
                             dst_tensor=sSFB,
-                            tma_multicast=b_tma_multicast,
+                            filter_zeros=True,
+                            mcast_mask=b_mcast_mask,
                         )
                     len_k = varlen_manager.len_k(batch_idx)
                     k_tile_total = cute.ceil_div(len_k, self.cta_tile_shape_mnk[2])
@@ -1120,12 +1154,11 @@ class GemmSm120(GemmSm90):
 
             # ldmatrix copy atom for SMEM → RMEM (B side; A goes through the
             # copy_block seam below)
-            if const_expr(
-                self.blockscaled and self.b_dtype.width == 8 and self.b_layout.is_n_major_b()
-            ):
-                # n-major fp8 B: transposing b8 ldmatrix with a hand-built TV
-                # layout (make_tiled_copy_B's auto-derived pairing fetches the
-                # wrong k — see _nmajor_b_tiled_copy)
+            if const_expr(self._use_nmajor_fp8_b()):
+                # n-major fp8 B (dense or blockscaled): transposing b8 ldmatrix
+                # with a hand-built TV layout (make_tiled_copy_B hits an np/h
+                # mode-order mismatch against m16n8k32's B layout — see
+                # _nmajor_b_tiled_copy)
                 smem_tiled_copy_B = self._nmajor_b_tiled_copy()
             else:
                 if const_expr(self.use_mxf8f6f4_op and self.b_dtype.width < 8):
@@ -1209,13 +1242,13 @@ class GemmSm120(GemmSm90):
                 sfa_layout = blockscaled_layout.sm120_make_smem_layout_sfa(
                     tiled_mma, self.cta_tile_shape_mnk, 32, 1
                 )
-                # the SF blob is 128-N granular (SFB layouts assert it); for
-                # tile_N < 128 CUTLASS bumps the SFB tile and broadcast-
-                # slices — with unit scales any N-slice is valid, so bump
-                # here and restrict the fragment's N mode to MMA_N below
+                # the SF blob is 128-N granular (SFB layouts assert it); with
+                # constant unit scales any N-slice is identical, so build a
+                # single 128-N SFB fragment and broadcast mode-1 to MMA_N below
+                # whenever tile_N != 128 (covering 64, 160, 192, 256, ...).
                 sfb_tile = (
                     self.cta_tile_shape_mnk[0],
-                    max(self.cta_tile_shape_mnk[1], 128),
+                    128,
                     self.cta_tile_shape_mnk[2],
                 )
                 sfb_layout = blockscaled_layout.sm120_make_smem_layout_sfb(
@@ -1239,16 +1272,16 @@ class GemmSm120(GemmSm90):
                 # to NaN scales). Walk K off the right by size instead.
                 tCrSFA = _sf_group_vmk(tCrSFA, self.cta_tile_shape_mnk[2] // 32)
                 tCrSFB = _sf_group_vmk(tCrSFB, self.cta_tile_shape_mnk[2] // 32)
-                if const_expr(cute.size(tCrSFB, mode=[1]) != cute.size(tCrB, mode=[1])):
-                    # tile_N < 128: the bumped SFB fragment has more N atoms
-                    # than the tile; restrict to MMA_N (any slice is valid —
-                    # every SF byte is the same unit scale)
-                    tCrSFB = cute.composition(
-                        tCrSFB,
-                        (None, cute.make_layout(cute.size(tCrB, mode=[1])), None),
-                    )
                 cute.recast_tensor(tCrSFA, cutlass.Int8).fill(127)
                 cute.recast_tensor(tCrSFB, cutlass.Int8).fill(127)
+                if const_expr(cute.size(tCrSFB, mode=[1]) != cute.size(tCrB, mode=[1])):
+                    # Every byte of tCrSFB is the same unit scale (0x7F), so a
+                    # stride-0 broadcast over mode-1 matches any MMA_N (even
+                    # non-divisors of 128 like tile_N=160 or 192).
+                    tCrSFB = cute.composition(
+                        tCrSFB,
+                        (None, cute.make_layout(cute.size(tCrB, mode=[1]), stride=0), None),
+                    )
 
             # A produce seam: the canonical ldmatrix s2r load, or a
             # transform's own produce (e.g. blob LDS + dequant) — same
@@ -1278,14 +1311,31 @@ class GemmSm120(GemmSm90):
             )
             c_tile_cnt = cute.size(cute.ceil_div(self.cta_tile_shape_mnk[:2], self.epi_tile))
 
-            ab_read_state = make_pipeline_state(pipeline.PipelineUserType.Consumer, self.ab_stage)
+            ab_read_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Consumer, self.ab_stage
+            )
             epi_store_pipeline = self.make_epi_store_pipeline()
-            epi_read_state = make_pipeline_state(
+            epi_read_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Consumer, self.epi_c_stage
             )
-            epi_producer_state = make_pipeline_state(
+            epi_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.epi_c_stage
             )
+            # PDL: math/MMA warps rely on transitive ordering from AB-load via
+            # ab_pipeline.consumer_wait() inside self.mma(). Wait directly when
+            # gmem is read before that barrier (scheduler work decode or varlen
+            # len_k); for dense split_k==1, guard K=0 once per CTA using the
+            # kernel-arg len_k (no gmem read, no stall on K>0). Device-pointer
+            # epilogue scalars are gated locally inside epi_resolve_params().
+            math_needs_pdl_wait = const_expr(
+                self.use_pdl and (sched_reads_gmem or varlen_manager.len_k_reads_gmem)
+            )
+            if const_expr(math_needs_pdl_wait):
+                cute.arch.griddepcontrol_wait()
+            elif const_expr(self.use_pdl and self.split_k == 1):
+                if varlen_manager.len_k(Int32(0)) == 0:
+                    cute.arch.griddepcontrol_wait()
+            epi_params = self.epi_resolve_params(epilogue_params)
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
 
@@ -1293,9 +1343,9 @@ class GemmSm120(GemmSm90):
                 if warp_idx >= 4:
                     # Advance 2nd Math WG pipeline states to the end of 1st Math WG
                     if const_expr(pingpong_sched_skip):
-                        epi_read_state.advance_iters(c_tile_cnt)
-                        epi_producer_state.advance_iters(c_tile_cnt)
-                        ab_read_state.advance_iters(k_tile_cnt_static)
+                        epi_read_state.advance(c_tile_cnt)
+                        epi_producer_state.advance(c_tile_cnt)
+                        ab_read_state.advance(k_tile_cnt_static)
                         tile_scheduler.advance_to_next_work()
                         work_tile = tile_scheduler.get_current_work()
                     else:
@@ -1331,9 +1381,9 @@ class GemmSm120(GemmSm90):
                         # would wait forever. (Static grids never exceed the
                         # tile count, so this only bites under CLC.)
                         if work_tile.is_valid_tile:
-                            ab_read_state.advance_iters(k_tile_cnt)
-                            epi_read_state.advance_iters(c_cnt)
-                            epi_producer_state.advance_iters(c_cnt)
+                            ab_read_state.advance(k_tile_cnt)
+                            epi_read_state.advance(c_cnt)
+                            epi_producer_state.advance(c_cnt)
                             tile_scheduler.advance_to_next_work()
                             work_tile = tile_scheduler.get_current_work()
             while work_tile.is_valid_tile:
@@ -1391,6 +1441,11 @@ class GemmSm120(GemmSm90):
                     # Cue for next WG's MMA to start
                     self.pingpong_barrier_arrive(1 - warp_group_idx, stage="mma")
                 iket.range_pop()
+                if const_expr(self.use_pdl and self.split_k > 1 and not math_needs_pdl_wait):
+                    if k_tile_cnt == 0:
+                        # Empty split-K tile skips ab_pipeline.consumer_wait;
+                        # wait on PDL before the epilogue touches gmem.
+                        cute.arch.griddepcontrol_wait()
 
                 # ============================================================
                 # EPILOGUE — reuse SM90's epilogue flow
@@ -1428,7 +1483,7 @@ class GemmSm120(GemmSm90):
                     copy_C = copy_utils.tma_producer_copy_fn(copy_C_fn, epi_pipeline)
                 if const_expr(has_epi_load):
                     tile_load_copy_fns = self.epi_tile_load_g2s_copy_fns(
-                        epilogue_params,
+                        epi_params,
                         epi_smem_tensors,
                         tile_coord_mnkl,
                         varlen_manager,
@@ -1450,7 +1505,7 @@ class GemmSm120(GemmSm90):
                 else:
                     tiled_copy_s2r, tSR_sC, tRS_rC, tSR_rC = None, None, None, None
 
-                self.epi_visit_acc(epilogue_params, acc, tiled_mma, tile_coord_mnkl, tidx)
+                self.epi_visit_acc(epi_params, acc, tiled_mma, tile_coord_mnkl, tidx)
 
                 # Split-K (serial/parallel): non-finalizing splits commit raw f32 partials
                 # to the tile's workspace and skip the epilogue; the last split waits for
@@ -1458,7 +1513,7 @@ class GemmSm120(GemmSm90):
                 # accumulator (CUTLASS-3.x stream-K fixup semantics).
                 epi_fn = partial(
                     self.epilogue,
-                    epilogue_params,
+                    epi_params,
                     epi_smem_tensors,
                     epi_pipeline,
                     epi_store_pipeline,
@@ -1484,7 +1539,7 @@ class GemmSm120(GemmSm90):
                     is_tma_warp=is_tma_warp,
                 )
                 epi_read_state, epi_producer_state = self.epilogue_split_k(
-                    epilogue_params,
+                    epi_params,
                     epi_fn,
                     load_acc_subtile,
                     tRS_rD,
@@ -1496,6 +1551,7 @@ class GemmSm120(GemmSm90):
                     self.epilogue_barrier,
                     tidx,
                     is_tma_warp,
+                    varlen_manager=varlen_manager,
                 )
 
                 if const_expr(self.pingpong):
@@ -1513,9 +1569,9 @@ class GemmSm120(GemmSm90):
                 else:  # Skip a tile for pingpong
                     # Update starting load/store/mainloop pipeline states for the next tile
                     if const_expr(pingpong_sched_skip):
-                        epi_read_state.advance_iters(c_tile_cnt)
-                        epi_producer_state.advance_iters(c_tile_cnt)
-                        ab_read_state.advance_iters(k_tile_cnt_static)
+                        epi_read_state.advance(c_tile_cnt)
+                        epi_producer_state.advance(c_tile_cnt)
+                        ab_read_state.advance(k_tile_cnt_static)
                         tile_scheduler.advance_to_next_work(advance_count=self.mma_warp_groups)
                         work_tile = tile_scheduler.get_current_work()
                     else:
@@ -1533,7 +1589,7 @@ class GemmSm120(GemmSm90):
                             _, k_tile_cnt = tile_scheduler.get_split_k_tile_range(
                                 k_tile_total, split_idx_pp
                             )
-                            ab_read_state.advance_iters(k_tile_cnt)
+                            ab_read_state.advance(k_tile_cnt)
                             # Under split-K, only finalizer tiles run the epilogue (and
                             # thus produce/consume C stages); the peer advance must match.
                             c_cnt = Int32(c_tile_cnt)
@@ -1542,103 +1598,94 @@ class GemmSm120(GemmSm90):
                             ):
                                 if split_idx_pp != self.split_k - 1:
                                     c_cnt = Int32(0)
-                            epi_read_state.advance_iters(c_cnt)
-                            epi_producer_state.advance_iters(c_cnt)
+                            epi_read_state.advance(c_cnt)
+                            epi_producer_state.advance(c_cnt)
                             tile_scheduler.advance_to_next_work()
                             work_tile = tile_scheduler.get_current_work()
 
             # PDL: hint next kernel to launch (matches gemm_sm90 consumer)
             if const_expr(self.use_pdl):
-                prims.griddepcontrol(prims.GridDepAction.LAUNCH_DEPENDENTS)
+                cute.arch.griddepcontrol_launch_dependents()
 
             # Wait for D store complete
             if const_expr(not self.pingpong):
                 if is_tma_warp:
                     epi_store_pipeline.producer_tail()
 
+    def _use_nmajor_fp8_b(self) -> bool:
+        """Whether B uses the hand-built transposing b8 ldmatrix path (both
+        dense and blockscaled n-major fp8 B share m16n8k32's B fragment)."""
+        return self.b_dtype.width == 8 and self.b_layout.is_n_major_b()
+
     def _nmajor_b_tiled_copy(self):
         """Tiled copy for n-major fp8 B: ldmatrix.m16n16.x2.trans.b8 with a
         hand-built TV layout, so partition_S / cute.copy work exactly like
         every other B copy (only retile is replaced — see _retile_b).
 
-        The DSL atom's trait describes the SOURCE correctly (lane l provides
-        the 16-byte n-row at k = l) but its DST value layout is provably wrong
-        vs hardware — 12 of 16 slots per lane; byte-level repro in
-        AI/cute_dsl_ldmatrix16x16x8b_trans_bug_report.md. Compositions that
-        consult the broken Dst therefore mis-place bytes unless the error
-        happens to cancel: ``make_tiled_copy_A`` for m-major A does cancel
-        (verified), ``make_tiled_copy_B`` does not (it fetches the wrong k).
-        This construction never consults the Dst: partition_S composes only
-        the (correct) Src side, and _retile_b's fragment regroup encodes the
-        MEASURED delivery (per the C++ SM100_U8x16_LDSM_T trait, cute/atom/
-        copy_traits_sm100.hpp): lane (a, b) = (l%4, l//4) receives bytes
-        (kb, np, h) at n = wn*n_run + b + 8*np, k = 4a + kb + 16h (h = the
-        x2-matrix mode = the k16 half). M-warps duplicate (stride 0). A
-        widened warp run (mma_n_warp_run 32, vec-32 SFD) issues the atom
-        n_run/16 times per warp, each repetition 16 columns further along N.
-        If a DSL upgrade fixes the trait, the bit-exact n-major-vs-k-major
-        tests (test_sm120_b_n_major*) will catch any placement change."""
-        atom = cute.make_copy_atom(
-            warp.LdMatrix16x16x8bOp(transpose=True, num_matrices=2), self.b_dtype
-        )
+        Since cutlass-dsl 4.8.1 (verified on 4.8.1 and 4.9.0), the atom's
+        Dst layout ``((4,8),(1,4,2,2)):((64,1),(1,16,8,256))`` matches hardware
+        delivery 16/16: lane ``(a, b) = (l%4, l//4)`` receives bytes
+        ``(kb, np, h)`` at ``n = wn*n_run + b + 8*np, k = 4a + kb + 16h``
+        (``h`` = the x2-matrix mode = the k16 half). However, ``m16n8k32``'s
+        tiled B layout orders ``h`` inner to ``np`` — ``((kb:4, h:2), np:2)``
+        because each MMA atom covers N=8, K=32 — whereas the 16x16x2 ldmatrix
+        orders ``np`` inner to ``h`` (matching A's 16x32 atom, which is why
+        ``make_tiled_copy_A`` works directly). Passing ``tv_layout_B_tiled``
+        through ``make_tiled_copy_B`` therefore transposes ``np`` (8B along N)
+        with ``h`` (16 rows along K) in ``layout_src_tv``, producing a
+        non-contiguous 64-bit-aligned ``tCsB`` that fails MLIR IR verification
+        (128-bit alignment required). Building ``layout_tv`` in the atom's own
+        ``(kb, np, h)`` order keeps ``partition_S`` contiguous; M-warps
+        duplicate (stride 0), and a widened warp run (``mma_n_warp_run=32`` for
+        vec-32 SFD) repeats the atom ``n_run/16`` times along N, 16 columns
+        apart. Tested bit-exact against k-major B by
+        ``test_blockscaled_gemm_b_n_major_bitwise``,
+        ``test_sm120_b_n_major_tiles``, and ``test_quant_out_b_n_major``."""
+        atom = _nmajor_fp8_ldmatrix_atom(self.b_dtype)
         atom_m, atom_n, _ = self.atom_layout_mnk
         n_run = self.mma_n_warp_run  # consecutive N per warp (16, or 32 for SFD)
         n_span = n_run * atom_n  # the tiled-mma N span
-        if n_run == 16:
-            layout_tv = cute.make_layout(
-                ((4, 8, atom_m, atom_n), (4, 2, 2)),
-                stride=((4 * n_span, 1, 0, 16), (n_span, 8, 16 * n_span)),
-            )
-        else:
-            # Two atom invocations per warp along N, 16 columns apart; the
-            # value modes stay atom-major so each invocation's 16 bytes are
-            # contiguous in mode order.
-            layout_tv = cute.make_layout(
-                ((4, 8, atom_m, atom_n), ((4, 2, 2), n_run // 16)),
-                stride=((4 * n_span, 1, 0, n_run), ((n_span, 8, 16 * n_span), 16)),
-            )
+        # n_run/16 atom invocations per warp along N, 16 columns apart; value
+        # modes stay atom-major so each invocation's 16 bytes are contiguous.
+        layout_tv = cute.make_layout(
+            ((4, 8, atom_m, atom_n), ((4, 2, 2), n_run // 16)),
+            stride=((4 * n_span, 1, 0, n_run), ((n_span, 8, 16 * n_span), 16)),
+        )
         return cute.make_tiled_copy(atom, layout_tv, (n_span, 32))
 
     def _retile_b(self, smem_tiled_copy_B, tCrB):
         """``smem_tiled_copy_B.retile(tCrB)``, except for the hand-built
-        n-major fp8 B copy: the DSL retile consults the atom trait's Dst value
-        layout, which is wrong vs hardware (see _nmajor_b_tiled_copy) — with
-        the custom TV it pairs the copy's 16-value mode with (fragment-V x
-        next-K-BLOCK) instead of (fragment-V x n-pair). Regroup the fragment
-        by its own modes instead, in the MEASURED delivery order: (V=(kb,h),
-        N=(np,g...), K) -> ((kb, np, h), (g...), K). Strides come from the
-        fragment layout itself, so the tile_n 256 N-rest split around K
-        carries through untouched."""
-        if const_expr(
-            not (self.blockscaled and self.b_dtype.width == 8 and self.b_layout.is_n_major_b())
-        ):
+        n-major fp8 B copy: ``tCrB`` has MMA fragment order
+        ``(V=(kb:4, h:2), N=(np, g...), K)``, where ``h`` (stride 4) sits
+        inside ``np`` (stride 8), whereas ``ldmatrix.m16n16.x2.trans.b8``
+        delivers ``(kb:4, np:2, h:2)``. On cutlass-dsl 4.8.1 and 4.9.0,
+        ``smem_tiled_copy_B.retile(tCrB)`` cannot permute across the V/N modes
+        — it groups ``(fragment-V x next-K-block)`` instead of
+        ``(kb, np, h)``, failing ``cute.copy`` mode-1 shape matching. Regroup
+        ``tCrB`` by its own modes into ``((kb, np, h), (g...), K)`` instead
+        (zero-cost register renaming). Strides come from the fragment layout
+        itself, so the ``tile_n=256`` N-rest split around K carries through
+        untouched."""
+        if const_expr(not self._use_nmajor_fp8_b()):
             return smem_tiled_copy_B.retile(tCrB)
         (kb_s, h_s), n_shp, k_shp = tCrB.layout.shape
         (kb_d, h_d), n_std, k_std = tCrB.layout.stride
+        if isinstance(n_shp, int):
+            n_shp, n_std = (n_shp,), (n_std,)
         np_size, np_d = n_shp[0], n_std[0]
         assert np_size == self.mma_n_warp_run // 8, (
             f"n-major fp8 B fragment np mode ({np_size}) != warp run {self.mma_n_warp_run} / 8"
         )
-        if const_expr(self.mma_n_warp_run == 16):
-            # profile ((V, rest_v), N, K), congruent with partition_S's
-            # ((16,1), N, K)
-            layout = cute.make_layout(
-                (((kb_s, np_size, h_s), 1), n_shp[1:] if len(n_shp) > 1 else (1,), k_shp),
-                stride=(((kb_d, np_d, h_d), 0), n_std[1:] if len(n_std) > 1 else (0,), k_std),
-            )
-        else:
-            # Widened run: congruent with partition_S's ((16, n_run/16), N, K).
-            # V = one atom invocation's (kb, np-pair, h) bytes; rest_v = the
-            # per-warp atom repetitions along N — np splits (in-atom pair,
-            # repetition) with strides (np_d, 2 * np_d).
-            layout = cute.make_layout(
-                (((kb_s, 2, h_s), np_size // 2), n_shp[1:] if len(n_shp) > 1 else (1,), k_shp),
-                stride=(
-                    ((kb_d, np_d, h_d), 2 * np_d),
-                    n_std[1:] if len(n_std) > 1 else (0,),
-                    k_std,
-                ),
-            )
+        # Profile ((V, rest_v), N, K), congruent with partition_S's
+        # ((16, n_run/16), N, K): V = one atom invocation's (kb, np-pair, h)
+        # bytes; rest_v = per-warp atom repetitions along N.
+        reps = np_size // 2
+        n_rest_s = n_shp[1:] if len(n_shp) > 1 else (1,)
+        n_rest_d = n_std[1:] if len(n_std) > 1 else (0,)
+        layout = cute.make_layout(
+            (((kb_s, 2, h_s), reps), n_rest_s, k_shp),
+            stride=(((kb_d, np_d, h_d), 2 * np_d if reps > 1 else 0), n_rest_d, k_std),
+        )
         return cute.make_tensor(tCrB.iterator, layout)
 
     @cute.jit
@@ -1684,22 +1731,21 @@ class GemmSm120(GemmSm90):
 
         num_k_blocks = cute.size(tCrA, mode=[2])
         kt = Int32(k_tile_start)  # global k-tile index of the tile being consumed
-        peek_ab_full_status = Boolean(True)
-        if 0 < k_tile_cnt:
-            peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_read_state)
-        ab_pipeline.consumer_wait(ab_read_state, peek_ab_full_status)
-
-        # Load first k-block
+        # Load first k-block only when k_tile_cnt > 0 (avoids unacquired SMEM
+        # reads / copy_block calls on empty K=0 or empty split-K tiles).
         stage = ab_read_state.index
         tCsB_p = tCsB_copy_view[None, None, None, stage]
-        copy_block(stage, 0, kt)
-        load_sB(tCsB_p[None, None, 0], tCrB_copy_view[None, None, 0])
-        if const_expr(self.a_fp4_in_mixed):
-            _fp4_shift_block(tCrA, 0)
-        if const_expr(self.b_fp4_in_mixed):
-            _fp4_shift_block(tCrB, 0)
-        if const_expr(copy_sf_block is not None):
-            copy_sf_block(stage, 0)
+        if 0 < k_tile_cnt:
+            peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_read_state)
+            ab_pipeline.consumer_wait(ab_read_state, peek_ab_full_status)
+            copy_block(stage, 0, kt)
+            load_sB(tCsB_p[None, None, 0], tCrB_copy_view[None, None, 0])
+            if const_expr(self.a_fp4_in_mixed):
+                _fp4_shift_block(tCrA, 0)
+            if const_expr(self.b_fp4_in_mixed):
+                _fp4_shift_block(tCrB, 0)
+            if const_expr(copy_sf_block is not None):
+                copy_sf_block(stage, 0)
 
         for k_tile in cutlass.range(k_tile_cnt - 1, unroll=1):
             for k in cutlass.range_constexpr(num_k_blocks):

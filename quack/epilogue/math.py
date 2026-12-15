@@ -19,9 +19,9 @@ class Pair(NamedTuple):
     Pairing is declared with ``mode=`` — the fn body calls ``unpack``/``pack``
     where it uses the lanes:
 
-    * aux output buffer at half of GEMM-N — the accumulator pairs over
-      adjacent N columns (gated): ``gate, up = unpack(acc)``; aux values are
-      per-pair, and returning ``"D": pack(g, u)`` writes both lanes back.
+    * ``acc_pair`` — the accumulator pairs over adjacent N columns:
+      ``gate, up = unpack(acc)``. D and ``TileStore(..., paired=True)``
+      write both lanes back; other aux outputs take one scalar per pair.
     * 16-bit C at twice GEMM-N — C and D pack two lanes per 32-bit element
       (dgated): ``x, y = unpack(c)``, return ``"D": pack(dx, dy)``; pass C/D
       as their natural 16-bit tensors.
@@ -159,7 +159,12 @@ class F16Lanes(F2):
 def pexp(v):
     """Tuple-polymorphic exp: packed f32x2 on pairs, fastmath scalar otherwise."""
     if isinstance(v, tuple):
-        return F2(*cute.arch.exp_packed_f32x2(v))
+        log2_e = Float32(1.4426950408889634)
+        b0, b1 = cute.arch.mul_packed_f32x2(v, (log2_e, log2_e))
+        return F2(
+            cute.math.exp2(b0, approx=True, ftz=True),
+            cute.math.exp2(b1, approx=True, ftz=True),
+        )
     return cute.math.exp(v, fastmath=True)
 
 

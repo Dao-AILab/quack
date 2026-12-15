@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Boolean, const_expr
+from cutlass import Boolean, Int32, Uint32, const_expr
 
 import quack.copy_utils as copy_utils
 from quack.epilogue.ops import ColVecLoad, EpiOp, RowVecLoad, TileLoad
@@ -75,7 +75,7 @@ class RotaryCosSinLoad(EpiOp):
             gCS = cute.local_tile(
                 mCS,
                 (tile_M, tile_N),
-                (m_tile, ctx.tile_coord_mnkl[1] % (head_dim // tile_N)),
+                (m_tile, Int32(Uint32(ctx.tile_coord_mnkl[1]) % (head_dim // tile_N))),
             )
         tDgCS = ctx.partition_for_epilogue_fn(gCS)
         tDcCS = ctx.partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, tile_N)))
@@ -100,12 +100,9 @@ class RotaryCosSinLoad(EpiOp):
         # tiles), skip the second buffer — it would only add register pressure.
         # Layout-matched to the gmem partition; integer indexing is
         # coordinate-order, so they still line up elementwise with tRS_rD.
-        # Rows beyond limit_m keep the initial 0.
         buf0 = cute.make_rmem_tensor_like(tDgCS[None, None, None, 0])
-        buf0.fill(0.0)
         if const_expr(num_subtiles_static > 1):
             buf1 = cute.make_rmem_tensor_like(tDgCS[None, None, None, 0])
-            buf1.fill(0.0)
         else:
             buf1 = buf0
         bufs = [buf0, buf1]
@@ -148,8 +145,10 @@ class RotaryCosSinLoad(EpiOp):
                 cute.zipped_divide(cute.coalesce(cute.filter_zeros(buf)), tiler),
             )
         else:
-            # Ragged last M tile: per-element row-predicated loads. Slow but
-            # only ever runs on the boundary tile.
+            # Ragged last M tile: re-zero the reused double-buffer slot so OOB
+            # rows don't retain stale values from earlier epi_m subtiles, then
+            # run per-element row-predicated loads.
+            buf.fill(0.0)
             tDcCS_cur = tDcCS[None, None, None, epi_coord]
             for i in cutlass.range(cute.size(buf), unroll_full=True):
                 if tDcCS_cur[i][0] < limit_m:
@@ -188,6 +187,10 @@ class RotaryCosSinLoadHost(RotaryCosSinLoad):
             dtype, (cute.sym_int(), head_dim), leading_dim=1, divisibility=128 // dtype.width
         )
 
+    def tile_n_valid(self, tile_n: int, value) -> bool:
+        head_dim = value.shape[-1]
+        return tile_n % head_dim == 0 or head_dim % tile_n == 0
+
 
 class RotaryCosSinTMALoad(TileLoad):
     """The (seqlen_ro, head_dim) interleaved cos/sin table staged through the
@@ -199,8 +202,7 @@ class RotaryCosSinTMALoad(TileLoad):
     at column ``output_col % head_dim`` (redundant loads across heads hit L2).
     The smem stage then holds exactly the subtile-aligned cos/sin slice, so
     the whole TileLoad consumer path (S2R, staging, pipeline tx accounting)
-    is inherited unchanged. Dense-only for now (TMA loads have no varlen_m
-    ragged-descriptor path; use the LDG op under varlen).
+    is inherited unchanged (including varlen_m via offset_batch_epi).
     """
 
     def __init__(self, name):
@@ -220,6 +222,14 @@ class RotaryCosSinTMALoad(TileLoad):
             dtype, (cute.sym_int(), head_dim), leading_dim=1, divisibility=128 // dtype.width
         )
 
+    def tile_n_valid(self, tile_n: int, value) -> bool:
+        head_dim = value.shape[-1]
+        if tile_n % head_dim == 0:
+            # TMA epi_tile N is up to 32 for 16-bit outputs; load_g2s_copy_fn asserts
+            # head_dim % epi_N == 0 when a tile covers >= 1 whole head.
+            return head_dim % 32 == 0
+        return head_dim % tile_n == 0
+
     def load_g2s_copy_fn(
         self,
         gemm,
@@ -229,13 +239,16 @@ class RotaryCosSinTMALoad(TileLoad):
         varlen_manager,
         epi_pipeline,
     ):
-        assert not varlen_manager.varlen_m, (
-            "RotaryCosSinTMALoad does not support varlen_m; use "
-            "rotary_cos_sin_load(name, tma=False) (rope_table_ldg_epi / qk_rope_ldg_epi)"
+        # Dense: the TMA prep appends a stride-0 batch mode (all batches share
+        # the table). varlen_k: append_batch_if_2d is False, so the shared table
+        # stays rank-2; use it directly. varlen_m: rank-2 (total_m, head_dim)
+        # offset by cu_seqlens_m.
+        raw = getattr(params, self.name)
+        tensor = (
+            raw
+            if const_expr(not varlen_manager.varlen_m and cute.rank(raw) == 2)
+            else varlen_manager.offset_batch_epi(raw, tile_coord_mnkl[3])
         )
-        # The TMA prep appends a stride-0 batch mode; slice it off (all
-        # batches share the table).
-        tensor = varlen_manager.offset_batch_epi(getattr(params, self.name), tile_coord_mnkl[3])
         head_dim = const_expr(tensor.shape[1])
         tile_M, tile_N = gemm.cta_tile_shape_mnk[0], gemm.cta_tile_shape_mnk[1]
         epi_tile = getattr(params, self._epi_tile_key())
@@ -286,16 +299,16 @@ class RotaryCosSinTMALoad(TileLoad):
             (tile_M, tile_N),
             epi_tile,
             smem_tensor,
-            (tile_coord_mnkl[0], tile_coord_mnkl[1] % (head_dim // tile_N)),
+            (tile_coord_mnkl[0], Int32(Uint32(tile_coord_mnkl[1]) % (head_dim // tile_N))),
         )
         return copy_utils.tma_producer_copy_fn(copy_tile_fn, epi_pipeline)
 
 
 def rotary_cos_sin_load(name, tma=True):
     """Rotary cos/sin table op. ``tma=True`` (default) stages the table via
-    the TMA epilogue load pipeline; ``tma=False`` is the per-tile gmem->rmem
-    op — required for varlen_m and pre-TMA archs (SM80), and 1-3% faster at
-    large non-pingpong tiles.
+    the TMA epilogue load pipeline (including varlen_m); ``tma=False`` is the
+    per-tile gmem->rmem op — required for pre-TMA archs (SM80), and 1-3% faster
+    at large non-pingpong tiles.
 
     Why TMA is the default — H100, m=16384 k=4096 head_dim=128, rope overhead
     vs an identity epilogue at the same config (interleaved-median bench):
@@ -331,9 +344,8 @@ def rope_table_epi(acc, cs, bias):
 
 @gemm_epilogue(ops={"cs": rotary_cos_sin_load("cs", tma=False)}, mode="acc_pair")
 def rope_table_ldg_epi(acc, cs, bias):
-    """rope_table_epi on the gmem->rmem table op: required for varlen_m
-    (table indexed by global flattened row), pre-TMA archs, and marginally
-    faster at large non-pingpong tiles (see rotary_cos_sin_load)."""
+    """rope_table_epi on the gmem->rmem table op: required for pre-TMA archs
+    and marginally faster at large non-pingpong tiles (see rotary_cos_sin_load)."""
     x1, x2 = unpack(acc + bias)
     c, s = unpack(cs)
     return {"D": pack(x1 * c - x2 * s, x1 * s + x2 * c)}
@@ -455,17 +467,20 @@ def _sincos_turns(t, lo):
     # identical to t + M; ptxas strength-reduces it back to FADD) so the
     # SM100 loop vectorizer scalarizes it: written as arith `(t + M) - M`,
     # t gets two vectorized-arith consumers, the dataflow shape that
-    # heap-corrupts the closed vectorizer pass (segfault/double-free/compile
-    # hang; minimal repro `pack(x1 + t, x2 + t)`). Same reason the sin/cos
-    # below are separate calls, not the fused two-result cute.math.sincos.
+    # heap-corrupts the closed vectorizer pass on cutlass-dsl 4.8.1
+    # (segfault/double-free/compile hang; minimal repro `pack(x1 + t, x2 + t)`;
+    # fixed in 4.9.0, where the fma form still saves ~8 SASS instructions).
+    # Same reason the sin/cos below are separate calls, not the fused
+    # two-result cute.math.sincos.
     q = cute.math.fma(t, 1.0, 12582912.0) - 12582912.0
     r = (t - q) + lo  # theta mod 1, plus the compensation term
     # sin.approx wants radians and ptxas rescales by 1/2pi for MUFU; the
     # cancelling multiply pair is PTX's toll — there is no turns-domain PTX.
     # Separate sin/cos calls, NOT cute.math.sincos: the SM100 loop vectorizer
     # (the vectorize=True pair loop in gemm_epilogue) segfaults the MLIR
-    # compiler on the fused two-result op. Identical SASS either way — ptxas
-    # shares the FMUL.RZ between the MUFU.SIN/MUFU.COS pair of one argument.
+    # compiler on the fused two-result op (4.8.1; fixed in 4.9.0). Identical
+    # SASS either way — ptxas shares the FMUL.RZ between the MUFU.SIN/MUFU.COS
+    # pair of one argument.
     r_rad = r * 6.283185307179586
     s = cute.math.sin(r_rad, fastmath=True)
     c = cute.math.cos(r_rad, fastmath=True)
