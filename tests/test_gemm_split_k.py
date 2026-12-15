@@ -376,6 +376,71 @@ def test_gemm_split_k_m_major_out():
         _assert_close_double_baseline(out, out_ref, out_pt, mult=2)
 
 
+@pytest.mark.parametrize("mode", [SplitKMode.SERIAL, SplitKMode.PARALLEL])
+def test_fused_split_k(mode, monkeypatch):
+    """The wrappers must forward the split, not merely compute a correct unsplit answer."""
+    from quack.gemm_interface import gemm_act, gemm_dact, gemm_norm_act, gemm_rms
+    from quack.gemm_runtime import host
+
+    a, b = _make_inputs(128, 256, 1024, None, torch.bfloat16)
+    c = torch.randn_like(a[:, :256])
+    scale = torch.rand(a.shape[0], device=a.device)
+    ref, pt = a.float() @ b.float(), a @ b
+    calls = []
+    launch = host.launch_gemm
+
+    def record(plan, *args, **kwargs):
+        calls.append((plan.split_k, plan.split_k_mode))
+        return launch(plan, *args, **kwargs)
+
+    monkeypatch.setattr(host, "launch_gemm", record)
+    opts = dict(split_k=2, split_k_mode=mode, tuned=False)
+    pre, post = gemm_act(a, b, C=c, activation="relu", **opts)
+    _assert_close_double_baseline(pre, ref + c, pt + c)
+    _assert_close_double_baseline(post, (ref + c).relu(), (pt + c).relu())
+
+    pre, post = gemm_norm_act(a, b, rstd=scale, activation="relu", store_preact=True, **opts)
+    norm = ref * scale[:, None]
+    norm_pt = (pt * scale[:, None]).to(a.dtype)
+    _assert_close_double_baseline(pre, norm, norm_pt)
+    _assert_close_double_baseline(post, norm.relu(), norm_pt.relu())
+
+    dx, post = gemm_dact(a, b, c, activation="relu", **opts)
+    _assert_close_double_baseline(dx, ref * (c > 0), pt * (c > 0))
+    torch.testing.assert_close(post, c.relu(), rtol=0, atol=0)
+
+    out, rstd = gemm_rms(a, b, **opts)
+    _assert_close_double_baseline(out, ref, pt)
+    torch.testing.assert_close(
+        rstd, torch.rsqrt(ref.square().mean(-1) + 1e-6), atol=1e-5, rtol=1e-4
+    )
+    assert calls == [(2, mode)] * 4
+
+
+def test_compiled_gated_split_k():
+    """The gate consumes pairs after reduction; backward stores two lanes per accumulator."""
+    from quack.gemm_interface import gemm_act, gemm_dact
+
+    a, b = _make_inputs(128, 256, 1024, None, torch.bfloat16)
+    preact = torch.randn(128, 512, device=a.device, dtype=a.dtype)
+
+    @torch.compile(fullgraph=True)
+    def run(a, b, preact):
+        pre, post = gemm_act(a, b, activation="reglu", split_k=2, tuned=False)
+        dx, saved = gemm_dact(a, b, preact, activation="reglu", split_k=2, tuned=False)
+        return pre, post, dx, saved
+
+    pre, post, dx, saved = run(a, b, preact)
+    ref, pt = a.float() @ b.float(), a @ b
+    gate = lambda x: x[..., ::2].relu() * x[..., 1::2]
+    _assert_close_double_baseline(pre, ref, pt)
+    _assert_close_double_baseline(post, gate(ref), gate(pt))
+    _assert_close_double_baseline(saved, gate(preact.float()), gate(preact))
+    x, y = preact[..., ::2], preact[..., 1::2]
+    grad = lambda g: torch.stack((g * y * (x > 0), g * x.relu()), -1).flatten(-2)
+    _assert_close_double_baseline(dx, grad(ref), grad(pt))
+
+
 def test_gemm_split_k_rejects_unsupported():
     m, n, k = 128, 256, 1024
     A, B = _make_inputs(m, n, k, None, torch.bfloat16)
@@ -396,8 +461,8 @@ def test_gemm_split_k_rejects_unsupported():
         gemm(A, B, tuned=False, split_k=2, split_k_mode="bogus")
     from quack.gemm_interface import gemm_act, gemm_symmetric
 
-    with pytest.raises(NotImplementedError, match="split_k"):
-        gemm_act(A, B, activation="relu", split_k=2)
+    with pytest.raises(ValueError, match="split_k requires the D"):
+        gemm_act(A, B, activation="relu", store_preact=False, split_k=2, tuned=False)
     with pytest.raises(NotImplementedError, match="split_k"):
         gemm_symmetric(A, A.mT.contiguous().mT, split_k=2)
 
