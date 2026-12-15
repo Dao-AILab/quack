@@ -7,60 +7,46 @@ documented in ``docs/gemm_interface_design.md``.
 """
 
 from functools import partial
-from typing import NamedTuple, Optional, Tuple, Literal
+from typing import Optional, Tuple, Literal
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from cutlass import Int32
-
 from quack.blockscaled.operand import (
     BlockScaledFormat,
     BlockScaledOperand,
-    mma_kind_for_pair,
 )
 
-# SplitKMode is re-exported here as its canonical public import path; it is *defined*
-# in the gemm_config leaf because the kernel layer needs it at import time and this
-# module sits above quack.gemm in the import graph (importing it from here would cycle).
+# SplitKMode lives in the config leaf because the kernel layer needs it at import time.
 from quack.gemm_config import (
     GemmConfig,
-    split_k_request,
     SplitKMode as SplitKMode,
+    split_k_request,
     default_config as default_config,
-    get_all_configs,
 )
 
-from quack.autotuner import autotune, AutotuneConfig, TuningUnavailable
 from quack.compile_utils import tensor_align_elems
 from quack.cute_dsl_utils import get_device_capacity
-from quack.epilogue.ops import RowVecLoad, Scalar
-from quack.epilogue.quantize_out import BlockScaleFactorStore
-from quack.gemm import gemm as gemm_dispatch
-from quack.gemm_runtime.autotune import (
-    config_valid,
-    dedup_scheduler_configs,
-    expand_split_k_configs,
-    has_packed_fp4_out,
-    select_valid_config,
-    symmetric_config_valid,
-)
+from quack.epilogue.library import linear
+from quack.epilogue.ops import Scalar
+from quack.gemm_runtime.autotune import symmetric_config_valid
 from quack.gemm_runtime.geometry import (
     alloc_outputs,
+    batch_scales,
     blockscaled_output_dtype,
+    fold_per_tensor_scales,
     output_buffer,
-    require_shape,
-    validate_blockscaled_pair,
     output_shape as _gemm_out_shape,
+    pad_packed_inputs,
+    require_shape,
+    scale_shape,
     storage_shape as _fp4_storage_shape,
+    validate_blockscaled_pair,
 )
-from quack.gemm_runtime.host import BoundedPlanCache, run_gemm_epi_plan
+from quack.gemm_runtime.host import BoundedPlanCache, interleave_concat, run_gemm_epi_plan
 from quack.gemm_runtime.identity import GemmMod
-from quack.gemm_runtime.torch_op import (
-    compile_call,
-    resolve_bucketed_config,
-)
+from quack.gemm_runtime.torch_op import compile_call
 from quack.gemm_tvm_ffi_utils import tensor_key, scalar_mode
 from quack.gemm_symmetric import gemm_symmetric as gemm_symmetric_dispatch
 from quack.operand_transform.host import PackedWeight, TransformedOperand
@@ -112,9 +98,9 @@ def _empty_k_matmul_into(
     """
     if concat_layout:
         if "bias" in concat_layout and bias is not None:
-            bias = _concat_interleave_bias(bias)
+            bias = interleave_concat(bias, is_vec=True)
         if "C" in concat_layout and C is not None:
-            C = _concat_interleave(C)
+            C = interleave_concat(C)
     if C is None and bias is None:
         out.zero_()
         return
@@ -194,119 +180,6 @@ GatedActivation = Literal[
 Activation = ActActivation | GatedActivation
 
 
-def _check_split_k_unsupported(name: str, split_k: int) -> None:
-    """For use in interface wrappers that do not support splitK yet."""
-    if split_k not in (None, 1):
-        raise NotImplementedError(
-            f"{name} does not support split_k > 1; split_k is currently supported by "
-            "gemm, gemm_add, and gemm_add_inplace."
-        )
-
-
-def _concat_interleave(t):
-    """Interleave halves along non-contiguous dim: [first; second] → [f0, s0, f1, ...]"""
-    dim = -2 if t.stride(-1) == 1 else -1
-    return t.unflatten(dim, (2, t.shape[dim] // 2)).transpose(dim - 1, dim).flatten(dim - 1, dim)
-
-
-def _concat_interleave_bias(t):
-    """Interleave [gate; up] along last dim for bias vectors."""
-    half = t.shape[-1] // 2
-    return t.unflatten(-1, (2, half)).transpose(-2, -1).flatten(-2, -1)
-
-
-# -- Blockscaled (MXFP8 / MXFP4 / NVFP4) operand handling --------------------
-#
-# Blockscaled A / B operands are :class:`quack.blockscaled.operand.BlockScaledOperand`
-# instances carrying (qdata, scale, format, per_tensor_scale) - see
-# AI/blockscaled_api.md. The container is the ONLY blockscaled operand form;
-# (data, scale_factor) tuples are rejected with a TypeError at the unwrap site.
-# Scale factors use the canonical cuBLAS/CUTLASS 128x4
-# blocked layout: shape ``(rm, rk, 32, 4, 4)`` (optionally with a leading batch L),
-# where the ``(32, 4, 4)`` inner block is ``(m % 32, (m // 32) % 4, k_block % 4)``
-# with strides ``(16, 4, 1)`` — one contiguous 512-byte atom per 128 rows x 4
-# K-blocks, matching torchao's ``to_blocked`` and ``torch._scaled_mm``.
-# All format properties (scale vec size, element packing, scale dtype) come from
-# the BlockScaledFormat descriptor; nothing below this layer may re-derive them
-# from tensor dtypes. Packed operands carry the storage K extent in their shapes
-# (fp4: ``torch.float4_e2m1fn_x2``, two elements per byte -> K/2; fp6: packed
-# 6-bit uint8 bit stream -> 3*K/4 bytes); K here always refers to logical K.
-
-
-class _Operand(NamedTuple):
-    data: Tensor
-    sf: Optional[Tensor] = None
-    fmt: Optional[BlockScaledFormat] = None
-    per_tensor_scale: Optional[Tensor] = None  # NVFP4
-    quant_dim: Optional[int] = None  # container operands: which dim the scales run along
-
-
-def _unpack_operand(X) -> _Operand:
-    """Split an ``A`` / ``B`` argument into (data, scale, format, per_tensor_scale)."""
-    if type(X) is Tensor:
-        return _Operand(X)
-    if isinstance(X, BlockScaledOperand):
-        return _Operand(X.qdata, X.scale, X.format, X.per_tensor_scale, quant_dim=X.quant_dim)
-    if isinstance(X, (PackedWeight, TransformedOperand)):
-        raise NotImplementedError(
-            f"{type(X).__name__} is supported in gemm() and EpiMod, not this wrapper"
-        )
-    if isinstance(X, (tuple, list)):
-        raise TypeError(
-            "blockscaled operands must be BlockScaledOperand containers; "
-            "(data, scale_factor) tuples are no longer accepted - wrap the parts with "
-            "quack.BlockScaledOperand.from_parts(data, scale_factor, format)"
-        )
-    return _Operand(X)
-
-
-def _prep_blockscaled(
-    opA: _Operand, opB: _Operand
-) -> Tuple[Optional[Tensor], Optional[Tensor], Optional[str], Optional[str]]:
-    """Validate an (A, B) operand pair; return (SFA, SFB) and format names.
-
-    A and B carry independent formats. Pair legality (which combinations the
-    hardware can express at all) is decided here via ``mma_kind_for_pair``;
-    whether a legal pair is implemented is enforced per-architecture by the
-    ``gemm_smXXX`` kernel classes (each SM version supports different mx dtype
-    combinations)."""
-    assert (opA.sf is None) == (opB.sf is None), (
-        "A and B must both (or neither) carry scale factors"
-    )
-    if opA.sf is None:
-        return None, None, None, None
-    mma_kind_for_pair(opA.fmt, opB.fmt)  # ValueError on unrepresentable pairs
-    # The quantized axis must be each operand's contraction axis: A is (M, K) -
-    # last dim; B is (K, N) - dim -2. Containers carry quant_dim, so wrong-axis
-    # operands fail here even when shapes happen to line up (square K == N),
-    # which storage checks alone cannot catch.
-    if opA.quant_dim != -1:
-        raise ValueError(
-            "A must be quantized along its last dim (the contraction dim K of (M, K)); "
-            "got scales along dim -2 - remove a stray transpose or quantize with dim=-1"
-        )
-    if opB.quant_dim != -2:
-        raise ValueError(
-            "B must be quantized along dim -2 (the contraction dim K of (K, N)); pass "
-            "W.mT of an (N, K) weight, or quantize the (K, N) data with dim=-2"
-        )
-    # Container scales were validated at construction. Rank is preserved
-    # (5-D unbatched or 6-D batched); callers batch-canonicalize as needed.
-    return opA.sf, opB.sf, opA.fmt.name, opB.fmt.name
-
-
-def _fold_per_tensor_scales(alpha, opA: _Operand, opB: _Operand):
-    """Fold NVFP4 per-tensor scales into alpha, out-of-place and without a host
-    sync: a present scale turns alpha into a device scalar (the tensor-alpha path)."""
-    scale = opA.per_tensor_scale
-    if opB.per_tensor_scale is not None:
-        scale = opB.per_tensor_scale if scale is None else scale * opB.per_tensor_scale
-    if scale is None:
-        return alpha
-    scale = scale.reshape(1)
-    return scale if (isinstance(alpha, float) and alpha == 1.0) else alpha * scale
-
-
 def _reserve_blockscaled_out(out_dtype) -> None:
     """``out_dtype`` may name a BlockScaledFormat to request a blockscaled output
     (the call then returns a BlockScaledOperand). ``gemm`` implements it via the
@@ -329,467 +202,22 @@ def _resolve_blockscaled_out(out_dtype) -> Optional[BlockScaledFormat]:
     return None
 
 
-def _alloc_blockscaled_out(out_shape, fmt: BlockScaledFormat, device, num_varlen_batches=None):
-    """Allocate (out, out_sf) for a quantized-output GEMM (SF vectors along N).
-
-    ``out_shape`` is the logical ``(..., M, N)`` shape; fp4 values are stored
-    packed as ``float4_e2m1fn_x2`` with ``N/2`` bytes per row. ``out_sf`` is
-    the blocked ``(..., rm, rk, 32, 4, 4)`` scale tensor consumed by the kernel
-    (and by the next GEMM's ``BlockScaledOperand`` input).
-
-    For ``varlen_m`` pass ``num_varlen_batches``: ``M`` is ``total_m`` and
-    ``out_sf`` becomes one M-padded ``(1, ceil(total_m/128) + L - 1, rk, 32, 4, 4)``
-    buffer with tile-aligned per-batch padding — the same layout ``varlen_m``
-    input ``SFA`` uses, so it feeds the next ``varlen_m`` blockscaled GEMM
-    directly."""
-    vec = fmt.sf_vec_size
-    *batch, m, n = out_shape
-    if fmt.qdata_dtype == torch.float4_e2m1fn_x2:
-        assert n % 32 == 0, f"fp4 output requires N % 32 == 0 (16 B rows), got N={n}"
-        out = torch.empty(*batch, m, n // 2, dtype=fmt.qdata_dtype, device=device)
-    else:
-        assert n % 16 == 0, f"fp8 output requires N % 16 == 0 (16 B rows), got N={n}"
-        out = torch.empty(*batch, m, n, dtype=fmt.qdata_dtype, device=device)
-    rm, rk = -(-m // 128), -(-n // (4 * vec))
-    if num_varlen_batches is not None:
-        assert not batch
-        rm = max(rm + num_varlen_batches - 1, 0)
-        out_sf = torch.empty(1, rm, rk, 32, 4, 4, dtype=fmt.scale_dtype, device=device)
-    else:
-        out_sf = torch.empty(*batch, rm, rk, 32, 4, 4, dtype=fmt.scale_dtype, device=device)
-    return out, out_sf
-
-
-def _alloc_blockscaled_out_col(out_shape, fmt: BlockScaledFormat, device, num_varlen_batches=None):
-    """Column-direction variant of :func:`_alloc_blockscaled_out`: SF vectors
-    along M, out_sf blocked over (N, M) as (..., rn, rm_k, 32, 4, 4) with rm_k
-    padded to whole 128-row stripes (128 // (4 * vec) atom groups).
-
-    For ``varlen_m`` pass ``num_varlen_batches``: ``M`` is ``total_m`` and
-    ``out_sf`` becomes one M-padded ``(1, rn, (ceil(total_m/128) + L - 1) * stripe,
-    32, 4, 4)`` buffer with tile-aligned per-batch padding."""
-    vec = fmt.sf_vec_size
-    *batch, m, n = out_shape
-    assert fmt.qdata_dtype != torch.float4_e2m1fn_x2, (
-        "column-direction quantized output supports fp8 values only (fp4 packs along N, "
-        "which no consumer contracting over M can use)"
-    )
-    assert n % 16 == 0, f"fp8 output requires N % 16 == 0 (16 B rows), got N={n}"
-    out = torch.empty(*batch, m, n, dtype=fmt.qdata_dtype, device=device)
-    stripe = 128 // (4 * vec)
-    rn = -(-n // 128)
-    if num_varlen_batches is not None:
-        assert not batch
-        rm_k = max(-(-m // 128) + num_varlen_batches - 1, 0) * stripe
-        out_sf = torch.empty(1, rn, rm_k, 32, 4, 4, dtype=fmt.scale_dtype, device=device)
-    else:
-        rm_k = -(-(-(-m // (4 * vec))) // stripe) * stripe
-        out_sf = torch.empty(*batch, rn, rm_k, 32, 4, 4, dtype=fmt.scale_dtype, device=device)
-    return out, out_sf
-
-
-def _sf_batch_canonicalize(SFA: Tensor, SFB: Tensor, batched: bool) -> Tuple[Tensor, Tensor]:
-    """Unbatched 5-D SFs only pair with 2D dense operands; batched/varlen calls
-    get the leading batch dim added here."""
-    if batched:
-        SFA = SFA.unsqueeze(0) if SFA.ndim == 5 else SFA
-        SFB = SFB.unsqueeze(0) if SFB.ndim == 5 else SFB
-    return SFA, SFB
-
-
-@torch._dynamo.assume_constant_result
-def _nvmmh_query_const(m: int, n: int, k: int, dt_s: str, device_capacity: int):
-    try:
-        from quack.nvmmh_heuristic import _nvmmh_query_config
-
-        return _nvmmh_query_config(m, n, k, getattr(torch, dt_s), device_capacity)
-    except Exception:
-        return None
-
-
-def nvmmh_config(A, B, device_capacity):
-    """Use nvMatmulHeuristics to pick a config for pure GEMM (no varlen/gather/epilogue).
-
-    Returns None if unavailable; caller should fall back to default_config."""
-    try:
-        from quack.nvmmh_heuristic import nvmmh_default_config
-
-        return nvmmh_default_config(A, B, device_capacity)
-    except Exception:
-        return None
-
-
-def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
-    kwargs = named_args | kwargs
-    cap = get_device_capacity(kwargs["A"].device)[0]
-    gather_A = kwargs.get("A_idx") is not None
-    varlen_m = kwargs.get("cu_seqlens_m") is not None
-    varlen_k = kwargs.get("cu_seqlens_k") is not None
-    blockscaled = kwargs.get("SFA") is not None
-    packed_out = has_packed_fp4_out((kwargs.get("out"),))
-    sfd = kwargs.get("SFD") is not None
-    sfd_col = kwargs.get("SFDCol") is not None
-    rounding = int(kwargs.get("rounding_mode", RoundingMode.RN))
-    configs = [
-        conf
-        for conf in configs
-        if config_valid(
-            conf.kwargs["config"],
-            device_capacity=cap,
-            match_device_capacity=True,
-            gather_A=gather_A,
-            varlen_m=varlen_m,
-            varlen_k=varlen_k,
-            blockscaled=blockscaled,
-            packed_out=packed_out,
-            sfd=sfd,
-            sfd_col=sfd_col,
-            allow_tma_gather=True,
-        )
-    ]
-    configs = dedup_scheduler_configs(configs, kwargs.get("dynamic_scheduler", False))
-    if (
-        "split_k" in kwargs
-        and kwargs["split_k"] is None
-        and rounding == int(RoundingMode.RN)
-        and not (varlen_m or varlen_k or gather_A)
-        and cap in (9, 10, 11, 12)
-    ):
-        configs = expand_split_k_configs(
-            configs, kwargs["A"], kwargs["B"], cap, blockscaled=blockscaled
-        )
-    return configs
-
-
-@autotune(
-    configs=[AutotuneConfig(config=c) for c in get_all_configs()],
-    fallback=AutotuneConfig(config=None),
-    key=[
-        "dynamic_scheduler",
-        "split_k",
-        "split_k_mode",
-        "bs_format_a",
-        "bs_format_b",
-        "rounding_mode",
-        "add_to_output",
-        "concat_layout",
-    ],
-    prune_configs_by={"early_config_prune": prune_invalid_gemm_configs},
-)
-def gemm_tuned(
-    # (M, K) or (L, M, K) or (total_M, K) if varlen_m or (M, total_K) if varlen_k or (whatever, K) if gather_A with varlen_m or (M, whatever) if gather_A with varlen_k
-    A: Tensor,
-    B: Tensor,  # (K, N) or (L, K, N) or (total_K, N) if varlen_k
-    out: Tensor,  # (M, N) or (L, M, N) or (total_M, N) if varlen_m
-    C: Optional[Tensor] = None,  # (M, N) or (L, M, N) or (total_M, N) if varlen_m
-    bias: Optional[Tensor] = None,  # (N,) or (L, N)
-    alpha: float | Tensor = 1.0,  # (1,)
-    beta: float | Tensor = 1.0,  # (1,)
-    cu_seqlens_m: Optional[Tensor] = None,  # (L+1), int32
-    cu_seqlens_k: Optional[Tensor] = None,  # (L+1), int32
-    A_idx: Optional[Tensor] = None,  # (total_M,) or (total_K,) indices for gather_A when varlen
-    batch_idx_permute: Optional[Tensor] = None,  # (L,) permutation of batch indices for scheduler
-    add_to_output: bool = False,
-    dynamic_scheduler: bool = False,
-    config: Optional[GemmConfig] = None,
-    rounding_mode: int = RoundingMode.RN,
-    sr_seed: int | Tensor = 0,
-    concat_layout: tuple | None = None,  # tensors whose non-contiguous dim is concat [gate; up]
-    SFA: Optional[Tensor] = None,  # (L, rm, rk, 32, 4, 4) blocked scale factors
-    SFB: Optional[Tensor] = None,  # (L, rn, rk, 32, 4, 4)
-    # BlockScaledFormat names for A / B (independent; required when SFA/SFB are passed)
-    bs_format_a: Optional[str] = None,
-    bs_format_b: Optional[str] = None,
-    split_k: Optional[int] = 1,  # None: let the autotuner choose the factor (config.split_k)
-    split_k_mode: int = SplitKMode.SERIAL,
-    # Quantized output (SM100/SM120 SFD epilogue): blocked output scale factors,
-    # written by the kernel. SFD = row direction (SF vectors along N), SFDCol =
-    # column direction (vectors along M); mutually exclusive. sfd_norm_const is
-    # the optional fp32 norm constant folded into the stored scales (the
-    # reciprocal of the nvfp4 per-tensor scale).
-    SFD: Optional[Tensor] = None,
-    sfd_norm_const: Optional[float | Tensor] = None,
-    SFDCol: Optional[Tensor] = None,
-) -> Tuple[GemmConfig, int, bool, object]:  # (config, split_k, dynamic_scheduler, dispatch plan)
-    cap = get_device_capacity(A.device)[0]
-    blockscaled = SFA is not None
-    quant_out = SFD is not None or SFDCol is not None
-    packed_out = has_packed_fp4_out((out,))
-    varlen_m = cu_seqlens_m is not None
-    varlen_k = cu_seqlens_k is not None
-    gather_A = A_idx is not None
-    if config is None:
-        if not blockscaled:
-            # Use nvMMH heuristic for pure GEMM (no varlen, no gather, no epilogue).
-            # Quantized / packed-FP4 output bypasses it: nvMMH may pick swap_ab /
-            # tile_n / 2-CTA shapes the SFD or packed-output path cannot run.
-            is_pure_gemm = (
-                not varlen_m
-                and not varlen_k
-                and not gather_A
-                and C is None
-                and bias is None
-                and not add_to_output
-                and not quant_out
-                and not packed_out
-            )
-            if is_pure_gemm:
-                config = nvmmh_config(A, B, cap)
-        if config is None:
-            config = select_valid_config(
-                None,
-                A.device,
-                A.shape[-2],
-                B.shape[-1],
-                A=A,
-                B=B,
-                blockscaled=blockscaled,
-                gather_A=gather_A,
-                varlen_m=varlen_m,
-                varlen_k=varlen_k,
-                packed_out=packed_out,
-                sfd=SFD is not None,
-                sfd_col=SFDCol is not None,
-                split_k=split_k or 1,
-                allow_small_m_swap=not concat_layout,
-                device_capacity=cap,
-            )
-    if split_k is None:
-        split_k = config.split_k
-    if gather_A:
-        assert varlen_m or varlen_k, "gather_A requires either varlen_m or varlen_k"
-    assert config_valid(
-        config,
-        device_capacity=cap,
-        gather_A=gather_A,
-        varlen_m=varlen_m,
-        varlen_k=varlen_k,
-        blockscaled=blockscaled,
-        packed_out=packed_out,
-        sfd=SFD is not None,
-        sfd_col=SFDCol is not None,
-        allow_tma_gather=True,
-    ), f"Invalid GemmConfig for plain GEMM call: {config}"
-    dynamic_scheduler = dynamic_scheduler or config.is_dynamic_persistent
-    dispatch_plan = _gemm_execute(
-        A,
-        B,
-        out,
-        C,
-        bias=bias,
-        alpha=alpha,
-        beta=beta,
-        cu_seqlens_m=cu_seqlens_m,
-        cu_seqlens_k=cu_seqlens_k,
-        A_idx=A_idx,
-        batch_idx_permute=batch_idx_permute,
-        add_to_output=add_to_output,
-        dynamic_scheduler=dynamic_scheduler,
-        config=config,
-        rounding_mode=rounding_mode,
-        sr_seed=sr_seed,
-        concat_layout=concat_layout,
-        SFA=SFA,
-        SFB=SFB,
-        split_k=split_k,
-        split_k_mode=split_k_mode,
-        bs_format_a=bs_format_a,
-        bs_format_b=bs_format_b,
-        SFD=SFD,
-        sfd_norm_const=sfd_norm_const,
-        SFDCol=SFDCol,
-    )
-    return config, split_k, dynamic_scheduler, dispatch_plan
-
-
-def _default_gemm_routing_flags(
-    A: Tensor,
-    B: Tensor,
-    out: Tensor,
-    C: Optional[Tensor],
-    *,
-    swap_ab: bool,
-    capacity: int,
-    varlen: bool,
-    split_k: int,
-    batch_idx_permute: Optional[Tensor],
-) -> Tuple[bool, bool, bool]:
-    """Trace-time relabel flags shared by ``_gemm_execute`` and ``_DefaultGemmMod._call_cache``.
-
-    ``b_kn`` passes B in its native caller orientation ((K, N), (L, K, N), or
-    varlen_k (total_K, N)); ``swap_at_trace`` relabels swapped (B, A, out, C)
-    at trace time (``a_transposed`` + ``cd_transposed`` — legality of ``swap_ab``
-    against varlen/gather/SFD/arch was already enforced by ``config_valid``);
-    ``dense_2d`` keeps unbatched operands rank-2 so the kernel appends the
-    trivial batch mode.
-    """
-    sm90_plus = capacity >= 9
-    swap_at_trace = swap_ab and sm90_plus and split_k == 1
-    b_kn = sm90_plus and not swap_ab
-    dense_2d = (
-        A.ndim == 2
-        and B.ndim == 2
-        and out.ndim == 2
-        and (C is None or C.ndim == 2)
-        and not varlen
-        and split_k == 1
-        and batch_idx_permute is None
-        and sm90_plus
-    )
-    return b_kn, dense_2d, swap_at_trace
-
-
-def _gemm_execute(
-    A: Tensor,
-    B: Tensor,
-    out: Tensor,
-    C: Optional[Tensor],
-    *,
-    bias: Optional[Tensor],
-    alpha: float | Tensor,
-    beta: float | Tensor,
-    cu_seqlens_m: Optional[Tensor],
-    cu_seqlens_k: Optional[Tensor],
-    A_idx: Optional[Tensor],
-    batch_idx_permute: Optional[Tensor],
-    add_to_output: bool,
-    dynamic_scheduler: bool,
-    config: GemmConfig,
-    rounding_mode: int,
-    sr_seed: int | Tensor,
-    concat_layout: tuple | None,
-    SFA: Optional[Tensor],
-    SFB: Optional[Tensor],
-    split_k: int,
-    split_k_mode: int,
-    bs_format_a: Optional[str] = None,
-    bs_format_b: Optional[str] = None,
-    SFD: Optional[Tensor] = None,
-    sfd_norm_const: Optional[float | Tensor] = None,
-    SFDCol: Optional[Tensor] = None,
+def _alloc_blockscaled_out(
+    out_shape, fmt: BlockScaledFormat, device, num_varlen_batches=None, *, col=False
 ):
-    """Transform operands (batch dims, swap_ab, concat) and launch the GEMM.
-
-    All metadata-derived decisions are already resolved here: ``config``,
-    ``split_k`` and ``dynamic_scheduler`` are final values and SFs are decoded.
-    Returns the dispatch ``GemmEpiPlan`` so ``_DefaultGemmMod._call_cache`` can
-    capture it for warm eager replay via ``run_gemm_epi_plan``.
-    """
-    varlen_m = cu_seqlens_m is not None
-    varlen_k = cu_seqlens_k is not None
-    varlen = varlen_m or varlen_k
-    capacity = get_device_capacity(A.device)[0]
-    b_kn, dense_2d, swap_at_trace = _default_gemm_routing_flags(
-        A,
-        B,
-        out,
-        C,
-        swap_ab=config.swap_ab,
-        capacity=capacity,
-        varlen=varlen,
-        split_k=split_k,
-        batch_idx_permute=batch_idx_permute,
-    )
-    if not b_kn and not swap_at_trace:
-        B = B.mT  # (N, K) or (L, N, K) or (N, total_K)
-    if not dense_2d:
-        if A.ndim == 2 and not varlen:
-            A = A.unsqueeze(0)  # (1, M, K)
-        if B.ndim == 2 and not varlen_k:
-            B = B.unsqueeze(0)  # (1, N, K), or (1, K, N) if b_kn / swap_at_trace
-        if C is not None and C.ndim == 2 and not varlen_m:
-            C = C.unsqueeze(0)  # (1, M, N)
-        if out.ndim == 2 and not varlen_m:
-            out = out.unsqueeze(0)
-        # Unbatched 5-D SFs must follow their rank-2 operands into batched form.
-        if SFA is not None and SFA.ndim == 5 and not varlen:
-            SFA = SFA.unsqueeze(0)
-        if SFB is not None and SFB.ndim == 5 and not varlen:
-            SFB = SFB.unsqueeze(0)
-    n_ext = B.shape[-1] if (b_kn or swap_at_trace) else B.shape[-2]
-    if varlen_m:
-        # If gather_A (A_idx provided), use its length; otherwise use A.shape[0]
-        total_m = A_idx.shape[0] if A_idx is not None else A.shape[0]
-        out_shape = (total_m, n_ext)
-    else:
-        if dense_2d:
-            out_shape = (A.shape[0], n_ext)
-        else:
-            batch_size = B.shape[0] if not varlen_k else cu_seqlens_k.shape[0] - 1
-            out_shape = (batch_size, A.shape[-2], n_ext)
-    # fp4 output is stored packed: the last dim holds N/2 float4_e2m1fn_x2 bytes.
-    if out.dtype == torch.float4_e2m1fn_x2:
-        out_shape = (*out_shape[:-1], out_shape[-1] // 2)
-    assert out.shape == out_shape, f"out shape mismatch: {out.shape} vs {out_shape}"
-    tile_count_semaphore = (
-        torch.zeros(1, dtype=torch.int32, device=A.device)
-        if dynamic_scheduler and capacity <= 9
-        else None
-    )
-    # Map public "bias" concat key to the kernel's broadcast port (strip when bias is None).
-    concat_layout = _resolve_bias_concat_key(bias, concat_layout)
-    # When swap_ab, A↔B (out/C stay, but .mT flips their strides so the kernel
-    # auto-detects the correct non-contiguous dim). Blocked scale factors are
-    # per-operand (SFA over M rows, SFB over N rows), so they and the formats
-    # swap with their operands.
-    swap = config.swap_ab
-    host_swap = swap and not swap_at_trace
-    A_d = A if not swap else B
-    B_d = B if not swap else A
-    if swap:
-        SFA, SFB = SFB, SFA
-        bs_format_a, bs_format_b = bs_format_b, bs_format_a
-    out_d = out if not host_swap else out.mT
-    C_d = (C if not host_swap else C.mT) if C is not None else None
-    rowvec_d = bias if not swap else None
-    colvec_d = bias if swap else None
-    _swap_map = {"A": "B", "B": "A", "out": "out", "C": "C", "mRowVecBroadcast": "mColVecBroadcast"}
-    swapped_concat = (
-        tuple(_swap_map.get(k, k) for k in concat_layout)
-        if swap and concat_layout
-        else concat_layout
-    )
-    return gemm_dispatch(
-        A_d,
-        B_d,
-        out_d,
-        C_d,
-        tile_count_semaphore,
-        config.tile_m,
-        config.tile_n,
-        config.cluster_m,
-        config.cluster_n,
-        config.cluster_k,
-        pingpong=config.pingpong,
-        persistent=True,
-        is_dynamic_persistent=dynamic_scheduler,
-        max_swizzle_size=config.max_swizzle_size,
-        rowvec_bias=rowvec_d,
-        colvec_bias=colvec_d,
-        alpha=alpha,
-        beta=beta,
-        cu_seqlens_m=cu_seqlens_m,
-        cu_seqlens_k=cu_seqlens_k,
-        A_idx=A_idx,
-        batch_idx_permute=batch_idx_permute,
-        add_to_output=add_to_output,
-        rounding_mode=rounding_mode,
-        sr_seed=sr_seed,
-        use_tma_gather=config.use_tma_gather,
-        concat_layout=swapped_concat,
-        num_warps=config.num_warps,
-        tile_K=config.tile_k,
-        SFA=SFA,
-        SFB=SFB,
-        bs_format_a=bs_format_a,
-        bs_format_b=bs_format_b,
-        split_k=split_k,
-        split_k_mode=split_k_mode,
-        b_kn=b_kn,
-        swap_ab=swap_at_trace,
-        SFD=SFD,
-        sfd_norm_const=sfd_norm_const,
-        SFDCol=SFDCol,
+    """Allocate values and blocked scale factors using the store's logical dimensions."""
+    fp4 = fmt.qdata_dtype == torch.float4_e2m1fn_x2
+    if fp4 and col:
+        raise ValueError("column-direction quantized output supports fp8 values only")
+    align = 32 if fp4 else 16
+    if out_shape[-1] % align:
+        raise ValueError(f"quantized output requires N % {align} == 0 (16 B rows)")
+    shape = scale_shape(out_shape, fmt.sf_vec_size, col, num_varlen_batches)
+    return (
+        torch.empty(
+            _fp4_storage_shape(out_shape, fmt.qdata_dtype), dtype=fmt.qdata_dtype, device=device
+        ),
+        torch.empty(shape, dtype=fmt.scale_dtype, device=device),
     )
 
 
@@ -825,539 +253,6 @@ def _resolve_bias_concat_key(bias, concat_layout):
     return concat_layout
 
 
-class _DefaultGemmMod(GemmMod):
-    """``GemmMod`` adapter for ``GemmDefaultEpiMixin`` (``gemm``, ``gemm_add``,
-    ``gemm_add_inplace``, and quantized-output ``gemm``), unifying eager plan
-    caching, bucketed ``m_bins`` resolution, and ``torch.compile`` custom-op
-    dispatch onto ``quack.gemm_runtime``."""
-
-    mode = "element"
-    swap_at_trace = False
-    supports_split_k = True
-    outputs = ()
-    optional_outputs = frozenset()
-    sinks = {}
-    optional_sinks = frozenset()
-    ops = {
-        "bias": RowVecLoad("bias"),
-        "alpha": Scalar("alpha", neutral=1.0),
-        "beta": Scalar("beta", neutral=1.0),
-    }
-    extra_ops = (
-        Scalar("sr_seed", dtype=Int32),
-        BlockScaleFactorStore("mSFD"),
-        Scalar("sfd_norm_const", neutral=1.0),
-        BlockScaleFactorStore("mSFDCol", direction="col"),
-    )
-    _PROCESS_LOCAL_CACHES = ("_call_cache",)
-
-    def __init__(self):
-        self._identify(("builtin", "GemmDefaultEpiMixin"))
-        self._ident = f"default_gemm_{self.semantic_digest[:16]}"
-        self._call_cache = BoundedPlanCache()
-
-    def _module_locator(self):
-        return ("quack.gemm_interface", "_DEFAULT_GEMM_MOD")
-
-    def _lead_shape(self, A, cu_seqlens_m, A_idx, cu_seqlens_k=None):
-        if cu_seqlens_m is not None:
-            return ((A_idx.shape[0] if A_idx is not None else A.shape[0]),)
-        if cu_seqlens_k is not None:
-            return (cu_seqlens_k.shape[0] - 1, A.shape[0])
-        return tuple(A.shape[:-1])
-
-    def _alloc_outputs(
-        self,
-        out,
-        A,
-        B,
-        C,
-        store_d,
-        out_dtype,
-        cu_seqlens_m,
-        A_idx,
-        n_override=None,
-        active_outputs=None,
-        cu_seqlens_k=None,
-    ):
-        out = dict(out) if out else {}
-        if store_d and out.get("D") is None:
-            lead = self._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k)
-            n = B.shape[-1] if n_override is None else n_override
-            dt = out_dtype if out_dtype is not None else A.dtype
-            d_n = n // 2 if dt == torch.float4_e2m1fn_x2 else n
-            out["D"] = torch.empty((*lead, d_n), dtype=dt, device=A.device)
-        return out
-
-    def _autotune_synthetic(
-        self,
-        A_syn,
-        B_syn,
-        D_syn,
-        C_syn,
-        *,
-        epi_args,
-        dynamic_scheduler=False,
-        concat_layout=None,
-        add_to_output=False,
-        rounding_mode=RoundingMode.RN,
-        split_k=1,
-        split_k_mode=SplitKMode.SERIAL,
-        **_unused,
-    ):
-        kwargs = dict(
-            C=C_syn,
-            bias=epi_args.get("bias"),
-            alpha=epi_args.get("alpha", 1.0),
-            beta=epi_args.get("beta", 1.0),
-            add_to_output=add_to_output,
-            dynamic_scheduler=dynamic_scheduler,
-            rounding_mode=rounding_mode,
-            sr_seed=epi_args.get("sr_seed", 0),
-            concat_layout=concat_layout,
-            split_k=split_k,
-            split_k_mode=split_k_mode,
-        )
-        cfg = gemm_tuned.resolve((A_syn, B_syn, D_syn), kwargs).kwargs["config"]
-        if cfg is None:
-            # Eager execution accepts config=None, but a bucket needs a concrete
-            # tile. Let the synthetic caller select and cache its default.
-            raise TuningUnavailable("using plain GEMM heuristic")
-        return cfg, cfg.split_k if split_k is None else split_k
-
-    def _default_launch_config(self, A, B, C, operands, varlen_m: bool, cap: int):
-        """The config of a call that gives none (``tuned=False``), from concrete shapes."""
-        cfg = None
-        if not varlen_m and C is None and operands.get("bias") is None:
-            cfg = _nvmmh_query_const(
-                int(A.shape[-2]),
-                int(B.shape[-1]),
-                int(A.shape[-1]),
-                str(A.dtype).split(".")[-1],
-                int(cap),
-            )
-        if cfg is None:
-            cfg = select_valid_config(
-                self,
-                A.device,
-                A.shape[-2],
-                B.shape[-1],
-                A=A,
-                B=B,
-                varlen_m=varlen_m,
-                operands=operands,
-                device_capacity=cap,
-            )
-        return cfg
-
-    def _build_launch_plan(
-        self,
-        A_syn,
-        B_syn,
-        D_syn,
-        C_syn,
-        *,
-        cfg,
-        epi_args,
-        cu_seqlens_m=None,
-        dynamic_scheduler: bool = False,
-    ):
-        from quack.gemm import _build_gemm_plan
-
-        cap = get_device_capacity(A_syn.device)[0]
-        varlen_m = cu_seqlens_m is not None
-        bias = epi_args.get("bias")
-        if bias is not None:
-            n, batch = B_syn.shape[-1], B_syn.shape[0] if B_syn.ndim == 3 else 1
-            if tuple(bias.shape) not in ((n,), (batch, n)):
-                raise ValueError(
-                    f"bias must have shape ({n},) or ({batch}, {n}), got {tuple(bias.shape)}"
-                )
-        if not config_valid(
-            cfg,
-            device_capacity=cap,
-            varlen_m=varlen_m,
-            packed_out=has_packed_fp4_out((D_syn,)),
-        ):
-            raise ValueError(f"Invalid GemmConfig for plain GEMM call: {cfg}")
-        swap = bool(cfg.swap_ab)
-        dyn = bool(dynamic_scheduler or cfg.is_dynamic_persistent)
-        plan = _build_gemm_plan(
-            B_syn if swap else A_syn,
-            A_syn if swap else B_syn,
-            D_syn,
-            C_syn,
-            tile_count_semaphore=None,
-            tile_M=cfg.tile_m,
-            tile_N=cfg.tile_n,
-            cluster_M=cfg.cluster_m,
-            cluster_N=cfg.cluster_n,
-            cluster_K=cfg.cluster_k,
-            tile_K=cfg.tile_k,
-            pingpong=cfg.pingpong,
-            persistent=True,
-            is_dynamic_persistent=dyn,
-            max_swizzle_size=cfg.max_swizzle_size,
-            rowvec_bias=None if swap else epi_args.get("bias"),
-            colvec_bias=epi_args.get("bias") if swap else None,
-            alpha=epi_args.get("alpha", 1.0),
-            beta=epi_args.get("beta", 1.0),
-            sr_seed=None,
-            cu_seqlens_m=cu_seqlens_m,
-            cu_seqlens_k=None,
-            A_idx=None,
-            batch_idx_permute=None,
-            add_to_output=False,
-            rounding_mode=RoundingMode.RN,
-            use_tma_gather=cfg.use_tma_gather,
-            concat_layout=(),
-            num_warps=cfg.num_warps,
-            SFA=None,
-            SFB=None,
-            split_k=1,
-            split_k_mode=SplitKMode.SERIAL,
-            b_kn=not swap,
-            swap_ab=swap,
-        )
-        return plan, {"mRowVecBroadcast": "bias", "mColVecBroadcast": "bias"}
-
-    @torch.compiler.disable
-    def _run_eager(
-        self,
-        A,
-        B,
-        C,
-        *,
-        out,
-        out_dtype,
-        config,
-        tuned,
-        dynamic_scheduler,
-        concat_layout,
-        cu_seqlens_m,
-        cu_seqlens_k,
-        A_idx,
-        batch_idx_permute,
-        SFA,
-        SFB,
-        bs_format_a,
-        bs_format_b,
-        rounding_mode,
-        add_to_output,
-        m_bins,
-        split_k,
-        split_k_mode,
-        operands,
-    ):
-        D_in = out.get("D") if out else None
-        bias = operands.get("bias")
-        alpha = operands.get("alpha", 1.0)
-        beta = operands.get("beta", 1.0)
-        sr_seed = operands.get("sr_seed", 0)
-        SFD = operands.get("mSFD")
-        SFDCol = operands.get("mSFDCol")
-        sfd_norm_const = operands.get("sfd_norm_const")
-        if isinstance(sfd_norm_const, float) and sfd_norm_const == 1.0:
-            sfd_norm_const = None
-        if SFD is not None and SFD.ndim == 5:
-            SFD = SFD.unsqueeze(0)
-        if SFDCol is not None and SFDCol.ndim == 5:
-            SFDCol = SFDCol.unsqueeze(0)
-
-        varlen_m = cu_seqlens_m is not None
-        varlen_k = cu_seqlens_k is not None
-        varlen = varlen_m or varlen_k
-        ck = None
-        if m_bins is None:
-            ck = (
-                A.device,
-                tensor_key(A),
-                tensor_key(B),
-                tensor_key(C),
-                tensor_key(D_in),
-                bool(C is not None and D_in is not None and C is D_in),
-                add_to_output,
-                tensor_key(bias),
-                tensor_key(cu_seqlens_m),
-                tensor_key(cu_seqlens_k),
-                tensor_key(A_idx),
-                tensor_key(batch_idx_permute),
-                tensor_key(SFA),
-                tensor_key(SFB),
-                bs_format_a,
-                bs_format_b,
-                tensor_key(SFD),
-                tensor_key(SFDCol),
-                0 if sfd_norm_const is None else scalar_mode(sfd_norm_const),
-                out_dtype,
-                tuned,
-                config,
-                dynamic_scheduler,
-                int(rounding_mode),
-                split_k,
-                split_k_mode,
-                scalar_mode(alpha),
-                scalar_mode(beta),
-                isinstance(sr_seed, Tensor),
-                tuple(sorted(concat_layout)) if concat_layout else (),
-            )
-            entry = self._call_cache.get(ck)
-            if entry is not None:
-                (
-                    dplan,
-                    out_shape_c,
-                    out_dtype_c,
-                    b_kn_c,
-                    dense_2d_c,
-                    swap_c,
-                    swap_at_trace_c,
-                    sem_dyn,
-                ) = entry
-                D = (
-                    D_in
-                    if D_in is not None
-                    else torch.empty(out_shape_c, dtype=out_dtype_c, device=A.device)
-                )
-                A_w = A
-                B_w = B if (b_kn_c or swap_at_trace_c) else B.mT
-                D_w = D
-                C_w = C
-                SFA_w, SFB_w = SFA, SFB
-                if not dense_2d_c:
-                    if A_w.ndim == 2 and not varlen:
-                        A_w = A_w.unsqueeze(0)
-                    if B_w.ndim == 2 and not varlen_k:
-                        B_w = B_w.unsqueeze(0)
-                    if D_w.ndim == 2 and not varlen_m:
-                        D_w = D_w.unsqueeze(0)
-                    if C_w is not None and C_w.ndim == 2 and not varlen_m:
-                        C_w = C_w.unsqueeze(0)
-                    if SFA_w is not None and SFA_w.ndim == 5 and not varlen:
-                        SFA_w = SFA_w.unsqueeze(0)
-                    if SFB_w is not None and SFB_w.ndim == 5 and not varlen:
-                        SFB_w = SFB_w.unsqueeze(0)
-                sem = torch.zeros(1, dtype=torch.int32, device=A.device) if sem_dyn else None
-                host_swap_c = swap_c and not swap_at_trace_c
-                epi_values = (
-                    None
-                    if dplan.epi_static is not None and not dplan.staged_split_k
-                    else {
-                        "alpha": alpha,
-                        "beta": beta,
-                        "mRowVecBroadcast": None if swap_c else bias,
-                        "mColVecBroadcast": bias if swap_c else None,
-                        "sr_seed": sr_seed,
-                        "mSFD": SFD,
-                        "sfd_norm_const": sfd_norm_const,
-                        "mSFDCol": SFDCol,
-                    }
-                )
-                run_gemm_epi_plan(
-                    dplan,
-                    B_w if swap_c else A_w,
-                    A_w if swap_c else B_w,
-                    D_w.mT if host_swap_c else D_w,
-                    (C_w.mT if host_swap_c else C_w) if C_w is not None else None,
-                    epi_values,
-                    tile_count_semaphore=sem,
-                    cu_seqlens_m=cu_seqlens_m,
-                    cu_seqlens_k=cu_seqlens_k,
-                    A_idx=A_idx,
-                    batch_idx_permute=batch_idx_permute,
-                    SFA=SFB_w if swap_c else SFA_w,
-                    SFB=SFA_w if swap_c else SFB_w,
-                )
-                return {"D": D}
-
-        D = (
-            D_in
-            if D_in is not None
-            else self._alloc_outputs(
-                None, A, B, C, True, out_dtype, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k
-            )["D"]
-        )
-        if config is None and tuned and m_bins is not None:
-            mut_names = tuple(k for k in ("mSFD", "mSFDCol") if operands.get(k) is not None)
-            config, split_k = resolve_bucketed_config(
-                self,
-                A,
-                B,
-                C,
-                out={"D": D},
-                out_dtype=D.dtype,
-                store_d=True,
-                tuned=True,
-                dynamic_scheduler=dynamic_scheduler,
-                concat_layout=concat_layout,
-                cu_seqlens_m=cu_seqlens_m,
-                cu_seqlens_k=cu_seqlens_k,
-                A_idx=A_idx,
-                batch_idx_permute=batch_idx_permute,
-                SFA=SFA,
-                rounding_mode=rounding_mode,
-                operands=operands,
-                add_to_output=add_to_output,
-                m_bins=m_bins,
-                mut_op_names=mut_names,
-                split_k=split_k,
-                split_k_mode=split_k_mode,
-                bucket_nk=False,
-            )
-            tuned = False
-
-        run_fn = gemm_tuned if (tuned and config is None) else gemm_tuned.fn
-        extra = {} if (tuned and config is None) else {"config": config}
-        cfg_res, sk_res, dyn_res, dplan = run_fn(
-            A,
-            B,
-            D,
-            C=C,
-            bias=bias,
-            alpha=alpha,
-            beta=beta,
-            cu_seqlens_m=cu_seqlens_m,
-            cu_seqlens_k=cu_seqlens_k,
-            A_idx=A_idx,
-            batch_idx_permute=batch_idx_permute,
-            add_to_output=add_to_output,
-            dynamic_scheduler=dynamic_scheduler,
-            rounding_mode=rounding_mode,
-            sr_seed=sr_seed,
-            concat_layout=concat_layout,
-            SFA=SFA,
-            SFB=SFB,
-            bs_format_a=bs_format_a,
-            bs_format_b=bs_format_b,
-            split_k=split_k,
-            split_k_mode=split_k_mode,
-            SFD=SFD,
-            sfd_norm_const=sfd_norm_const,
-            SFDCol=SFDCol,
-            **extra,
-        )
-        if ck is not None:
-            cap = get_device_capacity(A.device)[0]
-            b_kn_c, dense_2d_c, swap_at_trace_c = _default_gemm_routing_flags(
-                A,
-                B,
-                D,
-                C,
-                swap_ab=cfg_res.swap_ab,
-                capacity=cap,
-                varlen=varlen,
-                split_k=sk_res,
-                batch_idx_permute=batch_idx_permute,
-            )
-            self._call_cache[ck] = (
-                dplan,
-                tuple(D.shape),
-                D.dtype,
-                b_kn_c,
-                dense_2d_c,
-                cfg_res.swap_ab,
-                swap_at_trace_c,
-                dyn_res and cap <= 9,
-            )
-        return {"D": D}
-
-    def __call__(
-        self,
-        A,
-        B,
-        c=None,
-        *,
-        out=None,
-        out_dtype=None,
-        store_d=True,
-        config=None,
-        tuned=True,
-        dynamic_scheduler=False,
-        concat_layout=None,
-        cu_seqlens_m=None,
-        cu_seqlens_k=None,
-        A_idx=None,
-        batch_idx_permute=None,
-        SFA=None,
-        SFB=None,
-        bs_format_a=None,
-        bs_format_b=None,
-        rounding_mode=RoundingMode.RN,
-        transform_a=None,
-        transform_sf=None,
-        transform_operands=None,
-        add_to_output=False,
-        m_bins=None,
-        split_k=1,
-        split_k_mode=SplitKMode.SERIAL,
-        **operands,
-    ):
-        C = c
-        if torch.compiler.is_compiling():
-            D_in = out.get("D") if out else None
-            if D_in is not None:
-                exp = _gemm_out_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx)
-                if D_in.dtype == torch.float4_e2m1fn_x2:
-                    exp = (*exp[:-1], exp[-1] // 2)
-                assert D_in.ndim == len(exp), f"out shape mismatch: {D_in.shape} vs {exp}"
-                for a_d, e_d in zip(D_in.shape, exp):
-                    torch._check(a_d == e_d)
-            return compile_call(
-                self,
-                A,
-                B,
-                C,
-                out=out,
-                out_dtype=out_dtype,
-                store_d=store_d,
-                config=config,
-                tuned=tuned,
-                dynamic_scheduler=dynamic_scheduler,
-                concat_layout=concat_layout,
-                cu_seqlens_m=cu_seqlens_m,
-                cu_seqlens_k=cu_seqlens_k,
-                A_idx=A_idx,
-                batch_idx_permute=batch_idx_permute,
-                SFA=SFA,
-                SFB=SFB,
-                bs_format_a=bs_format_a,
-                bs_format_b=bs_format_b,
-                rounding_mode=rounding_mode,
-                operands=operands,
-                add_to_output=add_to_output,
-                m_bins=m_bins,
-                split_k=split_k,
-                split_k_mode=split_k_mode,
-            )
-        return self._run_eager(
-            A,
-            B,
-            C,
-            out=out,
-            out_dtype=out_dtype,
-            config=config,
-            tuned=tuned,
-            dynamic_scheduler=dynamic_scheduler,
-            concat_layout=concat_layout,
-            cu_seqlens_m=cu_seqlens_m,
-            cu_seqlens_k=cu_seqlens_k,
-            A_idx=A_idx,
-            batch_idx_permute=batch_idx_permute,
-            SFA=SFA,
-            SFB=SFB,
-            bs_format_a=bs_format_a,
-            bs_format_b=bs_format_b,
-            rounding_mode=rounding_mode,
-            add_to_output=add_to_output,
-            m_bins=m_bins,
-            split_k=split_k,
-            split_k_mode=split_k_mode,
-            operands=operands,
-        )
-
-
-_DEFAULT_GEMM_MOD = _DefaultGemmMod()
-
-
 def gemm(
     # (M, K) or (L, M, K) or (total_M, K) if varlen_m or (M, total_K) if varlen_k or (whatever, K) if gather_A with varlen_m or (M, whatever) if gather_A with varlen_k
     # For blockscaled (MXFP8/MXFP4/NVFP4/MXFP6): a BlockScaledOperand container
@@ -1366,6 +261,10 @@ def gemm(
     B: Tensor
     | BlockScaledOperand
     | PackedWeight,  # (K, N) or (L, K, N) or (total_K, N) if varlen_k
+    *,
+    c: Optional[Tensor] = None,
+    beta: float | Tensor = 1.0,
+    ag_args=None,
     # (M, N) or (L, M, N) or (total_M, N) if varlen_m; a BlockScaledOperand
     # container for a quantized output (matching the out_dtype format).
     out: Optional[Tensor | BlockScaledOperand] = None,
@@ -1399,130 +298,61 @@ def gemm(
     rounding_mode: int = RoundingMode.RN,
     sr_seed: int | Tensor = 0,
     concat_layout: tuple | None = None,  # tensors whose non-contiguous dim is concat [gate; up]
-    split_k: Optional[int] = 1,  # K-dim CTAs per tile; None = let the autotuner choose
+    split_k: Optional[int] = None,  # defer to config/tuner; 1 explicitly forbids splitting
     split_k_mode: int = SplitKMode.SERIAL,  # SERIAL/SEPARATE deterministic; PARALLEL fastest (arrival-order)
     config: Optional[GemmConfig] = None,
     m_bins: Optional[tuple[int, ...]] = None,
 ) -> Tensor | BlockScaledOperand:
-    """GEMM with optional output tensor and tuning control."""
-    if isinstance(A, TransformedOperand) or isinstance(B, PackedWeight):
-        if (
-            cu_seqlens_m is not None
-            or cu_seqlens_k is not None
-            or A_idx is not None
-            or batch_idx_permute is not None
-            or concat_layout is not None
-            or out_transposed
-            or out_per_tensor_scale is not None
-            or _resolve_blockscaled_out(out_dtype) is not None
-            or isinstance(out, BlockScaledOperand)
-            or (split_k not in (1, None) and split_k_mode == SplitKMode.SEPARATE)
-        ):
-            raise NotImplementedError(
-                "TransformedOperand / PackedWeight in gemm() supports plain dense GEMM "
-                "(with SERIAL/PARALLEL split_k) only"
-            )
-        from quack.epilogue.library import linear_d_mod
+    """Return alpha * (A @ B) + beta * c + bias. Only A and B are positional.
 
-        a_t = A.data if isinstance(A, TransformedOperand) else A
-        n_logical = (
-            (B.n_out if B.n_out is not None else B.mod.padded_n(B.blob))
-            if isinstance(B, PackedWeight)
-            else B.shape[-1]
-        )
-        dt_out = (
-            out.dtype if out is not None else (out_dtype if out_dtype is not None else a_t.dtype)
-        )
-        alloc_shape = _fp4_storage_shape((*a_t.shape[:-1], n_logical), dt_out)
-        if a_t.shape[-2] == 0 or n_logical == 0:
-            return (
-                out
-                if out is not None
-                else torch.empty(alloc_shape, dtype=dt_out, device=a_t.device)
-            )
-        if a_t.shape[-1] == 0:
-            if out is None:
-                out = torch.empty(alloc_shape, dtype=dt_out, device=a_t.device)
-            _empty_k_matmul_into(out, bias=bias)
-            return out
-
-        has_alpha = scalar_mode(alpha) != 0
-        mod = linear_d_mod(sr=rounding_mode == RoundingMode.RS)
-        operands = {}
-        if bias is not None:
-            operands["mRowVecBroadcast"] = bias
-        if has_alpha:
-            operands["alpha"] = alpha
-        if rounding_mode == RoundingMode.RS:
-            operands["sr_seed"] = sr_seed
-        res = mod(
-            A,
-            B,
-            out=None if out is None else {"D": out},
-            out_dtype=out_dtype,
-            store_d=True,
-            config=config,
-            tuned=tuned,
-            dynamic_scheduler=dynamic_scheduler,
-            rounding_mode=rounding_mode,
-            m_bins=m_bins,
-            split_k=split_k,
-            split_k_mode=split_k_mode,
-            **operands,
-        )
-        return res["D"]
-
+    Use out=c for in-place addition. Other overlapping views are unsupported.
+    With staged split-K bias must not overlap the destination.
+    """
+    has_beta = scalar_mode(beta) != 0
+    if c is None and has_beta:
+        raise ValueError("beta requires c")
     fmt_d = _resolve_blockscaled_out(out_dtype)
-    if fmt_d is not None and out_transposed:
-        # D^T quantized along its rows = col-direction quantization of D with
-        # values contiguous along M: run the swapped GEMM (operand .mT views,
-        # no data movement) through the ordinary row-direction path. The kernel
-        # sees its native n-major D — the only orientation in which "SFD under
-        # swap_ab" is coherent, with no kernel-side swap plumbing needed.
+    transformed = isinstance(A, TransformedOperand) or isinstance(B, PackedWeight)
+    if transformed and (
+        cu_seqlens_m is not None
+        or cu_seqlens_k is not None
+        or A_idx is not None
+        or batch_idx_permute is not None
+        or concat_layout
+        or fmt_d is not None
+        or ag_args is not None
+        or (split_k not in (1, None) and split_k_mode == SplitKMode.SEPARATE)
+    ):
+        raise NotImplementedError("Transformed operands require dense GEMM without staged split_k")
+    if out_transposed:
+        # Compute D.T directly so its rows are contiguous along the consumer's K.
+        # All epilogue inputs follow the same coordinate change as the product.
+        assert fmt_d is not None, "out_transposed requires a blockscaled out_dtype"
         assert out_quant_dim == -2, "out_transposed requires out_quant_dim=-2"
-        assert bias is None, "out_transposed quantized output does not support bias yet"
         assert cu_seqlens_m is None and A_idx is None, (
             "out_transposed quantized output does not support varlen_m/gather"
         )
-        assert batch_idx_permute is None
-        swapped_concat = None
+        assert batch_idx_permute is None and ag_args is None
+        A, B = B.mT, A.mT
+        c = c.mT if c is not None else None
+        out_quant_dim = -1
         if concat_layout:
-            if "out" in concat_layout:
-                raise ValueError("quantized output does not support concat_layout on 'out'")
-            _swap = {"A": "B", "B": "A"}
-            swapped_concat = tuple(_swap.get(k, k) for k in concat_layout)
-        return gemm(
-            B.mT,
-            A.mT,
-            out=out,
-            alpha=alpha,
-            out_dtype=out_dtype,
-            out_quant_dim=-1,
-            out_per_tensor_scale=out_per_tensor_scale,
-            cu_seqlens_k=cu_seqlens_k,
-            dynamic_scheduler=dynamic_scheduler,
-            tuned=tuned,
-            config=config,
-            m_bins=m_bins,
-            rounding_mode=rounding_mode,
-            sr_seed=sr_seed,
-            concat_layout=swapped_concat,
-            split_k=split_k,
-            split_k_mode=split_k_mode,
-        )
-    assert not out_transposed, "out_transposed requires a blockscaled out_dtype"
-    opA, opB = _unpack_operand(A), _unpack_operand(B)
-    A, B = opA.data, opB.data
-    SFA, SFB, bs_format_a, bs_format_b = _prep_blockscaled(opA, opB)
-    alpha = _fold_per_tensor_scales(alpha, opA, opB)
-    if SFA is not None:
-        SFA, SFB = _sf_batch_canonicalize(
-            SFA, SFB, A.ndim == 3 or cu_seqlens_m is not None or cu_seqlens_k is not None
-        )
-
-    out_shape = _gemm_out_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx)
+            swap = {"A": "B", "B": "A", "bias": "col_bias"}
+            concat_layout = tuple(swap.get(key, key) for key in concat_layout)
+    if isinstance(B, PackedWeight):
+        if not isinstance(A, Tensor):
+            raise TypeError("PackedWeight requires a dense activation tensor")
+        a, b, n_out = A, B.blob, B.n_out
+        default_dtype = a.dtype
+    else:
+        a, b, default_dtype = _gemm_inputs(A, B, c)
+        n_out = None
+    operands = {}
+    out_op = None
     if fmt_d is not None:
+        out_shape = _gemm_out_shape(a, b, cu_seqlens_m, cu_seqlens_k, A_idx)
         assert out_quant_dim in (-1, -2), f"out_quant_dim must be -1 or -2, got {out_quant_dim}"
+        split_k = split_k_request(split_k, split_k_mode, True, config)
         assert split_k in (1, None), "quantized output does not support split_k yet"
         split_k = 1
         out_sf = None
@@ -1539,14 +369,9 @@ def gemm(
             out_sf, out = out.scale, out.qdata
         elif out is None:
             num_varlen_batches = cu_seqlens_m.shape[0] - 1 if cu_seqlens_m is not None else None
-            if out_quant_dim == -1:
-                out, out_sf = _alloc_blockscaled_out(
-                    out_shape, fmt_d, A.device, num_varlen_batches=num_varlen_batches
-                )
-            else:
-                out, out_sf = _alloc_blockscaled_out_col(
-                    out_shape, fmt_d, A.device, num_varlen_batches=num_varlen_batches
-                )
+            out, out_sf = _alloc_blockscaled_out(
+                out_shape, fmt_d, A.device, num_varlen_batches, col=out_quant_dim == -2
+            )
         assert out_sf is not None, (
             "quantized output requires out as a BlockScaledOperand (or out=None to allocate)"
         )
@@ -1566,79 +391,97 @@ def gemm(
             qdata=out, scale=out_sf, format=fmt_d, per_tensor_scale=pts, quant_dim=out_quant_dim
         )
         if out.numel() == 0:
+            require_shape("out", out, _fp4_storage_shape(out_shape, out.dtype))
             return out_op
-        assert A.numel() != 0 and B.numel() != 0, "quantized output does not support K == 0"
-        operands = {
-            "alpha": alpha,
-            "mSFD" if out_quant_dim == -1 else "mSFDCol": out_sf,
-        }
-        if bias is not None:
-            operands["bias"] = bias
+        assert a.numel() != 0 and b.numel() != 0, "quantized output does not support K == 0"
+        operands["mSFD" if out_quant_dim == -1 else "mSFDCol"] = (
+            out_sf.unsqueeze(0) if out_sf.ndim == 5 else out_sf
+        )
         if sfd_norm_const is not None:
             operands["sfd_norm_const"] = sfd_norm_const
-        if rounding_mode == RoundingMode.RS or isinstance(sr_seed, Tensor):
-            operands["sr_seed"] = sr_seed
-        _DEFAULT_GEMM_MOD(
-            A,
-            B,
-            None,
-            out={"D": out},
-            out_dtype=out.dtype,
-            config=config,
-            tuned=tuned,
-            dynamic_scheduler=dynamic_scheduler,
-            concat_layout=concat_layout,
-            cu_seqlens_m=cu_seqlens_m,
-            cu_seqlens_k=cu_seqlens_k,
-            A_idx=A_idx,
-            batch_idx_permute=batch_idx_permute,
-            SFA=SFA,
-            SFB=SFB,
-            bs_format_a=bs_format_a,
-            bs_format_b=bs_format_b,
-            rounding_mode=rounding_mode,
-            m_bins=m_bins,
-            **operands,
+        out_dtype = out.dtype
+    else:
+        assert out_per_tensor_scale is None, "out_per_tensor_scale requires a blockscaled out_dtype"
+        assert not isinstance(out, BlockScaledOperand), (
+            "a BlockScaledOperand out requires a blockscaled out_dtype"
         )
-        return out_op
+        if out is not None:
+            out_dtype = out.dtype
+        elif out_dtype is None:
+            out_dtype = default_dtype
+        if (
+            a.numel() == 0
+            or b.numel() == 0
+            or (out is not None and out.numel() == 0)
+            or (A_idx is not None and A_idx.numel() == 0 and cu_seqlens_m is not None)
+            or (out is None and n_out == 0)
+            or (cu_seqlens_k is not None and cu_seqlens_k.shape[0] == 1)
+        ):
+            split_k_request(split_k, split_k_mode, True, config)
+            n_full = None
+            if isinstance(B, PackedWeight):
+                if a.ndim != 2:
+                    raise ValueError("PackedWeight requires a 2D activation matrix")
+                n_full, n_out = B.padded_n, B.logical_n
+                if a.shape[-1] != B.k:
+                    raise ValueError(f"K mismatch: activations K={a.shape[-1]}, blob K={B.k}")
+                for name, value in (("c", c), ("bias", bias)):
+                    if value is not None and value.shape[-1] not in (n_out, n_full):
+                        raise ValueError(
+                            f"{name} must span logical or padded N ({n_out} or {n_full})"
+                        )
+            # Only caller-owned storage needs the kernel's padded width. With no
+            # launch, compute directly in logical coordinates, even for packed FP4.
+            n = n_out if out is None else n_full
+            shape = _gemm_out_shape(a, b, cu_seqlens_m, cu_seqlens_k, A_idx, n_override=n)
+            out = output_buffer("out", out, shape, out_dtype, a.device)
+            if not out.numel() or n_out == 0:
+                return out
+            if rounding_mode == RoundingMode.RS:
+                raise NotImplementedError("K=0 GEMM does not support stochastic rounding")
+            if n_out is not None and n_out != n_full:
+                if n == n_full:
+                    operands["bias"] = bias
+                    c = pad_packed_inputs(linear, a.shape[-2], n_out, n_full, c, operands)
+                    bias = operands["bias"]
+                else:
+                    c = c[..., :n] if c is not None else None
+                    bias = bias[..., :n] if bias is not None else None
+            _empty_k_matmul_into(
+                out,
+                C=c,
+                beta=beta,
+                bias=bias,
+                cu_seqlens_m=cu_seqlens_m,
+                concat_layout=concat_layout,
+            )
+            return out
 
-    assert out_per_tensor_scale is None, "out_per_tensor_scale requires a blockscaled out_dtype"
-    assert not isinstance(out, BlockScaledOperand), (
-        "a BlockScaledOperand out requires a blockscaled out_dtype"
-    )
-    eff_out_dtype = (
-        out.dtype
-        if out is not None
-        else (
-            out_dtype if out_dtype is not None else (torch.bfloat16 if SFA is not None else A.dtype)
-        )
-    )
-    alloc_shape = _fp4_storage_shape(out_shape, eff_out_dtype)
-    if (out.numel() == 0) if out is not None else any(d == 0 for d in out_shape):
-        return (
-            out
-            if out is not None
-            else torch.empty(alloc_shape, dtype=eff_out_dtype, device=A.device)
-        )
-    if A.numel() == 0 or B.numel() == 0:
-        if out is None:
-            out = torch.empty(alloc_shape, dtype=eff_out_dtype, device=A.device)
-        _empty_k_matmul_into(out, bias=bias, cu_seqlens_m=cu_seqlens_m, concat_layout=concat_layout)
-        return out
-
-    operands = {}
     if scalar_mode(alpha) != 0:
         operands["alpha"] = alpha
+    if has_beta:
+        operands["beta"] = beta
+    bias_name = "col_bias" if out_transposed else "bias"
     if bias is not None:
-        operands["bias"] = bias
+        operands[bias_name] = bias
+    elif concat_layout and bias_name in concat_layout:
+        concat_layout = tuple(k for k in concat_layout if k != bias_name)
     if rounding_mode == RoundingMode.RS or isinstance(sr_seed, Tensor):
         operands["sr_seed"] = sr_seed
-    res = _DEFAULT_GEMM_MOD(
+    add_to_output = (
+        c is not None
+        and c is out
+        and "beta" not in operands
+        and out_dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and rounding_mode == RoundingMode.RN
+        and _same_c_out_concat(concat_layout)
+    )
+    result = linear(
         A,
         B,
-        None,
+        c=None if add_to_output else c,
         out=None if out is None else {"D": out},
-        out_dtype=eff_out_dtype,
+        out_dtype=out_dtype,
         config=config,
         tuned=tuned,
         dynamic_scheduler=dynamic_scheduler,
@@ -1647,17 +490,15 @@ def gemm(
         cu_seqlens_k=cu_seqlens_k,
         A_idx=A_idx,
         batch_idx_permute=batch_idx_permute,
-        SFA=SFA,
-        SFB=SFB,
-        bs_format_a=bs_format_a,
-        bs_format_b=bs_format_b,
+        ag_args=ag_args,
+        add_to_output=add_to_output,
         rounding_mode=rounding_mode,
         m_bins=m_bins,
         split_k=split_k,
         split_k_mode=split_k_mode,
         **operands,
     )
-    return res["D"]
+    return out_op if out_op is not None else result["D"]
 
 
 def gemm_ref(
@@ -1672,17 +513,37 @@ def gemm_ref(
     A_idx: Optional[Tensor] = None,  # (total_M,) or (total_K,) indices for gather_A when varlen
     out_dtype: Optional[torch.dtype] = None,
     concat_layout: tuple | None = None,  # tensors whose non-contiguous dim is concat [gate; up]
+    *,
+    c: Optional[Tensor] = None,
+    beta: float | Tensor = 1.0,
 ) -> Tensor:
     """Reference implementation for GEMM with pre-allocated output."""
-    # The out_dtype argument requires torch >= 2.8
+    if c is not None:
+        return gemm_add_ref(
+            A,
+            B,
+            c,
+            bias=bias,
+            out=out,
+            alpha=alpha,
+            beta=beta,
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=A_idx,
+            out_dtype=out_dtype,
+            concat_layout=concat_layout,
+        )
+    if scalar_mode(beta) != 0:
+        raise ValueError("beta requires c")
+
     out_dtype = A.dtype if out_dtype is None else out_dtype
     if concat_layout:
         if "A" in concat_layout:
-            A = _concat_interleave(A)
+            A = interleave_concat(A)
         if "B" in concat_layout:
-            B = _concat_interleave(B)
+            B = interleave_concat(B)
         if "bias" in concat_layout and bias is not None:
-            bias = _concat_interleave_bias(bias)
+            bias = interleave_concat(bias, is_vec=True)
     if cu_seqlens_m is None and cu_seqlens_k is None:
         fn = torch.bmm if A.ndim == 3 else torch.mm
         out = fn(A, B, out_dtype=out_dtype, out=out)
@@ -1737,22 +598,16 @@ def gemm_blockscaled_ref(
     """Dequantize-and-matmul reference for blockscaled GEMM."""
     from quack.blockscaled.utils import dequant_operand, unpack_scale_blocked_to_2d
 
-    opA, opB = _unpack_operand(A), _unpack_operand(B)
-    A, B = opA.data, opB.data
-    assert opA.fmt is not None and opB.fmt is not None, (
-        "gemm_blockscaled_ref requires blockscaled A and B"
-    )
-    mma_kind_for_pair(opA.fmt, opB.fmt)  # legality; mixed MX pairs are fine
-    assert opA.fmt.sf_vec_size == opB.fmt.sf_vec_size
-    # unpack_scale_blocked_to_2d wants the batched 6-D form
-    SFA = opA.sf.unsqueeze(0) if opA.sf.ndim == 5 else opA.sf
-    SFB = opB.sf.unsqueeze(0) if opB.sf.ndim == 5 else opB.sf
-    sf_vec = opA.fmt.sf_vec_size
+    validate_blockscaled_pair(A, B)
+    assert A.format.sf_vec_size == B.format.sf_vec_size
+    # Keep per-tensor scales outside the contraction, as in the actual kernel.
+    SFA, SFB = batch_scales(A.scale, B.scale, True)
+    sf_vec = A.format.sf_vec_size
     batched = A.ndim == 3
-    a3 = A if batched else A.unsqueeze(0)  # (l, m, k_storage)
-    b3 = (B if batched else B.unsqueeze(0)).mT  # (l, n, k_storage)
-    a_val = dequant_operand(a3, opA.fmt)  # (l, m, k) fp32
-    b_val = dequant_operand(b3, opB.fmt)
+    a3 = A.qdata if batched else A.qdata.unsqueeze(0)
+    b3 = (B.qdata if batched else B.qdata.unsqueeze(0)).mT
+    a_val = dequant_operand(a3, A.format)
+    b_val = dequant_operand(b3, B.format)
     l, m, k = a_val.shape
     n = b_val.shape[1]
     sfa = unpack_scale_blocked_to_2d(SFA, m, k // sf_vec).float()
@@ -1760,7 +615,7 @@ def gemm_blockscaled_ref(
     a_dq = a_val * sfa.repeat_interleave(sf_vec, dim=-1)
     b_dq = b_val * sfb.repeat_interleave(sf_vec, dim=-1)
     out = torch.einsum("lmk,lnk->lmn", a_dq, b_dq)
-    for scale in (opA.per_tensor_scale, opB.per_tensor_scale):  # NVFP4 per-tensor scales
+    for scale in (A.per_tensor_scale, B.per_tensor_scale):  # NVFP4 per-tensor scales
         if scale is not None:
             out = out * scale
     if not (isinstance(alpha, float) and alpha == 1.0):
@@ -1769,116 +624,9 @@ def gemm_blockscaled_ref(
     return out if batched else out.squeeze(0)
 
 
-def gemm_add(
-    # (M, K) or (L, M, K) or (total_M, K) if varlen_m or (M, total_K) if varlen_k or (whatever, K) if gather_A with varlen_m or (M, whatever) if gather_A with varlen_k
-    # For blockscaled: a BlockScaledOperand container - see gemm().
-    A: Tensor | BlockScaledOperand,
-    B: Tensor | BlockScaledOperand,  # (K, N) or (L, K, N) or (total_K, N) if varlen_k
-    C: Tensor,  # (M, N) or (L, M, N) or (total_M, N) if varlen_m or (L, M, N) if varlen_k
-    out: Optional[Tensor] = None,  # (M, N) or (L, M, N) or (total_M, N) if varlen_m
-    bias: Optional[Tensor] = None,  # (N,) or (L, N); rides the epilogue alongside C
-    alpha: float | Tensor = 1.0,
-    beta: float | Tensor = 1.0,
-    out_dtype: Optional[torch.dtype | BlockScaledFormat | str] = None,  # format: see gemm()
-    cu_seqlens_m: Optional[Tensor] = None,
-    cu_seqlens_k: Optional[Tensor] = None,
-    A_idx: Optional[Tensor] = None,  # (total_M,) or (total_K,) indices for gather_A when varlen
-    batch_idx_permute: Optional[Tensor] = None,  # (L,) permutation of batch indices for scheduler
-    dynamic_scheduler: bool = False,
-    tuned: bool = True,
-    concat_layout: tuple | None = None,  # tensors whose non-contiguous dim is concat [gate; up]
-    split_k: Optional[int] = 1,  # K-dim CTAs per tile; None = let the autotuner choose
-    split_k_mode: int = SplitKMode.SERIAL,  # SERIAL/SEPARATE deterministic; PARALLEL fastest (arrival-order)
-    config: Optional[GemmConfig] = None,
-    m_bins: Optional[tuple[int, ...]] = None,
-) -> Tensor:
-    """GEMM with addition and optional output tensor:
-    D = alpha * A @ B + beta * C [+ bias].
-
-    C and bias are independent epilogue terms (the kernel entry takes both), so
-    a residual add and a bias can fuse into one launch.
-
-    With ``SplitKMode.SEPARATE``, ``bias`` must not overlap ``out``. In-place
-    addition (``C is out``) is supported, but other overlapping views such as
-    ``C=out.mT`` can race with output writes. Clone such views before calling.
-    """
-    _reserve_blockscaled_out(out_dtype)
-    opA, opB = _unpack_operand(A), _unpack_operand(B)
-    A, B = opA.data, opB.data
-    SFA, SFB, bs_format_a, bs_format_b = _prep_blockscaled(opA, opB)
-    alpha = _fold_per_tensor_scales(alpha, opA, opB)
-    if SFA is not None:
-        SFA, SFB = _sf_batch_canonicalize(
-            SFA, SFB, A.ndim == 3 or cu_seqlens_m is not None or cu_seqlens_k is not None
-        )
-    out_shape = _gemm_out_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx)
-    eff_out_dtype = (
-        out.dtype
-        if out is not None
-        else (
-            out_dtype if out_dtype is not None else (torch.bfloat16 if SFA is not None else A.dtype)
-        )
-    )
-    add_to_output = (
-        out is not None
-        and C is out
-        and isinstance(beta, float)
-        and beta == 1.0
-        and eff_out_dtype in (torch.float32, torch.bfloat16, torch.float16)
-        and _same_c_out_concat(concat_layout)
-    )
-    alloc_shape = _fp4_storage_shape(out_shape, eff_out_dtype)
-    if (out.numel() == 0) if out is not None else any(d == 0 for d in out_shape):
-        return (
-            out
-            if out is not None
-            else torch.empty(alloc_shape, dtype=eff_out_dtype, device=A.device)
-        )
-    if A.numel() == 0 or B.numel() == 0:
-        if out is None:
-            out = torch.empty(alloc_shape, dtype=eff_out_dtype, device=A.device)
-        _empty_k_matmul_into(
-            out,
-            C=C,
-            beta=beta,
-            bias=bias,
-            cu_seqlens_m=cu_seqlens_m,
-            concat_layout=concat_layout,
-        )
-        return out
-
-    operands = {}
-    if scalar_mode(alpha) != 0:
-        operands["alpha"] = alpha
-    if bias is not None:
-        operands["bias"] = bias
-    if not add_to_output and scalar_mode(beta) != 0:
-        operands["beta"] = beta
-    res = _DEFAULT_GEMM_MOD(
-        A,
-        B,
-        None if add_to_output else C,
-        out=None if out is None else {"D": out},
-        out_dtype=eff_out_dtype,
-        config=config,
-        tuned=tuned,
-        dynamic_scheduler=dynamic_scheduler,
-        concat_layout=concat_layout,
-        cu_seqlens_m=cu_seqlens_m,
-        cu_seqlens_k=cu_seqlens_k,
-        A_idx=A_idx,
-        batch_idx_permute=batch_idx_permute,
-        SFA=SFA,
-        SFB=SFB,
-        bs_format_a=bs_format_a,
-        bs_format_b=bs_format_b,
-        add_to_output=add_to_output,
-        m_bins=m_bins,
-        split_k=split_k,
-        split_k_mode=split_k_mode,
-        **operands,
-    )
-    return res["D"]
+def gemm_add(A, B, C, out=None, **kwargs):
+    """Residual spelling of gemm. Pass options after out by keyword."""
+    return gemm(A, B, c=C, out=out, **kwargs)
 
 
 def gemm_add_ref(
@@ -1897,25 +645,24 @@ def gemm_add_ref(
     concat_layout: tuple | None = None,  # tensors whose non-contiguous dim is concat [gate; up]
 ) -> Tensor:
     """Reference implementation for GEMM with addition and pre-allocated output."""
+    # A zero residual must not introduce an intermediate low-precision rounding.
+    out_dtype = out.dtype if out is not None else (out_dtype or A.dtype)
+    if out_dtype == torch.float32:
+        A, B, C = A.float(), B.float(), C.float()
     if concat_layout:
         if "A" in concat_layout:
-            A = _concat_interleave(A)
+            A = interleave_concat(A)
         if "B" in concat_layout:
-            B = _concat_interleave(B)
+            B = interleave_concat(B)
         if "bias" in concat_layout and bias is not None:
-            bias = _concat_interleave_bias(bias)
+            bias = interleave_concat(bias, is_vec=True)
         if "C" in concat_layout:
-            C = _concat_interleave(C)
+            C = interleave_concat(C)
     if cu_seqlens_m is None and cu_seqlens_k is None:
         if isinstance(alpha, float) and isinstance(beta, float) and A.ndim == 2:
-            # addmm rejects out_dtype=None (omit the kwarg) and is 2D-only;
-            # batched inputs take the generic branch below
-            dt_kw = {"out_dtype": out_dtype} if out_dtype is not None else {}
+            dt_kw = {} if out_dtype == A.dtype else {"out_dtype": out_dtype}
             out = torch.addmm(C, A, B, alpha=alpha, beta=beta, out=out, **dt_kw)
         else:
-            out_dtype = (
-                out.dtype if out is not None else (out_dtype if out_dtype is not None else A.dtype)
-            )
             result = (alpha * (A @ B) + beta * C).to(out_dtype)
             if out is not None:
                 out.copy_(result)
@@ -1928,7 +675,6 @@ def gemm_add_ref(
         if out is None:
             # When gather_A (A_idx provided), output size is determined by A_idx length
             total_m = A_idx.shape[0] if A_idx is not None else A.shape[0]
-            out_dtype = out_dtype if out_dtype is not None else A.dtype
             out = torch.empty((total_m, B.shape[-1]), dtype=out_dtype, device=A.device)
         for i in range(cu_seqlens_m.shape[0] - 1):
             A_slice = (
@@ -1945,7 +691,6 @@ def gemm_add_ref(
     else:  # cu_seqlens_k is not None
         # Handle varlen_k case
         L = cu_seqlens_k.shape[0] - 1
-        out_dtype = out_dtype if out_dtype is not None else A.dtype
         if out is None:
             out = torch.empty((L, A.shape[0], B.shape[1]), dtype=out_dtype, device=A.device)
         for i in range(L):
@@ -2078,60 +823,9 @@ def _(
     return A.new_empty(_fp4_storage_shape(_gemm_out_shape(A, B), dt), dtype=dt)
 
 
-def gemm_add_inplace(
-    # (M, K) or (L, M, K) or (total_M, K) if varlen_m or (M, total_K) if varlen_k or (whatever, K) if gather_A with varlen_m or (M, whatever) if gather_A with varlen_k
-    # For blockscaled: a BlockScaledOperand container - see gemm().
-    A: Tensor | BlockScaledOperand,
-    B: Tensor | BlockScaledOperand,  # (K, N) or (L, K, N) or (total_K, N) if varlen_k
-    out: Tensor,  # (M, N) or (L, M, N) or (total_M, N) if varlen_m or (L, M, N) if varlen_k
-    bias: Optional[Tensor] = None,  # (N,) or (L, N)
-    alpha: float | Tensor = 1.0,
-    beta: float | Tensor = 1.0,
-    cu_seqlens_m: Optional[Tensor] = None,
-    cu_seqlens_k: Optional[Tensor] = None,
-    A_idx: Optional[Tensor] = None,  # (total_M,) or (total_K,) indices for gather_A when varlen
-    batch_idx_permute: Optional[Tensor] = None,  # (L,) permutation of batch indices for scheduler
-    dynamic_scheduler: bool = False,
-    tuned: bool = True,
-    concat_layout: tuple | None = None,  # tensors whose non-contiguous dim is concat [gate; up]
-    split_k: Optional[int] = 1,  # K-dim CTAs per tile; None = let the autotuner choose
-    split_k_mode: int = SplitKMode.SERIAL,  # SERIAL/SEPARATE deterministic; PARALLEL fastest (arrival-order)
-    config: Optional[GemmConfig] = None,
-    m_bins: Optional[tuple[int, ...]] = None,
-) -> None:
-    """In-place GEMM with addition: out = alpha * A @ B + beta * out [+ bias].
-
-    Args:
-        A: (M, K) or (L, M, K) or (total_M, K) if varlen_m or (M, total_K) if varlen_k
-        B: (K, N) or (L, K, N) or (total_K, N) if varlen_k
-        out: (M, N) or (L, M, N) or (total_M, N) if varlen_m — modified in-place
-        alpha: Scalar multiplier for A @ B
-        beta: Scalar multiplier for out
-        cu_seqlens_m: Optional cumulative sequence lengths for variable M
-        cu_seqlens_k: Optional cumulative sequence lengths for variable K
-        dynamic_scheduler: Whether to use dynamic scheduler
-        tuned: Whether to use autotuned configuration
-    """
-    gemm_add(
-        A,
-        B,
-        out,
-        out=out,
-        bias=bias,
-        alpha=alpha,
-        beta=beta,
-        cu_seqlens_m=cu_seqlens_m,
-        cu_seqlens_k=cu_seqlens_k,
-        A_idx=A_idx,
-        batch_idx_permute=batch_idx_permute,
-        dynamic_scheduler=dynamic_scheduler,
-        tuned=tuned,
-        config=config,
-        m_bins=m_bins,
-        concat_layout=concat_layout,
-        split_k=split_k,
-        split_k_mode=split_k_mode,
-    )
+def gemm_add_inplace(A, B, out, **kwargs) -> None:
+    """In-place spelling used as a callback by linear and MLP backward."""
+    gemm(A, B, c=out, out=out, **kwargs)
 
 
 def gemm_act(
@@ -2575,32 +1269,6 @@ class _SymmetricGemmMod(GemmMod):
     def _module_locator(self):
         return ("quack.gemm_interface", "_SYMMETRIC_GEMM_MOD")
 
-    def _lead_shape(self, A, cu_seqlens_m=None, A_idx=None, cu_seqlens_k=None):
-        if cu_seqlens_k is not None:
-            return (cu_seqlens_k.shape[0] - 1, A.shape[0])
-        return tuple(A.shape[:-1])
-
-    def _alloc_outputs(
-        self,
-        out,
-        A,
-        B,
-        C,
-        store_d,
-        out_dtype,
-        cu_seqlens_m=None,
-        A_idx=None,
-        n_override=None,
-        active_outputs=None,
-        cu_seqlens_k=None,
-    ):
-        out = dict(out) if out else {}
-        if store_d and out.get("D") is None:
-            lead = self._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k)
-            dt = out_dtype if out_dtype is not None else A.dtype
-            out["D"] = torch.empty((*lead, B.shape[-1]), dtype=dt, device=A.device)
-        return out
-
     @torch.compiler.disable
     def _run_eager(
         self,
@@ -2683,8 +1351,8 @@ class _SymmetricGemmMod(GemmMod):
         self,
         A,
         B,
-        c=None,
         *,
+        c=None,
         out=None,
         out_dtype=None,
         store_d=True,
@@ -2768,18 +1436,19 @@ def gemm_symmetric(
 ) -> Tensor:
     """GEMM with symmetric output."""
     _reserve_blockscaled_out(out_dtype)
-    _check_split_k_unsupported("gemm_symmetric", split_k)
-    opA, opB = _unpack_operand(A), _unpack_operand(B)
-    A, B = opA.data, opB.data
-    SFA, SFB, bs_format_a, bs_format_b = _prep_blockscaled(opA, opB)
-    if SFA is not None and bs_format_a != bs_format_b:
-        raise ValueError(
-            "gemm_symmetric requires matching A/B formats (B is A.mT of the same "
-            f"quantized tensor); got {bs_format_a} / {bs_format_b}"
-        )
-    alpha = _fold_per_tensor_scales(alpha, opA, opB)
-    if SFA is not None:
-        SFA, SFB = _sf_batch_canonicalize(SFA, SFB, A.ndim == 3 or cu_seqlens_k is not None)
+    if split_k not in (None, 1):
+        raise NotImplementedError("gemm_symmetric does not support split_k > 1")
+    SFA = SFB = bs_format_a = bs_format_b = None
+    if isinstance(A, BlockScaledOperand) and isinstance(B, BlockScaledOperand):
+        validate_blockscaled_pair(A, B)
+        bs_format_a, bs_format_b = A.format.name, B.format.name
+        if bs_format_a != bs_format_b:
+            raise ValueError("gemm_symmetric requires matching A/B formats")
+        alpha = fold_per_tensor_scales(alpha, A, B)
+        SFA, SFB = batch_scales(A.scale, B.scale, A.ndim == 3 or cu_seqlens_k is not None)
+        A, B = A.qdata, B.qdata
+    elif not isinstance(A, Tensor) or not isinstance(B, Tensor):
+        raise TypeError("gemm_symmetric requires dense tensors or two BlockScaledOperand inputs")
     eff_out_dtype = (
         out.dtype
         if out is not None
@@ -2789,10 +1458,12 @@ def gemm_symmetric(
     )
     out_shape = _gemm_out_shape(A, B, cu_seqlens_k=cu_seqlens_k)
     if (out.numel() == 0) if out is not None else any(d == 0 for d in out_shape):
+        require_shape("out", out, out_shape)
         return (
             out if out is not None else torch.empty(out_shape, dtype=eff_out_dtype, device=A.device)
         )
     if A.numel() == 0 or B.numel() == 0:
+        require_shape("out", out, out_shape)
         if out is None:
             out = torch.empty(out_shape, dtype=eff_out_dtype, device=A.device)
         _empty_k_matmul_into(out, C=C, beta=beta)
@@ -2806,7 +1477,7 @@ def gemm_symmetric(
     res = _SYMMETRIC_GEMM_MOD(
         A,
         B,
-        C,
+        c=C,
         out=None if out is None else {"D": out},
         out_dtype=eff_out_dtype,
         config=config,

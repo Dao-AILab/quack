@@ -17,7 +17,7 @@ from quack.operand_transform.formats import DecodeFormat, Qtip, Qtip2, W4_FORMAT
 from quack.operand_transform.formats import qtip as Q
 from quack.cute_dsl_utils import get_device_capacity
 from quack.gemm_w4 import gemm_w4a16
-from quack.operand_transform import PackedInput, a_transform
+from quack.operand_transform import PackedInput, PackedWeight, a_transform
 
 _ARCH = get_device_capacity(torch.device("cuda"))[0] if torch.cuda.is_available() else 0
 pytestmark = pytest.mark.skipif(
@@ -47,6 +47,97 @@ def _check_format_gemm(fmt, act, q, sf, n):
     ref = act.float() @ fmt.dequant_reference(q, sf).t()
     atol = ref.abs().max().item() * 2**-7 + 1e-5
     torch.testing.assert_close(out[:, :n].float(), ref, atol=atol, rtol=1e-2)
+
+
+@pytest.mark.parametrize("fmtname", ["int4", "int4smf"])
+def test_w4_wrapper_matches_public_mod(fmtname):
+    """One-hot inputs isolate the decode and scales, including the padded N tail."""
+    from quack.epilogue.library import linear, scaled_mm
+    from quack.gemm_w4 import gemm_w4a8
+
+    torch.manual_seed(27)
+    n, k = 192, 128
+    fmt = W4_FORMATS[fmtname]
+    q, sf = fmt.quantize_reference(torch.randn(n, k, device="cuda"))
+    weight = PackedWeight.from_quantized(q, sf, format=fmtname)
+    assert (weight.logical_n, weight.padded_n, weight.k) == (n, 256, k)
+    ref = fmt.dequant_reference(q, sf).T
+    eye = torch.eye(k, device="cuda")
+    if fmtname == "int4":
+        act = eye.bfloat16()
+        ref = ref * 0.5
+
+        def wrapper(a):
+            return gemm_w4a16(a, weight, tensor_scale=0.5)
+
+        def direct(a):
+            return linear(a, weight, alpha=0.5, tuned=False)["D"]
+
+    else:
+        act = eye.to(torch.float8_e4m3fn)
+        sa = torch.ones(k, device="cuda")
+        sb = sf[1]
+        with pytest.raises(ValueError, match="chan_scale"):
+            gemm_w4a8(act, weight, act_scale=sa, chan_scale=sb[:-1])
+
+        def wrapper(a):
+            return gemm_w4a8(a, weight, act_scale=sa, chan_scale=sb)
+
+        def direct(a):
+            return scaled_mm(
+                a, weight, sa=sa[None], sb=sb[None], out_dtype=torch.bfloat16, tuned=False
+            )["D"]
+
+    compiled = torch.compile(wrapper, fullgraph=True)
+    for a, expected in ((act, ref), (eye.flip(0).to(act.dtype), ref.flip(0))):
+        actual = wrapper(a)
+        torch.testing.assert_close(actual, expected.bfloat16(), atol=0, rtol=0)
+        assert torch.equal(actual, direct(a))
+        assert torch.equal(actual, compiled(a))
+
+
+def test_w4a8_empty_contraction():
+    from quack.gemm_w4 import gemm_w4a8
+
+    m, n = 512, 128
+    a = torch.empty(m, 0, device="cuda", dtype=torch.bfloat16)
+    blob = torch.empty(2, 0, 128, 32, device=a.device, dtype=torch.uint8)
+    weight = PackedWeight(blob, format="int4smf", n_out=n)
+    d = a.new_full((m, n), float("nan"))
+    gemm_w4a8(a, weight, chan_scale=torch.ones(n, device=a.device), out=d)
+    torch.testing.assert_close(d.float(), a.float() @ a.new_empty(0, n).float(), rtol=0, atol=0)
+
+
+def test_w4_live_pointer_alignment():
+    from quack.epilogue.library import linear
+
+    torch.manual_seed(28)
+    fmt = W4_FORMATS["int4"]
+    q, sf = fmt.quantize_reference(torch.randn(128, 128, device="cuda"))
+    weight = PackedWeight.from_quantized(q, sf, format="int4")
+    a = torch.eye(128, device="cuda", dtype=torch.bfloat16)
+    c, d = torch.zeros_like(a), torch.empty_like(a)
+    # Identical shape and stride to the aligned tensors, including on a cache hit.
+    bad = a.new_empty(a.numel() + 1)[1:].view_as(a)
+    with pytest.raises(ValueError, match="A data_ptr"):
+        linear(bad, weight, c=c, out={"D": d}, tuned=False)
+    # The base pointer can be aligned while subsequent TMA lines are not.
+    bad_stride = a.new_empty(128, 129)[:, :128]
+    for residual in (bad_stride, bad_stride.T):
+        with pytest.raises(ValueError, match="C outer stride"):
+            linear.plan(a, weight, c=residual, out={"D": d})
+    linear(a, weight, c=c, out={"D": d}, tuned=False)
+    ref = fmt.dequant_reference(q, sf).T.bfloat16()
+    assert torch.equal(d, ref)
+    with pytest.raises(ValueError, match="D data_ptr"):
+        linear(a, weight, c=c, out={"D": bad}, tuned=False)
+    plan = linear.plan(a, weight, c=c, out={"D": d})
+    with pytest.raises(ValueError, match="C data_ptr"):
+        plan.run(a, weight, c=bad, out={"D": d})
+    plan.run(a.flip(0), weight, c=c, out={"D": d})
+    assert torch.equal(d, ref.flip(0))
+    linear(a, weight, c=a.T, out={"D": d}, tuned=False)
+    assert torch.equal(d, ref + a.T)
 
 
 @pytest.mark.parametrize("fmtname", _ROUNDTRIP)
@@ -819,7 +910,7 @@ def test_w4_epi_mod_composition():
     ref = (act.float() @ fmt.dequant_reference(q, sf).t() + bias) * tscale.t()
     atol = ref.abs().max().item() * 2**-7 + 1e-5
     torch.testing.assert_close(out.float(), ref, atol=atol, rtol=1e-2)
-    # warm replay rides mod.gemm's plan cache (blob/strip views rebuilt per call)
+    # warm replay rebinds the packed blob and strip to the cached plan
     out2 = _bias_tscale(
         act, blob, transform_a="int4", transform_sf=sf_blob, bias=bias, tscale=tscale
     )["D"]

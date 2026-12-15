@@ -13,7 +13,6 @@ from quack.gemm_interface import (
     gemm_act,
     gemm_add,
     gemm_add_inplace,
-    gemm_tuned,
     default_config,
     gemm_dact,
     gemm_gated,
@@ -97,7 +96,7 @@ def test_gemm(m, k, n, input_dtype, A_major, B_major, out_major, swap_ab):
     if out_major == "m":
         out = out.T.contiguous().T
     config = replace(default_config(torch.device(device)), swap_ab=swap_ab)
-    gemm_tuned.fn(A, B, out, config=config)
+    gemm(A, B, out=out, config=config)
     out_ref = gemm_ref(A.float(), B.float())
     out_pt = gemm_ref(A, B)
     assert (out - out_ref).abs().max() < 2 * (out_pt - out_ref).abs().max() + 1e-5
@@ -113,7 +112,7 @@ def test_gemm(m, k, n, input_dtype, A_major, B_major, out_major, swap_ab):
 )
 def test_gemm_fp8_small_m_default(m, n, k, out_dtype, has_bias, split_k):
     """tuned=False at decode-size M takes the SM100 swap_ab default (cold + warm replay)."""
-    from quack.gemm_interface import _DEFAULT_GEMM_MOD
+    from quack.gemm_interface import linear
 
     if get_device_capacity(torch.device("cuda"))[0] not in (10, 11):
         pytest.skip("SM100/SM110 small-M swap_ab default")
@@ -121,10 +120,10 @@ def test_gemm_fp8_small_m_default(m, n, k, out_dtype, has_bias, split_k):
     A = torch.randn((m, k), device="cuda").to(torch.float8_e4m3fn)
     B = (torch.randn((n, k), device="cuda") / math.sqrt(k)).to(torch.float8_e4m3fn).mT
     bias = torch.randn(n, device="cuda", dtype=torch.bfloat16) if has_bias else None
-    _DEFAULT_GEMM_MOD._call_cache.clear()
+    linear._call_cache.clear()
     out = gemm(A, B, bias=bias, out_dtype=out_dtype, tuned=False, split_k=split_k)
-    assert len(_DEFAULT_GEMM_MOD._call_cache) == 1
-    assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is True  # swap_ab selected
+    assert len(linear._call_cache) == 1
+    assert next(iter(linear._call_cache.values()))[0].swapped is True  # swap_ab selected
     out_warm = gemm(A, B, bias=bias, out_dtype=out_dtype, tuned=False, split_k=split_k)
     out_ref = A.float() @ B.float() + (bias.float() if has_bias else 0)
     if out_dtype is None:  # fp8 output: compare against the fp8-rounded reference
@@ -159,7 +158,7 @@ def test_gemm_small_m_default_paths_and_compile(monkeypatch):
     from quack.epilogue.ops import ColVecLoad, TileStore
     from quack.epilogue.rotary import rotary_cos_sin_load
     from quack.gemm_config import GemmConfig, SplitKMode
-    from quack.gemm_interface import _DEFAULT_GEMM_MOD, gemm_act
+    from quack.gemm_interface import linear, gemm_act
     import quack.gemm_runtime.torch_op as rt_torch_op
 
     if get_device_capacity(torch.device("cuda"))[0] not in (10, 11):
@@ -174,14 +173,14 @@ def test_gemm_small_m_default_paths_and_compile(monkeypatch):
     op = rt_torch_op._GEMM_EPI_N
     op.clear()
     seen_cfgs = []
-    orig_build = _DEFAULT_GEMM_MOD._build_launch_plan
+    orig_build = linear.plan
 
     def spy_build(*args, **kwargs):
         plan = orig_build(*args, **kwargs)
-        seen_cfgs.append(kwargs.get("cfg"))
+        seen_cfgs.append(plan.config)
         return plan
 
-    monkeypatch.setattr(_DEFAULT_GEMM_MOD, "_build_launch_plan", spy_build)
+    monkeypatch.setattr(linear, "plan", spy_build)
 
     fx_ops = []
 
@@ -237,18 +236,18 @@ def test_gemm_small_m_default_paths_and_compile(monkeypatch):
     # 2. C + non-unit beta + bias, in-place add_to_output, batched 3D, M-major D, E5M2->FP32, ragged N.
     C = torch.randn((16, 4096), device="cuda", dtype=torch.bfloat16)
     bias = torch.randn((4096,), device="cuda", dtype=torch.bfloat16)
-    _DEFAULT_GEMM_MOD._call_cache.clear()
+    linear._call_cache.clear()
     out_add = gemm_add(A, B, C, bias=bias, beta=0.5, out_dtype=torch.bfloat16, tuned=False)
-    assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is True
+    assert next(iter(linear._call_cache.values()))[0].swapped is True
     ref_add = ref + 0.5 * C.float() + bias.float()
     torch.testing.assert_close(
         out_add.float(), ref_add, atol=ref_add.abs().max().item() * 2**-6, rtol=1e-2
     )
 
     out_inp = C.clone()
-    _DEFAULT_GEMM_MOD._call_cache.clear()
+    linear._call_cache.clear()
     gemm_add(A, B, out_inp, out=out_inp, out_dtype=torch.bfloat16, tuned=False)
-    assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is True
+    assert next(iter(linear._call_cache.values()))[0].swapped is True
     ref_inp = ref + C.float()
     torch.testing.assert_close(
         out_inp.float(), ref_inp, atol=ref_inp.abs().max().item() * 2**-6, rtol=1e-2
@@ -256,31 +255,31 @@ def test_gemm_small_m_default_paths_and_compile(monkeypatch):
 
     # M-major D, E5M2 -> FP32, small/ragged N (64, 320), batched 3D, split_k PARALLEL & SEPARATE.
     d_mmaj = torch.empty((4096, 16), device="cuda", dtype=torch.bfloat16).mT
-    _DEFAULT_GEMM_MOD._call_cache.clear()
+    linear._call_cache.clear()
     gemm(A, B, out=d_mmaj, tuned=False)
-    assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is True
+    assert next(iter(linear._call_cache.values()))[0].swapped is True
     torch.testing.assert_close(d_mmaj.float(), ref, atol=ref.abs().max().item() * 2**-7, rtol=1e-2)
 
     for n_rag in (64, 320):
         a_e5 = torch.randn((16, 512), device="cuda").to(torch.float8_e5m2)
         b_e5 = (torch.randn((n_rag, 512), device="cuda") / math.sqrt(512)).to(torch.float8_e5m2).mT
-        _DEFAULT_GEMM_MOD._call_cache.clear()
+        linear._call_cache.clear()
         o_f32 = gemm(a_e5, b_e5, out_dtype=torch.float32, tuned=False)
-        assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is True
+        assert next(iter(linear._call_cache.values()))[0].swapped is True
         torch.testing.assert_close(o_f32, a_e5.float() @ b_e5.float(), atol=1e-3, rtol=1e-3)
 
     Ab = torch.randn((3, 16, 512), device="cuda").to(torch.float8_e4m3fn)
     Bb = (torch.randn((3, 1024, 512), device="cuda") / math.sqrt(512)).to(torch.float8_e4m3fn).mT
-    _DEFAULT_GEMM_MOD._call_cache.clear()
+    linear._call_cache.clear()
     ob = gemm(Ab, Bb, out_dtype=torch.bfloat16, tuned=False)
-    assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is True
+    assert next(iter(linear._call_cache.values()))[0].swapped is True
     refb = torch.bmm(Ab.float(), Bb.float())
     torch.testing.assert_close(ob.float(), refb, atol=refb.abs().max().item() * 2**-7, rtol=1e-2)
 
     for mode in (SplitKMode.PARALLEL, SplitKMode.SEPARATE):
-        _DEFAULT_GEMM_MOD._call_cache.clear()
+        linear._call_cache.clear()
         o_sk = gemm(A, B, out_dtype=torch.bfloat16, tuned=False, split_k=2, split_k_mode=mode)
-        assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is True
+        assert next(iter(linear._call_cache.values()))[0].swapped is True
         torch.testing.assert_close(
             o_sk.float(), ref, atol=ref.abs().max().item() * 2**-6, rtol=1e-2
         )
@@ -291,7 +290,7 @@ def test_gemm_small_m_default_paths_and_compile(monkeypatch):
     pre, post = gemm_act(
         A, B, activation="silu", out_dtype=torch.bfloat16, postact_dtype=torch.bfloat16, tuned=False
     )
-    assert next(iter(act_mod._call_cache.values()))[4] is True
+    assert next(iter(act_mod._call_cache.values()))[0].swapped is True
     torch.testing.assert_close(pre.float(), ref, atol=ref.abs().max().item() * 2**-7, rtol=1e-2)
     ref_post = torch.nn.functional.silu(ref)
     torch.testing.assert_close(
@@ -308,14 +307,14 @@ def test_gemm_small_m_default_paths_and_compile(monkeypatch):
         swap_ab=False,
         device_capacity=10,
     )
-    _DEFAULT_GEMM_MOD._call_cache.clear()
+    linear._call_cache.clear()
     gemm(A, B, out_dtype=torch.bfloat16, config=explicit_cfg, tuned=False)
-    assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is False
+    assert next(iter(linear._call_cache.values()))[0].swapped is False
 
     A_big = torch.randn((192, 1024), device="cuda").to(torch.float8_e4m3fn)
-    _DEFAULT_GEMM_MOD._call_cache.clear()
+    linear._call_cache.clear()
     gemm(A_big, B, out_dtype=torch.bfloat16, tuned=False)
-    assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is False
+    assert next(iter(linear._call_cache.values()))[0].swapped is False
 
     # 5. Element-mode EpiMods with custom/reshaped ops fail closed (unswapped) and stay accurate.
     rope_elem_mod = gemm_epilogue(ops={"cs": rotary_cos_sin_load("cs", tma=False)})(
@@ -327,7 +326,7 @@ def test_gemm_small_m_default_paths_and_compile(monkeypatch):
     cs_table = torch.randn((16, head_dim), device="cuda", dtype=torch.float32)
     rope_elem_mod._call_cache.clear()
     out_rope = rope_elem_mod(a_r, b_r, cs=cs_table, out_dtype=torch.bfloat16, tuned=False)["D"]
-    assert next(iter(rope_elem_mod._call_cache.values()))[4] is False
+    assert next(iter(rope_elem_mod._call_cache.values()))[0].swapped is False
     ref_rope = a_r.float() @ b_r.float() + cs_table.repeat(1, 512 // head_dim)
     torch.testing.assert_close(
         out_rope.float(), ref_rope, atol=ref_rope.abs().max().item() * 2**-6, rtol=1e-2
@@ -338,7 +337,7 @@ def test_gemm_small_m_default_paths_and_compile(monkeypatch):
     )
     reshaped_mod._call_cache.clear()
     res_reshaped = reshaped_mod(a_r, b_r, out_dtype=torch.bfloat16, tuned=False)
-    assert next(iter(reshaped_mod._call_cache.values()))[4] is False
+    assert next(iter(reshaped_mod._call_cache.values()))[0].swapped is False
     ref_r = a_r.float() @ b_r.float()
     torch.testing.assert_close(
         res_reshaped["aux"].float(), ref_r, atol=ref_r.abs().max().item() * 2**-6, rtol=1e-2
@@ -348,7 +347,7 @@ def test_gemm_small_m_default_paths_and_compile(monkeypatch):
     v_extra = torch.randn((16,), device="cuda", dtype=torch.bfloat16)
     extra_colvec_mod._call_cache.clear()
     out_extra = extra_colvec_mod(a_r, b_r, v=v_extra, out_dtype=torch.bfloat16, tuned=False)["D"]
-    assert next(iter(extra_colvec_mod._call_cache.values()))[4] is False
+    assert next(iter(extra_colvec_mod._call_cache.values()))[0].swapped is False
     torch.testing.assert_close(
         out_extra.float(), ref_r, atol=ref_r.abs().max().item() * 2**-6, rtol=1e-2
     )
@@ -388,7 +387,7 @@ def test_gemm_concat_layout(
         out = out.mT.contiguous().mT
     bias = torch.randn(n, device=device, dtype=bias_dtype) if bias_dtype is not None else None
     config = replace(default_config(torch.device(device)), swap_ab=swap_ab)
-    gemm_tuned.fn(A, B, out, config=config, bias=bias, concat_layout=concat)
+    gemm(A, B, out=out, config=config, bias=bias, concat_layout=concat)
     # For ref: gemm_ref always produces n-major output and interleaves rows for concat="out".
     # When the kernel's out is m-major, the kernel interleaves columns instead.
     # Match by creating the ref with matching out major.
@@ -645,7 +644,7 @@ def test_gemm_add_sm100_unaligned_epilogue_tile_n(tile_m, cluster_m, tile_n, swa
         B[0, 0, 0] = 1
         C = torch.zeros((1, tail_n, 1), device=device, dtype=dtype)
     out = torch.empty_like(C)
-    gemm_tuned.fn(A, B, out, C, beta=0.0, config=GemmConfig(**base_cfg))
+    gemm(A, B, out=out, c=C, beta=0.0, config=GemmConfig(**base_cfg))
     ref = torch.baddbmm(C.float(), A.float(), B.float(), beta=0.0)
     torch.testing.assert_close(out.float(), ref, atol=0, rtol=0)
 

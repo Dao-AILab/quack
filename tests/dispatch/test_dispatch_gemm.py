@@ -173,7 +173,7 @@ def test_linear_func_forward_backward_matches_reference():
 def _dgelu_dbias(a, b, c):
     """dx = (a @ b) * gelu'(c), gelu(c), and dbias = dx summed over M. The sum is a
     RowVecReduce: per-M-tile partials, the one sink geometry that ties M down."""
-    res = dgelu_dbias_mod(a, b, c, tuned=False)
+    res = dgelu_dbias_mod(a, b, c=c, tuned=False)
     return res["D"], res["postact"], res["dbias"]
 
 
@@ -346,12 +346,12 @@ def test_gemm_invalid_operand_raises_like_eager():
     op = _gemm_op()
     A, B, bad = _g(64, 256), _g(256, 384), _g(1, 392)
     fn = lambda a, b, bi: gemm(a, b, bias=bi, tuned=False)
-    with pytest.raises(ValueError, match="Mismatched"):
+    with pytest.raises(ValueError, match="bias must have shape"):
         fn(A, B, bad)
     c = torch.compile(fn, fullgraph=True)
     s0 = op.stats()
     for _ in range(2):
-        with pytest.raises(Exception, match="Mismatched"):
+        with pytest.raises(Exception, match="bias must have shape"):
             c(A, B, bad)
     d = _delta(op, s0)
     assert d.get("hits", 0) == 0 and d.get("body") == 2, d
@@ -566,7 +566,7 @@ def test_gemm_integer_scalar_reaches_a_float_parameter():
     for M in (6, 9, 12):
         a, c = _g(M, K), _g(M, N)
         _close(c1(a, B, c), M * _mm(a, B) + 0.5 * c.float(), tol=5e-2)
-    c2 = torch.compile(lambda a, b, c: scaled_residual(a, b, c, alpha=2, tuned=False)["D"])
+    c2 = torch.compile(lambda a, b, c: scaled_residual(a, b, c=c, alpha=2, tuned=False)["D"])
     a, c = _g(64, K), _g(64, N)
     for _ in range(2):
         _close(c2(a, B, c), 2 * _mm(a, B) + c.float())
@@ -642,7 +642,7 @@ def test_forgetting_tuned_configs_forgets_the_decisions_made_from_them():
 
 def test_tuning_oom_reuses_dispatch_decision(monkeypatch, tmp_path):
     """The heuristic is a normal launch decision, but not a timing record."""
-    from quack.gemm_interface import _DEFAULT_GEMM_MOD
+    from quack.gemm_interface import linear
     from quack.gemm_runtime.torch_op import _COMPILE_TUNE_CACHE
 
     attempts = []
@@ -652,7 +652,7 @@ def test_tuning_oom_reuses_dispatch_decision(monkeypatch, tmp_path):
         raise torch.OutOfMemoryError("synthetic inputs")
 
     monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(_DEFAULT_GEMM_MOD, "_autotune_synthetic", oom)
+    monkeypatch.setattr(linear, "_autotune_synthetic", oom)
     op = _gemm_op()
     a, b = _g(128, 256), _g(256, 384)
     _COMPILE_TUNE_CACHE.clear()
@@ -692,15 +692,18 @@ def test_gemm_varlen_tunes_on_real_offsets(monkeypatch):
     a, b = _g(192, 256), _g(3, 256, 384)
     cu = torch.tensor([0, 23, 23, 192], device="cuda", dtype=torch.int32)
     seen = []
-    untuned = gi.gemm_tuned.fn
+    import quack.gemm_runtime.autotune as tuning
+
+    real_tune = tuning.tuned_mod_gemm
 
     def tune(*args, **kwargs):
         seen.append(kwargs["cu_seqlens_m"])
-        return untuned(*args, **kwargs)
+        return real_tune(*args, **kwargs)
 
-    tune.fn = untuned
-    monkeypatch.setattr(gi, "gemm_tuned", tune)
-    monkeypatch.setattr(gi._DEFAULT_GEMM_MOD, "_call_cache", {})
+    monkeypatch.setattr(tuning, "tuned_mod_gemm", tune)
+    monkeypatch.setattr(tuning, "_MOD_TUNERS", {})
+    monkeypatch.setattr(tuning, "_config_space", lambda mod, device: [default_config(device)])
+    monkeypatch.setattr(gi.linear, "_call_cache", {})
     fn = torch.compile(lambda a, b, c: gemm(a, b, cu_seqlens_m=c, tuned=True), fullgraph=True)
     _close(fn(a, b, cu), _varlen_ref(a, b, cu))
     assert len(seen) == 1
@@ -709,7 +712,7 @@ def test_gemm_varlen_tunes_on_real_offsets(monkeypatch):
 
 def test_split_k_modes_tune_separately(monkeypatch):
     from quack.gemm_config import SplitKMode
-    from quack.gemm_interface import _DEFAULT_GEMM_MOD
+    from quack.gemm_interface import linear
     from quack.gemm_runtime.torch_op import _COMPILE_TUNE_CACHE
 
     seen = []
@@ -718,7 +721,7 @@ def test_split_k_modes_tune_separately(monkeypatch):
         seen.append(split_k_mode)
         return default_config(a.device), 1
 
-    monkeypatch.setattr(_DEFAULT_GEMM_MOD, "_autotune_synthetic", tune)
+    monkeypatch.setattr(linear, "_autotune_synthetic", tune)
     a, b = _g(128, 256), _g(256, 512)
     _COMPILE_TUNE_CACHE.clear()
     try:

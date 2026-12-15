@@ -1,18 +1,10 @@
 # Copyright (c) 2025, Wentao Guo, Tri Dao.
-from typing import NamedTuple, Optional, Tuple
+"""Linear math shared by the generated GEMM epilogue and standalone finalizers."""
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Float32, const_expr
+from cutlass import const_expr
 
-from quack.cute_dsl_utils import mlir_namedtuple
-from quack.epilogue.mixin import ComposableEpiMixin
-from quack.epilogue.ops import Scalar, RowVecLoad, ColVecLoad
-from quack.epilogue.quantize_out import BlockScaleFactorStore
-from quack.gemm_sm80 import GemmSm80
-from quack.gemm_sm90 import GemmSm90
-from quack.gemm_sm100 import GemmSm100
-from quack.gemm_sm120 import GemmSm120
 import quack.utils as utils
 
 
@@ -37,99 +29,3 @@ def apply_linear_epilogue(tRS_rD, tRS_rC, alpha, beta, rowvec, colvec):
         row = rowvec[i] if const_expr(rowvec is not None) else None
         col = colvec[i] if const_expr(colvec is not None) else None
         tRS_rD[i] = linear_value(tRS_rD[i], c, a, b, row, col)
-
-
-class GemmDefaultEpiMixin(ComposableEpiMixin):
-    _epi_ops = (
-        Scalar("alpha", neutral=1.0),
-        Scalar("beta", neutral=1.0),
-        Scalar("sr_seed", dtype=Int32),
-        RowVecLoad("mRowVecBroadcast"),
-        ColVecLoad("mColVecBroadcast"),
-        # D quantize codecs (at most one active): the driver's store loop runs
-        # the active codec on the final D fragment right before DStore's
-        # convert (see gemm_base.epilogue / ComposableEpiMixin._epi_store_quant).
-        BlockScaleFactorStore("mSFD"),
-        Scalar("sfd_norm_const", neutral=1.0),
-        BlockScaleFactorStore("mSFDCol", direction="col"),
-    )
-    # Split-K (serial/parallel): the epilogue runs only on the finalizing split, which
-    # needs the per-tile completion flag and the raw-f32-partials workspace. Both are
-    # CuTe tensors over the (cluster-rounded) tile domain; their layouts own the
-    # address computation. Flag: (ntile_m, ntile_n, L) Int32. Workspace:
-    # (cta_tile_m * cta_tile_n, ntile_m, ntile_n, L) Float32, each tile's region a
-    # flat (epi_subtile, thread, fragment)-striped dump of the accumulator fragments.
-    _extra_param_fields = (
-        ("split_k_semaphore", Optional[cute.Tensor], None),
-        ("split_k_workspace", Optional[cute.Tensor], None),
-    )
-
-    @mlir_namedtuple
-    class EpilogueArguments(NamedTuple):
-        alpha: Optional[Float32 | cute.Tensor] = None
-        beta: Optional[Float32 | cute.Tensor] = None
-        mRowVecBroadcast: Optional[cute.Tensor] = None
-        mColVecBroadcast: Optional[cute.Tensor] = None
-        sr_seed: Optional[Int32 | cute.Tensor] = None
-        split_k_semaphore: Optional[cute.Tensor] = None
-        split_k_workspace: Optional[cute.Tensor] = None
-        # Blocked (L, rm, rk, 32, 4, 4) output scale factors for quantized D
-        # (mxfp8/mxfp4/nvfp4); optional fp32 norm constant folded into the SF.
-        # mSFD: SF vectors along N (row direction). mSFDCol: SF vectors along
-        # M ((L, rn, rm_k, 32, 4, 4) blocked over (N, M), for backward
-        # consumers contracting over this output's M). At most one of the two.
-        mSFD: Optional[cute.Tensor] = None
-        sfd_norm_const: Optional[Float32 | cute.Tensor] = None
-        mSFDCol: Optional[cute.Tensor] = None
-
-    # EpilogueParams auto-generated from _epi_ops
-
-    def epi_to_underlying_arguments(self, args, *, loc=None, ip=None):
-        d = self._epi_ops_to_params_dict(args)
-        d["split_k_semaphore"] = getattr(args, "split_k_semaphore", None)
-        d["split_k_workspace"] = getattr(args, "split_k_workspace", None)
-        return self.EpilogueParams(**d)
-
-    @cute.jit
-    def epi_visit_subtile(
-        self,
-        params,
-        epi_loop_tensors,
-        tRS_rD: cute.Tensor,
-        tRS_rC: Optional[cute.Tensor] = None,
-    ) -> Tuple[cute.Tensor, ...]:
-        """Return a tuple of register tensors (one per aux output).
-
-        The returned tuple must be the same length as the tuple returned
-        from :meth:`epi_setup_aux_out`. The default impl returns ``()`` —
-        no aux outputs.
-        """
-        # Use .get(): inactive ops are filtered out of epi_loop_tensors.
-        # Under split-K this runs exactly once per output tile, on the finalizing
-        # entity, with the fully reduced accumulator in tRS_rD — no per-split gating.
-        # Device alpha / beta have already been resolved before the tile loop.
-        apply_linear_epilogue(
-            tRS_rD,
-            tRS_rC,
-            epi_loop_tensors.get("alpha"),
-            epi_loop_tensors.get("beta"),
-            epi_loop_tensors.get("mRowVecBroadcast"),
-            epi_loop_tensors.get("mColVecBroadcast"),
-        )
-        return ()
-
-
-class GemmDefaultSm80(GemmDefaultEpiMixin, GemmSm80):
-    pass
-
-
-class GemmDefaultSm90(GemmDefaultEpiMixin, GemmSm90):
-    pass
-
-
-class GemmDefaultSm100(GemmDefaultEpiMixin, GemmSm100):
-    pass
-
-
-class GemmDefaultSm120(GemmDefaultEpiMixin, GemmSm120):
-    pass

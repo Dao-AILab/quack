@@ -1,7 +1,7 @@
 # Copyright (c) 2026, Tri Dao.
 """Blockscaled GEMM tests for every blockscaled GPU (SM100/SM110 and SM120): the
 unified interface (gemm, gemm_add, gemm_act, ...), explicit tile/cluster sweeps
-through the raw-tensor quack.gemm.gemm, and split-K. Arch-specific kernel configs
+through the raw-tensor linear, and split-K. Arch-specific kernel configs
 live in test_gemm_sm100_blockscaled.py and test_gemm_sm120_mxfp8.py.
 
 Interface operands are BlockScaledOperand containers - the only accepted blockscaled
@@ -36,8 +36,6 @@ from quack.blockscaled.utils import (
 from quack.cute_dsl_utils import get_device_capacity
 from quack.gemm_config import GemmConfig, SplitKMode
 from quack.gemm_interface import (
-    _prep_blockscaled,
-    _unpack_operand,
     act_to_pytorch_fn_map,
     gated_to_pytorch_fn_map,
     gemm,
@@ -50,8 +48,7 @@ from quack.gemm_interface import (
     gemm_norm_act,
     gemm_rms,
     gemm_symmetric,
-    gemm_tuned,
-    prune_invalid_gemm_configs,
+    linear,
 )
 
 
@@ -279,7 +276,7 @@ def test_blockscaled_gemm_varlen_k(seqlens_k, a_fmt, b_fmt):
         b_dtype=_CUTLASS_DTYPES[b_fmt][0],
     )
     # Interface takes B as (total_K, N); qb is (n, total_k) n-major so .t() is
-    # the (total_k, n) row-major view and gemm_tuned's .mT restores n-major.
+    # the (total_k, n) row-major view for trace-time relabeling.
     A_op = BlockScaledOperand.from_parts(qa, SFA, a_fmt)
     B_op = BlockScaledOperand.from_parts(qb.t(), SFB, b_fmt, quant_dim=-2)
     out = gemm(A_op, B_op, cu_seqlens_k=cu_seqlens_k, tuned=False)
@@ -318,7 +315,7 @@ def test_blockscaled_gemm_bad_sf_layout_rejected():
     with pytest.raises(ValueError, match="32, 4, 4"):
         BlockScaledOperand.from_parts(A.qdata, A.scale.flatten(-3), A.format)
     # SF on only one operand must be rejected
-    with pytest.raises(AssertionError, match="both"):
+    with pytest.raises(TypeError, match="both"):
         gemm(A, B.qdata, tuned=False)
 
 
@@ -701,7 +698,7 @@ def test_blockscaled_gemm_swap_ab_matches_unswapped(fmt, m, n, k):
 
 @pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "nvfp4"])
 def test_blockscaled_gemm_swap_ab_call_cache_replay(fmt, monkeypatch):
-    """Warm _DefaultGemmMod._call_cache replay uses swap_at_trace and keeps SFA/SFB swapped."""
+    """Warm linear._call_cache replay uses swap_at_trace and keeps SFA/SFB swapped."""
     import quack.gemm_interface as gi
 
     _skip_if_not_sm100()
@@ -715,21 +712,21 @@ def test_blockscaled_gemm_swap_ab_call_cache_replay(fmt, monkeypatch):
         device_capacity=10,
     )
     # Isolate _call_cache so we inspect the exact inserted entry and prove the
-    # second call replays from cache without touching gemm_tuned.fn.
+    # second call replays from cache without lowering the config again.
     cache = gi.BoundedPlanCache()
-    monkeypatch.setattr(gi._DEFAULT_GEMM_MOD, "_call_cache", cache)
+    monkeypatch.setattr(gi.linear, "_call_cache", cache)
 
     A0, B0 = _quantized_operands(fmt, 16, 384, 512, batched=False, seed=0)
     out0 = gemm(A0, B0, config=config, tuned=False)
     assert _rel_err(out0, gemm_blockscaled_ref(A0, B0, out_dtype=torch.float32)) < 5e-3
     assert len(cache) == 1
-    dplan, _, _, _, dense_2d_c, swap_c, swap_at_trace_c, _ = next(iter(cache.values()))
-    assert dense_2d_c and swap_c and swap_at_trace_c and dplan.d_transposed
+    replay, _, _ = next(iter(cache.values()))
+    assert replay.swapped and replay.gemm_plan.d_transposed
 
     def _forbid_cold(*_args, **_kwargs):
-        raise AssertionError("warm call must hit _DefaultGemmMod._call_cache")
+        raise AssertionError("warm call must hit linear._call_cache")
 
-    monkeypatch.setattr(gi.gemm_tuned, "fn", _forbid_cold)
+    monkeypatch.setattr(linear, "_launch_config", _forbid_cold)
     A1, B1 = _quantized_operands(fmt, 16, 384, 512, batched=False, seed=1)
     out1 = gemm(A1, B1, config=config, tuned=False)
     assert _rel_err(out1, gemm_blockscaled_ref(A1, B1, out_dtype=torch.float32)) < 5e-3
@@ -837,7 +834,7 @@ def test_blockscaled_gemm_swap_ab_mixed_and_fp6(fmt_a, fmt_b):
 
 @pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "nvfp4"])
 def test_blockscaled_gemm_swap_ab_split_k(fmt):
-    """split_k > 1 with blockscaled swap_ab falls back cleanly to host-swap."""
+    """Blockscaled split-K uses the swapped kernel tile domain for scratch."""
     _skip_if_not_sm100()
     A, B = _quantized_operands(fmt, 16, 320, 1024, batched=False)
     config = GemmConfig(
@@ -904,7 +901,6 @@ def test_blockscaled_epimod_swap_ab(fmt_a, fmt_b):
 
 def test_blockscaled_swap_ab_torch_compile_and_edge_cases():
     """Forced-swap torch.compile replay, mixed 5D/6D SFs, and warm misaligned-pointer rejection."""
-    from quack.gemm import gemm as gemm_dispatch
 
     _skip_if_not_sm100()
     cfg = GemmConfig(
@@ -935,21 +931,22 @@ def test_blockscaled_swap_ab_torch_compile_and_edge_cases():
 
     # 2. 2D operands with mixed-rank SFs (5D SFA, 6D SFB) and mixed packed side under swap_at_trace
     out_mixed_sf = torch.empty(16, 320, device="cuda", dtype=torch.bfloat16)
-    gemm_dispatch(
-        Bo.qdata.mT,
+    linear(
         Ao.qdata,
-        out_mixed_sf,
-        None,
-        None,
-        128,
-        64,
-        1,
-        1,
-        SFA=Bo.scale.unsqueeze(0),  # 6D swapped into slot A
-        SFB=Ao.scale,  # 5D swapped into slot B
-        bs_format_a="mxfp4",
-        bs_format_b="mxfp8_e4m3",
-        swap_ab=True,
+        Bo.qdata.mT,
+        out={"D": out_mixed_sf},
+        config=GemmConfig(
+            tile_m=128,
+            tile_n=64,
+            cluster_m=1,
+            pingpong=False,
+            is_dynamic_persistent=False,
+            swap_ab=True,
+        ),
+        SFA=Ao.scale,
+        SFB=Bo.scale.unsqueeze(0),
+        bs_format_a="mxfp8_e4m3",
+        bs_format_b="mxfp4",
     )
     assert _rel_err(out_mixed_sf, gemm_blockscaled_ref(Ao, Bo.mT, out_dtype=torch.float32)) < 5e-3
 
@@ -969,17 +966,16 @@ def test_blockscaled_swap_ab_torch_compile_and_edge_cases():
 )
 def test_blockscaled_gemm_small_m_default(fmt, m, n, k):
     """tuned=False at decode-size M takes the swap_ab default (cold + warm), with and without bias."""
-    from quack.gemm_interface import _DEFAULT_GEMM_MOD
 
     _skip_if_not_sm100()
     A, B = _quantized_operands(fmt, m, n, k, batched=False)
     ref = gemm_blockscaled_ref(A, B, out_dtype=torch.float32)
-    _DEFAULT_GEMM_MOD._call_cache.clear()
+    linear._call_cache.clear()
     out = gemm(A, B, tuned=False)
     assert _rel_err(out, ref) < 5e-3
     # Verify the selector actually chose swap_ab=True and warm _call_cache replays it.
-    assert len(_DEFAULT_GEMM_MOD._call_cache) == 1
-    assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is True
+    assert len(linear._call_cache) == 1
+    assert next(iter(linear._call_cache.values()))[0].swapped is True
     assert _rel_err(gemm(A, B, tuned=False), ref) < 5e-3
     bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
     assert _rel_err(gemm(A, B, bias=bias, tuned=False), ref + bias.float()) < 5e-3
@@ -989,7 +985,6 @@ def test_blockscaled_small_m_default_mixed_epimod_and_compile(monkeypatch):
     """Small-M swap default spans mixed formats, ragged N, EpiMod, m_bins, and torch.compile."""
     from quack.epilogue.library import linear_act_mod
     import quack.gemm_interface as gi
-    from quack.gemm_interface import _DEFAULT_GEMM_MOD
 
     _skip_if_not_sm100()
     torch.manual_seed(0)
@@ -1000,9 +995,9 @@ def test_blockscaled_small_m_default_mixed_epimod_and_compile(monkeypatch):
         A = BlockScaledOperand.quantize(a_hp, "mxfp8_e4m3")
         B = BlockScaledOperand.quantize(b_hp, "mxfp4").mT
         ref = gemm_blockscaled_ref(A, B, out_dtype=torch.float32)
-        _DEFAULT_GEMM_MOD._call_cache.clear()
+        linear._call_cache.clear()
         out = gemm(A, B, tuned=False)
-        assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is True
+        assert next(iter(linear._call_cache.values()))[0].swapped is True
         assert _rel_err(out, ref) < 5e-3
 
     # 2. EpiMod (gemm_act + EpiMod.plan) takes swap_ab=True at small M
@@ -1014,7 +1009,7 @@ def test_blockscaled_small_m_default_mixed_epimod_and_compile(monkeypatch):
     mod = linear_act_mod("silu", gated=False)
     mod._call_cache.clear()
     pre, post = gemm_act(A, B, activation="silu", tuned=False)
-    assert next(iter(mod._call_cache.values()))[4] is True
+    assert next(iter(mod._call_cache.values()))[0].swapped is True
     assert _rel_err(pre, ref) < 5e-3
     assert _rel_err(post, torch.nn.functional.silu(ref)) < 1e-2
 
@@ -1027,13 +1022,13 @@ def test_blockscaled_small_m_default_mixed_epimod_and_compile(monkeypatch):
 
     # 3. Bucketed fallback (tuned=True, m_bins=...) and torch.compile(fullgraph=True) take swap_ab=True
     seen_cfgs = []
-    orig_exec = gi._gemm_execute
+    orig_exec = gi.linear._launch_config
 
-    def spy_exec(*args, **kwargs):
-        seen_cfgs.append(kwargs["config"])
-        return orig_exec(*args, **kwargs)
+    def spy_exec(config, *args, **kwargs):
+        seen_cfgs.append(config)
+        return orig_exec(config, *args, **kwargs)
 
-    monkeypatch.setattr(gi, "_gemm_execute", spy_exec)
+    monkeypatch.setattr(gi.linear, "_launch_config", spy_exec)
     out_bins = gemm(A, B, tuned=True, m_bins=(32, 128))
     assert len(seen_cfgs) == 1 and seen_cfgs[0].swap_ab is True
     assert _rel_err(out_bins, ref) < 5e-3
@@ -1045,16 +1040,16 @@ def test_blockscaled_small_m_default_mixed_epimod_and_compile(monkeypatch):
         Bo = BlockScaledOperand.from_parts(b_q, b_sf, "mxfp4").mT
         return gemm(Ao, Bo, tuned=False)
 
-    _DEFAULT_GEMM_MOD._call_cache.clear()
+    linear._call_cache.clear()
     out_c = compiled_bs(A.qdata, A.scale, B.qdata.mT, B.scale)
-    assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is True
+    assert next(iter(linear._call_cache.values()))[0].swapped is True
     assert _rel_err(out_c, ref) < 5e-3
 
     # 4. Negative control: quantized SFD output stays unswapped.
     A8, B8 = _quantized_operands("mxfp8_e4m3", 16, 512, 512, batched=False)
-    _DEFAULT_GEMM_MOD._call_cache.clear()
+    linear._call_cache.clear()
     out_q = gemm(A8, B8, out_dtype="mxfp8_e4m3", tuned=False)
-    assert next(iter(_DEFAULT_GEMM_MOD._call_cache.values()))[5] is False
+    assert next(iter(linear._call_cache.values()))[0].swapped is False
     ref_f32 = gemm_blockscaled_ref(A8, B8, out_dtype=torch.float32)
     assert _rel_err(out_q.dequantize(), ref_f32) < 0.1
 
@@ -1065,12 +1060,13 @@ def test_blockscaled_gemm_tuned_small_m(fmt):
     """The autotuned space keeps blockscaled swap_ab configs (including mixed formats)."""
     _skip_if_not_sm100()
     A, B = _quantized_operands(fmt, 16, 512, 512, batched=False)
-    opA, opB = _unpack_operand(A), _unpack_operand(B)
-    SFA, SFB, fmt_a, fmt_b = _prep_blockscaled(opA, opB)
-    named = dict(A=opA.data, B=opB.data, SFA=SFA, SFB=SFB, bs_format_a=fmt_a, bs_format_b=fmt_b)
-    kept = prune_invalid_gemm_configs(gemm_tuned.configs, named)
+    named = dict(A=A.qdata, B=B.qdata, SFA=A.scale, SFB=B.scale, bs_format_a=fmt, bs_format_b=fmt)
+    from quack.gemm_runtime.autotune import _get_tuner, _prune_for_mod
+
+    configs = _get_tuner(linear, (), A.device).configs
+    kept = _prune_for_mod(linear, None, configs, named)
     assert any(c.kwargs["config"].swap_ab for c in kept)
-    mixed = prune_invalid_gemm_configs(gemm_tuned.configs, {**named, "bs_format_b": "mxfp4"})
+    mixed = _prune_for_mod(linear, None, configs, {**named, "bs_format_b": "mxfp4"})
     assert any(c.kwargs["config"].swap_ab for c in mixed)
     out = gemm(A, B, tuned=True)
     assert _rel_err(out, gemm_blockscaled_ref(A, B)) < 5e-3
@@ -1161,6 +1157,14 @@ def test_nvfp4_per_tensor_scale_folding():
     rel_a = (out_a.float() - ref_a.float()).abs().max().item() / ref_a.float().abs().max().item()
     assert rel_a < 5e-3, f"per-tensor-scale+alpha: rel_err={rel_a}"
 
+    # A prepared plan must fold the live alpha, not retain the scalar product
+    # computed when the sample operands were bound.
+    from quack.epilogue.library import linear
+
+    plan = linear.plan(xq, wq.mT, out={"D": out}, alpha=1.0)
+    plan.run(xq, wq.mT, out={"D": out}, alpha=0.5)
+    assert _rel_err(out, ref_a) < 5e-3
+
 
 def test_square_weight_orientation():
     """K == N square weight: the .mT idiom computes x @ w^T correctly, and the
@@ -1179,6 +1183,10 @@ def test_square_weight_orientation():
     # forgetting the .mT: B arrives quantized along its last dim (not K) -> rejected
     with pytest.raises(ValueError, match="B must be quantized along dim -2"):
         gemm(xq, wq, tuned=False)
+    with pytest.raises(ValueError, match="B must be quantized along dim -2"):
+        gemm_blockscaled_ref(xq, wq)
+    with pytest.raises(TypeError, match="BlockScaledOperand"):
+        gemm_blockscaled_ref((xq.qdata, xq.scale), wq.mT)
     # stray transpose on A: quantized along dim -2 (not K) -> rejected
     with pytest.raises(ValueError, match="A must be quantized along its last dim"):
         gemm(BlockScaledOperand.quantize(x.mT.contiguous(), "mxfp8_e4m3").mT, wq.mT, tuned=False)
@@ -1547,7 +1555,7 @@ def test_blockscaled_quantize_in_graph():
     assert torch.equal(out, ref)
 
 
-# -- Explicit tile/cluster sweeps through quack.gemm.gemm (raw tensors, SFA/SFB) --
+# -- Explicit tile/cluster sweeps through linear (raw tensors, SFA/SFB) --
 
 
 @pytest.mark.parametrize(
@@ -1563,7 +1571,6 @@ def test_blockscaled_varlen_k_poisoned_sf_pad(seqlens_k, tile_cluster):
     0xFF (e8m0 NaN): any pad byte reaching an MMA would turn whole output rows
     NaN via 0-value x NaN-scale products in the K tail. Instruction issue is a
     leader-only decision, so 2-CTA MMA (tile_M 256) is covered too."""
-    from quack.gemm import gemm as gemm_public
 
     (tile_m, tile_n), (cluster_m, cluster_n) = tile_cluster
     num_experts = len(seqlens_k)
@@ -1573,16 +1580,18 @@ def test_blockscaled_varlen_k_poisoned_sf_pad(seqlens_k, tile_cluster):
         num_experts, 0, m, n, sf_vec, seqlens_k=seqlens_k, sf_pad_byte=0xFF
     )
     mD = torch.empty(num_experts, m, n, dtype=torch.bfloat16, device="cuda")
-    gemm_public(
+    linear(
         mA,
-        mB,
-        mD,
-        None,
-        None,
-        tile_M=tile_m,
-        tile_N=tile_n,
-        cluster_M=cluster_m,
-        cluster_N=cluster_n,
+        mB.mT,
+        out={"D": mD},
+        config=GemmConfig(
+            tile_m=tile_m,
+            tile_n=tile_n,
+            cluster_m=cluster_m,
+            cluster_n=cluster_n,
+            pingpong=False,
+            is_dynamic_persistent=False,
+        ),
         cu_seqlens_k=cu_seqlens_k,
         SFA=SFA,
         SFB=SFB,
@@ -1605,11 +1614,10 @@ def test_blockscaled_varlen_k_poisoned_sf_pad(seqlens_k, tile_cluster):
     "fmt,b_major", [("mxfp8_e4m3", "k"), ("mxfp8_e4m3", "n"), ("mxfp4", "k"), ("nvfp4", "k")]
 )
 def test_blockscaled_varlen_m_tile_cluster(fmt, b_major, tile_cluster):
-    """varlen_m through quack.gemm.gemm with explicit 1-CTA/2-CTA tile and cluster
+    """varlen_m through linear with explicit 1-CTA/2-CTA tile and cluster
     shapes (the interface picks one config per problem size). Small, non-aligned
     experts: SFA is the tile-aligned M-padded buffer passed as a
     (1, total_padded_rm, rk, 32, 4, 4) view."""
-    from quack.gemm import gemm as gemm_public
 
     (tile_m, tile_n), (cluster_m, cluster_n) = tile_cluster
     seqlens_m = [30, 300, 64, 200]
@@ -1621,16 +1629,18 @@ def test_blockscaled_varlen_m_tile_cluster(fmt, b_major, tile_cluster):
         num_experts, 0, n, k, sf_vec, ab_dtype, sf_dtype, seqlens_m=seqlens_m, b_major=b_major
     )
     mD = torch.empty(sum(seqlens_m), n, dtype=torch.bfloat16, device="cuda")
-    gemm_public(
+    linear(
         mA,
-        mB.permute(2, 0, 1),  # (n, k, l) -> (l, n, k); gemm() permutes back internally
-        mD,
-        None,
-        None,
-        tile_M=tile_m,
-        tile_N=tile_n,
-        cluster_M=cluster_m,
-        cluster_N=cluster_n,
+        mB.permute(2, 0, 1).mT,
+        out={"D": mD},
+        config=GemmConfig(
+            tile_m=tile_m,
+            tile_n=tile_n,
+            cluster_m=cluster_m,
+            cluster_n=cluster_n,
+            pingpong=False,
+            is_dynamic_persistent=False,
+        ),
         cu_seqlens_m=cu_seqlens_m,
         SFA=SFA,
         SFB=SFB,
@@ -1711,6 +1721,41 @@ def test_blockscaled_split_k_ragged_k(fmt, K):
     out = gemm(A_op, B_op, split_k=2, split_k_mode=SplitKMode.SERIAL, tuned=False).float()
     base_err = (base - ref).abs().max().item()
     assert (out - ref).abs().max().item() < 2 * base_err + 5e-3
+
+
+def test_blockscaled_residual_contract(monkeypatch, tmp_path):
+    from dataclasses import replace
+
+    import quack.gemm_runtime.autotune as tuning
+
+    a, b = _quantized_operands("mxfp8_e4m3", 128, 128, 4096, False)
+    c = torch.randn(128, 128, device="cuda")
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        pingpong=False,
+        device_capacity=get_device_capacity(c.device)[0],
+    )
+    # A single candidate bypasses pruning, including the split-K expansion.
+    configs = [cfg, replace(cfg, is_dynamic_persistent=False)]
+    monkeypatch.setattr(tuning, "_config_space", lambda mod, device: configs)
+    monkeypatch.setattr(tuning, "_MOD_TUNERS", {})
+    monkeypatch.setattr(linear, "_call_cache", {})
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    result = gemm(a, b, c=c, split_k_mode=SplitKMode.SEPARATE)
+    (tuner,) = tuning._MOD_TUNERS.values()
+    assert len(tuner.configs_timings) == len(configs)
+    direct = linear(a, b, c=c, config=cfg)["D"]
+    assert result.dtype == direct.dtype == c.dtype
+    ref = gemm_blockscaled_ref(a, b, out_dtype=torch.float32) + c
+    assert _rel_err(result, ref) < 1e-3
+    assert _rel_err(direct, ref) < 1e-3
+    empty = BlockScaledOperand.from_parts(a.qdata[:0], a.scale[:0], a.format)
+    with pytest.raises(TypeError, match="both A and B"):
+        gemm(empty, c)
+    with pytest.raises(ValueError, match="dim -2"):
+        gemm(empty, b.mT)
 
 
 def test_mxfp8_split_k_staged_rejected():

@@ -1389,27 +1389,6 @@ class EpiMod(GemmMod):
             )
         return plan
 
-    def _build_launch_plan(
-        self, A, B, D, C, *, cfg, epi_args, cu_seqlens_m=None, dynamic_scheduler=False
-    ):
-        # Bridge the native launch-slot protocol until it can consume plan directly.
-        out = {k: v for k, v in epi_args.items() if k in self.outputs}
-        if D is not None:
-            out["D"] = D
-        operands = {k: v for k, v in epi_args.items() if k not in out}
-        plan = self.plan(
-            A,
-            B,
-            c=C,
-            out=out,
-            config=cfg,
-            cu_seqlens_m=cu_seqlens_m,
-            dynamic_scheduler=dynamic_scheduler,
-            split_k=1,
-            **operands,
-        )
-        return plan.gemm_plan, {}
-
     def _default_config(self, A, B, transform_a, m_act=None):
         """Per-arch default config; the transform handle may override (the
         measured W4 coverage rule, including ``split_k``)."""
