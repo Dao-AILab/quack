@@ -15,7 +15,7 @@ import torch
 from quack.epilogue.frontend import gemm_epilogue
 from quack.epilogue.library import identity_epi, linear_stats_epi
 from quack.epilogue.ops import ColVecReduce, RowVecReduce
-from quack.gemm_config import cta_tile_shape_m
+from quack.gemm_config import GemmConfig, cta_tile_shape_m
 
 
 @gemm_epilogue(
@@ -40,10 +40,16 @@ def row_stats_epi(acc):
 
 def _default_tile(cap_major):
     if cap_major == 10:
-        return dict(tile_M=256, tile_N=256, cluster_M=2, cluster_N=1, pingpong=False)
+        return GemmConfig(
+            tile_m=256, tile_n=256, cluster_m=2, pingpong=False, is_dynamic_persistent=False
+        )
     if cap_major == 12:
-        return dict(tile_M=128, tile_N=128, cluster_M=1, cluster_N=1, pingpong=False)
-    return dict(tile_M=128, tile_N=192, cluster_M=2, cluster_N=1, pingpong=True)
+        return GemmConfig(
+            tile_m=128, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+        )
+    return GemmConfig(
+        tile_m=128, tile_n=192, cluster_m=2, pingpong=True, is_dynamic_persistent=False
+    )
 
 
 def _interleaved_bench(variants, warmup=15, rounds=40):
@@ -80,8 +86,8 @@ def _interleaved_bench(variants, warmup=15, rounds=40):
 
 def bench_shape(m, n, k, tile_cfg, warmup, rounds):
     cap_major = torch.cuda.get_device_capability()[0]
-    cta_tile_m = cta_tile_shape_m(tile_cfg["tile_M"], tile_cfg["cluster_M"], cap_major, False)
-    tile_n = tile_cfg["tile_N"]
+    cta_tile_m = cta_tile_shape_m(tile_cfg.tile_m, tile_cfg.cluster_m, cap_major, False)
+    tile_n = tile_cfg.tile_n
 
     A = torch.randn(m, k, dtype=torch.bfloat16, device="cuda") * (k**-0.5)
     B = torch.randn(n, k, dtype=torch.bfloat16, device="cuda")
@@ -97,43 +103,36 @@ def bench_shape(m, n, k, tile_cfg, warmup, rounds):
     row_sq = torch.empty((m_tiles, n), dtype=torch.float32, device="cuda")
     row_am = torch.empty((m_tiles, n), dtype=torch.float32, device="cuda")
 
-    kw = dict(**tile_cfg)
+    bt, out = B.mT, {"D": D}
 
-    def plain():
-        identity_epi.gemm(A, B, D, epi_args={}, **kw)
+    def prepare(mod, **operands):
+        plan = mod.plan(A, bt, out=out, config=tile_cfg, **operands)
+        return lambda: plan.run(A, bt, out=out, **operands)
 
-    def scalar_sq_only():
-        linear_stats_epi.gemm(A, B, D, epi_args={"sqsum": scalar_sq}, **kw)
-
-    def scalar_am_only():
-        linear_stats_epi.gemm(A, B, D, epi_args={"amax": scalar_am}, **kw)
-
-    def scalar_both_kern():
-        linear_stats_epi.gemm(A, B, D, epi_args={"sqsum": scalar_sq, "amax": scalar_am}, **kw)
+    plain = prepare(identity_epi)
+    scalar_sq_only = prepare(linear_stats_epi, sqsum=scalar_sq)
+    scalar_am_only = prepare(linear_stats_epi, amax=scalar_am)
+    scalar_both_kern = prepare(linear_stats_epi, sqsum=scalar_sq, amax=scalar_am)
+    col_both_kern = prepare(col_stats_epi, sqsum=col_sq, amax=col_am)
+    row_both_kern = prepare(row_stats_epi, sqsum=row_sq, amax=row_am)
 
     def scalar_both_e2e():
-        linear_stats_epi.gemm(A, B, D, epi_args={"sqsum": scalar_sq, "amax": scalar_am}, **kw)
+        scalar_both_kern()
         _ = scalar_sq.sum()
         _ = scalar_am.amax()
 
-    def col_both_kern():
-        col_stats_epi.gemm(A, B, D, epi_args={"sqsum": col_sq, "amax": col_am}, **kw)
-
     def col_both_e2e():
-        col_stats_epi.gemm(A, B, D, epi_args={"sqsum": col_sq, "amax": col_am}, **kw)
+        col_both_kern()
         _ = col_sq.sum()
         _ = col_am.amax()
 
-    def row_both_kern():
-        row_stats_epi.gemm(A, B, D, epi_args={"sqsum": row_sq, "amax": row_am}, **kw)
-
     def row_both_e2e():
-        row_stats_epi.gemm(A, B, D, epi_args={"sqsum": row_sq, "amax": row_am}, **kw)
+        row_both_kern()
         _ = row_sq.sum()
         _ = row_am.amax()
 
     def unfused_e2e():
-        identity_epi.gemm(A, B, D, epi_args={}, **kw)
+        plain()
         df = D.float()
         _ = (df * df).sum()
         _ = D.abs().amax()
@@ -155,8 +154,8 @@ def bench_shape(m, n, k, tile_cfg, warmup, rounds):
     base = med["plain"]
     flops = 2.0 * m * n * k
     print(
-        f"\n=== M={m}, N={n}, K={k} (tile={tile_cfg['tile_M']}x{tile_cfg['tile_N']}, "
-        f"cluster={tile_cfg['cluster_M']}x{tile_cfg['cluster_N']}, pingpong={tile_cfg['pingpong']}) ==="
+        f"\n=== M={m}, N={n}, K={k} (tile={tile_cfg.tile_m}x{tile_cfg.tile_n}, "
+        f"cluster={tile_cfg.cluster_m}x{tile_cfg.cluster_n}, pingpong={tile_cfg.pingpong}) ==="
     )
     print(f"{'Variant':<18} {'Time (us)':>10} {'TFLOPS':>9} {'Overhead':>10}")
     print("-" * 50)

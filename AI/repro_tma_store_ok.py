@@ -7,15 +7,17 @@ TMA stores do not validate/access the base pointer, so this works.
 
 Expected: PASS
 """
+
 import math
 import torch
-from quack.gemm import gemm
+from quack.gemm_interface import gemm
+from quack.gemm_config import GemmConfig
 from quack.gemm_interface import gemm_ref
 
 torch.random.manual_seed(42)
 device = "cuda"
 
-# varlen_m: A is (total_m, k), B is (l, n, k), D is (total_m, n)
+# varlen_m: A is (total_m, k), B is (l, k, n), D is (total_m, n)
 m1, m2, k, n = 512, 1024, 256, 128
 total_m = m1 + m2
 A = torch.randn((total_m, k), device=device, dtype=torch.bfloat16)
@@ -25,8 +27,15 @@ out_ref = gemm_ref(A.float(), B.float(), alpha=1.0, cu_seqlens_m=cu_seqlens_m)
 out = torch.empty((total_m, n), dtype=torch.bfloat16, device=device)
 
 # D store uses ptr_shift=True internally (1-extra-dim ragged tensor)
-gemm(A, B.mT, out, None, None, 128, 128, 1, 1,
-     pingpong=False, persistent=True, cu_seqlens_m=cu_seqlens_m)
+gemm(
+    A,
+    B,
+    out=out,
+    config=GemmConfig(
+        tile_m=128, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+    ),
+    cu_seqlens_m=cu_seqlens_m,
+)
 torch.cuda.synchronize()
 
 diff = (out.float() - out_ref.float()).abs().max().item()

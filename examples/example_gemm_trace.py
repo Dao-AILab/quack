@@ -10,7 +10,8 @@ Run with IKET:
 
 import torch
 
-from quack.gemm import gemm
+from quack.gemm_config import GemmConfig
+from quack.gemm_interface import gemm
 
 M, N, K = 4096, 4096, 4096
 TILE_M, TILE_N = 128, 192
@@ -22,19 +23,15 @@ def main():
     B = torch.randn(1, N, K, device="cuda", dtype=torch.float16)
     D = torch.empty(1, M, N, device="cuda", dtype=torch.float16)
 
-    gemm(
-        A,
-        B,
-        D,
-        C=None,
-        tile_count_semaphore=None,
-        tile_M=TILE_M,
-        tile_N=TILE_N,
-        cluster_M=CLUSTER_M,
-        cluster_N=CLUSTER_N,
-        persistent=True,
+    config = GemmConfig(
+        tile_m=TILE_M,
+        tile_n=TILE_N,
+        cluster_m=CLUSTER_M,
+        cluster_n=CLUSTER_N,
         pingpong=True,
+        is_dynamic_persistent=False,
     )
+    gemm(A, B.mT, out=D, config=config)
 
     # Verify correctness.
     ref = A[0] @ B[0].T
