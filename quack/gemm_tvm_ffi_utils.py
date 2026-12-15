@@ -403,12 +403,25 @@ def scalar_mode(scalar, neutral=1.0):
 
 
 def validate_ag_geometry(A, ag_args, tile_M, cluster_M):
-    """The ONE geometry fact the AG transport and kernel share: shard and
-    arrival-chunk boundaries must land on whole scheduler clusters along M,
-    else a tile spans two shards/chunks and gating it on one flag is unsound.
-    Enforced at the launch choke point every frontend goes through
-    (plan_scheduler_args — the plan knows the exact tile config); gemm() also
-    calls it pre-compile to fail fast on the cold path."""
+    """Validate the live gate before a tile can poll an out-of-range flag."""
+    shards, chunks = ag_args.num_shards, ag_args.num_chunks
+    if shards < 1 or chunks < 1 or not 0 <= ag_args.first_shard < shards:
+        raise ValueError("AG+GEMM requires positive shard/chunk counts and a valid first_shard")
+    for name, buf, required in (
+        ("flags", ag_args.flags, shards * chunks),
+        ("epoch", ag_args.epoch, 1),
+    ):
+        if (
+            buf.device != A.device
+            or buf.dtype != torch.int32
+            or buf.ndim != 1
+            or not buf.is_contiguous()
+            or buf.numel() < required
+        ):
+            raise ValueError(
+                f"AG+GEMM {name} requires a contiguous int32 vector of at least {required} "
+                f"elements on {A.device}"
+            )
     m_rows = A.shape[-2]
     assert m_rows % ag_args.num_shards == 0, (
         f"AG+GEMM: M ({m_rows}) must divide into num_shards ({ag_args.num_shards})"
@@ -433,11 +446,17 @@ def plan_scheduler_args(plan, tile_count_semaphore, batch_idx_permute=None, ag_a
     geometry is validated against the plan's tile config on every launch —
     frontends can't forget it by construction.
     """
+    if plan.has_ag != (ag_args is not None):
+        raise ValueError("ag_args presence must match the prepared GEMM plan")
+    if plan.has_batch_idx_permute != (batch_idx_permute is not None):
+        raise ValueError("batch_idx_permute presence must match the prepared GEMM plan")
     if ag_args is not None:
         assert A is not None, "plan_scheduler_args: ag_args requires A for geometry validation"
         validate_ag_geometry(A, ag_args, plan.tile_M, plan.cluster_M)
     if plan.scheduler_static is not None:
         return plan.scheduler_static
+    if plan.scheduler_uses_semaphore and tile_count_semaphore is None:
+        raise ValueError("dynamic persistent scheduling requires tile_count_semaphore")
     return make_scheduler_args(
         plan.max_active_clusters,
         plan.max_swizzle_size,
