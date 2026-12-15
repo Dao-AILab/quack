@@ -36,7 +36,7 @@ import cutlass.cute as cute
 from cutlass import Boolean, Float32, Int32, const_expr
 from cutlass.tensor_utils import LayoutEnum
 
-from quack.epilogue.ops import EpiOp, EpiSmemBytes, _get_lane_warp_layouts
+from quack.epilogue.ops import ColVecLoad, EpiOp, EpiSmemBytes, _get_lane_warp_layouts
 from quack.gemm_tvm_ffi_utils import make_fake_sf_tensor
 from quack.reduce import warp_reduce
 from quack.blockscaled.quantize_utils import (
@@ -102,7 +102,7 @@ class _SfdRowState(NamedTuple):
     warp_member: Int32  # this warp's index within its exchange group
     sExch: Optional[cute.Tensor]  # (sf slots of the subtile, warp_span, 2) f32 smem
     tDcD: Optional[cute.Tensor]  # partitioned (m, n) coords for smem slot / OOB masking
-    row_limit_m: Optional[Int32] = None  # varlen_m col-direction unpadded M limit
+    vector_limit: Optional[Int32]  # unpadded extent along the SF vector axis
 
 
 class _SfdColState(NamedTuple):
@@ -125,7 +125,7 @@ class _SfdRowLoopState(NamedTuple):
     lane_span: int
     lane_stride: int
     xwarp: Optional[tuple]  # cross-warp amax exchange bundle (SM120), or None
-    row_mask: Optional[tuple] = None  # (tDcD_cur, row_limit_m) for varlen_m col-direction
+    vector_mask: Optional[tuple] = None  # (tDcD_cur, vector_limit)
 
 
 class _SfdColLoopState(NamedTuple):
@@ -210,6 +210,36 @@ class BlockScaleFactorStore(EpiOp):
 
     def config_key(self):
         return (self.direction, self.quant_output)
+
+    def validate_scale_buffer(self, sf, values, cu_seqlens_m, cap):
+        """Check the actual store's extent, including gated and packed aux outputs."""
+        import torch
+        from quack.gemm_runtime.geometry import scale_shape
+
+        if cap not in (10, 11, 12) or values is None:
+            raise ValueError(f"{self.name} requires a stored output on SM100/SM110/SM120")
+        if sf.ndim != 6 or sf.shape[-3:] != (32, 4, 4) or sf.stride()[-3:] != (16, 4, 1):
+            raise ValueError(f"{self.name} requires a 6D buffer with contiguous (32, 4, 4) atoms")
+        # Every outer index must own a disjoint 512-byte atom. Allow pitched
+        # and permuted axes, but not expanded batches or overlapping as_strided views.
+        span = 512
+        for stride, size in sorted(zip(sf.stride()[:3], sf.shape[:3])):
+            if stride % 512 or (size > 1 and stride < span):
+                raise ValueError(f"{self.name} requires non-overlapping, atom-aligned strides")
+            if size > 1:
+                span += (size - 1) * stride
+        if sf.dtype not in (torch.float8_e8m0fnu, torch.float8_e4m3fn):
+            raise ValueError(f"{self.name} requires e8m0 or e4m3 scale factors")
+        vec = 32 if sf.dtype == torch.float8_e8m0fnu else 16
+        col = self.direction == "col"
+        n = values.shape[-1] * (2 if values.dtype == torch.float4_e2m1fn_x2 else 1)
+        batch = values.shape[0] if values.ndim == 3 else 1
+        num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
+        need = scale_shape((batch, values.shape[-2], n), vec, col, num_seqs)
+        if sf.shape[0] != need[0] or sf.shape[1] < need[1] or sf.shape[2] < need[2]:
+            raise ValueError(f"{self.name} shape {tuple(sf.shape)} does not cover {need}")
+        if col and sf.shape[2] % (128 // (4 * vec)):
+            raise ValueError(f"{self.name} must pad M to whole 128-row stripes")
 
     def _col_redux_path(self, arch):
         """Whether the col direction takes SM100's dedicated implementation
@@ -607,8 +637,10 @@ class BlockScaleFactorStore(EpiOp):
         warp_member = Int32(0)
         tDcD = None
         sExch = None
-        need_row_mask = const_expr(self.direction == "col")
-        if const_expr(warp_span > 1 or need_row_mask):
+        # A broadcast along N (e.g. transposed bias) can turn zero-filled
+        # padding into nonzero values. Exclude those lanes from the last amax.
+        mask_n = const_expr(ax == 1 and any(isinstance(op, ColVecLoad) for op in gemm._epi_ops))
+        if const_expr(warp_span > 1 or ax == 0 or mask_n):
             tDcD = ctx.partition_for_epilogue_fn(cute.make_identity_tensor((tile_M, tile_N)))
         if const_expr(warp_span > 1):
             assert smem_tensor is not None, (
@@ -618,11 +650,13 @@ class BlockScaleFactorStore(EpiOp):
             warp_idx = cute.arch.make_warp_uniform(ctx.tidx // cute.arch.WARP_SIZE)
             warp_member = Int32(warp_layout_MN.get_hier_coord(warp_idx)[ax] % warp_span)
             sExch = smem_tensor
-        row_limit_m = (
-            Int32(ctx.varlen_manager.len_m(ctx.batch_idx) - ctx.tile_coord_mnkl[0] * tile_M)
-            if const_expr(need_row_mask)
-            else None
-        )
+        vector_limit = None
+        if const_expr(ax == 0):
+            vector_limit = Int32(
+                ctx.varlen_manager.len_m(ctx.batch_idx) - ctx.tile_coord_mnkl[0] * tile_M
+            )
+        elif const_expr(mask_n):
+            vector_limit = Int32(ctx.varlen_manager.len_n() - ctx.tile_coord_mnkl[1] * tile_N)
         # Per-subtile fp32 scratch (amax, then dequantized-scale); all subtiles
         # share the same sliced layout so one buffer is reused across the loop.
         sub_layout = tDrSFD_sub0.layout
@@ -642,7 +676,7 @@ class BlockScaleFactorStore(EpiOp):
             warp_member,
             sExch,
             tDcD,
-            row_limit_m,
+            vector_limit,
         )
 
     @cute.jit
@@ -731,8 +765,8 @@ class BlockScaleFactorStore(EpiOp):
                 state.warp_span,
                 gemm.epilogue_barrier,
             )
-        row_mask = (
-            (tDcD_cur, state.row_limit_m) if const_expr(state.row_limit_m is not None) else None
+        vector_mask = (
+            (tDcD_cur, state.vector_limit) if const_expr(state.vector_limit is not None) else None
         )
         return _SfdRowLoopState(
             state.tDrAmax,
@@ -741,7 +775,7 @@ class BlockScaleFactorStore(EpiOp):
             state.lane_span,
             state.lane_stride,
             xwarp,
-            row_mask,
+            vector_mask,
         )
 
     @cute.jit
@@ -782,7 +816,8 @@ class BlockScaleFactorStore(EpiOp):
                 value_dtype=value_dtype,
                 acc_stride=getattr(gemm, self._acc_mult_attr()),
                 xwarp=loop_state.xwarp,
-                row_mask=loop_state.row_mask,
+                vector_mask=loop_state.vector_mask,
+                vector_axis=const_expr(0 if self.direction == "col" else 1),
             )
 
     @staticmethod
@@ -977,7 +1012,8 @@ def sfd_quantize_subtile(
     value_dtype=None,
     acc_stride=1,
     xwarp=None,
-    row_mask=None,
+    vector_mask=None,
+    vector_axis=1,
 ):
     """Compute + quantize SF for one subtile and rescale tRS_rD in place.
 
@@ -1018,9 +1054,9 @@ def sfd_quantize_subtile(
     xorsign = const_expr(gemm.arch != 100)
     for i in cutlass.range(cute.size(tRS_rD), unroll_full=True):
         val = tRS_rD[i]
-        if const_expr(row_mask is not None):
-            tDcD_cur_m, row_limit_m = row_mask
-            val = val if tDcD_cur_m[acc_stride * i][0] < row_limit_m else Float32(0.0)
+        if const_expr(vector_mask is not None):
+            coords, limit = vector_mask
+            val = val if coords[acc_stride * i][vector_axis] < limit else Float32(0.0)
         if const_expr(xorsign):
             tDrAmax[acc_stride * i] = cute.arch.fmax(tDrAmax[acc_stride * i], val, abs=True)
         else:
