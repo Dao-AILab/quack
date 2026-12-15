@@ -49,20 +49,16 @@ from quack.gemm_config import (
     _realize_int,
     bucket_dim,
     cta_tile_shape_m,
-    default_config,
 )
-from quack.gemm_runtime.autotune import _sink_slice, select_valid_config
+from quack.gemm_runtime.autotune import select_valid_config, slice_sinks
+from quack.gemm_runtime.geometry import alloc_outputs, alloc_sink, finalize_sink, output_shape
 from quack.gemm_runtime.host import BoundedPlanCache
 from quack.dispatch.key import MAX_POLICY_INTS, MAX_SLOTS
 from quack.dispatch.spec import policy_str
 from quack.gemm_runtime.identity import MODS_BY_DIGEST
 from quack.rounding import RoundingMode
 
-# The compile-path body below runs under Dynamo, and default_config /
-# get_device_capacity are host plumbing whose results are fixed once the input
-# device is guarded: run them eagerly at trace time and bake the result instead
-# of letting Dynamo trace through their lru_cache'd helpers.
-default_config = torch._dynamo.assume_constant_result(default_config)
+# The traced graph already guards the device. Don't trace through the host query.
 get_device_capacity = torch._dynamo.assume_constant_result(get_device_capacity)
 
 _NK_BINS = (128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384)
@@ -103,46 +99,17 @@ _COMPILE_TUNE_CACHE = _TunedConfigs(maxsize=4096)
 _GEMM_NATIVE_DTYPES = (torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2)
 
 
-def _alloc_sinks(
-    mod,
-    scratch_sink_names,
-    caller_sink_names,
-    operands,
-    lead,
-    n_gemm,
-    cta_tile_m,
-    cfg,
-    num_seqs,
-    device,
-    tuned_requested: bool,
-):
-    partials = {}
-    for name in scratch_sink_names:
-        op = mod.sinks[name]
-        shape = op.sink_alloc_shape(
-            lead,
-            n_gemm,
-            cta_tile_m,
-            cfg.tile_n,
-            num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
-        )
-        partials[name] = op.sink_alloc_buffer(shape, device)
-    caller_sink_outs = {}
-    for name in caller_sink_names:
-        buf = operands[name]
-        op = mod.sinks[name]
-        alloc = getattr(op, "sink_alloc_shape", None)
-        if tuned_requested and cfg is not None and alloc is not None:
-            need = alloc(
-                lead,
-                n_gemm,
-                cta_tile_m,
-                cfg.tile_n,
-                num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
-            )
-            buf = _sink_slice(buf, need)
-        caller_sink_outs[name] = buf
-    return partials, caller_sink_outs
+def _synthetic_tensor(shape, dtype, device, last_contig=True):
+    """A bucket changes extents, not the leading axis or 16-byte row alignment."""
+    if not last_contig:
+        shape = (*shape[:-2], shape[-1], shape[-2])
+    width = shape[-1]
+    align = 16 // dtype.itemsize
+    pitch = -(-width // align) * align
+    gen_dtype = torch.float32 if dtype.itemsize == 1 else dtype
+    t = torch.randn((*shape[:-1], pitch), device=device, dtype=gen_dtype).mul_(0.1).to(dtype)
+    t = t[..., :width]
+    return t if last_contig else t.mT
 
 
 def _build_synthetic_operands(
@@ -153,25 +120,13 @@ def _build_synthetic_operands(
     vec_l: int,
     lead: tuple[int, ...],
     dev: torch.device,
-    *,
-    fill_randn: bool = False,
 ) -> dict:
     """Materialize synthetic epilogue operands from ``op_specs`` (for bucketed
     trace-time autotuning)."""
     all_ops = {**mod.ops, **{o.name: o for o in mod.extra_ops}}
     epi_args: dict = {}
 
-    def _mk(shape, dt):
-        return (
-            torch.randn(*shape, device=dev, dtype=dt)
-            if fill_randn
-            else torch.empty(shape, device=dev, dtype=dt)
-        )
-
-    for spec in op_specs:
-        name, kind, dt_s, mode_s = spec[:4]
-        ndim = spec[4] if len(spec) > 4 else 2
-        ld = spec[5] if len(spec) > 5 else -1
+    for name, kind, dt_s, mode_s, ndim, ld in op_specs:
         if kind == "scalar":
             op_def = all_ops.get(name)
             if mode_s == "pointer":
@@ -186,20 +141,14 @@ def _build_synthetic_operands(
                 if op_def is not None and op_def.is_inactive_value(val):
                     val = 3.0
                 epi_args[name] = val
-        elif kind == "const":
-            epi_args[name] = mode_s
         elif kind == "row":
             shape = (n_syn,) if ndim == 1 else (vec_l, n_syn)
-            epi_args[name] = _mk(shape, getattr(torch, dt_s))
+            epi_args[name] = _synthetic_tensor(shape, getattr(torch, dt_s), dev)
         elif kind == "col":
             shape = (m_syn,) if ndim == 1 else (vec_l, m_syn)
-            epi_args[name] = _mk(shape, getattr(torch, dt_s))
+            epi_args[name] = _synthetic_tensor(shape, getattr(torch, dt_s), dev)
         elif kind == "tile":
-            dt = getattr(torch, dt_s)
-            if ld == -1:
-                epi_args[name] = _mk((*lead, n_syn), dt)
-            else:
-                epi_args[name] = _mk((*lead[:-1], n_syn, lead[-1]), dt).mT
+            epi_args[name] = _synthetic_tensor((*lead, n_syn), getattr(torch, dt_s), dev, ld == -1)
     return epi_args
 
 
@@ -353,54 +302,42 @@ def _cold_resolve_config(
     b_dt_s: str,
     c_dt_s: str,
     d_dt_s: str,
-    aux_dt_repr: str,
-    active_out_repr: str,
+    aux_specs_repr: str,
     active_sink_repr: str,
     a_kmaj: bool,
     b_nmaj: bool,
     c_nmaj: bool,
     d_nmaj: bool,
     dyn_sched: bool,
-    can_autotune: bool,
     op_spec_repr: str,
     concat_repr: str = "",
     add_to_out: bool = False,
     rounding_i: int = 0,
     split_k_req: int = 1,
     split_k_mode_i: int = 0,
-) -> tuple[tuple, bool]:
+) -> Optional[tuple]:
     """Resolve (or L2-cold autotune on clean synthetic fixtures) a
     ``(GemmConfig, split_k)`` pair outside Dynamo / FakeTensorMode."""
     import warnings
 
     dev = torch.device("cuda", dev_idx)
     mod = MODS_BY_DIGEST.get(digest)
-    active_outs = tuple(ast.literal_eval(active_out_repr)) if active_out_repr else ()
     active_sink_list = tuple(ast.literal_eval(active_sink_repr)) if active_sink_repr else ()
-    sk_default = 1 if split_k_req <= 0 else split_k_req
     if mod is None:
-        return (*_cfg_to_tuple(default_config(dev)), sk_default), False
-    if not can_autotune:
-        cfg_fb = select_valid_config(mod, dev, m_b, n_b, active_sink_list)
-        return (*_cfg_to_tuple(cfg_fb), sk_default), True
+        return None
     fork_devs = list({dev.index or 0, torch.cuda.current_device()})
     with torch.no_grad(), _disable_current_modes(), torch.random.fork_rng(devices=fork_devs):
         try:
             a_dt = getattr(torch, a_dt_s)
             b_dt = getattr(torch, b_dt_s)
             d_dt = getattr(torch, d_dt_s) if d_dt_s else a_dt
-            aux_dts = dict(ast.literal_eval(aux_dt_repr)) if aux_dt_repr else {}
+            aux_specs = ast.literal_eval(aux_specs_repr)
             concat_layout = tuple(ast.literal_eval(concat_repr)) if concat_repr else None
             lead = (l_b, m_b) if l_b > 0 else (m_b,)
             b_lead = (l_b,) if l_b > 0 else ()
-            sm90_plus = get_device_capacity(dev)[0] >= 9
 
-            def _mk(shape, dt, last_contig: bool):
-                gen_dt = torch.float32 if dt.itemsize == 1 else dt
-                if last_contig:
-                    return (torch.randn(*shape, device=dev, dtype=gen_dt) * 0.1).to(dt)
-                perm_shape = (*shape[:-2], shape[-1], shape[-2])
-                return (torch.randn(*perm_shape, device=dev, dtype=gen_dt) * 0.1).to(dt).mT
+            def _mk(shape, dtype, last_contig):
+                return _synthetic_tensor(shape, dtype, dev, last_contig)
 
             A_syn = _mk((*lead, k_b), a_dt, a_kmaj)
             B_syn = _mk((*b_lead, k_b, n_b), b_dt, b_nmaj)
@@ -425,28 +362,22 @@ def _cold_resolve_config(
             else:
                 D_syn = None
             epi_args = {}
-            for out_name in active_outs:
-                o_dt = getattr(torch, aux_dts[out_name]) if aux_dts.get(out_name) else d_dt
+            for out_name, dtype_name, n_major in aux_specs:
+                o_dt = getattr(torch, dtype_name)
                 o_n = mod.output_ops[out_name].storage_n(n_b, o_dt)
-                epi_args[out_name] = torch.empty((*lead, o_n), device=dev, dtype=o_dt)
+                epi_args[out_name] = _mk((*lead, o_n), o_dt, n_major)
 
             op_specs = ast.literal_eval(op_spec_repr) if op_spec_repr else ()
             vec_l = l_b if l_b > 0 else 1
-            epi_args.update(
-                _build_synthetic_operands(
-                    mod, op_specs, m_b, n_b, vec_l, lead, dev, fill_randn=True
-                )
-            )
+            epi_args.update(_build_synthetic_operands(mod, op_specs, m_b, n_b, vec_l, lead, dev))
 
-            b_kn = sm90_plus
-            B_pass = B_syn if (b_kn or not getattr(mod, "swap_at_trace", True)) else B_syn.mT
             cfg_win, sk_win = mod._autotune_synthetic(
                 A_syn,
-                B_pass,
+                B_syn,
                 D_syn,
                 C_syn,
                 epi_args=epi_args,
-                b_kn=b_kn,
+                b_kn=True,
                 dynamic_scheduler=dyn_sched,
                 active_sinks=active_sink_list,
                 l_b=l_b,
@@ -458,83 +389,25 @@ def _cold_resolve_config(
                 split_k=None if split_k_req <= 0 else split_k_req,
                 split_k_mode=split_k_mode_i,
             )
-            return (*_cfg_to_tuple(cfg_win), int(sk_win)), True
+            return (*_cfg_to_tuple(cfg_win), int(sk_win))
         except (TuningUnavailable, torch.OutOfMemoryError, MemoryError) as exc:
             warnings.warn(
                 f"quack: trace-time autotuning fell back to default config ({exc})",
                 RuntimeWarning,
                 stacklevel=2,
             )
-            cfg_fb = select_valid_config(
-                mod,
-                dev,
-                m_b,
-                n_b,
-                active_sink_list,
-            )
-            return (*_cfg_to_tuple(cfg_fb), sk_default), True
+            # Only the caller has the real operand constraints for a fallback.
+            return None
 
 
 @torch._dynamo.assume_constant_result
-def _resolve_config_flat(
-    digest: str,
-    dev_idx: int,
-    l_b: int,
-    m_b: int,
-    n_b: int,
-    k_b: int,
-    a_dt_s: str,
-    b_dt_s: str,
-    c_dt_s: str,
-    d_dt_s: str,
-    aux_dt_repr: str,
-    active_out_repr: str,
-    active_sink_repr: str,
-    a_kmaj: bool,
-    b_nmaj: bool,
-    c_nmaj: bool,
-    d_nmaj: bool,
-    dyn_sched: bool,
-    can_autotune: bool,
-    op_spec_repr: str,
-    concat_repr: str = "",
-    add_to_out: bool = False,
-    rounding_i: int = 0,
-    split_k_req: int = 1,
-    split_k_mode_i: int = 0,
-) -> tuple:
-    key = (
-        digest,
-        dev_idx,
-        l_b,
-        m_b,
-        n_b,
-        k_b,
-        a_dt_s,
-        b_dt_s,
-        c_dt_s,
-        d_dt_s,
-        aux_dt_repr,
-        active_out_repr,
-        active_sink_repr,
-        a_kmaj,
-        b_nmaj,
-        c_nmaj,
-        d_nmaj,
-        dyn_sched,
-        can_autotune,
-        op_spec_repr,
-        concat_repr,
-        add_to_out,
-        rounding_i,
-        split_k_req,
-        split_k_mode_i,
-    )
+def _resolve_config_flat(*key) -> Optional[tuple]:
+    """The primitive arguments of a synthetic trial are its cache key."""
     cached = _COMPILE_TUNE_CACHE.get(key)
     if cached is not None:
         return cached
-    cfg_t, ok = _cold_resolve_config(*key)
-    if ok:
+    cfg_t = _cold_resolve_config(*key)
+    if cfg_t is not None:
         _COMPILE_TUNE_CACHE[key] = cfg_t
     return cfg_t
 
@@ -673,37 +546,19 @@ def _alloc_outs_from_meta(digest: str, ins: list[torch.Tensor], meta: str) -> li
     n_ov = None
     if t is not None and t["owned"]:
         n_ov = _resolve(t["digest"], t["locator"], "transform").padded_n(B)
-    out = mod._alloc_outputs(
-        None,
-        A,
-        B,
-        C,
-        m["store_d"],
-        dt,
-        cu,
-        A_idx,
-        n_override=n_ov,
-        active_outputs=m["out_names"],
-        cu_seqlens_k=cu_k,
-    )
+    shape = output_shape(A, B, cu, cu_k, A_idx, n_override=n_ov)
+    out = alloc_outputs(mod, shape, A, C, None, m["store_d"], dt, m["out_names"])
     outs = ([out["D"]] if m["store_d"] else []) + [out[name] for name in m["out_names"]]
     if m["sink_names"]:
         cfg = _tuple_to_cfg(m["config"])
-        lead = mod._lead_shape(A, cu, A_idx, cu_seqlens_k=cu_k)
-        n = B.shape[-1] if n_ov is None else n_ov
+        lead, n = shape[:-1], shape[-1]
         cap = m.get("cap") or cfg.device_capacity
         cta_tile_m = cta_tile_shape_m(cfg.tile_m, cfg.cluster_m, cap, named.get("SFA") is not None)
         num_seqs = None if cu is None else cu.shape[0] - 1
-        for name in m["sink_names"]:
-            op = mod.sinks[name]
-            shape = op.sink_alloc_shape(
-                lead,
-                n,
-                cta_tile_m,
-                cfg.tile_n,
-                num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
-            )
-            outs.append(op.sink_alloc_buffer(shape, A.device))
+        outs.extend(
+            alloc_sink(mod.sinks[name], lead, n, cta_tile_m, cfg.tile_n, num_seqs, A.device)
+            for name in m["sink_names"]
+        )
     return outs
 
 
@@ -729,8 +584,10 @@ def _gemm_epi_f_fake(digest, ins, float_scalars, int_scalars, meta):
     return _alloc_outs_from_meta(digest, ins, meta)
 
 
-def _classify_compile_operands(mod, operands, m_i, n_i, varlen_m):
-    """Inspect active operands to check if synthetic bucket tuning is safe."""
+def _classify_compile_operands(mod, operands, m_i, n_i):
+    """Only reconstruct operands whose full geometry follows from their port."""
+    from quack.epilogue.frontend import _KIND_TO_OP, _infer_kind
+
     all_ops = {**mod.ops, **{o.name: o for o in mod.extra_ops}}
     specs = []
     for name, val in sorted(operands.items()):
@@ -740,16 +597,15 @@ def _classify_compile_operands(mod, operands, m_i, n_i, varlen_m):
         if op is not None and op.is_inactive_value(val):
             continue
         if op is not None:
-            port = op.fn_port
-            if port not in ("row", "col", "tile", "scalar"):
+            # A custom load can have a tile port but a different physical
+            # extent (e.g. a rotary table's width is head_dim, not N).
+            if type(op) is not _KIND_TO_OP.get(op.fn_port):
                 return False, ()
-            kind = port
+            kind = op.fn_port
         else:
-            from quack.epilogue.frontend import _infer_kind
-
             try:
-                kind = _infer_kind(name, val, m_i, n_i, varlen_m)
-            except Exception:
+                kind = _infer_kind(name, val, m_i, n_i)
+            except ValueError:
                 return False, ()
         if isinstance(val, torch.Tensor):
             if kind != "scalar" and not val.is_floating_point():
@@ -775,7 +631,10 @@ def _classify_compile_operands(mod, operands, m_i, n_i, varlen_m):
             dt_s = "float32"
             mode_s = "immediate"
             ndim = 0
-        specs.append((name, kind, dt_s, mode_s, ndim))
+        # TileLoad's leading dimension is part of both the tuning key and the
+        # synthetic input. A column-major residual must not tune as row-major.
+        ld = -2 if kind == "tile" and val.stride(-1) != 1 else -1
+        specs.append((name, kind, dt_s, mode_s, ndim, ld))
     return True, tuple(specs)
 
 
@@ -799,6 +658,7 @@ def resolve_bucketed_config(
     rounding_mode=RoundingMode.RN,
     operands=None,
     transform_a=None,
+    transform_operands=None,
     add_to_output: bool = False,
     m_bins=None,
     active_outputs=(),
@@ -813,8 +673,8 @@ def resolve_bucketed_config(
     ``m_bins`` calls and ``torch.compile`` trace-time config resolution."""
     operands = operands or {}
     n_override = transform_a.padded_n(B) if transform_a is not None else None
-    lead = mod._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k)
-    n_gemm = B.shape[-1] if n_override is None else n_override
+    shape = output_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx, n_override=n_override)
+    lead, n_gemm = shape[:-1], shape[-1]
     num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
     sk_resolved = 1 if split_k is None else _realize_int(split_k)
     if sk_resolved < 1:
@@ -843,13 +703,13 @@ def resolve_bucketed_config(
             A=A,
             B=B,
             transform_a=transform_a,
+            transform_operands=transform_operands,
             m_bins=m_bins,
             blockscaled=SFA is not None,
             gather_A=A_idx is not None,
             varlen_m=cu_seqlens_m is not None,
             varlen_k=cu_seqlens_k is not None,
             packed_out=packed_out_fb,
-            b_kn=cap_fb >= 9,
             sfd=sfd_fb,
             sfd_col=sfd_col_fb,
             sfd_min_tile_n=sfd_min_tile_n,
@@ -857,7 +717,7 @@ def resolve_bucketed_config(
             num_seqs=num_seqs,
             caller_sinks=caller_sink_map,
             operands=operands,
-            allow_oversized_sinks=True if tuned else False,
+            allow_oversized_sinks=tuned,
             split_k=sk_resolved,
             allow_small_m_swap=not concat_layout,
             device_capacity=cap_fb,
@@ -866,8 +726,6 @@ def resolve_bucketed_config(
             None if split_k is None else sk_resolved,
             cfg_fb,
             has_d=store_d,
-            varlen_m=cu_seqlens_m is not None,
-            varlen_k=cu_seqlens_k is not None,
             gather_A=A_idx is not None,
             rounding_mode=rounding_mode,
         )
@@ -880,7 +738,6 @@ def resolve_bucketed_config(
     if in_strict_backward_trace():
         return _fallback()
 
-    is_fn_mod = getattr(mod, "swap_at_trace", True)
     pure_values = (
         cu_seqlens_m is None
         and cu_seqlens_k is None
@@ -890,23 +747,13 @@ def resolve_bucketed_config(
         and not mut_op_names
         and not caller_sink_map
         and all(getattr(mod.sinks[s], "check_oob", True) for s in active_sinks)
-        and (
-            not is_fn_mod
-            or (
-                int(rounding_mode) == int(RoundingMode.RN)
-                and not add_to_output
-                and (split_k is None or sk_resolved == 1)
-            )
-        )
     )
-    ops_ok, op_specs = (
-        _classify_compile_operands(mod, operands, lead[-1], n_gemm, False)
-        if pure_values
-        else (False, ())
-    )
+    if not pure_values:
+        return _fallback()
+    ops_ok, op_specs = _classify_compile_operands(mod, operands, lead[-1], n_gemm)
     a_dt_s = _DTYPE_TO_STR.get(A.dtype, "")
     b_dt_s = _DTYPE_TO_STR.get(B.dtype, "")
-    if not (pure_values and ops_ok and a_dt_s and b_dt_s):
+    if not (ops_ok and a_dt_s and b_dt_s):
         return _fallback()
 
     m_b = bucket_dim(lead[-1], m_bins)
@@ -917,6 +764,15 @@ def resolve_bucketed_config(
         if len(lead) == 2
         else 0
     )
+    if concat_layout and m_b % 2:
+        # An interleaved axis must have two equal halves. Don't change the
+        # call's legality just because the user chose an odd bucket edge.
+        return _fallback()
+    # Synthetic extents must leave unpinned vector directions unambiguous.
+    if (m_b == n_b or m_b == 1 or n_b == 1) and any(
+        name not in mod.ops and kind in ("row", "col") for name, kind, *_ in op_specs
+    ):
+        return _fallback()
     c_dt_s = _DTYPE_TO_STR.get(C.dtype, "") if C is not None else ""
     c_nmaj = (True if C.stride(-1) == 1 else False) if C is not None else True
     eff_out_dt = out_dtype if out_dtype is not None else A.dtype
@@ -935,17 +791,14 @@ def resolve_bucketed_config(
     else:
         d_dt_s = ""
         d_nmaj = True
-    aux_dt_repr = repr(
-        tuple(
-            (
-                n,
-                _DTYPE_TO_STR.get(
-                    out[n].dtype if (out and out.get(n) is not None) else eff_out_dt, ""
-                ),
-            )
-            for n in active_outputs
-        )
-    )
+    aux_specs = []
+    for name in active_outputs:
+        buf = out.get(name) if out else None
+        dtype_name = _DTYPE_TO_STR.get(buf.dtype if buf is not None else eff_out_dt)
+        if dtype_name is None:
+            return _fallback()
+        n_major = True if buf is None or buf.stride(-1) == 1 else False
+        aux_specs.append((name, dtype_name, n_major))
     concat_repr = repr(tuple(concat_layout)) if concat_layout else ""
     sk_req = 0 if split_k is None else sk_resolved
     res_t = _resolve_config_flat(
@@ -959,15 +812,13 @@ def resolve_bucketed_config(
         b_dt_s,
         c_dt_s,
         d_dt_s,
-        aux_dt_repr,
-        repr(tuple(active_outputs)),
+        repr(tuple(aux_specs)),
         repr(tuple(active_sinks)),
         True if A.stride(-1) == 1 else False,
         True if B.stride(-1) == 1 else False,
         c_nmaj,
         d_nmaj,
         True if dynamic_scheduler else False,
-        True,
         repr(op_specs),
         concat_repr,
         True if add_to_output else False,
@@ -975,6 +826,8 @@ def resolve_bucketed_config(
         sk_req,
         _realize_int(split_k_mode),
     )
+    if res_t is None:
+        return _fallback()
     return _tuple_to_cfg(res_t[:-1]), int(res_t[-1])
 
 
@@ -1475,12 +1328,12 @@ def compile_call(
             owned=transform_a.owned_fmt is not None,
         )
 
-    lead = mod._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k)
-    n_gemm = B.shape[-1] if n_override is None else n_override
+    shape = output_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx, n_override=n_override)
+    lead, n_gemm = shape[:-1], shape[-1]
     cap = get_device_capacity(A.device)[0]
     num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
     caller_sink_map = {k: operands[k] for k in caller_sink_names}
-    tuned_requested = bool(tuned)
+    slice_caller_sinks = tuned and config is None
 
     c_aliases_d = bool(store_d and out and out.get("D") is not None and C is out.get("D"))
     # A plain call: what the launchers that bind arguments without the Python host serve.
@@ -1553,6 +1406,7 @@ def compile_call(
             rounding_mode=rounding_mode,
             operands=operands,
             transform_a=transform_a,
+            transform_operands=transform_operands,
             add_to_output=add_to_output,
             m_bins=m_bins,
             active_outputs=out_names,
@@ -1690,32 +1544,18 @@ def compile_call(
         )
 
     if caller_owned or native:
-        out_dict = mod._alloc_outputs(
-            out,
-            A,
-            B,
-            C,
-            store_d,
-            out_dtype,
-            cu_seqlens_m,
-            A_idx,
-            n_override=n_override,
-            active_outputs=out_names,
-            cu_seqlens_k=cu_seqlens_k,
-        )
-        partials, caller_sink_outs = _alloc_sinks(
-            mod,
-            scratch_sink_names,
-            caller_sink_names,
-            operands,
-            lead,
-            n_gemm,
-            cta_tile_m,
-            cfg,
-            num_seqs,
-            A.device,
-            tuned_requested,
-        )
+        out_dict = alloc_outputs(mod, shape, A, C, out, store_d, out_dtype, out_names)
+        partials = {
+            name: alloc_sink(
+                mod.sinks[name], lead, n_gemm, cta_tile_m, cfg.tile_n, num_seqs, A.device
+            )
+            for name in scratch_sink_names
+        }
+        caller_sink_outs = caller_sink_map
+        if caller_sink_map and slice_caller_sinks:
+            caller_sink_outs = slice_sinks(
+                mod, caller_sink_map, lead, n_gemm, cta_tile_m, cfg.tile_n, num_seqs
+            )
         all_sink_order = scratch_sink_names + caller_sink_names
         raw_outs = []
         if store_d:
@@ -1758,11 +1598,5 @@ def compile_call(
 
     result = dict(out_dict) if store_d else {k: v for k, v in out_dict.items() if k != "D"}
     for name, buf in partials.items():
-        op = mod.sinks[name]
-        finalize_varlen = getattr(op, "host_finalize_varlen", None)
-        if cu_seqlens_m is not None and cta_tile_m is not None and finalize_varlen is not None:
-            result[name] = finalize_varlen(buf, cu_seqlens_m, cta_tile_m)
-        else:
-            finalize = getattr(op, "host_finalize", None)
-            result[name] = finalize(buf) if finalize is not None else buf
+        result[name] = finalize_sink(mod.sinks[name], buf, cu_seqlens_m, cta_tile_m)
     return result

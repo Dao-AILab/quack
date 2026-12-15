@@ -715,25 +715,18 @@ def sink_arg_shapes(mod, m, n_gemm, l=None, device="cuda", num_seqs=None, transf
     return shapes
 
 
-def _slice_sinks(mod, epi_args, config, lead, n_gemm, blockscaled=False, num_seqs=None):
+def slice_sinks(mod, buffers, lead, n, tile_m, tile_n, num_seqs):
+    """Bind the tile-sized prefix of each caller or tuning buffer."""
     views = {}
     for name, op in mod.sinks.items():
-        alloc = getattr(op, "sink_alloc_shape", None)
-        if alloc is None or epi_args.get(name) is None:
+        buf = buffers.get(name)
+        if buf is None:
             continue
-        cta_tile_m = cta_tile_shape_m(
-            config.tile_m, config.cluster_m, config.device_capacity, blockscaled
-        )
-        views[name] = _sink_slice(
-            epi_args[name],
-            alloc(
-                lead,
-                n_gemm,
-                cta_tile_m,
-                config.tile_n,
-                num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
-            ),
-        )
+        alloc = getattr(op, "sink_alloc_shape", None)
+        if alloc is not None:
+            need = alloc(lead, n, tile_m, tile_n, num_seqs=num_seqs if op.folds_m else None)
+            buf = _sink_slice(buf, need)
+        views[name] = buf
     return views
 
 
@@ -827,15 +820,9 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
         sinks = {}
         if mod.sinks:
             lead, n = _gemm_shape(A, B, b_kn, A_idx, cu_seqlens_k, transform_a)
-            sinks = _slice_sinks(
-                mod,
-                epi_args,
-                c,
-                lead,
-                n,
-                blockscaled=SFA is not None,
-                num_seqs=None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1,
-            )
+            tile_m = cta_tile_shape_m(c.tile_m, c.cluster_m, c.device_capacity, SFA is not None)
+            num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
+            sinks = slice_sinks(mod, epi_args, lead, n, tile_m, c.tile_n, num_seqs)
             epi_args.update(sinks)
         dyn = c.is_dynamic_persistent or dynamic_scheduler
         # SM90 dynamic-persistent scheduling consumes a semaphore; a fresh
