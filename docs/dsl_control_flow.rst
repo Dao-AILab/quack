@@ -19,6 +19,9 @@ while the compiler decides—statement by statement—whether to
 
 Passing |IR| values to a native Python control flow will result in an error.
 
+For a high-level discussion of the overall pipeline, see
+:doc:`the code-generation overview <dsl_code_generation>`.
+
 
 For Loops
 ---------
@@ -33,6 +36,11 @@ range(...)/cutlass.range(...)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 Use when you *always* want a loop in the generated |IR|, even if the inputs
 are Python values.
+
+``cutlass.range`` defaults to ``unroll=-1``, which leaves the unroll factor
+to the compiler without attaching an explicit unroll annotation. Use
+``unroll=1`` to disable unrolling, ``unroll=N`` with ``N > 1`` to request
+an unroll factor, or ``unroll_full=True`` to request full unrolling.
 
 cutlass.range_constexpr(...)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -68,6 +76,70 @@ All loop indices must be |Constexpr|.
         # ✅ This loop is dynamic, emitted IR loop with unrolling
         for i in cutlass.range(bound, unroll=2):
             cute.printf("%d\\n", i)
+
+Software Pipelining
+~~~~~~~~~~~~~~~~~~~
+
+Software pipelining is a technique used to optimize loops. Typically, this involves writing a prefetch loop and a main loop.
+
+.. code-block:: python
+
+    @cute.jit
+    def example():
+        ...
+        # build a circular buffer
+        buffer = ...
+
+        # prefetch loop
+        for i in range(prefetch_stages):
+            cute.copy(atom, gmem[i], buffer[i], ...)
+
+        # main loop
+        for i in range(bound):
+            if i + prefetch_stages < bound:
+                cute.copy(atom, gmem[i + prefetch_stages], buffer[(i + prefetch_stages) % total_stages], ...)
+
+            use(buffer[i % total_stages])
+
+        ...
+
+This can be tedious to write and tune. |DSL| provides a loop attribute to ask the compiler to do this.
+
+.. code-block:: python
+
+    @cute.jit
+    def example():
+        ...
+        # build a circular buffer and an mbarrier for the TMA copy
+        buffer = ...
+        mbar_ptr = ...
+
+        for i in cutlass.range(bound, prefetch_stages=prefetch_stages):
+            # Compiler automatically handles the pipelining:
+            # - Generates prefetch loop for initial stages
+            # - In main loop, prefetches future data while using current data
+            cute.copy(tma_atom, gmem[i], buffer[i % total_stages],
+                      tma_bar_ptr=mbar_ptr)
+            # ... wait on the mbarrier the TMA copy signals ...
+            use(buffer[i % total_stages])  # Uses data from previous iterations
+
+        ...
+
+Compiler will automatically generate the prefetch loop with `prefetch_stages` iterations and a corresponding main loop.
+
+.. note::
+
+   The compiler recognizes two split points. A TMA bulk copy: at least one
+   ``cute.copy(tma_atom, ..., tma_bar_ptr=...)`` paired with an mbarrier
+   wait on the same barrier. Or a cp.async group: copies with a cp.async
+   atom followed by ``cute.arch.cp_async_commit_group()`` and
+   ``cute.arch.cp_async_wait_group(0)``, in a canonical loop (start 0,
+   step 1) whose circular-buffer slot is indexed as ``i % stages``.
+   Loops with neither split point — or outside these shapes — get a
+   warning ("software pipelining ('prefetch_stages') skipped") and are
+   compiled without pipelining.
+
+This feature is experimental and only supported on sm90 and above.
 
 
 If-Else Statements
@@ -130,6 +202,46 @@ Standard Python ``while`` is supported.
         # ❌ Using a dynamic value with `cutlass.const_expr` is not allowed.
         while cutlass.const_expr(n < dynamic_var):
             n += 1
+
+
+Summary of Control Flow behavior
+---------------------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 30 30
+
+   * - **Control Flow**
+     - **Run time evaluation**
+     - **Compile time evaluation**
+
+   * - if cutlass.const_expr()
+     - ❌
+     - ✅
+
+   * - if pred
+     - ✅
+     - ❌
+
+   * - while cutlass.const_expr()
+     - ❌
+     - ✅
+
+   * - while pred
+     - ✅
+     - ❌
+
+   * - for i in cutlass.range_constexpr()
+     - ❌
+     - ✅
+
+   * - for i in range()
+     - ✅
+     - ❌
+
+   * - for i in cutlass.range() (support advanced unrolling and pipelining)
+     - ✅
+     - ❌
 
 
 Compile-Time Metaprogramming
