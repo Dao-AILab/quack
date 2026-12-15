@@ -3,8 +3,9 @@ import math
 import pytest
 import torch
 
+from quack.epilogue.library import linear
+from quack.gemm_config import GemmConfig
 from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
-from quack.gemm import gemm as quack_gemm
 from quack.gemm_interface import (
     gemm,
     gemm_ref,
@@ -58,7 +59,7 @@ def generate_A_with_gather(total_m, k, device, dtype, gather_A=False):
     return A, A_idx
 
 
-def run_lowlevel_varlen_m_gemm(
+def run_pinned_varlen_m_gemm(
     A,
     B,
     out,
@@ -72,28 +73,21 @@ def run_lowlevel_varlen_m_gemm(
     dynamic_persistent=False,
     use_tma_gather=False,
 ):
-    device_capacity = get_device_capacity(A.device)[0]
-    tile_count_semaphore = (
-        torch.zeros(1, dtype=torch.int32, device=A.device)
-        if dynamic_persistent and device_capacity == 9
-        else None
-    )
-    quack_gemm(
+    gemm(
         A,
-        B,
-        out,
-        C=None,
-        tile_count_semaphore=tile_count_semaphore,
-        tile_M=tile_M,
-        tile_N=tile_N,
-        tile_K=tile_K,
-        cluster_M=cluster_M,
-        cluster_N=1,
-        persistent=True,
-        is_dynamic_persistent=dynamic_persistent,
+        B.mT,
+        out=out,
+        config=GemmConfig(
+            tile_m=tile_M,
+            tile_n=tile_N,
+            cluster_m=cluster_M,
+            pingpong=False,
+            is_dynamic_persistent=dynamic_persistent,
+            tile_k=tile_K,
+            use_tma_gather=use_tma_gather,
+        ),
         cu_seqlens_m=cu_seqlens_m,
         A_idx=A_idx,
-        use_tma_gather=use_tma_gather,
     )
 
 
@@ -131,7 +125,7 @@ def test_gemm_varlen_m_tma_gather_matches_cpasync(
     out_cpasync = torch.empty((total_m, n), device=device, dtype=input_dtype)
     out_tma = torch.empty_like(out_cpasync)
 
-    run_lowlevel_varlen_m_gemm(
+    run_pinned_varlen_m_gemm(
         A,
         B,
         out_cpasync,
@@ -143,7 +137,7 @@ def test_gemm_varlen_m_tma_gather_matches_cpasync(
         dynamic_persistent=dynamic_persistent,
         use_tma_gather=False,
     )
-    run_lowlevel_varlen_m_gemm(
+    run_pinned_varlen_m_gemm(
         A,
         B,
         out_tma,
@@ -189,7 +183,7 @@ def test_gemm_varlen_m_tma_gather_tile_k128(tile_cluster):
     B = torch.randn((num_groups, n, k), device=device, dtype=input_dtype) / math.sqrt(k)
     out_tma = torch.empty((total_m, n), device=device, dtype=input_dtype)
 
-    run_lowlevel_varlen_m_gemm(
+    run_pinned_varlen_m_gemm(
         A,
         B,
         out_tma,
@@ -1004,7 +998,7 @@ def test_gemm_dact_varlen_m_empty(zero_dim):
 
 
 def test_gemm_varlen_m_add_to_output_direct():
-    """Direct quack.gemm.gemm(..., add_to_output=True) with varlen_m (TMA reduce-add + ragged D)."""
+    """Direct linear(..., add_to_output=True) with varlen_m (TMA reduce-add + ragged D)."""
     device = "cuda"
     torch.random.manual_seed(101)
     seqlens = [100, 0, 260, 150]
@@ -1014,17 +1008,13 @@ def test_gemm_varlen_m_add_to_output_direct():
     B = torch.randn((len(seqlens), n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
     D_init = torch.randn((total_m, n), device=device, dtype=torch.bfloat16) * 0.5
     D = D_init.clone()
-    quack_gemm(
+    linear(
         A,
-        B,
-        D,
-        C=None,
-        tile_count_semaphore=None,
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        persistent=True,
+        B.mT,
+        out={"D": D},
+        config=GemmConfig(
+            tile_m=128, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+        ),
         cu_seqlens_m=cu,
         add_to_output=True,
     )
@@ -1068,18 +1058,14 @@ def test_gemm_varlen_m_batch_idx_permute(num_groups, dynamic_scheduler):
 
     # Warm plan must not skip shape validation when a shortened batch_idx_permute is passed.
     if num_groups == 4 and not dynamic_scheduler:
-        with pytest.raises(AssertionError, match="batch_idx_permute"):
-            quack_gemm(
+        with pytest.raises(ValueError, match="batch_idx_permute"):
+            gemm(
                 A,
-                B.mT,
-                out,
-                C=None,
-                tile_count_semaphore=None,
-                tile_M=128,
-                tile_N=128,
-                cluster_M=1,
-                cluster_N=1,
-                persistent=True,
+                B,
+                out=out,
+                config=GemmConfig(
+                    tile_m=128, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+                ),
                 cu_seqlens_m=cu,
                 batch_idx_permute=perm[:-1],
             )
@@ -1115,8 +1101,8 @@ def test_gemm_varlen_m_gather_dynamic_persistent():
 
 
 def test_gemm_varlen_m_call_cache_warm_replay():
-    """_DefaultGemmMod._call_cache must cache varlen calls and replay with fresh pointers/seqlens."""
-    from quack.gemm_interface import _DEFAULT_GEMM_MOD
+    """linear._call_cache must cache varlen calls and replay with fresh pointers/seqlens."""
+    from quack.gemm_interface import linear
 
     device = "cuda"
     torch.random.manual_seed(103)
@@ -1128,11 +1114,11 @@ def test_gemm_varlen_m_call_cache_warm_replay():
     A2 = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
     B2 = torch.randn((2, k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
 
-    _DEFAULT_GEMM_MOD._call_cache.clear()
+    linear._call_cache.clear()
     out1 = gemm(A1, B1, cu_seqlens_m=cu1, tuned=False)
-    assert len(_DEFAULT_GEMM_MOD._call_cache) == 1
+    assert len(linear._call_cache) == 1
     out2 = gemm(A2, B2, cu_seqlens_m=cu2, tuned=False)
-    assert len(_DEFAULT_GEMM_MOD._call_cache) == 1
+    assert len(linear._call_cache) == 1
 
     ref1 = gemm_ref(A1.float(), B1.float(), cu_seqlens_m=cu1)
     pt1 = gemm_ref(A1, B1, cu_seqlens_m=cu1)
@@ -1243,6 +1229,16 @@ def test_gemm_varlen_m_split_k(mode_name, cluster_m):
     ref_add = gemm_add_ref(A.float(), B.float(), C.float(), bias=bias, cu_seqlens_m=cu)
     pt_add = gemm_add_ref(A, B, C, bias=bias, cu_seqlens_m=cu)
     assert (out_add - ref_add).abs().max() < 2 * (pt_add - ref_add).abs().max() + 1e-4
+
+    from dataclasses import replace
+    from quack.epilogue.library import linear
+
+    d = torch.empty_like(out)
+    args = dict(c=C, bias=bias, cu_seqlens_m=cu, out={"D": d})
+    plan = linear.plan(A, B, **args, split_k_mode=mode, config=replace(cfg, split_k=4))
+    assert plan.gemm_plan.split_k == 4
+    plan.run(A, B, **args)
+    assert (d - ref_add).abs().max() < 2 * (pt_add - ref_add).abs().max() + 1e-4
 
 
 @pytest.mark.parametrize("mode_name", ["SERIAL", "PARALLEL"])
@@ -1371,22 +1367,28 @@ def test_gemm_varlen_m_dynamic_semaphore_reuse():
             A = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
             B = torch.randn((L, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
             D = torch.full((total_m, n), float("nan"), device=device, dtype=torch.bfloat16)
-            quack_gemm(
+            plan = linear.plan(
                 A,
-                B,
-                D,
-                C=None,
-                tile_count_semaphore=sem,
-                tile_M=tile_m,
-                tile_N=tile_n,
-                cluster_M=cluster_m,
-                cluster_N=1,
-                pingpong=pingpong,
-                persistent=True,
-                is_dynamic_persistent=True,
+                B.mT,
+                out={"D": D},
+                config=GemmConfig(
+                    tile_m=tile_m,
+                    tile_n=tile_n,
+                    cluster_m=cluster_m,
+                    pingpong=pingpong,
+                    is_dynamic_persistent=True,
+                ),
                 cu_seqlens_m=cu,
                 batch_idx_permute=perm,
                 split_k=split_k,
+            )
+            plan.run(
+                A,
+                B.mT,
+                out={"D": D},
+                cu_seqlens_m=cu,
+                batch_idx_permute=perm,
+                tile_count_semaphore=sem,
             )
             assert sem.item() == 0, f"sem not reset to 0 after repeat {r}: got {sem.item()}"
             if total_m > 0:
@@ -1401,21 +1403,16 @@ def test_gemm_varlen_m_dynamic_semaphore_reuse():
     A_pad = torch.randn((128, 128), device=device, dtype=torch.bfloat16)
     B_pad = torch.randn((3, 128, 128), device=device, dtype=torch.bfloat16)
     D_pad = torch.full((128, 128), float("nan"), device=device, dtype=torch.bfloat16)
-    quack_gemm(
+    plan = linear.plan(
         A_pad,
-        B_pad,
-        D_pad,
-        C=None,
-        tile_count_semaphore=sem,
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        pingpong=False,
-        persistent=True,
-        is_dynamic_persistent=True,
+        B_pad.mT,
+        out={"D": D_pad},
+        config=GemmConfig(
+            tile_m=128, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=True
+        ),
         cu_seqlens_m=cu_zero,
     )
+    plan.run(A_pad, B_pad.mT, out={"D": D_pad}, cu_seqlens_m=cu_zero, tile_count_semaphore=sem)
     assert sem.item() == 0
 
     # 2. 0 < W < P (2 tiles < P persistent clusters) and exact W == P (L=1 -> total_clusters_max == W)
@@ -1443,39 +1440,20 @@ def test_gemm_varlen_m_dynamic_semaphore_reuse():
     B_g = torch.randn((L, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
     D_g = torch.full((total_m, n), float("nan"), device=device, dtype=torch.bfloat16)
     # Warmup compile before capture
-    quack_gemm(
+    plan = linear.plan(
         A_g,
-        B_g,
-        D_g,
-        C=None,
-        tile_count_semaphore=sem,
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        pingpong=True,
-        persistent=True,
-        is_dynamic_persistent=True,
+        B_g.mT,
+        out={"D": D_g},
+        config=GemmConfig(
+            tile_m=128, tile_n=128, cluster_m=1, pingpong=True, is_dynamic_persistent=True
+        ),
         cu_seqlens_m=cu_g,
     )
+    plan.run(A_g, B_g.mT, out={"D": D_g}, cu_seqlens_m=cu_g, tile_count_semaphore=sem)
     assert sem.item() == 0
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        quack_gemm(
-            A_g,
-            B_g,
-            D_g,
-            C=None,
-            tile_count_semaphore=sem,
-            tile_M=128,
-            tile_N=128,
-            cluster_M=1,
-            cluster_N=1,
-            pingpong=True,
-            persistent=True,
-            is_dynamic_persistent=True,
-            cu_seqlens_m=cu_g,
-        )
+        plan.run(A_g, B_g.mT, out={"D": D_g}, cu_seqlens_m=cu_g, tile_count_semaphore=sem)
     for r in range(3):
         A_g.copy_(torch.randn_like(A_g) / math.sqrt(k))
         B_g.copy_(torch.randn_like(B_g) / math.sqrt(k))

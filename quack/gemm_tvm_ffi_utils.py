@@ -22,7 +22,7 @@ def resolve_blockscaled_formats(bs_format_a, bs_format_b):
     """Resolve a blockscaled GEMM's per-operand format names into descriptors,
     checking presence and hardware pair legality. Single owner of this step for
     both the gemm_interface path and direct kernel-layer callers
-    (quack.gemm.gemm / epilogue-mod .gemm)."""
+    (quack.gemm._gemm / EpiMod._gemm)."""
     if bs_format_a is None or bs_format_b is None:
         raise ValueError(
             "blockscaled GEMM requires bs_format_a and bs_format_b (BlockScaledFormat "
@@ -379,7 +379,7 @@ def make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len):
 #    stream-correct design for free (the caching allocator is stream-aware).
 #  * Every dispatch entry point shares GemmEpiPlan / _compile_gemm_epi /
 #    run_gemm_epi_plan in quack.gemm_runtime.host; interface-level caches
-#    (_DefaultGemmMod._call_cache, EpiMod._call_cache, EpiPlan) compose over GemmEpiPlan.
+#    (EpiMod._call_cache, EpiPlan) compose over GemmEpiPlan.
 # ---------------------------------------------------------------------------
 
 

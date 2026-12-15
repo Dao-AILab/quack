@@ -160,7 +160,7 @@ def _stated_layout(op, key):
     return op.host_layout(key) if owner("host_layout") is owner("host_fake_arg") else None
 
 
-def _gemm_launch_slots(plan, field_to_caller: dict) -> Optional[tuple]:
+def _gemm_launch_slots(plan) -> Optional[tuple]:
     """How a plan's epilogue and scheduler arguments are fed by a launcher that binds
     arguments without the Python host (``quack.dispatch``):
     ``(epi_slots, sched_static)``, or None for a plan such a launcher cannot serve.
@@ -202,7 +202,6 @@ def _gemm_launch_slots(plan, field_to_caller: dict) -> Optional[tuple]:
                 continue
             conv, op_key = call_op_map[fname]
             op_obj = ops_by_field.get(fname)
-            caller_name = field_to_caller.get(fname, fname)
             if isinstance(op_obj, Scalar):
                 # Only Scalar's built-in conversion is reproduced by a scalar slot.
                 if type(op_obj).host_call_arg is not Scalar.host_call_arg:
@@ -215,11 +214,11 @@ def _gemm_launch_slots(plan, field_to_caller: dict) -> Optional[tuple]:
                     default_val = _to_plain_const(
                         getattr(op_obj, "neutral", 0 if is_int_dt else 0.0)
                     )
-                    slots.append(("int" if is_int_dt else "float", caller_name, default_val))
+                    slots.append(("int" if is_int_dt else "float", fname, default_val))
                 else:
                     return None
             elif conv is None and (layout := _stated_layout(op_obj, op_key)) is not None:
-                slots.append(("tensor", caller_name, *layout))
+                slots.append(("tensor", fname, *layout))
             else:
                 return None
         epi_slots = tuple(slots)
@@ -918,7 +917,7 @@ def _gemm_epi_n_resolve(k):
 
     m = _parse_meta(k.meta)
     mod = _resolve(k.digest, m["locator"])
-    build_plan = getattr(mod, "_build_launch_plan", None)
+    build_plan = getattr(mod, "plan", None)
     out_names, sink_names = tuple(m["out_names"]), tuple(m["sink_names"])
     outs_order = (*(("D",) if m["store_d"] else ()), *out_names, *sink_names)
     if (
@@ -1031,30 +1030,27 @@ def _gemm_epi_n_resolve(k):
                 if eff_sk != 1:
                     return BODY
             else:
-                default_cfg_fn = getattr(mod, "_default_launch_config", None)
                 lead = output_shape(A_s, B_s, cu_s)[:-1]
-                cfg = (
-                    default_cfg_fn(A_s, B_s, C_s, epi, varlen, cap)
-                    if default_cfg_fn is not None
-                    else select_valid_config(
-                        mod,
-                        dev,
-                        lead[-1],
-                        B_s.shape[-1],
-                        (),
-                        A=A_s,
-                        B=B_s,
-                        varlen_m=varlen,
-                        lead=lead,
-                        num_seqs=cu.size(0) - 1 if varlen else None,
-                        operands=epi,
-                        device_capacity=cap,
-                    )
+                cfg = select_valid_config(
+                    mod,
+                    dev,
+                    lead[-1],
+                    B_s.shape[-1],
+                    A=A_s,
+                    B=B_s,
+                    varlen_m=varlen,
+                    lead=lead,
+                    num_seqs=cu.size(0) - 1 if varlen else None,
+                    operands=epi,
+                    device_capacity=cap,
+                    pure_linear=C_s is None
+                    and epi.get("bias") is None
+                    and epi.get("col_bias") is None,
                 )
         split_k = m.get("split_k", 1)
         if (cfg.split_k if split_k is None else split_k) != 1 or (cfg.swap_ab and varlen):
             return BODY
-        if (dyn_sched or cfg.is_dynamic_persistent) and cap <= 9:
+        if cfg.dynamic(dyn_sched) and cap <= 9:
             return BODY
 
         # Plan the stand-in call. A dynamic M is planned at a size no exact extent of the
@@ -1068,20 +1064,25 @@ def _gemm_epi_n_resolve(k):
             m_plan = A.size(-2)
         A_s, B_s, C_s, D_s, cu_s, epi, epi_out = stand_ins(m_plan)
         try:
-            plan, field_to_caller = build_plan(
+            tile_outs = {name: epi_out[name] for name in out_names}
+            if D_s is not None:
+                tile_outs["D"] = D_s
+            plan = build_plan(
                 A_s,
                 B_s,
-                D_s,
-                C_s,
-                cfg=cfg,
-                epi_args={**epi, **epi_out},
+                c=C_s,
+                out=tile_outs,
+                config=cfg,
+                split_k=1,
                 cu_seqlens_m=cu_s,
                 dynamic_scheduler=dyn_sched,
-            )
+                **epi,
+                **{name: epi_out[name] for name in sink_names},
+            ).gemm_plan
         except ValueError:
             return BODY  # not a valid call: the body reports it, with the real tensors
     epi_keys = {**operands, **epi_outs}
-    slots = _gemm_launch_slots(plan, field_to_caller)
+    slots = _gemm_launch_slots(plan)
     if slots is None:
         return BODY
     epi_slots, sched_static = slots
@@ -1178,7 +1179,7 @@ def _gemm_native_ports(
     Reads only static call structure (ranks, dtypes, which operands exist, what they
     mean) -- never strides or pointers, which the key captures at run time.
     """
-    if getattr(mod, "_build_launch_plan", None) is None:
+    if getattr(mod, "plan", None) is None:
         return None
     varlen = cu_seqlens_m is not None
     if mod.mode != "element" or A.dtype not in _GEMM_NATIVE_DTYPES or B.dtype != A.dtype:

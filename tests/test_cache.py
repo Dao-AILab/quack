@@ -379,12 +379,13 @@ def test_gemm_compile_key_has_one_spelling(monkeypatch):
     the RoundingMode enum from eager callers and as a plain int from the
     torch custom op. The two are equal, so they share an in-memory entry, but
     they pickle differently: the same kernel was compiled and stored twice."""
-    import pickle
+    from quack.cache.jit import _key_to_hash
 
     import pytest
     import torch
 
-    import quack.gemm as G
+    from quack.epilogue.library import linear
+    from quack.gemm_config import GemmConfig
     import quack.gemm_runtime.host as host
     from quack.rounding import RoundingMode
 
@@ -401,23 +402,25 @@ def test_gemm_compile_key_has_one_spelling(monkeypatch):
         keys = []
 
         def spy(*args, **kwargs):
-            keys.append(pickle.dumps((args, kwargs)))
+            keys.append(_key_to_hash((args, tuple(sorted(kwargs.items())))))
             raise _Seen  # the key is all we need: no compile, no launch
 
         monkeypatch.setattr(host, "_compile_gemm_epi", spy)
         for mode in pair:
-            monkeypatch.setattr(G, "_gemm_plan_cache", {})
+            monkeypatch.setattr(linear, "_plan_cache", {})
+            monkeypatch.setattr(linear, "_call_cache", {})
             with pytest.raises(_Seen):
-                G.gemm(
+                linear(
                     A,
-                    B,
-                    D,
-                    None,
-                    None,
-                    tile_M=128,
-                    tile_N=128,
-                    cluster_M=1,
-                    cluster_N=1,
+                    B.mT,
+                    out={"D": D},
+                    config=GemmConfig(
+                        tile_m=128,
+                        tile_n=128,
+                        cluster_m=1,
+                        pingpong=False,
+                        is_dynamic_persistent=False,
+                    ),
                     rounding_mode=mode,
                 )
         assert keys[0] == keys[1]

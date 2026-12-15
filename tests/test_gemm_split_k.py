@@ -5,8 +5,9 @@
 import pytest
 import torch
 
+from quack.epilogue.library import linear
+from quack.gemm_config import GemmConfig
 from quack.cute_dsl_utils import get_device_capacity
-from quack.gemm import gemm as quack_gemm
 from quack.gemm_interface import SplitKMode, gemm, gemm_add, gemm_add_inplace, gemm_ref
 
 pytestmark = pytest.mark.skipif(
@@ -70,30 +71,23 @@ def test_gemm_split_k_schedulers(split_k_mode, persistent, dynamic_persistent):
     m, n, k, L, split_k = 256, 512, 8192, 2, 4
     A, B = _make_inputs(m, n, k, L, torch.bfloat16)
     D = torch.empty((L, m, n), dtype=torch.bfloat16, device="cuda")
-    tile_count_semaphore = (
-        torch.zeros(1, dtype=torch.int32, device="cuda")
-        if dynamic_persistent and device_capacity == 9
-        else None
-    )
 
     def run(out):
-        quack_gemm(
+        gemm(
             A,
-            B.mT,  # quack.gemm takes B as (L, N, K)
-            out,
-            None,
-            tile_count_semaphore,
-            tile_M=128,
-            tile_N=128,
-            cluster_M=1,
-            cluster_N=1,
-            persistent=persistent,
-            is_dynamic_persistent=dynamic_persistent,
+            B,
+            out=out,
+            config=GemmConfig(
+                tile_m=128,
+                tile_n=128,
+                cluster_m=1,
+                pingpong=False,
+                is_dynamic_persistent=dynamic_persistent,
+                persistent=persistent,
+            ),
             split_k=split_k,
             split_k_mode=split_k_mode,
         )
-        if tile_count_semaphore is not None:
-            tile_count_semaphore.zero_()
         return out
 
     run(D)
@@ -220,35 +214,29 @@ def test_gemm_split_k_config_autotuner_surface(monkeypatch):
     from dataclasses import replace
 
     from quack.autotuner import AutotuneConfig
-    from quack.gemm_interface import (
-        _DEFAULT_GEMM_MOD,
-        default_config,
-        gemm_tuned,
-        prune_invalid_gemm_configs,
-    )
+    from quack.gemm_interface import default_config, linear
+    from quack.gemm_runtime.autotune import _get_tuner, _prune_for_mod
 
     m, n, k = 256, 512, 16384
     A, B = _make_inputs(m, n, k, None, torch.bfloat16)
     out_ref = gemm_ref(A.float(), B.float())
     cfg = replace(default_config(A.device), split_k=4)
-    monkeypatch.setattr(gemm_tuned, "configs", [AutotuneConfig(config=cfg)])
+    tuner = _get_tuner(linear, (), A.device)
+    monkeypatch.setattr(tuner, "cache", {})
+    monkeypatch.setattr(tuner, "configs", [AutotuneConfig(config=cfg)])
 
     def run(split_k):
         out = torch.full((m, n), 42.0, dtype=torch.bfloat16, device="cuda")
         # A trace-time caller only asks for the decision. It must agree with
         # the real launch below without writing the synthetic output.
-        picked = _DEFAULT_GEMM_MOD._autotune_synthetic(
-            A, B, out, None, epi_args={}, split_k=split_k
-        )
+        picked = linear._autotune_synthetic(A, B, out, None, epi_args={}, split_k=split_k)
         torch.testing.assert_close(out, torch.full_like(out, 42))
-        resolved_config, resolved_split_k, _, dispatch_plan = gemm_tuned.fn(
-            A, B, out, config=cfg, split_k=split_k
-        )
-        assert picked == (resolved_config, resolved_split_k)
+        plan = linear.plan(A, B, out={"D": out}, config=cfg, split_k=split_k)
+        assert picked == (plan.config, plan.gemm_plan.split_k)
+        plan.run(A, B, out={"D": out})
         _assert_close_double_baseline(out, out_ref, A @ B, mult=2)
-        assert resolved_config == cfg
-        assert dispatch_plan.split_k == resolved_split_k
-        return resolved_split_k
+        assert plan.config == cfg
+        return plan.gemm_plan.split_k
 
     assert run(split_k=1) == 1
     assert run(split_k=None) == 4, "config.split_k not honored"
@@ -256,12 +244,22 @@ def test_gemm_split_k_config_autotuner_surface(monkeypatch):
 
     # Prune-hook expansion: split_k=None on a starved shape adds split-k variants...
     base = [AutotuneConfig(config=default_config(A.device))]
-    expanded = prune_invalid_gemm_configs(base, {"A": A, "B": B, "split_k": None})
+    expanded = _prune_for_mod(linear, None, base, {"A": A, "B": B, "D": out_ref, "split_k": None})
     assert any(c.kwargs["config"].split_k > 1 for c in expanded), "no split-k variants expanded"
+    # The separate reducer can't store packed FP4. Automatic tuning must
+    # retain the unsplit tile instead of launching an invalid trial.
+    packed = torch.empty((m, n // 2), dtype=torch.float4_e2m1fn_x2, device=A.device)
+    staged = _prune_for_mod(
+        linear,
+        None,
+        base,
+        {"A": A, "B": B, "D": packed, "split_k": None, "split_k_mode": SplitKMode.SEPARATE},
+    )
+    assert staged == base
     # ...but a forced factor (or an unexposed knob) expands nothing.
-    forced = prune_invalid_gemm_configs(base, {"A": A, "B": B, "split_k": 2})
+    forced = _prune_for_mod(linear, None, base, {"A": A, "B": B, "D": out_ref, "split_k": 2})
     assert all(c.kwargs["config"].split_k == 1 for c in forced)
-    no_knob = prune_invalid_gemm_configs(base, {"A": A, "B": B})
+    no_knob = _prune_for_mod(linear, None, base, {"A": A, "B": B, "D": out_ref})
     assert all(c.kwargs["config"].split_k == 1 for c in no_knob)
 
 
@@ -498,21 +496,18 @@ def test_gemm_split_k_full_linear_epilogue(split_k_mode):
     D_base = torch.empty(L, m, n, dtype=torch.bfloat16, device="cuda")
 
     def run(out, **kw):
-        quack_gemm(
+        linear(
             A,
-            B.mT,  # quack.gemm takes B as (L, N, K)
-            out,
-            C,
-            None,
-            tile_M=128,
-            tile_N=128,
-            cluster_M=1,
-            cluster_N=1,
-            persistent=True,
+            B,
+            out={"D": out},
+            config=GemmConfig(
+                tile_m=128, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+            ),
             alpha=alpha,
             beta=beta,
-            rowvec_bias=rowvec,
-            colvec_bias=colvec,
+            bias=rowvec,
+            col_bias=colvec,
+            c=C,
             **kw,
         )
         return out
@@ -554,21 +549,18 @@ def test_gemm_split_k_m_major_out_with_epilogue(split_k_mode):
     base = torch.empty(L, n, m, dtype=torch.bfloat16, device="cuda").mT
 
     def run(out, **kw):
-        quack_gemm(
+        linear(
             A,
-            B.mT,
-            out,
-            C,
-            None,
-            tile_M=128,
-            tile_N=128,
-            cluster_M=1,
-            cluster_N=1,
-            persistent=True,
+            B,
+            out={"D": out},
+            config=GemmConfig(
+                tile_m=128, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+            ),
             alpha=0.5,
             beta=2.0,
-            rowvec_bias=rowvec,
-            colvec_bias=colvec,
+            bias=rowvec,
+            col_bias=colvec,
+            c=C,
             **kw,
         )
         return out
@@ -669,17 +661,13 @@ def test_gemm_split_k_odd_epi_subtile_count():
     D_base = torch.empty(L, m, n, dtype=torch.bfloat16, device="cuda")
 
     def run(out, **kw):
-        quack_gemm(
+        gemm(
             A,
-            B.mT,
-            out,
-            None,
-            None,
-            tile_M=128,
-            tile_N=224,
-            cluster_M=1,
-            cluster_N=1,
-            persistent=True,
+            B,
+            out=out,
+            config=GemmConfig(
+                tile_m=128, tile_n=224, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+            ),
             **kw,
         )
         return out

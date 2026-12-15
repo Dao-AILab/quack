@@ -4,7 +4,7 @@ contract (quack.epilogue.frontend) on top of the EpiOp library (quack.epilogue.o
 
 Each entry is a plain function over the accumulator plus declared resources;
 kernels are minted/cached per (fn source, op config, tensor metadata). Pass
-tensors via ``mod.gemm(A, B, D, C, epi_args={...}, tile_M=..., ...)``.
+tensors via ``mod(A, B, c=C, out={"D": D}, config=cfg, **operands)``.
 
 Sections:
   * packed-polymorphic math helpers (pexp) — raw cute.math fns are not
@@ -80,12 +80,6 @@ def scaled_mm(acc, sa=ColVec(), sb=RowVec()):
     if sb is not None:
         acc = acc * sb
     return {"D": acc}
-
-
-@gemm_epilogue()
-def linear_epi(acc, c, alpha, beta, bias_n, bias_m):
-    """The default (linear) epilogue as a mod: alpha*acc + beta*C + rowvec + colvec."""
-    return {"D": acc * alpha + c * beta + bias_n + bias_m}
 
 
 def make_act_mod(fn):
@@ -284,7 +278,7 @@ def norm_swiglu_mod(acc, rstd, bias):
 def identity_epi(acc):
     """Plain GEMM through the mod path. D's dtype is free, so this is the
     fp32-output wgrad building block: dW(n,k) = dout^T @ x runs as
-    ``identity_epi.gemm(dout.mT, x.mT, dW_f32)`` — A arrives M'-major and B
+    ``identity_epi(dout.mT, x, out={"D": dW_f32})`` — A arrives M'-major and B
     N'-major (both views, no copies) and the epilogue writes the f32
     accumulator directly (bf16 matmuls can't emit fp32 through torch)."""
     return {"D": acc}
@@ -677,26 +671,6 @@ def linear(
     return {"D": linear_value(acc, c, alpha, beta, bias, col_bias)}
 
 
-def _make_linear_d_mod(sr: bool):
-    def linear_d_epi(
-        acc,
-        alpha=Scalar(neutral=1.0),
-        c=Tile(),
-        mRowVecBroadcast=RowVec(),
-        mColVecBroadcast=ColVec(),
-    ):
-        x = acc * alpha if alpha is not None else acc
-        if c is not None:
-            x = x + c
-        if mRowVecBroadcast is not None:
-            x = x + mRowVecBroadcast
-        if mColVecBroadcast is not None:
-            x = x + mColVecBroadcast
-        return {"D": x}
-
-    return gemm_epilogue(extra_ops=_SR_OPS if sr else ())(linear_d_epi)
-
-
 def _make_norm_act_mod(activation, gated: bool, sr: bool):
     act = (gate_fn_map if gated else act_fn_map)[activation]
     if gated:
@@ -932,11 +906,6 @@ def _make_dact_dbias_mod(activation):
 # Pre-register every factory variant as a module global at import time (see
 # _register_global_mod): _module_locator() resolves each mod by import path
 # across processes / async-compile workers without tracing @lru_cache under Dynamo.
-_LINEAR_D_MODS = {
-    sr: _register_global_mod(f"_mod_linear_d_sr{int(sr)}", _make_linear_d_mod(sr))
-    for sr in (False, True)
-}
-
 _LINEAR_ACT_MODS = {
     (act_k, False, sr): _register_global_mod(
         f"_mod_linear_act_{_slug(act_k)}_sr{int(sr)}", _make_linear_act_mod(act_k, False, sr)
@@ -1029,21 +998,7 @@ _DACT_DBIAS_MODS = {
 }
 
 
-def linear_d_mod(*, sr=False):
-    """D-writing linear epilogue (alpha, residual C, rowvec/colvec bias, SR)."""
-    return _LINEAR_D_MODS[bool(sr)]
-
-
-def linear_act_mod(
-    activation,
-    *,
-    gated=False,
-    has_c=False,
-    has_rowvec=False,
-    has_colvec=False,
-    sr=False,
-    has_alpha=False,
-):
+def linear_act_mod(activation, *, gated=False, sr=False):
     """gemm_act/gemm_gated as a mod: D = alpha * acc (+ C + rowvec + colvec),
     aux = act(D). Math order matches apply_linear_epilogue: alpha scales the
     accumulator only (before C / rowvec / colvec), so ``act(alpha * A @ B)``
@@ -1052,16 +1007,7 @@ def linear_act_mod(
     return _LINEAR_ACT_MODS[(activation, bool(gated), bool(sr))]
 
 
-def norm_act_mod(
-    activation,
-    *,
-    gated=False,
-    has_c=False,
-    has_rowvec=False,
-    has_colvec=False,
-    sr=False,
-    has_alpha=False,
-):
+def norm_act_mod(activation, *, gated=False, sr=False):
     """gemm_norm_act as a mod: x = (alpha * acc + C) * colvec * rowvec; D = x,
     aux = act(x). Scale order: colvec then rowvec. ``alpha`` scales the
     accumulator ONLY (before C and the norm scales) — it exists to carry NVFP4
@@ -1070,7 +1016,7 @@ def norm_act_mod(
     return _NORM_ACT_MODS[(activation, bool(gated), bool(sr))]
 
 
-def dact_mod(activation, *, has_scale=False, has_reduce=False):
+def dact_mod(activation, *, has_reduce=False):
     """gemm_dact as a mod: c is the preact, acc is dout; D = dx, aux = act(c).
     Scale multiplies dout (dact is linear in it) and the postact; reduce
     accumulates postact * unscaled dout, matching dgated_mod. Optional
@@ -1078,7 +1024,7 @@ def dact_mod(activation, *, has_scale=False, has_reduce=False):
     return _DACT_MODS[(activation, bool(has_reduce))]
 
 
-def dgated_mod(activation, *, has_scale=False, has_reduce=False):
+def dgated_mod(activation, *, has_reduce=False):
     """gemm_dgated as a mod: acc = dout (per pair), c = packed (x, y) preact.
     Reduce accumulates postact * unscaled dout; postact is scaled after.
     Optional mColVecBroadcast compiles out via its default port marker."""
@@ -1117,7 +1063,7 @@ rstd_swiglu_preact_epi = _RSTD_GATED_PREACT_MODS["swiglu"]
 dswiglu_rstd_preact_mod = _DGATED_RSTD_PREACT_MODS["swiglu"]
 
 
-def sq_reduce_mod(*, has_c=False, has_rowvec=False, has_aux=False, has_alpha=False):
+def sq_reduce_mod(*, has_aux=False):
     """gemm_rms's sq-reduce as a mod: x = alpha * acc (+ C); reduce[m] +=
     sum_n x^2 (before the rowvec scale); optional aux = x; D = x * rowvec.
     ``alpha`` scales the accumulator ONLY (NVFP4 per-tensor dequant scales);

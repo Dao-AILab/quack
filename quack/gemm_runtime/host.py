@@ -34,6 +34,7 @@ from quack.compile_utils import div_for_dtype, make_fake_tensor
 from quack.cute_dsl_utils import get_max_active_clusters, torch2cute_dtype_map
 from quack.gemm_config import SplitKMode, cta_tile_shape_m
 from quack.epilogue.ops import EpiOp, TileLoad, TileStore, VecLoad
+from quack.rounding import RoundingMode
 from quack.split_k_reduce import split_k_reduce
 from quack.gemm_tvm_ffi_utils import (
     compile_gemm_kernel,
@@ -208,11 +209,9 @@ def _staged_split_k_workspace(D: torch.Tensor, split_k: int) -> torch.Tensor:
         ].mT
 
 
-def _interleave_concat_epi(t: torch.Tensor, is_vec: bool = False) -> torch.Tensor:
-    if is_vec:
-        half = t.shape[-1] // 2
-        return t.unflatten(-1, (2, half)).transpose(-2, -1).flatten(-2, -1)
-    dim = -2 if t.stride(-1) == 1 else -1
+def interleave_concat(t: torch.Tensor, *, is_vec: bool = False) -> torch.Tensor:
+    """Interleave halves along the non-contiguous matrix axis or the vector axis."""
+    dim = -1 if is_vec or t.stride(-1) != 1 else -2
     return t.unflatten(dim, (2, t.shape[dim] // 2)).transpose(dim - 1, dim).flatten(dim - 1, dim)
 
 
@@ -247,11 +246,11 @@ def _reduce_staged_split_k(
         # skipping the round-trip when both C and out are [first; second] along the same axis.
         same_c_out = out_concat and "C" in concat_layout and c_nc_dim == d_nc_dim
         if "C" in concat_layout and c_v is not None and not same_c_out:
-            c_v = _interleave_concat_epi(c_v, is_vec=False)
-        if "mRowVecBroadcast" in concat_layout and rowvec_v is not None:
-            rowvec_v = _interleave_concat_epi(rowvec_v, is_vec=True)
-        if "mColVecBroadcast" in concat_layout and colvec_v is not None:
-            colvec_v = _interleave_concat_epi(colvec_v, is_vec=True)
+            c_v = interleave_concat(c_v, is_vec=False)
+        if "bias" in concat_layout and rowvec_v is not None:
+            rowvec_v = interleave_concat(rowvec_v, is_vec=True)
+        if "col_bias" in concat_layout and colvec_v is not None:
+            colvec_v = interleave_concat(colvec_v, is_vec=True)
         # 2. When "out" is in concat_layout, the GEMM wrote ws in [first; second]
         # order along d_nc_dim, so de-interleave epilogue inputs along d_nc_dim to match.
         if out_concat:
@@ -388,7 +387,12 @@ def _compile_gemm_epi(
             # D is the f32 partials workspace; its batch extent is l * split_k,
             # not l, so it needs its own symbolic batch dim.
             mD = fake_batched(
-                d_dtype, m, n, cute.sym_int(), 1 if d_major == "n" else 0, 128 // d_dtype.width
+                d_dtype,
+                n if swap_ab else m,
+                m if swap_ab else n,
+                cute.sym_int(),
+                int((d_major == "n") != swap_ab),
+                128 // d_dtype.width,
             )
         if transform_mod is not None and transform_mod.needs_operands:
             assert not (varlen_m or varlen_k or gather_A or batched or swap_ab or concat_layout), (
@@ -848,34 +852,25 @@ def build_gemm_epi_plan(
     staged_add_to_output = False
     staged_concat_layout = ()
     if staged_split_k:
-        assert (
-            batched
-            and D is not None
-            and D.ndim == 3
-            and D.dtype != torch.float4_e2m1fn_x2
-            and not swap_ab
-            and packed_cd is None
-            and owned_fmt is None
-        ), "SplitKMode.SEPARATE requires a 3-D non-swapped non-packed dense GEMM"
+        assert D is not None and D.dtype != torch.float4_e2m1fn_x2
+        assert packed_cd is None and owned_fmt is None and minted_by is not None
         # SEPARATE split-K routes every epi operand (alpha, beta*C, bias,
         # add_to_output) to the reduce kernel; the GEMM itself writes raw f32
         # partials into a per-call workspace with D's majorness.
+        staged_add_to_output = GemmCls.EpilogueArguments.add_to_output
+        mod, _ = minted_by
+        mint_key = ((), device_capacity[0], False, False, (), RoundingMode.RN, (), False)
+        GemmCls = mod._mint(*mint_key)
+        minted_by = (mod, mint_key)
         d_dtype = Float32
         c_dtype, c_major = None, None
         epi_keys = ()
         if resolved_concat:
-            epi_concat_keys = {"C", "mRowVecBroadcast", "mColVecBroadcast"}
+            epi_concat_keys = {"C", "bias", "col_bias"}
             staged_concat_layout = tuple(
                 k for k, _ in resolved_concat if k in epi_concat_keys or k == "out"
             )
             resolved_concat = tuple((k, m) for k, m in resolved_concat if k not in epi_concat_keys)
-        if post_init_attrs:
-            staged_add_to_output = any(
-                attr == "add_to_output" and bool(val) for attr, val in post_init_attrs
-            )
-            post_init_attrs = tuple(
-                (attr, val) for attr, val in post_init_attrs if attr != "add_to_output"
-            )
     else:
         overrides = epi_key_overrides or {}
         epi_keys = []
@@ -1088,6 +1083,13 @@ def run_gemm_epi_plan(
     D_gemm, C_gemm = D, C
     staged_ws = None
     if plan.staged_split_k:
+        # Legacy explicit calls translate their ports before entering the
+        # runtime. Never silently discard a bias on a raw plan replay.
+        if epi_values and ("mRowVecBroadcast" in epi_values or "mColVecBroadcast" in epi_values):
+            raise ValueError("use bias/col_bias with logical operands, or use linear.plan()")
+        if D.ndim == 2:
+            D = D.unsqueeze(0)
+            C = C.unsqueeze(0) if C is not None else None
         staged_ws = _staged_split_k_workspace(D, plan.split_k)
         D_gemm, C_gemm = staged_ws, None
 
@@ -1135,8 +1137,8 @@ def run_gemm_epi_plan(
             plan.split_k,
             alpha=1.0 if alpha_v is None else alpha_v,
             beta=1.0 if beta_v is None else beta_v,
-            rowvec_bias=ev.get("mRowVecBroadcast"),
-            colvec_bias=ev.get("mColVecBroadcast"),
+            rowvec_bias=ev.get("bias"),
+            colvec_bias=ev.get("col_bias"),
             add_to_output=plan.staged_add_to_output,
             concat_layout=plan.staged_concat_layout,
         )

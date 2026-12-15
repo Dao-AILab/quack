@@ -1380,7 +1380,6 @@ def test_select_valid_config_small_m_swap(monkeypatch):
             dict(mod=reshaped_out_mod),
             dict(mod=rope_elem_mod),
             dict(mod=extra_colvec_mod),
-            dict(mod=act_mod, b_kn=False),
             dict(mod=act_mod, split_k=2),
             dict(mod=act_mod, packed_out=True),
             dict(mod=None, sfd=True),
@@ -1394,9 +1393,9 @@ def test_select_valid_config_small_m_swap(monkeypatch):
             )
             assert not c_bad.swap_ab, f"expected unswapped for {bad_kwargs}, got {c_bad}"
 
-        # _DEFAULT_GEMM_MOD allows split_k > 1 with swap_ab (host-swap).
+        # linear allows split_k > 1 with swap_ab (trace-time swap).
         c_def_sk = rt_autotune.select_valid_config(
-            gi._DEFAULT_GEMM_MOD,
+            gi.linear,
             a_fp8.device,
             64,
             4096,
@@ -1413,7 +1412,7 @@ def test_select_valid_config_small_m_swap(monkeypatch):
 
         # Bucketed blockscaled fallback (m_bins) also takes small-M swap when bucket <= 64.
         c_buck = rt_autotune.select_valid_config(
-            gi._DEFAULT_GEMM_MOD,
+            gi.linear,
             a_fp8.device,
             16,
             4096,
@@ -1436,7 +1435,7 @@ def test_select_valid_config_small_m_swap(monkeypatch):
         a_sym = torch.empty((sym_m, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
         b_sym = torch.empty((1024, 4096), device="cuda:0", dtype=torch.float8_e4m3fn)
         c_sym = rt_autotune.select_valid_config(
-            gi._DEFAULT_GEMM_MOD, a_sym.device, sym_m, 4096, A=a_sym, B=b_sym, device_capacity=10
+            gi.linear, a_sym.device, sym_m, 4096, A=a_sym, B=b_sym, device_capacity=10
         )
         assert not c_sym.swap_ab
 
@@ -1455,16 +1454,43 @@ def test_default_launch_config_small_m_fp8_swap(monkeypatch):
         A = torch.empty((64, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
         B = torch.empty((1024, 4096), device="cuda:0", dtype=torch.float8_e4m3fn)
         bias = torch.empty((4096,), device="cuda:0", dtype=torch.bfloat16)
-        cfg = gi._DEFAULT_GEMM_MOD._default_launch_config(A, B, None, {"bias": bias}, False, 10)
+        cfg = rt_autotune.select_valid_config(
+            gi.linear,
+            A.device,
+            A.shape[-2],
+            B.shape[-1],
+            A=A,
+            B=B,
+            operands={"bias": bias},
+            device_capacity=10,
+        )
         assert cfg.swap_ab and (cfg.tile_m, cfg.tile_n, cfg.cluster_m) == (128, 32, 1)
         A3 = torch.empty((2, 64, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
         B3 = torch.empty((2, 1024, 4096), device="cuda:0", dtype=torch.float8_e4m3fn)
-        cfg3 = gi._DEFAULT_GEMM_MOD._default_launch_config(A3, B3, None, {}, False, 10)
+        cfg3 = rt_autotune.select_valid_config(
+            gi.linear,
+            A3.device,
+            A3.shape[-2],
+            B3.shape[-1],
+            A=A3,
+            B=B3,
+            operands={},
+            device_capacity=10,
+        )
         assert cfg3.swap_ab and (cfg3.tile_m, cfg3.tile_n, cfg3.cluster_m) == (256, 64, 2)
     # Meta tensors degrade cleanly to non-split tile without a CUDA query.
     Am = torch.empty((64, 1024), device="meta", dtype=torch.float8_e4m3fn)
     Bm = torch.empty((1024, 4096), device="meta", dtype=torch.float8_e4m3fn)
-    cfg_meta = gi._DEFAULT_GEMM_MOD._default_launch_config(Am, Bm, None, {}, False, 10)
+    cfg_meta = rt_autotune.select_valid_config(
+        gi.linear,
+        Am.device,
+        Am.shape[-2],
+        Bm.shape[-1],
+        A=Am,
+        B=Bm,
+        operands={},
+        device_capacity=10,
+    )
     assert cfg_meta.swap_ab and (cfg_meta.tile_m, cfg_meta.tile_n, cfg_meta.cluster_m) == (
         256,
         64,

@@ -60,31 +60,31 @@ def clone_oom(request, monkeypatch):
     return request.param
 
 
-@pytest.mark.parametrize("api", ["gemm_tuned", "gemm_add"])
+@pytest.mark.parametrize("api", ["linear", "gemm"])
 def test_plain_gemm_accumulates_once(small_space, monkeypatch, clone_oom, api):
-    from quack.gemm_interface import _DEFAULT_GEMM_MOD, gemm_add, gemm_tuned
+    from quack.gemm_interface import gemm, linear
 
-    monkeypatch.setattr(_DEFAULT_GEMM_MOD, "_call_cache", {})
-    monkeypatch.setattr(gemm_tuned, "cache", {})
-    monkeypatch.setattr(gemm_tuned, "configs", [AutotuneConfig(config=c) for c in small_space])
+    monkeypatch.setattr(linear, "_call_cache", {})
     a = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
     b = torch.randn_like(a).mT
     storage = torch.randn(256, 272, device="cuda", dtype=torch.float32)
     out = storage[:, 8:-8]
     ref = storage.clone()
     ref[:, 8:-8] += a.float() @ b.float()
-    if api == "gemm_add":
-        # C is out and beta=1 dispatches to add_to_output with no separate C operand.
-        assert gemm_add(a, b, C=out, out=out, tuned=True) is out
-    else:
-        gemm_tuned(a, b, out, C=out)
+    with _expect_fallback(clone_oom):
+        if api == "gemm":
+            # C is out and beta=1 dispatches to add_to_output with no separate C operand.
+            assert gemm(a, b, c=out, out=out, tuned=True) is out
+        else:
+            linear(a, b, c=out, out={"D": out}, tuned=True)
     torch.testing.assert_close(storage, ref, rtol=1e-4, atol=1e-4)
-    (choice,) = gemm_tuned.cache.values()
-    assert (choice is gemm_tuned.fallback) == clone_oom
+    (tuner,) = epi_autotune._MOD_TUNERS.values()
+    assert len(tuner.cache) == 1
+    assert bool(getattr(tuner, "configs_timings", {})) != clone_oom
 
 
 def test_forced_dynamic_scheduler_only_drops_equivalent_tiles(small_space, monkeypatch):
-    from quack.gemm_interface import gemm_tuned, prune_invalid_gemm_configs
+    from quack.gemm_interface import gemm, linear
 
     # Keep one unpaired static tile and one dynamic-only tile. Dropping every
     # static config would lose legal candidates on architectures such as SM90.
@@ -95,25 +95,28 @@ def test_forced_dynamic_scheduler_only_drops_equivalent_tiles(small_space, monke
     a = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16)
     b = torch.randn_like(a).mT
     out = torch.empty_like(a)
-    args = dict(A=a, B=b, b_kn=True)
+    args = dict(A=a, B=b)
     for forced in (False, True):
         expected = configs[1:] if forced else configs
-        assert prune_invalid_gemm_configs(configs, args, dynamic_scheduler=forced) == expected
+        assert (
+            epi_autotune._prune_for_mod(linear, None, configs, args, dynamic_scheduler=forced)
+            == expected
+        )
         mod_configs = epi_autotune._prune_for_mod(
             _tuner_ident_epi, None, configs, args, dynamic_scheduler=forced
         )
         assert mod_configs == expected
 
-    monkeypatch.setattr(gemm_tuned, "cache", {})
-    monkeypatch.setattr(gemm_tuned, "configs", configs)
-    _, _, dyn, _ = gemm_tuned(a, b, out, dynamic_scheduler=True)
-    assert dyn
-    assert set(gemm_tuned.configs_timings) | set(gemm_tuned.early_exits) == set(configs[1:])
+    tuner = epi_autotune._get_tuner(linear, (), a.device)
+    monkeypatch.setattr(tuner, "configs", configs)
+    monkeypatch.setattr(linear, "_call_cache", {})
+    gemm(a, b, out=out, dynamic_scheduler=True, split_k=1)
+    assert set(tuner.configs_timings) | set(tuner.early_exits) == set(configs[1:])
     torch.testing.assert_close(out.float(), a.float() @ b.float(), atol=0.02, rtol=0.01)
 
 
 def test_tuned_mod_gemm_matches_explicit(small_space, clone_oom):
-    """Winner output is bitwise-equal to an explicit mod.gemm at the same
+    """Winner output is bitwise-equal to a public mod call at the same
     config; reduce sink buffers sized worst-case get sliced per config."""
     device = "cuda"
     torch.random.manual_seed(40)
@@ -320,11 +323,7 @@ def test_tuning_oom_reuses_local_plan(kind, small_space, monkeypatch, tmp_path):
     import quack.gemm_interface as gi
     import quack.gemm_runtime.torch_op as top
 
-    monkeypatch.setattr(
-        gi.gemm_tuned, "configs", [at.AutotuneConfig(config=c) for c in small_space]
-    )
-    monkeypatch.setattr(gi.gemm_tuned, "cache", {})
-    monkeypatch.setattr(gi._DEFAULT_GEMM_MOD, "_call_cache", {})
+    monkeypatch.setattr(gi.linear, "_call_cache", {})
     monkeypatch.setattr(_tuner_ident_epi, "_call_cache", {})
     monkeypatch.setattr(top, "_COMPILE_TUNE_CACHE", {})
     monkeypatch.setattr(at, "pick_l2_rotate_count", lambda *a, **kw: 1)
@@ -346,13 +345,12 @@ def test_tuning_oom_reuses_local_plan(kind, small_space, monkeypatch, tmp_path):
             out = gi.gemm(a, b, tuned=True, m_bins=(128, 256) if kind == "bucket" else None)
         torch.testing.assert_close(out.float(), ref, atol=0.01, rtol=0.01)
 
+    with pytest.warns(RuntimeWarning, match="autotuning fell back"):
+        check()
     if kind == "bucket":
-        with pytest.warns(RuntimeWarning, match="autotuning fell back"):
-            check()
         assert top._COMPILE_TUNE_CACHE
     else:
-        check()
-        mod = _tuner_ident_epi if kind == "mod" else gi._DEFAULT_GEMM_MOD
+        mod = _tuner_ident_epi if kind == "mod" else gi.linear
         assert mod._call_cache
     a.mul_(2)
     ref = a.float() @ b.float()
