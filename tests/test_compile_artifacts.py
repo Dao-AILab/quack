@@ -1,6 +1,7 @@
 """CPU probes for the object protocol. The toy compiler exports one multiplier."""
 
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -420,6 +421,72 @@ def test_suppressed_unpicklable_compile_is_reported(objects, monkeypatch):
     with ac.suppress_pool(), pytest.warns(RuntimeWarning, match="cannot prepare object cache"):
         assert _from_callable(lambda: 3)(4) == 12
     assert [f.reason for f in ac.drain_fallbacks()] == ["unshippable"]
+
+
+@jit.jit_cache
+def _logged_scale(value):
+    with Path("builds").open("a") as log:
+        print(os.getpid(), value, file=log)
+    return Scale(value)
+
+
+def _check_incompatible_forkserver():
+    jit._load = lambda p: Scale(int(p.read_text()))
+    pool = ac.activate(1)
+    try:
+        assert _logged_scale(3)(7) == 21
+        assert _logged_scale(5)(7) == 35
+        pid = os.getpid()
+        builds = Path("builds").read_text().splitlines()
+        assert builds == [f"{pid} 3", f"{pid} 5"], builds
+        assert pool.n_submitted == 1  # Don't retry an incompatible pool on the next key.
+        fallbacks = ac.drain_fallbacks()
+        assert len(fallbacks) == 2
+        assert all("incompatible compile environment" in f.detail for f in fallbacks), fallbacks
+    finally:
+        ac.deactivate()
+
+
+@pytest.mark.long_running
+def test_prestarted_incompatible_forkserver(tmp_path):
+    """A server that already imported another checkout must decline before compiling (#225)."""
+    from multiprocessing import get_all_start_methods
+
+    if "forkserver" not in get_all_start_methods():
+        pytest.skip("requires forkserver")
+
+    package = Path(cache.__file__).resolve().parents[1]
+    shutil.copytree(package, tmp_path / "quack", ignore=shutil.ignore_patterns("__pycache__"))
+    (tmp_path / "quack" / "foreign.py").touch()  # Different source fingerprint, same worker API.
+    code = textwrap.dedent("""
+        import sys
+        from multiprocessing import forkserver
+
+        # Start with the foreign checkout first on both sys.path and PYTHONPATH,
+        # regardless of whether this CPython forwards sys.path to the server.
+        forkserver.set_forkserver_preload(["quack.cache"])
+        forkserver.ensure_running()
+        sys.path.insert(0, sys.argv[1])
+        from test_compile_artifacts import _check_incompatible_forkserver
+        _check_incompatible_forkserver()
+    """)
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join(
+            filter(None, [str(tmp_path), str(Path(__file__).parent), os.getenv("PYTHONPATH")])
+        ),
+        CUDA_VISIBLE_DEVICES="",
+        QUACK_ASYNC_COMPILE_START="forkserver",
+        QUACK_CACHE_ENABLED="1",
+        QUACK_CACHE_DIR=str(tmp_path / "objects"),
+    )
+    subprocess.run(
+        [sys.executable, "-c", code, str(package.parent)],
+        cwd=tmp_path,
+        env=env,
+        check=True,
+        timeout=180,
+    )
 
 
 @pytest.mark.long_running
