@@ -408,13 +408,30 @@ def test_blockscaled_gemm_act_bias_no_preact():
     assert rel < 1e-2, f"bias+relu: rel_err={rel}"
 
 
-@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4"])
+def _backward_operands(fmt, m, n, k):
+    if fmt != "nvfp4_scaled":
+        return _quantized_operands(fmt, m, n, k, batched=False)
+    # Scales multiply dout, including its contribution to the reduction, but
+    # never the saved preactivation or the returned postactivation.
+    torch.manual_seed(0)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16)
+    a = BlockScaledOperand.quantize(
+        x, "nvfp4", per_tensor_scale=nvfp4_per_tensor_scale(x.float().abs().amax())
+    )
+    b = BlockScaledOperand.quantize(
+        w, "nvfp4", per_tensor_scale=nvfp4_per_tensor_scale(w.float().abs().amax())
+    )
+    return a, b.mT
+
+
+@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4", "nvfp4_scaled"])
 @pytest.mark.parametrize("activation", ["relu", "gelu_tanh_approx"])
 def test_blockscaled_gemm_dact(fmt, activation):
     """gemm_dact with blockscaled A (dout) and B (weight): dout crosses the
     mainloop quantized, PreAct rides the C slot in bf16."""
     m, n, k = 512, 512, 512
-    A, B = _quantized_operands(fmt, m, n, k, batched=False)
+    A, B = _backward_operands(fmt, m, n, k)
     preact = torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
     dout_ref = gemm_blockscaled_ref(A, B, out_dtype=torch.float32)
     dx, postact = gemm_dact(A, B, preact, activation=activation, tuned=False)
@@ -427,7 +444,7 @@ def test_blockscaled_gemm_dact(fmt, activation):
     assert _rel_err(postact, postact_ref) < 1e-2, f"{fmt} {activation}: postact"
 
 
-@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4"])
+@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4", "nvfp4_scaled"])
 @pytest.mark.parametrize("scale_reduce", [False, True])
 def test_blockscaled_gemm_dgated(fmt, scale_reduce):
     """gemm_dgated with blockscaled A/B: the packed-C/D epilogue (interleaved
@@ -435,8 +452,9 @@ def test_blockscaled_gemm_dgated(fmt, scale_reduce):
     the colvec scale + reduce sinks."""
     m, n, k = 512, 512, 512
     activation = "swiglu"
-    A, B = _quantized_operands(fmt, m, n, k, batched=False)
-    preact = torch.randn(m, 2 * n, device="cuda", dtype=torch.bfloat16)
+    A, B = _backward_operands(fmt, m, n, k)
+    dtype = torch.float16 if fmt == "nvfp4_scaled" and scale_reduce else torch.bfloat16
+    preact = torch.randn(m, 2 * n, device="cuda", dtype=dtype)
     colvec_scale = torch.randn(m, device="cuda") if scale_reduce else None
     dout_ref = gemm_blockscaled_ref(A, B, out_dtype=torch.float32)
     dx, postact, *rest = gemm_dgated(
@@ -448,6 +466,7 @@ def test_blockscaled_gemm_dgated(fmt, scale_reduce):
         colvec_reduce=scale_reduce,
         tuned=False,
     )
+    assert dx.dtype == preact.dtype
     assert dx.shape == (m, 2 * n) and postact.shape == (m, n)
     gate = preact.float()[..., ::2].requires_grad_(True)
     up = preact.float()[..., 1::2].requires_grad_(True)
