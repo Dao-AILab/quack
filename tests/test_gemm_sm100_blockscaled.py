@@ -1374,6 +1374,14 @@ def test_select_valid_config_small_m_swap(monkeypatch):
             act_mod, a_fp8.device, 64, 6144, A=a_fp8, B=b_fp8, device_capacity=10
         )
         assert c_act.swap_ab and (c_act.tile_m, c_act.tile_n, c_act.cluster_m) == (128, 32, 1)
+        # Omitting optional SF stores is equivalent to an empty binding map,
+        # but binding either the main or auxiliary store must still veto swap.
+        assert rt_autotune.config_valid(c_act, device_capacity=10, mod=act_mod, operands={})
+        sf = torch.empty((1, 1, 1, 32, 4, 4), dtype=torch.float8_e8m0fnu, device=a_fp8.device)
+        for name in ("mSFD", "mSFDCol", "mAuxSFD", "mAuxSFDCol"):
+            assert not rt_autotune.config_valid(
+                c_act, device_capacity=10, mod=act_mod, operands={name: sf}
+            )
         c_act_bs = rt_autotune.select_valid_config(
             act_mod, a_fp8.device, 16, 6144, A=a_fp8, B=b_fp8, blockscaled=True, device_capacity=10
         )

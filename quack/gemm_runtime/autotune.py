@@ -313,10 +313,12 @@ def config_valid(
                         return False
             for op in getattr(mod, "extra_ops", ()):
                 if not op.swap_ab_invariant:
+                    # Without bindings, only required extras veto the swap. An
+                    # active scale store still vetoes it on any epilogue.
                     active = (
                         not op.is_inactive_value(operands.get(op.name))
                         if operands is not None
-                        else not getattr(mod, "is_linear", False)
+                        else not op.optional
                     )
                     if active:
                         return False

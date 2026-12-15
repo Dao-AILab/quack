@@ -175,6 +175,7 @@ class BlockScaleFactorStore(EpiOp):
     """
 
     is_mutated = True
+    optional = True  # No scale buffer means the store compiles out.
 
     def __init__(self, name, direction="row", output="D", norm_const_name="sfd_norm_const"):
         """direction selects the SF vector orientation: "row" = vec contiguous

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from quack.cute_dsl_utils import get_device_capacity
+from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
 from cutlass import BFloat16 as cutlass_bf16
 import torch.nn.functional as F
 from quack.gemm_config import default_config
@@ -34,6 +34,14 @@ pytestmark = pytest.mark.skipif(
     reason="GEMM launch recipes require SM90+; GemmSm80.__call__ is not implemented",
 )
 
+# QUACK_ARCH=120 on an H100 changes dispatch, not the available MMA instructions.
+requires_blockscaled = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or get_device_capacity()[0] not in (10, 11, 12)
+    or get_compile_target_capacity()[0] < 10,
+    reason="blockscaled MMA requires an SM100+ compile target",
+)
+
 
 def _check_dispatch(d, calls, misses=None):
     if misses is not None:
@@ -41,6 +49,7 @@ def _check_dispatch(d, calls, misses=None):
     assert d.get("body", 0) == 0 and d.get("hits", 0) + d.get("misses", 0) == calls, d
 
 
+@requires_blockscaled
 @pytest.mark.parametrize(
     "fmt_a,fmt_b,swap",
     [
@@ -57,8 +66,6 @@ def test_blockscaled_dispatch(fmt_a, fmt_b, swap):
     from quack.blockscaled import BlockScaledOperand
 
     cap = get_device_capacity(torch.device("cuda"))[0]
-    if cap < 10:
-        pytest.skip("blockscaled MMA requires SM100+")
     cfg = GemmConfig(tile_m=128, tile_n=128, cluster_m=1, swap_ab=swap, device_capacity=cap)
     fn = torch.compile(lambda a, b: gemm(a, b, config=cfg), fullgraph=True, dynamic=False)
     op = _gemm_op()
@@ -75,14 +82,13 @@ def test_blockscaled_dispatch(fmt_a, fmt_b, swap):
     _check_dispatch(_delta(op, before), 2)
 
 
+@requires_blockscaled
 def test_blockscaled_varlen_dispatch():
     """The raw mod binds padded A scales and one B scale grid per sequence."""
     import cutlass
     from quack.blockscaled.utils import create_blockscaled_varlen_m_operands
     from quack.epilogue.library import identity_epi
 
-    if get_device_capacity(torch.device("cuda"))[0] < 10:
-        pytest.skip("blockscaled MMA requires SM100+")
     lengths = [96, 160, 64]
     ar, br, a, b, sa, sb, cu = create_blockscaled_varlen_m_operands(
         len(lengths),
@@ -116,6 +122,7 @@ def test_blockscaled_varlen_dispatch():
     _check_dispatch(_delta(_gemm_op(), before), 1)
 
 
+@requires_blockscaled
 def test_blockscaled_bucketed_tuning(monkeypatch, tmp_path):
     """Eager and native calls share one tuning decision per logical K and format pair."""
     from quack.blockscaled import BlockScaledOperand
@@ -123,8 +130,6 @@ def test_blockscaled_bucketed_tuning(monkeypatch, tmp_path):
     from quack.gemm_runtime.torch_op import _COMPILE_TUNE_CACHE
 
     cap = get_device_capacity(torch.device("cuda"))[0]
-    if cap < 10:
-        pytest.skip("blockscaled MMA requires SM100+")
     configs = [
         GemmConfig(tile_n=128, cluster_m=1, swap_ab=swap, device_capacity=cap)
         for swap in (False, True)
