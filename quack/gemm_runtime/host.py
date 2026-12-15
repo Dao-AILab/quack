@@ -91,6 +91,39 @@ def _ops_by_name(GemmCls):
     return {op.name: op for op in GemmCls._epi_ops}
 
 
+def _split_k_geometry(
+    D,
+    tile_M,
+    tile_N,
+    cluster_M,
+    cluster_N,
+    device_capacity_major,
+    blockscaled,
+    d_transposed,
+    num_varlen_m_seqs,
+):
+    """The same logical tile domain must size and validate caller scratch."""
+    num_l = D.shape[0] if D.ndim == 3 else 1
+    # Logical (M, N) before any trace-time transpose: packed fp4 stores two
+    # elements per byte along N, while the tile scheduler counts logical tiles.
+    orig_m = D.shape[-2]
+    orig_n = D.shape[-1] * (2 if D.dtype == torch.float4_e2m1fn_x2 else 1)
+    len_m, len_n = (orig_n, orig_m) if d_transposed else (orig_m, orig_n)
+    cta_tile_m = cta_tile_shape_m(tile_M, cluster_M, device_capacity_major, blockscaled)
+    if num_varlen_m_seqs is not None:
+        # Match GemmBase.epilogue_split_k's closed-form cluster-aligned per-sequence row offset:
+        # (cu_seqlens_m[b] // (cta_tile_m * cluster_M) + b) * cluster_M + pid_m.
+        block_m = cta_tile_m * cluster_M
+        ntile_m = (len_m // block_m + num_varlen_m_seqs) * cluster_M
+        num_l = 1
+    else:
+        ntile_m = (len_m + cta_tile_m - 1) // cta_tile_m
+        ntile_m = (ntile_m + cluster_M - 1) // cluster_M * cluster_M
+    ntile_n = (len_n + tile_N - 1) // tile_N
+    ntile_n = (ntile_n + cluster_N - 1) // cluster_N * cluster_N
+    return cta_tile_m * tile_N, ntile_m, ntile_n, num_l
+
+
 def alloc_split_k_kernel_buffers(
     D: torch.Tensor,
     split_k: int,
@@ -117,27 +150,20 @@ def alloc_split_k_kernel_buffers(
     tiles: the finalizer's fold of split_k - 1 slices then sits on every wave).
     PARALLEL always shares one zero-filled slice. A caller-provided
     ``split_k_buffers`` pair selects the protocol the same way."""
-    num_l = D.shape[0] if D.ndim == 3 else 1
-    # Logical (M, N) before any trace-time transpose: packed fp4 stores two
-    # elements per byte along N, while the tile scheduler counts logical tiles.
-    orig_m = D.shape[-2]
-    orig_n = D.shape[-1] * (2 if D.dtype == torch.float4_e2m1fn_x2 else 1)
-    len_m, len_n = (orig_n, orig_m) if d_transposed else (orig_m, orig_n)
-    cta_tile_m = cta_tile_shape_m(tile_M, cluster_M, device_capacity_major, blockscaled)
-    if num_varlen_m_seqs is not None:
-        # Match GemmBase.epilogue_split_k's closed-form cluster-aligned per-sequence row offset:
-        # (cu_seqlens_m[b] // (cta_tile_m * cluster_M) + b) * cluster_M + pid_m.
-        block_m = cta_tile_m * cluster_M
-        ntile_m = (len_m // block_m + num_varlen_m_seqs) * cluster_M
-        num_l = 1
-    else:
-        ntile_m = (len_m + cta_tile_m - 1) // cta_tile_m
-        ntile_m = (ntile_m + cluster_M - 1) // cluster_M * cluster_M
-    ntile_n = (len_n + tile_N - 1) // tile_N
-    ntile_n = (ntile_n + cluster_N - 1) // cluster_N * cluster_N
+    tile_elems, ntile_m, ntile_n, num_l = _split_k_geometry(
+        D,
+        tile_M,
+        tile_N,
+        cluster_M,
+        cluster_N,
+        device_capacity_major,
+        blockscaled,
+        d_transposed,
+        num_varlen_m_seqs,
+    )
     one_wave = ntile_m * ntile_n * num_l * split_k <= max_resident_ctas
     slices = split_k - 1 if split_k_mode == SplitKMode.SERIAL and one_wave else 1
-    tile_elems = cta_tile_m * tile_N * slices
+    tile_elems *= slices
 
     sem = torch.empty_strided(
         (ntile_m, ntile_n, num_l),
@@ -460,6 +486,8 @@ class GemmEpiPlan(NamedTuple):
     max_swizzle_size: int
     scheduler_uses_semaphore: bool  # only SM8x/SM90 dynamic scheduler consumes the semaphore
     scheduler_static: Optional[object]  # TileSchedulerOptions when it has no per-call values
+    has_ag: bool
+    has_batch_idx_permute: bool
     epi_arg_keys: tuple  # ((op_name, key), ...) as compiled
     tile_M: int  # scheduler-cluster geometry, for launch-time AG validation
     cluster_M: int  # (see validate_ag_geometry in plan_scheduler_args)
@@ -488,6 +516,28 @@ class GemmEpiPlan(NamedTuple):
     use_d_as_c: bool = False
     alias_clone_pairs: tuple = ()
     occupancy: int = 1
+
+    def alloc_split_k_buffers(self, D, *, cu_seqlens_m=None):
+        """Allocate scratch for this plan's kernel tile domain, including swapped tiles."""
+        if self.split_k <= 1 or self.staged_split_k:
+            raise ValueError("split_k_buffers require in-kernel split_k > 1")
+        num_varlen_m_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
+        return alloc_split_k_kernel_buffers(
+            D,
+            self.split_k,
+            self.split_k_mode,
+            self.tile_M,
+            self.tile_N,
+            self.cluster_M,
+            self.cluster_N,
+            self.device_capacity_major,
+            blockscaled=self.blockscaled,
+            d_transposed=self.d_transposed,
+            max_resident_ctas=(
+                self.max_active_clusters * self.cluster_M * self.cluster_N * self.occupancy
+            ),
+            num_varlen_m_seqs=num_varlen_m_seqs,
+        )
 
 
 def _last_dim_contiguous(t) -> bool:
@@ -924,6 +974,8 @@ def build_gemm_epi_plan(
         max_swizzle_size=max_swizzle_size,
         scheduler_uses_semaphore=scheduler_uses_semaphore,
         scheduler_static=scheduler_static,
+        has_ag=has_ag,
+        has_batch_idx_permute=has_batch_idx_permute,
         epi_arg_keys=epi_keys,
         tile_M=tile_M,
         cluster_M=cluster_M,
@@ -941,6 +993,45 @@ def build_gemm_epi_plan(
         alias_clone_pairs=alias_clone_pairs,
         occupancy=occupancy,
     )
+
+
+def _validate_split_k_buffers(plan, D, sem, ws, num_varlen_m_seqs):
+    if sem.device != D.device or ws.device != D.device:
+        raise ValueError("split_k_buffers must be on D's device")
+    if sem.dtype != torch.int32 or ws.dtype != torch.float32:
+        raise ValueError("split_k_buffers require an int32 semaphore and fp32 workspace")
+    tile_elems, m, n, l = _split_k_geometry(
+        D,
+        plan.tile_M,
+        plan.tile_N,
+        plan.cluster_M,
+        plan.cluster_N,
+        plan.device_capacity_major,
+        plan.blockscaled,
+        plan.d_transposed,
+        num_varlen_m_seqs,
+    )
+    # GEMM interprets *any* extra rows as selecting the sliced SERIAL protocol.
+    # A two-slice buffer is not safe for four splits. The tile strides must
+    # cover the entire stripe, not merely be divisible by the copy width.
+    if ws.ndim == 4 and plan.split_k_mode == SplitKMode.SERIAL and ws.shape[0] > tile_elems:
+        tile_elems *= plan.split_k - 1
+    for name, buf, need, order in (
+        ("semaphore", sem, (m, n, l), (1, 0, 2)),
+        ("workspace", ws, (tile_elems, m, n, l), (0, 2, 1, 3)),
+    ):
+        if buf.ndim != len(need) or any(x < y for x, y in zip(buf.shape, need)):
+            raise ValueError(f"split_k_buffers {name} shape {tuple(buf.shape)} must cover {need}")
+        if buf.stride(order[0]) != 1:
+            raise ValueError(f"split_k_buffers {name} needs a unit inner stride")
+        span = 1
+        for dim in order:
+            if need[dim] > 1:
+                if buf.stride(dim) < span:
+                    raise ValueError(f"split_k_buffers {name} has overlapping tiles")
+                span += (need[dim] - 1) * buf.stride(dim)
+    if ws.data_ptr() % 16 or any(s % 4 for s in ws.stride()[1:]):
+        raise ValueError("split_k_buffers workspace must be 16-byte aligned")
 
 
 def run_gemm_epi_plan(
@@ -1008,71 +1099,10 @@ def run_gemm_epi_plan(
         if plan.split_k > 1 and not plan.staged_split_k:
             num_varlen_m_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
             if split_k_buffers is None:
-                sem, ws = alloc_split_k_kernel_buffers(
-                    D,
-                    plan.split_k,
-                    plan.split_k_mode,
-                    plan.tile_M,
-                    plan.tile_N,
-                    plan.cluster_M,
-                    plan.cluster_N,
-                    plan.device_capacity_major,
-                    blockscaled=plan.blockscaled,
-                    d_transposed=plan.d_transposed,
-                    max_resident_ctas=(
-                        plan.max_active_clusters * plan.cluster_M * plan.cluster_N * plan.occupancy
-                    ),
-                    num_varlen_m_seqs=num_varlen_m_seqs,
-                )
+                sem, ws = plan.alloc_split_k_buffers(D, cu_seqlens_m=cu_seqlens_m)
             else:
                 sem, ws = split_k_buffers
-                num_l = 1 if num_varlen_m_seqs is not None else (D.shape[0] if D.ndim == 3 else 1)
-                orig_m = D.shape[-2]
-                orig_n = D.shape[-1] * (2 if D.dtype == torch.float4_e2m1fn_x2 else 1)
-                len_m, len_n = (orig_n, orig_m) if plan.d_transposed else (orig_m, orig_n)
-                cta_tile_m = cta_tile_shape_m(
-                    plan.tile_M, plan.cluster_M, plan.device_capacity_major, plan.blockscaled
-                )
-                if num_varlen_m_seqs is not None:
-                    block_m = cta_tile_m * plan.cluster_M
-                    need_m = (len_m // block_m + num_varlen_m_seqs) * plan.cluster_M
-                else:
-                    need_m = (
-                        ((len_m + cta_tile_m - 1) // cta_tile_m + plan.cluster_M - 1)
-                        // plan.cluster_M
-                        * plan.cluster_M
-                    )
-                need_n = (
-                    ((len_n + plan.tile_N - 1) // plan.tile_N + plan.cluster_N - 1)
-                    // plan.cluster_N
-                    * plan.cluster_N
-                )
-                tile_elems = cta_tile_m * plan.tile_N
-                if (
-                    sem.ndim != 3
-                    or sem.shape[0] < need_m
-                    or sem.shape[1] < need_n
-                    or sem.shape[2] < num_l
-                    or sem.stride(1) != 1
-                ):
-                    raise ValueError(
-                        f"split_k_buffers semaphore shape {tuple(sem.shape)} / stride "
-                        f"{tuple(sem.stride())} incompatible with required >= "
-                        f"({need_m}, {need_n}, {num_l}) (stride[1]==1)"
-                    )
-                if (
-                    ws.ndim != 4
-                    or ws.shape[0] < tile_elems
-                    or ws.shape[1] < need_m
-                    or ws.shape[2] < need_n
-                    or ws.shape[3] < num_l
-                    or ws.stride(0) != 1
-                ):
-                    raise ValueError(
-                        f"split_k_buffers workspace shape {tuple(ws.shape)} / stride "
-                        f"{tuple(ws.stride())} incompatible with required >= "
-                        f"({tile_elems}, {need_m}, {need_n}, {num_l}) (stride[0]==1)"
-                    )
+                _validate_split_k_buffers(plan, D, sem, ws, num_varlen_m_seqs)
             fields["split_k_semaphore"] = sem
             fields["split_k_workspace"] = ws
         epi_args = plan.gemm_cls.EpilogueArguments._make(fields.values())
