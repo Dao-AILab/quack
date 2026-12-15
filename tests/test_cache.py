@@ -9,6 +9,7 @@ fast.
 
 from __future__ import annotations
 
+import hashlib
 import os
 
 import pytest
@@ -64,6 +65,52 @@ def test_jit_module_sees_live_flags():
 
     # `_state` should be the package object itself.
     assert jit_module._state is quack.cache
+
+
+def test_source_fingerprint_follows_directory_links(tmp_path):
+    from quack.cache.jit import _hash_source_dir
+
+    root = tmp_path / "src"
+    external = tmp_path / "external"
+    root.mkdir()
+    external.mkdir()
+    link = root / "linked"
+    try:
+        link.symlink_to(external, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows runner lacks symlink privileges")
+        raise
+
+    def fingerprint():
+        h = hashlib.sha256()
+        _hash_source_dir(h, root)
+        return h.digest()
+
+    helper = external / "helper.py"
+    helper.write_text("SCALE = 2\n")
+    before = fingerprint()
+    helper.write_text("SCALE = 3\n")
+    assert fingerprint() != before
+
+    # Follow the back edge once, without walking an infinite tree.
+    (external / "back").symlink_to(root, target_is_directory=True)
+    cyclic = fingerprint()
+    assert fingerprint() == cyclic
+    helper.write_text("SCALE = 4\n")
+    assert fingerprint() != cyclic
+
+    # Both targets are already reachable. Only the alias changes, not the
+    # set of source files or their contents.
+    for name in ("a", "b"):
+        (root / name).mkdir()
+        (root / name / "helper.py").write_text(f"NAME = {name!r}\n")
+    link.unlink()
+    link.symlink_to("a", target_is_directory=True)
+    first = fingerprint()
+    link.unlink()
+    link.symlink_to("b", target_is_directory=True)
+    assert fingerprint() != first
 
 
 def test_disk_cache_roots(tmp_path, monkeypatch):
@@ -227,12 +274,13 @@ def test_jit_cache_lock_serializes_redundant_compiles(tmp_path):
         **os.environ,
         "QUACK_CACHE_DIR": str(cache_dir),
         "QUACK_CACHE_ENABLED": "1",
+        "PYTHONPATH": os.pathsep.join(filter(None, [str(tmp_path), os.getenv("PYTHONPATH")])),
     }
 
     N = 8
     procs = [
         subprocess.Popen(
-            [sys.executable, str(child_script)],
+            [sys.executable, "-c", "import child"],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -264,14 +312,22 @@ def test_jit_cache_lock_serializes_redundant_compiles(tmp_path):
     )
 
 
+def _compile_stub(key):
+    from pathlib import Path
+
+    class _Compiled:
+        def export_to_c(self, object_file_path, function_name):
+            Path(object_file_path).write_bytes(b"placeholder-o")
+
+    return _Compiled()
+
+
 def test_warm_load_marks_fingerprint_dir_in_use(tmp_path, monkeypatch):
     """A process that only reads a warm cache still bumps the fingerprint
     directory's mtime. A load adds no directory entries, so without the bump
     the directory keeps the mtime of its last compile, and CI's mtime-based
     prune (shared across runners) can delete a directory another run is
     reading."""
-    from pathlib import Path
-
     import cutlass.cute as cute
 
     import quack.cache as cache_state
@@ -283,25 +339,18 @@ def test_warm_load_marks_fingerprint_dir_in_use(tmp_path, monkeypatch):
     # The .o written below is a placeholder; loading it returns a stub.
     monkeypatch.setattr(cute.runtime, "load_module", lambda path, enable_tvm_ffi=True: {"func": 1})
 
-    class _Compiled:
-        def export_to_c(self, object_file_path, function_name):
-            Path(object_file_path).write_bytes(b"placeholder-o")
-
-    @jit.jit_cache
-    def _compile_stub(key):
-        return _Compiled()
-
-    _compile_stub("k")  # cold: compile + export
+    cached = jit.jit_cache(_compile_stub)
+    cached("k")  # cold: compile + export
     fingerprint_dir = tmp_path / jit._compute_source_fingerprint()
     assert any(fingerprint_dir.glob("*.o"))
 
     # A later process: nothing in memory, directory last modified a week ago.
-    _compile_stub.cache_clear()
+    cached.cache_clear()
     jit._mark_in_use.cache_clear()
     week_ago = fingerprint_dir.stat().st_mtime - 8 * 86400
     os.utime(fingerprint_dir, (week_ago, week_ago))
 
-    assert _compile_stub("k") == 1  # warm load, no new directory entries
+    assert cached("k") == 1  # warm load, no new directory entries
     assert fingerprint_dir.stat().st_mtime > week_ago + 7 * 86400
 
 

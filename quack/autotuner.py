@@ -34,13 +34,6 @@ from quack.cache.disk import default_cache_dir as default_cache_dir
 from quack.cute_dsl_utils import get_device_capacity
 
 
-#: How long a deferred config may wait on its pool compile before the bench
-#: loop stops trusting the pool and benches it with the pool suppressed
-#: (in-process compile). Guards against a wedged worker / a foreign flock
-#: holder that never produces the .o; without it a permanently-"pending"
-#: sha would rotate forever. Tests override this.
-_POOL_WEDGE_TIMEOUT_S = 300.0
-_OOM_RETRY_S = 60.0
 _AUTOTUNE_LOCK_TIMEOUT_S = 600.0
 _NUM_FINALISTS = 5
 
@@ -105,8 +98,10 @@ class _DiskCache:
         if len(self.by_name) != len(configs):
             raise ValueError("Config strings must be unique")
         self.key = str(key)
+        # Generated tuners can share a qualname but have different assigned names.
         name = fn.__name__
-        identity = json.dumps(["sweep-v4", __version__, name, self.key, list(self.by_name)])
+        op = (getattr(fn, "__module__", None), getattr(fn, "__qualname__", None), name)
+        identity = json.dumps(["sweep-v5", __version__, op, self.key, list(self.by_name)])
         digest = key_digest(identity.encode())
         # The filename is just a label. Windows forbids e.g. <lambda> and
         # device names like CON even with an extension. Never embed a path.
@@ -134,10 +129,16 @@ class _DiskCache:
                 if not finalists or any(c not in timings for c in finalists):
                     return None
             return _SweepResult(timings, early_exits, finalists)
-        except (OSError, ValueError, TypeError, KeyError, OverflowError):
+        except (FileNotFoundError, ValueError, TypeError, KeyError, OverflowError):
             return None  # incomplete, malformed or stale record
+        except OSError as exc:
+            warnings.warn(f"quack autotune: cannot read {self.path}: {exc}", RuntimeWarning)
+            self.path = None  # Don't overwrite a record we couldn't read.
+            return None
 
     def save(self, result):
+        if self.path is None:
+            return
         records = [(str(c), times) for c, times in result.timings.items()]
         finalists = None if result.finalists is None else list(map(str, result.finalists))
         data = json.dumps(
@@ -152,13 +153,18 @@ class _DiskCache:
             with atomic_output(self.path) as tmp:
                 tmp.write_text(data)
         except OSError as exc:
-            warnings.warn(f"Cannot save {self.path}: {exc}", RuntimeWarning, stacklevel=2)
+            warnings.warn(
+                f"quack autotune: cannot save {self.path}: {exc}", RuntimeWarning, stacklevel=2
+            )
 
     def get_or_sweep(self, sweep):
         """Share a cold sweep across processes with the same cache and tuning key."""
         force = os.getenv("QUACK_FORCE_CACHE_UPDATE")
         if not force and (result := self.load()) is not None:
             return result  # atomic publication makes warm reads lock-free
+
+        if self.path is None:
+            return sweep()  # Read failed; don't try to lock or overwrite the file.
 
         with ExitStack() as stack:
             if not force:
@@ -211,34 +217,27 @@ def _run_candidates(configs, benchmark):
     Only priming launches can defer; a captured graph is already hot. Re-enter
     jit_cache for every non-pending state: it owns loading and worker fallback.
     """
-    from quack.cache.async_compile import CompilePending, pool_scope, suppress_pool
+    from quack.cache.async_compile import CompilePending, Replay, pool_scope
 
     with pool_scope() as pool:
-        queue = deque((c, None, 0.0, 0) for c in configs)
+        queue = deque((c, Replay()) for c in configs)
         spins = 0
         while queue:
-            config, sha, deadline, attempts = queue.popleft()
-            sync = attempts >= 20
-            if sha is not None and not sync and pool.poll(sha)[0] == "pending":
-                if time.monotonic() < deadline:
-                    queue.append((config, sha, deadline, attempts))
-                    spins += 1
-                    if spins >= len(queue):
-                        time.sleep(0.05)
-                        spins = 0
-                    continue
-                sync = True
-            spins = 0
-            if sync:
-                with suppress_pool():
-                    benchmark(config)
+            config, replay = queue.popleft()
+            if not replay.ready(pool):
+                queue.append((config, replay))
+                spins += 1
+                if spins >= len(queue):
+                    time.sleep(0.05)
+                    spins = 0
                 continue
+            spins = 0
             try:
-                benchmark(config)
+                with replay.attempt():
+                    benchmark(config)
             except CompilePending as exc:
-                if sha != exc.sha:
-                    deadline = time.monotonic() + _POOL_WEDGE_TIMEOUT_S
-                queue.append((config, exc.sha, deadline, attempts + 1))
+                replay.defer(exc.job)
+                queue.append((config, replay))
 
 
 def _triton_bench(fn, quantiles):
@@ -266,9 +265,6 @@ class Autotuner:
         self.extra_key_fn = extra_key_fn
         self.fallback = fallback
         self.cache: dict[tuple, AutotuneConfig] = {}
-        # A failed sweep isn't a decision. Throttle retries without retaining
-        # the exception (and its tensors) or affecting successful cache hits.
-        self._retry_after = {}
         self.cache_results = cache_results or os.getenv("QUACK_CACHE_AUTOTUNING") == "1"
 
         self.arg_names = list(inspect.signature(fn).parameters)
@@ -420,9 +416,6 @@ class Autotuner:
         with _sweep_lock:
             if key in self.cache:
                 return self.cache[key]
-            if time.monotonic() < self._retry_after.get(key, 0):
-                raise TuningUnavailable(f"Recent OOM tuning {self.fn.__name__}{key}")
-            self._retry_after.pop(key, None)
             configs = self.configs
             if self.early_config_prune is not None or self.perf_model is not None:
                 named = dict(zip(self.arg_names, args))
@@ -432,17 +425,26 @@ class Autotuner:
                 raise ValueError(f"No configs after pruning for {self.fn.__name__}{key}")
 
             def sweep():
-                try:
-                    with _cuda_device_ctx(device):
-                        return self._sweep(args, kwargs, configs, key, device)
-                except TuningUnavailable:
-                    self._retry_after[key] = time.monotonic() + _OOM_RETRY_S
-                    raise
+                with _cuda_device_ctx(device):
+                    return self._sweep(args, kwargs, configs, key, device)
 
-            if self.cache_results and key:
-                result = _DiskCache(self.fn, key, configs).get_or_sweep(sweep)
-            else:
-                result = sweep()
+            try:
+                if self.cache_results and key:
+                    result = _DiskCache(self.fn, key, configs).get_or_sweep(sweep)
+                else:
+                    result = sweep()
+            except TuningUnavailable:
+                if self.fallback is None:
+                    raise
+                result = None
+            if result is None:
+                # The file lock, traceback and private buffers are gone. Reuse
+                # the heuristic locally, never publish it as a measurement.
+                fallback = self.fallback
+                with _cuda_device_ctx(device):
+                    config = fallback(*args, **kwargs) if callable(fallback) else fallback
+                self.cache[key] = config
+                return config
             config = result.winner
             self.cache[key] = config
             self.configs_timings = result.timings
@@ -457,15 +459,10 @@ class Autotuner:
             return config
 
     def __call__(self, *args, **kwargs):
-        try:
-            config = self.resolve(args, kwargs)
-        except TuningUnavailable:
-            if self.fallback is None:
-                raise
-            config = self.fallback
+        config = self.resolve(args, kwargs)
+        self.best_config = config
         # Outside the lock, sweep guards and exception handler: in particular
         # no traceback retains the private inputs when the real launch starts.
-        self.best_config = config
         return self.fn(*args, **kwargs, **config.all_kwargs())
 
     def resolve(self, args, kwargs):
@@ -478,11 +475,13 @@ class Autotuner:
         # list). Plain-value tuples; stringified only when persisted to
         # the disk cache. Only extra_key_fn needs a merged dict on hits.
         key = []
+        # Optional scalars can be omitted independently. A value alone cannot
+        # distinguish f(x, mode=True) from f(x, extra=True).
         for k, pos in self._key_positions:
             if k in kwargs:
-                key.append(kwargs[k])
+                key.append((k, kwargs[k]))
             elif 0 <= pos < len(args):
-                key.append(args[pos])
+                key.append((k, args[pos]))
         arg_names = self.arg_names
         # Stamp compute capability once on the first CUDA tensor across
         # args/kwargs (callers may pass all tensors as kwargs): self.cache
@@ -592,8 +591,9 @@ def autotune(
     instead, resetting the named tensors before each timed invocation.
 
     Set ``cache_results=False`` to opt out of disk caching, or
-    ``QUACK_PRINT_AUTOTUNING=1`` to log measurements. ``fallback`` is an optional
-    AutotuneConfig to execute if tuning runs out of memory.
+    ``QUACK_PRINT_AUTOTUNING=1`` to log measurements. On OOM, ``fallback`` can
+    be an AutotuneConfig or a function of the call arguments returning one.
+    The choice is cached in memory only.
     """
 
     if key is None:

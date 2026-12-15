@@ -554,6 +554,41 @@ def test_a_transform_via_host_plan():
     assert torch.equal(D_t, D_ref)
 
 
+@sm90_only
+def test_strip_tuning_oom_uses_compatible_tile(monkeypatch, tmp_path):
+    """The default 128-row tile can't build the strip view for 192 rows."""
+    import quack.autotuner as at
+    import quack.gemm_runtime.autotune as tuning
+    from quack.epilogue.frontend import gemm_epilogue
+
+    @gemm_epilogue()
+    def identity(acc):
+        return {"D": acc}
+
+    attempts = []
+
+    def oom(*args, **kwargs):
+        attempts.append(1)
+        raise torch.OutOfMemoryError("private inputs")
+
+    monkeypatch.setattr(at, "clone_l2_rotate_inputs", oom)
+    monkeypatch.setattr(at, "pick_l2_rotate_count", lambda *a, **kw: 1)
+    monkeypatch.setattr(tuning, "_MOD_TUNERS", {})
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    a, b, strip, scaled = _make_colvec_strip_case(192, 256, 256, tile_k=64)
+    for sign in (1, -1):
+        out = identity(
+            a * sign,
+            b.mT,
+            transform_a=_colvec_ktile_scale_a,
+            transform_operands={"u": strip},
+            tuned=True,
+        )
+        ref = (scaled.float() * sign) @ b.float().mT
+        torch.testing.assert_close(out["D"].float(), ref, atol=3e-2, rtol=1e-3)
+    assert attempts == [1]
+
+
 def test_a_transform_args_epi_mod_gemm():
     """Runtime-operand transforms compose with @gemm_epilogue fns through
     mod.gemm: A crosses as the transform_a_operand bundle and the epilogue

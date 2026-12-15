@@ -27,7 +27,7 @@ tensors. Two callers need different things from that decision:
 A tuning decision is smaller than a launch plan. It specifies parameters such as
 tile size and split-K factor. [GEMM's plan cache](gemm_interface_design.md) can
 reuse the prepared launch directly, bypassing even the tuner lookup. The
-[JIT cache](../quack/cache/jit.py) serves a different purpose: it avoids compiling
+[JIT cache](caching_and_parallel_compilation.md) serves a different purpose: it avoids compiling
 the same kernel twice. A compiled kernel need not be the fastest choice for a call.
 
 ## Which calls can share a decision?
@@ -39,8 +39,9 @@ dictionary before taking a lock, pruning candidates, switching devices, or doing
 The key includes the compute capability of the first CUDA tensor and, for each
 top-level tensor, its argument name or position, shape, dtype, and stride classes
 (zero, one, or larger). These distinguish broadcast, contiguous, and strided axes
-without tuning separately for every leading dimension. Scalar arguments enter the
-key only when the operation names them in `key=`.
+without tuning separately for every leading dimension. Scalar arguments named in
+`key=` contribute `(name, value)` pairs when supplied. This makes positional and
+keyword spellings agree without conflating `f(x, mode=True)` with `f(x, extra=True)`.
 
 **A cached winner must be legal for every call sharing its key.** Pruning cannot
 enforce that on a hit because it only runs on a miss. For example:
@@ -160,10 +161,10 @@ building the kernel. The sweep moves that candidate to the back of the queue
 and times ready candidates while CPU workers compile.
 
 A job may finish while another candidate is being timed. The queue therefore
-polls before applying a timeout. A still-pending job past its deadline, or a
-candidate that defers too many times, gets an in-process attempt so a stuck
-worker can't stall the sweep indefinitely. A different compilation key gets a
-fresh deadline because one candidate may require several kernels.
+polls before applying a timeout. A timed-out job gets a local attempt for that
+path only. A candidate may legitimately need many different kernels, so the
+[replay policy](compilation_design.md#only-the-caller-knows-whether-replay-is-safe)
+counts consecutive repeat deferrals separately from new discoveries.
 
 ## Which results are safe to reuse?
 
@@ -184,14 +185,18 @@ changes cache reuse during timing, so the result stays in memory. If even one
 set won't fit, tuning stops before warmup. **Memory pressure never turns caller
 tensors into scratch space.**
 
-When an OOM prevents any measurement, `TuningUnavailable` lets the operation
-use its own fallback. Plain GEMM and RMSNorm use their default selectors;
-GEMM mods validate the choice against the actual operands and sinks. The tuner
-remembers a 60-second retry deadline, not a winner, so repeated calls don't
-continually pay for an unsuccessful sweep. Without a fallback the error reaches
-the caller. An empty candidate space or a sweep with only rejected or invalid
-timings is an error. A failure of the real launch is never retried as a tuning
-fallback: that could apply an in-place update twice.
+When an OOM prevents any measurement, the operation can supply a fallback
+configuration or a function that computes one from the call arguments. Plain
+GEMM and RMSNorm use their default selectors; GEMM mods validate the choice
+against the actual operands and sinks. Without a fallback, `TuningUnavailable`
+reaches the caller. A sweep with only rejected or invalid timings is an error.
+A failure of the real launch is never retried: that could apply an update twice.
+
+**Reuse the heuristic in this process, but never write it to the tuning cache.**
+Eager launch plans, bucketed GEMM configs and dispatch recipes can all reuse
+the choice normally. This avoids repeating a costly failed sweep and keeps
+expiration checks out of the launch path. The trade-off is that freeing memory
+doesn't trigger a retune. A fresh process can measure the workload independently.
 
 ### Why two disk caches?
 
@@ -203,12 +208,14 @@ disk while the tuner still needs to measure which one wins for a new shape.
 | | [Tuning cache](../quack/autotuner.py) | [JIT cache](../quack/cache/jit.py) |
 | --- | --- | --- |
 | Stored result | JSON timings for a call and candidate set | A compiled object file (`.o`) for one specialization |
-| Identity | Function name, schema and package versions, call key, full pruned candidate list | Compile function and arguments, under a source and runtime ABI fingerprint |
+| Identity | Module, qualified and assigned function names, schema and package versions, call key, full pruned candidate list | Module, function and arguments under a source, ABI and architecture fingerprint |
 | Concurrent misses | One process measures a shared tuning key; waiters load its timings if published | One process compiles a specialization; waiters load the resulting object |
 
 Both caches use [the same disk helpers](../quack/cache/disk.py) for directory
 selection, SHA-256 hex digests, and atomic replacement. A reader never sees a
 partial write, even if the writer dies. Both caches lock cold work per key.
+If the tuning record cannot be read or published, the tuner warns and keeps
+the measured choice in memory. An I/O error from the kernel itself still propagates.
 Their invalidation rules differ: adding a candidate should trigger a new
 comparison even if no kernel needs recompiling. A source change can require a
 new binary without changing the set of tiles. In that case the tuning cache can

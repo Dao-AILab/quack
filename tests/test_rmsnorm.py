@@ -1152,7 +1152,8 @@ def test_rmsnorm_tuned_analytical_fallback(monkeypatch, tmp_path):
     rmsnorm_bwd_tuned(x, weight, dout, rstd, dx, sm_count=4)
     dx_ref, _ = rmsnorm_bwd_ref(x, weight, dout, rstd)
     torch.testing.assert_close(dx, dx_ref)
-    assert not rmsnorm_fwd_tuned.cache and not rmsnorm_bwd_tuned.cache
+    for tuner in (rmsnorm_fwd_tuned, rmsnorm_bwd_tuned):
+        assert list(tuner.cache.values()) == [tuner.fallback]
     assert not list(tmp_path.rglob("*.autotune.json"))
 
 

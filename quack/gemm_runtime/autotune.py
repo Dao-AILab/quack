@@ -43,7 +43,7 @@ from typing import NamedTuple, Optional
 
 import torch
 
-from quack.autotuner import AutotuneConfig, Autotuner, ConfigRejected, TuningUnavailable
+from quack.autotuner import AutotuneConfig, Autotuner, ConfigRejected
 from quack.cute_dsl_utils import get_device_capacity, get_device_multiprocessor_count
 from quack.dsl.static import is_static, to_static
 from quack.gemm_config import (
@@ -531,6 +531,7 @@ def select_valid_config(
     A=None,
     B=None,
     transform_a=None,
+    transform_operands=None,
     m_bins=None,
     blockscaled: bool = False,
     gather_A: bool = False,
@@ -558,6 +559,15 @@ def select_valid_config(
     def _ok(c: GemmConfig, exact_sinks: bool, *, allow_swap: bool = False) -> bool:
         if c.swap_ab and not allow_swap:
             return False
+        if transform_operands is not None:
+            # A normal trial rejects incompatible strip views when it builds
+            # the bundle. An OOM fallback must check before caching its tile.
+            from quack.operand_transform.kinds import StripGeometryError
+
+            try:
+                transform_a.bundle(A, transform_operands, c.tile_m, c.tile_k)
+            except StripGeometryError:
+                return False
         return config_valid(
             c,
             device_capacity=cap,
@@ -886,6 +896,25 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
 _MOD_TUNERS: dict = {}
 
 
+def _mod_fallback(mod, transform_a, ta_names, /, **kwargs):
+    m, n, constraints = _mod_constraints(mod, transform_a, kwargs)
+    cfg = select_valid_config(
+        mod,
+        kwargs["A"].device,
+        m,
+        n,
+        A=kwargs["A"],
+        B=kwargs["B"],
+        transform_a=transform_a,
+        transform_operands={n: kwargs[f"ta__{n}"] for n in ta_names} if ta_names else None,
+        allow_oversized_sinks=True,
+        **constraints,
+    )
+    # The mod tuner launches unsplit GEMMs. A W4 default can also carry a
+    # suggested split for the separate automatic split-K API (not used here).
+    return AutotuneConfig(config=replace(cfg, split_k=1))
+
+
 def _get_tuner(mod, epi_names, has_c, device, transform_a=None, ta_names=(), non_tensor_epi_key=()):
     key = (
         mod.semantic_digest,
@@ -912,6 +941,7 @@ def _get_tuner(mod, epi_names, has_c, device, transform_a=None, ta_names=(), non
             ],
             configs=[AutotuneConfig(config=c) for c in _config_space_for(mod, device, transform_a)],
             prune_configs_by={"early_config_prune": partial(_prune_for_mod, mod, transform_a)},
+            fallback=partial(_mod_fallback, mod, transform_a, ta_names),
             cache_results=True,
         )
         _MOD_TUNERS[key] = tuner
@@ -989,23 +1019,7 @@ def tuned_mod_gemm(
         **{f"ta__{k}": v for k, v in (transform_operands or {}).items()},
         **epi_args,
     )
-    try:
-        best = tuner.resolve((), kwargs).kwargs["config"]
-    except TuningUnavailable:
-        if resolve_only:
-            raise  # trace-time selection owns its fallback
-        m, n, constraints = _mod_constraints(mod, transform_a, kwargs)
-        best = select_valid_config(
-            mod,
-            A.device,
-            m,
-            n,
-            A=A,
-            B=B,
-            transform_a=transform_a,
-            allow_oversized_sinks=True,
-            **constraints,
-        )
+    best = tuner.resolve((), kwargs).kwargs["config"]
     if resolve_only:
         return best
     return tuner.fn(**kwargs, config=best)

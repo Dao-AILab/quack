@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -174,30 +173,22 @@ def test_pool_poll_external_lifecycle(tmp_path):
     """
     from quack.cache.disk import FileLock
 
-    pool = CompilePool.__new__(CompilePool)  # skip executor spawn: bookkeeping only
-    pool._futures = {}
-    pool._external = {}
-    pool.n_submitted = 0
+    pool = CompilePool(executor=object())
+    path = tmp_path / "key.o"
+    lock = path.with_suffix(".lock")
+    with FileLock(lock, exclusive=True):
+        job = pool.get_or_submit(path, _alias_probe_compile, (), {})
+        assert pool.poll(job) == ("pending", None)
+        path.write_bytes(b"fake object file")
+        assert pool.poll(job) == ("retry", None)
+        assert path not in pool._jobs
 
-    sha = "e" * 64
-    o_path = tmp_path / f"{sha}.o"
-    lock_path = tmp_path / f"{sha}.lock"
-
-    with FileLock(lock_path, exclusive=True):
-        pool.mark_external(sha, str(o_path), str(lock_path))
-        assert pool.poll(sha) == ("pending", None)  # locked, no .o yet
-
-        o_path.write_bytes(b"fake object file")
-        assert pool.poll(sha) == ("done", None)  # .o landed
-        assert sha not in pool._external  # consumed
-
-        # Crash case: locked then released without producing a .o.
-        sha2 = "f" * 64
-        o2 = tmp_path / f"{sha2}.o"
-        pool.mark_external(sha2, str(o2), str(lock_path))
-        assert pool.poll(sha2) == ("pending", None)
-    assert pool.poll(sha2) == ("new", None)  # forgotten -> resubmittable
-    assert sha2 not in pool._external
+    path.unlink()
+    with FileLock(lock, exclusive=True):
+        job = pool.get_or_submit(path, _alias_probe_compile, (), {})
+        assert pool.poll(job) == ("pending", None)
+    assert pool.poll(job) == ("retry", None)
+    assert path not in pool._jobs and not path.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -265,11 +256,10 @@ def test_pool_worker_exports_keys_equal_in_memory_but_not_on_disk(tmp_path, monk
     exported nothing: the pool reported "compile succeeded but .o was not
     exported" (seen on a B300 CI-style run, for a kernel requested with
     ``RoundingMode.RN`` eagerly and ``0`` under torch.compile)."""
-    import base64
     import pickle
 
     import quack.cache as cache_state
-    from quack.cache import async_compile
+    from quack.cache import _worker, async_compile
     from quack.cache.jit import _compute_source_fingerprint, _key_to_hash
     from quack.rounding import RoundingMode
 
@@ -279,10 +269,16 @@ def test_pool_worker_exports_keys_equal_in_memory_but_not_on_disk(tmp_path, monk
     fn = _alias_probe_compile
     assert (RoundingMode.RN,) == (0,) and hash((RoundingMode.RN,)) == hash((0,))
     for mode in (RoundingMode.RN, 0):
-        sha = _key_to_hash((fn.__qualname__, mode))
+        sha = _key_to_hash((fn.__module__, fn.__qualname__, (mode,), ()))
         o_path = tmp_path / _compute_source_fingerprint() / f"{sha}.o"
-        key_b64 = base64.b64encode(pickle.dumps(((mode,), {}))).decode("ascii")
-        err = async_compile._pool_worker(fn.__module__, fn.__qualname__, key_b64, str(o_path))
+        err = _worker.compile_artifact(
+            o_path,
+            fn.__module__,
+            fn.__qualname__,
+            pickle.dumps(((mode,), {})),
+            (),
+            Path(__file__).resolve(),
+        )
         assert err is None, f"mode {mode!r}: {err}"
         assert o_path.exists()
     assert len(list((tmp_path / _compute_source_fingerprint()).glob("*.o"))) == 2
@@ -297,8 +293,9 @@ def _held_probe_compile(release_path):
     return _FakeKernel()
 
 
-def test_pool_wait_timeout_ignores_queue_time(tmp_path, monkeypatch):
-    """The executor can mark a future running long before the worker takes its lock."""
+def test_pool_wait_for_queued_job(tmp_path, monkeypatch):
+    """A job queued behind a real worker owns its own end-to-end deadline.
+    Future.running() does not mean the worker has started compiling it."""
     import quack.cache as cache
     from quack.cache.jit import _compute_source_fingerprint, _key_to_hash
 
@@ -309,29 +306,26 @@ def test_pool_wait_timeout_ignores_queue_time(tmp_path, monkeypatch):
     pool = CompilePool(1)
 
     def submit(fn, arg):
-        sha = _key_to_hash((fn.__qualname__, arg))
-        assert pool.submit(sha, fn, (arg,), {}, root / f"{sha}.o")
-        return sha
+        sha = _key_to_hash((fn.__module__, fn.__qualname__, (arg,), ()))
+        return pool.get_or_submit(root / f"{sha}.o", fn, (arg,), {})
 
     release = tmp_path / "release"
     try:
         blocker = submit(_held_probe_compile, str(release))
         queued = submit(_alias_probe_compile, "queued")
         deadline = time.monotonic() + 120  # includes worker startup
-        while not _flock_held_exclusively(str(root / f"{blocker}.lock")):
+        while not _flock_held_exclusively(str(blocker.path.with_suffix(".lock"))):
             assert pool.poll(blocker) == ("pending", None)
             assert time.monotonic() < deadline, "worker never took the lock"
             time.sleep(0.01)
 
-        # Release the worker only after the queued job's compile budget has elapsed.
-        timer = threading.Timer(2, release.touch)
-        timer.start()
-        try:
-            assert pool.wait(queued, timeout=1, queue_timeout=30) == ("done", None)
-        finally:
-            timer.cancel()
-            timer.join()
-        assert (root / f"{queued}.o").read_bytes() == b"fake object file"
+        assert pool.poll(queued) == ("pending", None)
+        assert not _flock_held_exclusively(str(queued.path.with_suffix(".lock")))
+        future = queued.future
+        release.touch()
+        assert future.result(timeout=30) is None
+        assert pool.poll(queued) == ("retry", None)
+        assert queued.path.read_bytes() == b"fake object file"
     finally:
         release.touch()
         pool.shutdown()
@@ -345,13 +339,17 @@ def _worker_failed_probe_compile(ok):
 
 
 class _FailedPool:
-    """An active pool whose worker failed every request."""
+    def get_or_submit(self, path, fn, args, kwargs, deadline):
+        from quack.cache.async_compile import Job
 
-    def __init__(self):
-        self.noticed = set()
+        return Job(
+            path,
+            fn.__qualname__,
+            outcome=("failed", "ValueError: rejected by the worker [worker: ...]"),
+        )
 
-    def poll(self, sha):
-        return "failed", "ValueError: rejected by the worker [worker: ...]"
+    def poll(self, job):
+        return job.outcome
 
 
 @pytest.mark.parametrize("ok", [True, False], ids=["pool_missed", "rejected"])
@@ -406,11 +404,11 @@ _RETRY_WARNS_CONFTEST_SRC = textwrap.dedent(
 
         poll, polls = ac.CompilePool.poll, []
 
-        def fake_poll(self, sha):
-            if sha != "a" * 64:
-                return poll(self, sha)
-            polls.append(sha)
-            return ("pending" if len(polls) == 1 else "new"), None
+        def fake_poll(self, job):
+            if job.sha != "a" * 64:
+                return poll(self, job)
+            polls.append(job)
+            return ("pending" if len(polls) == 1 else "retry"), None
 
         ac.CompilePool.poll = fake_poll
     """
@@ -570,7 +568,6 @@ _DUPLICATE_TEST_SRC = textwrap.dedent(
         # the second, same nodeid, passes while that kernel is still pending.
         calls.append(1)
         if len(calls) == 1:
-            get_active_pool()._requests[SHA] = ("fake._compile_kernel", "/nonexistent/a.o")
             raise CompilePending(SHA, "fake._compile_kernel")
     """
 )
@@ -586,9 +583,9 @@ _DUPLICATE_CONFTEST_SRC = textwrap.dedent(
 
         poll = ac.CompilePool.poll
 
-        def fake_poll(self, sha):
-            if sha != "a" * 64:
-                return poll(self, sha)
+        def fake_poll(self, job):
+            if job.sha != "a" * 64:
+                return poll(self, job)
             return ("failed", "worker died") if failed else ("pending", None)
 
         ac.CompilePool.poll = fake_poll
@@ -626,10 +623,11 @@ _NEVER_BUILT_TEST_SRC = textwrap.dedent(
         # retry passes without asking jit_cache for that kernel again.
         attempts.append(1)
         if len(attempts) == 1:
-            get_active_pool()._requests[SHA] = ("fake._compile_kernel", "/nonexistent/aaa.o")
             raise CompilePending(SHA, "fake._compile_kernel")
         if "{RETRY}" == "noticed":  # what jit_cache does when a retry lands on a failed request
-            get_active_pool().noticed.add(SHA)
+            from quack.cache import async_compile as ac
+            from pathlib import Path
+            ac.offload(Path(SHA + ".o"), test_served_another_way, (), {{}})
         if "{RETRY}" == "skips":
             import pytest
 
@@ -648,9 +646,9 @@ _NEVER_BUILT_CONFTEST_SRC = textwrap.dedent(
         from quack.cache import async_compile as ac
 
         poll = ac.CompilePool.poll
-        failed = ("failed", "compile succeeded but .o was not exported")
+        failed = ("missing_object", "compile succeeded but .o was not exported")
         shas = {{c * 64 for c in "abc"}}
-        ac.CompilePool.poll = lambda self, s: failed if s in shas else poll(self, s)
+        ac.CompilePool.poll = lambda self, s: failed if s.sha in shas else poll(self, s)
     """
 )
 
@@ -756,6 +754,12 @@ _PREWARM_PROBE_SRC = textwrap.dedent(
     while not (d / "started").exists():  # and, with nothing submitted, it started it
         assert time.monotonic() < deadline, "prewarm() did not start the sidecar"
         time.sleep(0.01)
+    # A submit before the preload completes must respect its budget. The
+    # synthetic preload cannot finish until this caller releases it below.
+    job = pool.get_or_submit(d / "cold.o", os.getpid, (), {}, time.monotonic() + 0.2)
+    state, detail = pool.poll(job)
+    assert state == "failed" and "preload" in detail, (state, detail)
+    assert not pool.n_submitted and not (d / "gave_up").exists()
     (d / "release").touch()
     with ProcessPoolExecutor(1, mp_context=get_context("forkserver")) as ex:
         assert ex.submit(os.getpid).result(timeout=60) != os.getpid()
@@ -829,11 +833,17 @@ def test_through_pool_waits_while_the_pool_progresses(through_pool, monkeypatch,
     class _Pool:
         n_submitted = done = 0
 
+        def poll(self, job):
+            if progressing:
+                assert job.deadline > time.monotonic()
+            return ("retry" if progressing and time.monotonic() - t0 >= 1.0 else "pending"), None
+
         def stats(self):  # busy: a compile finishes between any two polls
             self.done += progressing
             return {"done": self.done}
 
     monkeypatch.setattr(async_compile, "pool_scope", lambda: contextlib.nullcontext(_Pool()))
+    monkeypatch.setattr(async_compile, "_JOB_TIMEOUT", 0.1)
     t0 = time.monotonic()
 
     def call():  # busy: its kernel lands after 1 s, past the 0.4 s timeout
@@ -846,6 +856,23 @@ def test_through_pool_waits_while_the_pool_progresses(through_pool, monkeypatch,
     else:
         with pytest.raises(AssertionError, match="finished no compile"):
             through_pool(call, timeout=0.4)
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+def test_through_pool_times_out_blocking_wait(through_pool, monkeypatch, tmp_path, threaded):
+    from concurrent.futures import ThreadPoolExecutor
+    from quack.cache import async_compile as ac
+
+    pool = CompilePool(executor=_Executor())
+    monkeypatch.setattr(ac, "_active_pool", pool)
+    monkeypatch.setattr(ac, "_JOB_TIMEOUT", 2)
+
+    def blocked():
+        with ac.wait_pool():
+            return ac.offload(tmp_path / "blocked.o", _alias_probe_compile, (), {})
+
+    with ThreadPoolExecutor(1) as other, pytest.raises(AssertionError, match="finished no compile"):
+        through_pool(lambda: other.submit(blocked).result() if threaded else blocked(), timeout=0.1)
 
 
 _STOP_TEST_SRC = textwrap.dedent(
@@ -893,7 +920,12 @@ _WEDGE_QUEUE_TEST_SRC = textwrap.dedent(
         attempts.append(get_active_pool() is not None)
         if len(attempts) == 1:
             raise CompilePending("a" * 64, "fake.compile")
-        assert attempts[-1] == {POOL_ACTIVE_ON_RETRY}, attempts
+        from quack.cache import async_compile as ac
+        from pathlib import Path
+        assert attempts[-1], attempts  # unrelated keys can still use the pool
+        key = "a" if len(attempts) == 2 else "b"
+        fallback = ac.offload(Path(key * 64 + ".o"), test_deferred, (), {{}})
+        assert (fallback is None) == {READY}, fallback
         if len(attempts) == 2:
             # Defer again, late in a long final drain: this kernel's budget
             # starts now, not when the drain did.
@@ -924,13 +956,17 @@ _WEDGE_QUEUE_CONFTEST_SRC = textwrap.dedent(
         tp.time = types.SimpleNamespace(
             monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)
         )
-        tp._DeferAndRetry._WEDGE_TIMEOUT_S = 1.0
+        ac.time = tp.time
+        ac._JOB_TIMEOUT = 1
+        real_poll = ac.CompilePool.poll
 
-        def poll(self, sha):
-            # wedged: kernels stay pending. healthy: each is pending at its
-            # first poll and ready at the next.
-            polls[sha] += 1
-            return ("pending" if {WEDGED} or polls[sha] == 1 else "new"), None
+        def poll(self, job):
+            from concurrent.futures import Future
+            polls[job] += 1
+            if not {WEDGED} and polls[job] > 1:
+                job.path.write_bytes(b"ready")
+            job.future = Future()
+            return real_poll(self, job)
 
         ac.CompilePool.poll = poll
     """
@@ -959,9 +995,7 @@ def test_wedge_timeout_ignores_queue_time(tmp_path, wedged, xdist):
     in-process compile once its kernel's deadline passes.
     """
     (tmp_path / "conftest.py").write_text(_WEDGE_QUEUE_CONFTEST_SRC.format(WEDGED=wedged))
-    (tmp_path / "test_queue.py").write_text(
-        _WEDGE_QUEUE_TEST_SRC.format(POOL_ACTIVE_ON_RETRY=not wedged)
-    )
+    (tmp_path / "test_queue.py").write_text(_WEDGE_QUEUE_TEST_SRC.format(READY=not wedged))
     returncode, out = _inner_pytest(tmp_path, *(["-n", "1"] if xdist else []))
     assert returncode == 0 and "2 passed" in out, out
     if not xdist:  # (an xdist worker's pool summary doesn't reach the output)
@@ -1083,10 +1117,10 @@ _WEDGED_POOL_CONFTEST_SRC = textwrap.dedent(
         # looks like to every waiter. Shrink the wedge deadline so the escape
         # path runs quickly.
         from quack.cache import async_compile as ac
-        from quack.testing import pytest_plugin as tp
+        from concurrent.futures import Future
 
-        tp._DeferAndRetry._WEDGE_TIMEOUT_S = 2.0
-        ac.CompilePool.poll = lambda self, sha: ("pending", None)
+        ac._JOB_TIMEOUT = 2
+        ac._worker.submit = lambda *a, **k: Future()
     """
 )
 
@@ -1156,7 +1190,7 @@ def test_oom_retry_compile_pending_defers_not_warns(tmp_path):
     inner test scripts the exact sequence: attempt 1 raises a synthetic OOM,
     the in-teardown retry raises CompilePending, and the defer-loop retry
     verifies the deferred attempt released its tensor without cyclic GC. The
-    sha is unknown to the pool, so it polls "new" and re-runs immediately.
+    sha has no active writer, so it polls "retry" and re-runs immediately.
     """
     suite = tmp_path / "suite"
     suite.mkdir()
@@ -1224,8 +1258,7 @@ def test_pool_arch_pin_survives_early_dsl_construction():
     BEFORE the pool's env pinning ran.
 
     Regression (cutlass-dsl 4.6.2 CI image): importing
-    ``quack.cache._pool_preload`` executes the parent packages first, and
-    ``quack/__init__`` pulls in cutlass — constructing the DSL env manager
+    ``quack.cache`` pulls in cutlass — constructing the DSL env manager
     before ``CUTE_DSL_ARCH`` is set. 4.6.2 snapshots the env var at
     construction (4.6.0 read it lazily), so env pinning alone left the
     singleton unlatched; a GPU-blind worker's first ``.arch`` read then fell
@@ -1233,7 +1266,7 @@ def test_pool_arch_pin_survives_early_dsl_construction():
     on the B300 runner (sm_103a) failed to load with
     cudaErrorNoKernelImageForDevice — which the 4.6.2 runtime escalated into
     a permanent spinlock hang on the process's next launch. The explicit
-    ``_pin_dsl_arch`` re-latch in ``_pool_initializer`` / ``_pool_preload``
+    target assignment in the worker initializer
     is what this test protects.
     """
     code = textwrap.dedent(
@@ -1246,10 +1279,9 @@ def test_pool_arch_pin_survives_early_dsl_construction():
         # env-manager singleton) come up with no CUTE_DSL_ARCH in sight.
         import quack.cache  # noqa: F401
 
-        # The pool's env pinning + re-latch, as _pool_initializer runs them.
-        from quack.cache.async_compile import _pool_initializer
+        from quack.cache._worker import _initialize
 
-        _pool_initializer("90", "sm_90a")
+        _initialize("90", "sm_90a")
 
         from cutlass.cutlass_dsl import CuTeDSL
 
@@ -1405,10 +1437,10 @@ _DYNAMO_DEFER_CONFTEST_SRC = textwrap.dedent(
 
         poll = ac.CompilePool.poll
 
-        def fake_poll(self, sha):
-            if sha.startswith("fake_dynamo_"):
-                return "ready", None
-            return poll(self, sha)
+        def fake_poll(self, job):
+            if job.sha.startswith("fake_dynamo_"):
+                return "retry", None
+            return poll(self, job)
 
         ac.CompilePool.poll = fake_poll
 
@@ -1567,13 +1599,15 @@ def test_scoped_pool_and_suppression_are_thread_local(monkeypatch, tmp_path):
             pytest.fail("a temporary pool deferred unrelated work on another thread")
         assert isinstance(kernel, _FakeKernel)
 
+        # The executor and job table are shared, but replay permission is local.
         # Closing a concurrent scope must not shut down this thread's pool.
         def concurrent_scope():
             with ac.pool_scope() as mine:
                 assert ac.get_active_pool() is mine
                 return mine
 
-        assert other.submit(concurrent_scope).result() is not pool
+        assert other.submit(concurrent_scope).result() is pool
+        assert pool._unavailable is None
         assert other.submit(ac.get_active_pool).result() is None
         assert ac.get_active_pool() is pool
     assert ac.get_active_pool() is None
@@ -1588,179 +1622,227 @@ def test_scoped_pool_and_suppression_are_thread_local(monkeypatch, tmp_path):
     assert ac.get_active_pool() is pool
 
 
-def test_wait_times_queue_and_compile_separately(monkeypatch, tmp_path):
-    from quack.cache import async_compile as ac
+def test_job_deadline_and_retirement(monkeypatch, tmp_path):
+    """Foreign writer churn cannot extend a wait; a late poll checks readiness first."""
     from types import SimpleNamespace
+    from quack.cache import async_compile as ac
 
-    # Already queued for longer than the compile budget, then a short
-    # compile. Future.running() would count the entire interval.
-    pool = CompilePool(executor=object())
-    pool._requests["sha"] = ("test", str(tmp_path / "sha.o"))
-    ticks = iter(range(100))
-    monkeypatch.setattr(
-        ac, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None)
-    )
-    states = iter(["pending"] * 6 + ["done"])
-    monkeypatch.setattr(pool, "poll", lambda _: (next(states, "pending"), None))
-    held = iter([False] * 4 + [True, True])
-    monkeypatch.setattr(ac, "_flock_held_exclusively", lambda _: next(held, False))
-    assert pool.wait("sha", timeout=2, queue_timeout=10) == ("done", None)
+    now = [0]
+    monkeypatch.setattr(ac, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(ac, "_JOB_TIMEOUT", 6)
+    held = [True]
+    monkeypatch.setattr(ac, "_flock_held_exclusively", lambda _: held[0])
+    pool = CompilePool(executor=_Executor())
+    path = tmp_path / "key.o"
+    job = pool.get_or_submit(path, _alias_probe_compile, (), {})
+    now[0] = 4
+    assert pool.poll(job) == ("pending", None)
+    held[0] = False
+    assert pool.poll(job) == ("retry", None)
+    queued = pool.get_or_submit(path, _alias_probe_compile, (), {}, job.deadline)
+    assert queued.deadline == 6 and pool.poll(queued) == ("pending", None)
+    now[0] = 7
+    assert pool.poll(queued)[0] == "failed"
+    assert path not in pool._jobs
+    expired = pool.get_or_submit(path, _alias_probe_compile, (), {}, job.deadline)
+    assert pool.poll(expired)[0] == "failed" and pool.n_submitted == 1
+    fresh = pool.get_or_submit(path, _alias_probe_compile, (), {})
+    now[0] = 20
+    path.write_bytes(b"published")
+    assert pool.poll(fresh) == ("retry", None)
+    assert pool.poll(queued)[0] == "failed"  # independent handles
+    assert pool.stats()["done"] == 2
 
-    # A foreign compiler holds the key at ticks 3 and 4, then releases it
-    # without publishing. At tick 5 our job is still queued; it needs a
-    # fresh queue budget, not the deadline from before the foreign compile.
-    states = iter(["pending"] * 6 + ["done"])
-    held = iter([False, False, True, True, False, False])
-    assert pool.wait("sha", timeout=2, queue_timeout=4) == ("done", None)
 
-    state, msg = pool.wait("sha", timeout=2, queue_timeout=4)
-    assert state == "failed" and "not started" in msg
-    monkeypatch.setattr(ac, "_flock_held_exclusively", lambda _: True)
-    state, msg = pool.wait("sha", timeout=2, queue_timeout=4)
-    assert state == "failed" and "still compiling" in msg
+class _Executor:
+    def __init__(self, *, publish=False):
+        self.submitted = []
+        self.publish = publish
+
+    def submit(self, worker, path, *args):
+        from concurrent.futures import Future
+
+        self.submitted.append(path)
+        future = Future()
+        if self.publish:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"worker result")
+            # Publication may precede the worker returning from its task.
+        return future
+
+
+def test_join_by_artifact_not_specialization(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    executor = _Executor()
+    pool = CompilePool(executor=executor)
+
+    def submit(root):
+        return pool.get_or_submit(tmp_path / root / "same.o", _alias_probe_compile, (1,), {})
+
+    with ThreadPoolExecutor(4) as threads:
+        jobs = list(threads.map(submit, ["a", "a", "a", "b"]))
+    assert len(executor.submitted) == 2
+    assert jobs[0] is jobs[1] is jobs[2] and jobs[3] is not jobs[0]
+
+
+def test_rejoin_preserves_waiter_deadline(tmp_path):
+    pool = CompilePool(executor=_Executor())
+    path = tmp_path / "shared.o"
+    new = pool.get_or_submit(path, _alias_probe_compile, (), {})
+    old = pool.get_or_submit(path, _alias_probe_compile, (), {}, deadline=0)
+    assert pool.poll(old)[0] == "failed"
+    assert pool.poll(new)[0] == "pending" and pool.n_submitted == 1
+    path.write_bytes(b"complete")
+    assert pool.poll(new)[0] == "retry" and pool.stats()["done"] == 1
+
+
+@pytest.mark.parametrize("submit_seconds", [0, 3])
+def test_stalled_local_executor_does_not_wait_again(monkeypatch, tmp_path, submit_seconds):
+    from types import SimpleNamespace
+    from quack.cache import async_compile as ac
+
+    now = 0
+    monkeypatch.setattr(ac, "time", SimpleNamespace(monotonic=lambda: now))
+
+    class SlowSubmit(_Executor):
+        def submit(self, *args):
+            nonlocal now
+            now += submit_seconds
+            return super().submit(*args)
+
+    pool = CompilePool(executor=SlowSubmit())
+    first = pool.get_or_submit(tmp_path / "first.o", _alias_probe_compile, (), {})
+    now += 1
+    second = pool.get_or_submit(tmp_path / "second.o", _alias_probe_compile, (), {})
+    now = first.deadline
+    assert pool.poll(first)[0] == "failed"
+    assert pool.poll(second)[0] == "failed"
+    last = pool.get_or_submit(tmp_path / "last.o", _alias_probe_compile, (), {})
+    assert pool.poll(last)[0] == "failed" and pool.n_submitted == 2
+    assert not pool._jobs
+
+
+def test_executor_progress_is_independent_of_artifact_deadlines(monkeypatch, tmp_path):
+    """Late completions count, but giving up and observing a file do not."""
+    from types import SimpleNamespace
+    from quack.cache import async_compile as ac
+
+    now = 0
+    monkeypatch.setattr(ac, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(ac, "_STALL_TIMEOUT", 10)
+    pool = CompilePool(executor=_Executor())
+    first = pool.get_or_submit(tmp_path / "slow.o", _alias_probe_compile, (), {}, deadline=4)
+    future = first.future
+    now = 5
+    assert pool.poll(first)[0] == "failed" and not pool._unavailable
+    second = pool.get_or_submit(tmp_path / "second.o", _alias_probe_compile, (), {})
+    now = 8
+    future.set_result(None)  # real completion even though first's waiter already left
+    now = 11
+    assert pool.poll(second)[0] == "pending"
+    second.path.write_bytes(b"foreign writer")
+    assert pool.poll(second)[0] == "retry"
+    now = 18
+    last = pool.get_or_submit(tmp_path / "last.o", _alias_probe_compile, (), {})
+    assert pool.poll(last)[0] == "failed" and pool.n_submitted == 2
+
+
+@pytest.mark.long_running
+def test_stalled_owned_pool_releases_worker_and_lock(monkeypatch, tmp_path):
+    """A blocked compiler must not keep the lock or hang interpreter exit."""
+    from concurrent.futures.process import BrokenProcessPool
+    from quack.cache import async_compile as ac, jit
+
+    pool = CompilePool(1)
+    release = tmp_path / "release"
+    path = tmp_path / jit._compute_source_fingerprint() / "blocked.o"
+    lock = str(path.with_suffix(".lock"))
+    try:
+        job = pool.get_or_submit(path, _held_probe_compile, (str(release),), {})
+        future = job.future
+        deadline = time.monotonic() + 120
+        while not _flock_held_exclusively(lock):
+            assert pool.poll(job)[0] == "pending"
+            assert time.monotonic() < deadline, "worker never took the lock"
+            time.sleep(0.01)
+
+        monkeypatch.setattr(ac, "_STALL_TIMEOUT", 0)
+        assert pool.poll(job)[0] == "failed"
+        with pytest.raises(BrokenProcessPool):
+            future.result(timeout=15)
+        assert not _flock_held_exclusively(lock) and not path.exists()
+        jit._build(path, _FakeKernel, worker=True)
+        assert path.read_bytes() == b"fake object file"
+    finally:
+        release.touch()
+        pool.shutdown()
+
+
+def test_borrowed_executor_survives_pool_shutdown():
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(1) as executor:
+        CompilePool(executor=executor).shutdown()
+        assert executor.submit(pow, 2, 5).result() == 32
 
 
 def test_wait_pool_waits_without_raising_and_pool_scope_clears(monkeypatch, tmp_path):
-    """Inside wait_pool(), jit_cache submits cold misses to the active pool and waits
-    for the .o instead of raising CompilePending across C++ custom_op shims; pool_scope()
-    temporarily clears wait_pool() so Autotuner keeps parallel candidate deferral."""
-    import quack.cache as qcache
-    from quack.cache.async_compile import CompilePending, pool_scope, should_wait_pool, wait_pool
-
-    class _FakePool:
-        def __init__(self):
-            self.submitted = []
-            self.polls = 0
-            self._requests = {}
-            self._external = {}
-            self.noticed = set()
-            self.refused = {}
-
-        def poll(self, sha):
-            if sha not in self.submitted:
-                return "new", None
-            self.polls += 1
-            return ("done", None) if self.polls >= 2 else ("pending", None)
-
-        def submit(self, sha, fn, args, kwargs, o_path):
-            self.submitted.append(sha)
-            o_path.write_bytes(b"fake-o")
-            return True
-
-        def stats(self):
-            return {"submitted": len(self.submitted), "done": int(self.polls >= 2), "failed": 0}
-
-        def wait(self, sha, timeout=180.0):
-            return CompilePool.wait(self, sha, timeout=timeout)
-
-    fake_pool = _FakePool()
-    monkeypatch.setattr(qcache, "CACHE_ENABLED", True)
-    monkeypatch.setattr(qcache, "CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr("quack.cache.async_compile._active_pool", fake_pool)
-    monkeypatch.setattr("quack.cache.async_compile._wait_tls.suppressed", 0, raising=False)
-    monkeypatch.setattr(
-        "quack.cache.jit.cute.runtime.load_module",
-        lambda p, enable_tvm_ffi=True: {qcache.jit.EXPORT_FUNC_NAME: ("loaded", str(p))},
-    )
-
-    @qcache.jit_cache
-    def _dummy_compile(x):
-        raise AssertionError("should not compile in-process when pool succeeds")
-
-    # Outside wait_pool(): normal CompilePending deferral
-    with pytest.raises(CompilePending):
-        _dummy_compile(1)
-    assert len(fake_pool.submitted) == 1
-
-    # Inside wait_pool(): submits and waits for the .o, then loads without raising
-    assert not should_wait_pool()
-    with wait_pool():
-        assert should_wait_pool()
-        with pool_scope():
-            # Autotuner's pool_scope() clears wait_pool() so candidates still overlap
-            assert not should_wait_pool()
-        assert should_wait_pool()
-        loaded = _dummy_compile(2)
-        assert loaded[0] == "loaded"
-    assert not should_wait_pool()
-    assert len(fake_pool.submitted) == 2
-
-    # An opaque functional op must wait even when its caller isn't in wait_pool().
+    """Helper threads wait. Replayable callers defer, including a sweep inside wait_pool."""
     import torch
+    from concurrent.futures import ThreadPoolExecutor
+    import quack.cache as cache
+    from quack.cache import async_compile as ac
     from quack.dsl import functional_op
 
-    @functional_op("quack_test::wait_for_compile", fake=torch.empty_like, device_types="cpu")
-    def add_one(x: torch.Tensor) -> torch.Tensor:
-        assert _dummy_compile(3)[0] == "loaded"
-        return x + 1
+    executor = _Executor(publish=True)
+    pool = CompilePool(executor=executor)
+    monkeypatch.setattr(cache, "CACHE_ENABLED", True)
+    monkeypatch.setattr(cache, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(ac, "_active_pool", pool)
+    monkeypatch.setattr(cache.jit, "_load", lambda p: p.read_bytes())
+    _alias_probe_compile.cache_clear()
 
-    x = torch.arange(5)
-    torch.testing.assert_close(add_one(x), x + 1)
-    assert len(fake_pool.submitted) == 3 and not should_wait_pool()
+    with ac.pool_scope():
+        with pytest.raises(CompilePending) as exc:
+            _alias_probe_compile("defer")
+        assert pool.poll(exc.value.job) == ("retry", None)
+        with ac.wait_pool():
+            assert ac.should_wait_pool()
+            with ac.pool_scope():
+                assert not ac.should_wait_pool()
+            assert ac.should_wait_pool()
+            assert _alias_probe_compile("wait") == b"worker result"
+        assert not ac.should_wait_pool()
+        with ThreadPoolExecutor(1) as other:
+            assert other.submit(_alias_probe_compile, "thread").result() == b"worker result"
+
+        @functional_op("quack_test::wait_for_compile", fake=torch.empty_like, device_types="cpu")
+        def add_one(x: torch.Tensor) -> torch.Tensor:
+            assert _alias_probe_compile("op") == b"worker result"
+            return x + 1
+
+        x = torch.arange(5)
+        torch.testing.assert_close(add_one(x), x + 1)
+    assert len(executor.submitted) == 4
 
 
 def test_wait_pool_foreign_flock_release_resubmits_locally(monkeypatch, tmp_path):
-    """If a foreign xdist compiler releases its flock without writing .o, wait()
-    returns 'new' and jit_cache must loop back to submit locally rather than
-    falling through to an untracked in-process compile."""
-    import quack.cache as qcache
-    from quack.cache.async_compile import wait_pool
+    import quack.cache as cache
+    from quack.cache import async_compile as ac
 
-    class _ForeignThenLocalPool:
-        def __init__(self):
-            self.external_marked = []
-            self._requests = {}
-            self._external = {}
-            self.submitted = []
-            self.polls = 0
-            self.noticed = set()
-            self.refused = {}
+    executor = _Executor(publish=True)
+    pool = CompilePool(executor=executor)
+    checks = iter([True, True, False, False])
+    monkeypatch.setattr(cache, "CACHE_ENABLED", True)
+    monkeypatch.setattr(cache, "CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(ac, "_active_pool", pool)
+    monkeypatch.setattr(ac, "_flock_held_exclusively", lambda _: next(checks))
+    monkeypatch.setattr(cache.jit, "_load", lambda p: p.read_bytes())
 
-        def mark_external(self, sha, o_path, lock_path):
-            self.external_marked.append(sha)
-
-        def poll(self, sha):
-            if sha in self.submitted:
-                return "done", None
-            if sha in self.external_marked:
-                self.polls += 1
-                # First poll sees foreign pending; second sees foreign released without .o -> "new"
-                if self.polls == 1:
-                    return "pending", None
-                self.external_marked.remove(sha)
-                return "new", None
-            return "new", None
-
-        def submit(self, sha, fn, args, kwargs, o_path):
-            self.submitted.append(sha)
-            o_path.write_bytes(b"fake-o")
-            return True
-
-        def wait(self, sha, timeout=180.0):
-            return CompilePool.wait(self, sha, timeout=timeout)
-
-    pool = _ForeignThenLocalPool()
-    flock_checks = iter([True, False])
-    monkeypatch.setattr(qcache, "CACHE_ENABLED", True)
-    monkeypatch.setattr(qcache, "CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr("quack.cache.async_compile._active_pool", pool)
-    monkeypatch.setattr("quack.cache.async_compile._wait_tls.suppressed", 0, raising=False)
-    monkeypatch.setattr(
-        "quack.cache.async_compile._flock_held_exclusively", lambda _p: next(flock_checks)
-    )
-    monkeypatch.setattr(
-        "quack.cache.jit.cute.runtime.load_module",
-        lambda p, enable_tvm_ffi=True: {qcache.jit.EXPORT_FUNC_NAME: ("loaded-local", str(p))},
-    )
-
-    @qcache.jit_cache
-    def _dummy_foreign(x):
-        raise AssertionError("must resubmit to local pool, not compile in-process")
-
-    with wait_pool():
-        res = _dummy_foreign(42)
-    assert res[0] == "loaded-local"
-    assert len(pool.submitted) == 1
+    with ac.wait_pool():
+        assert _alias_probe_compile("foreign") == b"worker result"
+    assert len(executor.submitted) == 1
 
 
 def test_cute_op_postponed_annotations_external_alias(tmp_path, monkeypatch):

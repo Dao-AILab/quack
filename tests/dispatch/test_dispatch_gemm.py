@@ -635,6 +635,35 @@ def test_forgetting_tuned_configs_forgets_the_decisions_made_from_them():
     assert _delta(op, s0)["misses"] == 1
 
 
+def test_tuning_oom_reuses_dispatch_decision(monkeypatch, tmp_path):
+    """The heuristic is a normal launch decision, but not a timing record."""
+    from quack.gemm_interface import _DEFAULT_GEMM_MOD
+    from quack.gemm_runtime.torch_op import _COMPILE_TUNE_CACHE
+
+    attempts = []
+
+    def oom(*args, **kwargs):
+        attempts.append(1)
+        raise torch.OutOfMemoryError("synthetic inputs")
+
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(_DEFAULT_GEMM_MOD, "_autotune_synthetic", oom)
+    op = _gemm_op()
+    a, b = _g(128, 256), _g(256, 384)
+    _COMPILE_TUNE_CACHE.clear()
+    try:
+        c = torch.compile(lambda a, b: gemm(a, b, tuned=True, m_bins=(128, 256)), fullgraph=True)
+        with pytest.warns(RuntimeWarning, match="autotuning fell back"):
+            _close(c(a, b), _mm(a, b))
+        before = op.stats()
+        a = _g(128, 256)
+        _close(c(a, b), _mm(a, b))
+        assert _delta(op, before) == {"hits": 1}
+        assert attempts == [1] and not list(tmp_path.rglob("*.autotune.json"))
+    finally:
+        _COMPILE_TUNE_CACHE.clear()
+
+
 def test_gemm_bins_too_long_for_the_key_take_the_other_ops():
     """M's bin edges travel in the op's policy string, which is bounded. A call with more
     edges than fit is not a gemm_epi_n call: it compiles as before, with the same result."""

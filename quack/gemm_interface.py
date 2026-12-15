@@ -31,7 +31,7 @@ from quack.gemm_config import (
     get_all_configs,
 )
 
-from quack.autotuner import autotune, AutotuneConfig
+from quack.autotuner import autotune, AutotuneConfig, TuningUnavailable
 from quack.compile_utils import tensor_align_elems
 from quack.cute_dsl_utils import get_device_capacity
 from quack.epilogue.ops import RowVecLoad, Scalar
@@ -1037,6 +1037,10 @@ class _DefaultGemmMod(GemmMod):
             split_k_mode=split_k_mode,
         )
         cfg = gemm_tuned.resolve((A_syn, B_syn, D_syn), kwargs).kwargs["config"]
+        if cfg is None:
+            # Eager execution accepts config=None, but a bucket needs a concrete
+            # tile. Let the synthetic caller select and cache its default.
+            raise TuningUnavailable("using plain GEMM heuristic")
         return cfg, cfg.split_k if split_k is None else split_k
 
     def _default_launch_config(self, A, B, C, operands, varlen_m: bool, cap: int):

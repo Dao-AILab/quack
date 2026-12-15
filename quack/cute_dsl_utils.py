@@ -202,24 +202,12 @@ def get_compile_target_capacity() -> Tuple[int, int]:
     and honors ``QUACK_ARCH``. This helper answers "which instructions may the
     traced code emit" — a property of the actual compile target, and the two
     diverge on the CI proxy legs (``QUACK_ARCH=120`` on an H100 still compiles
-    the SM120-dispatched code for sm_90a). Same derivation order as the
-    async-compile pool's ``_detect_arch_env``: ``CUTE_DSL_ARCH`` if set (pool
-    workers are GPU-blind and get it pinned), else the physical GPU, else
-    ``QUACK_ARCH`` (CPU-only cross-compile box, where dispatch arch is the
-    only target there is).
+    the SM120-dispatched code for sm_90a). Host packing and worker decode must
+    agree even if the environment changes after the DSL latches its target.
     """
-    cute_arch = os.environ.get("CUTE_DSL_ARCH")
-    if cute_arch is not None:
-        return _parse_arch_str(cute_arch)
-    if torch.cuda.is_available():
-        return torch.cuda.get_device_capability()
-    arch_override = os.environ.get("QUACK_ARCH")
-    if arch_override is not None:
-        return _parse_arch_str(arch_override)
-    raise RuntimeError(
-        "Cannot determine compile target: no GPU present and neither "
-        "CUTE_DSL_ARCH nor QUACK_ARCH is set"
-    )
+    from quack.cache.jit import _compile_target
+
+    return _parse_arch_str(_compile_target())
 
 
 def _partition_fields(obj):

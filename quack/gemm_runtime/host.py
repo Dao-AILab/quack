@@ -29,6 +29,7 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32
 
 from quack.cache import jit_cache
+from quack.cache.jit import _check_device
 from quack.compile_utils import div_for_dtype, make_fake_tensor
 from quack.cute_dsl_utils import get_max_active_clusters, torch2cute_dtype_map
 from quack.gemm_config import SplitKMode, cta_tile_shape_m
@@ -827,6 +828,9 @@ def build_gemm_epi_plan(
                 epi_keys.append((name, key))
         epi_keys = tuple(sorted(epi_keys, key=lambda nk: nk[0]))
 
+    # Low-level eager callers need not have made A's device current.
+    if A.is_cuda:
+        _check_device(A.device)
     compiled_fn = _compile_gemm_epi(
         GemmCls if minted_by is None else minted_by,
         device_capacity,
