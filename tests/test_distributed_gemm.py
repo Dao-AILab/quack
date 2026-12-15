@@ -25,16 +25,25 @@ def _cluster_m(device):
     return 1 if get_device_capacity(device)[0] == 12 else 2
 
 
+def _ag_config(device):
+    from quack.gemm_config import GemmConfig
+
+    return GemmConfig(
+        tile_m=128,
+        tile_n=256,
+        cluster_m=_cluster_m(device),
+        cluster_n=1,
+        pingpong=False,
+        is_dynamic_persistent=False,
+    )
+
+
 def _ag_gemm(runner, a_shard, b, d=None):
     """Plain AG+GEMM (D = A_full @ B^T) through the gather() context."""
-    from quack.gemm import gemm as quack_gemm
+    from quack.gemm_interface import gemm
 
-    if d is None:
-        d = torch.empty(runner.m_total, b.shape[0], dtype=runner.dtype, device=runner.device)
     with runner.gather(a_shard) as (a_full, ag_args):
-        quack_gemm(
-            a_full, b, d, None, None, 128, 256, _cluster_m(runner.device), 1, ag_args=ag_args
-        )
+        d = gemm(a_full, b.mT, out=d, config=_ag_config(runner.device), ag_args=ag_args)
     return d
 
 
@@ -126,20 +135,12 @@ def _run_rank():
         ref = torch.nn.functional.silu(acc)
         baseline = torch.nn.functional.silu(acc.to(dtype).float())
         with runner.gather(a_shard) as (a_full, ag_args):
-            from quack.gemm_config import GemmConfig
-
             linear_act_mod("silu")(
                 a_full,
                 b.mT,
                 out={"mAuxOut": postact},
                 store_d=False,
-                config=GemmConfig(
-                    tile_m=128,
-                    tile_n=256,
-                    cluster_m=_cluster_m(device),
-                    pingpong=False,
-                    is_dynamic_persistent=False,
-                ),
+                config=_ag_config(device),
                 ag_args=ag_args,
             )
         torch.cuda.synchronize(device)
