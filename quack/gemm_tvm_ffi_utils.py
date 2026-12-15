@@ -394,6 +394,8 @@ def scalar_mode(scalar, neutral=1.0):
     """Compile-time mode of an epilogue scalar: 0 = absent (neutral value, the
     epilogue op is compiled out), 1 = host constant, 2 = device pointer. Part
     of every plan key — the modes select different compiled epilogues."""
+    if type(scalar) is float:
+        return 0 if scalar == neutral else 1
     if isinstance(scalar, torch.Tensor):
         return 2
     if isinstance(scalar, (torch.SymInt, torch.SymFloat, torch.SymBool)):

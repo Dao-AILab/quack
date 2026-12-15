@@ -690,7 +690,10 @@ class Scalar(EpiOp):
         if mode == "absent":
             return None
         if mode == "immediate":
-            return dtype(value)
+            # The compiled FFI signature already converts a native Python float
+            # to float32. Boxing it in a DSL scalar here just to unbox it in
+            # __tvm_ffi_float__ costs several microseconds per launch.
+            return float(value) if dtype is Float32 else dtype(value)
         self._validate_pointer_value(value)
         return value.data_ptr()
 
@@ -1951,7 +1954,7 @@ class VecReduce(EpiOp):
     def sink_alloc_shape(self, lead, n, tile_m, tile_n, num_seqs=None):
         """Buffer shape for a (lead=(batch?, m) or (total_m,), n) problem at
         (tile_m, tile_n): per-CTA-tile partials along the reduce dim. THE
-        single statement of the sink tiling rule — validation (EpiMod.gemm),
+        single statement of the sink tiling rule — validation (EpiMod._gemm),
         eager allocation (_alloc_sinks), the torch-op fakes, and the autotune
         worst-case/slicing all call this. ``tile_m`` is the PER-CTA M tile
         (``cta_tile_shape_m``: half the config tile under the SM100 2-CTA

@@ -16,53 +16,27 @@ from quack.gemm_sm120 import GemmSm120
 import quack.utils as utils
 
 
-@cute.jit
-def apply_linear_epilogue(
-    tRS_rD: cute.Tensor,
-    tRS_rC: Optional[cute.Tensor],
-    alpha,
-    beta,
-    tDrRowVec: Optional[cute.Tensor],
-    tDrColVec: Optional[cute.Tensor],
-) -> None:
-    """The default (linear) epilogue math: D = alpha * D + beta * C + rowvec + colvec.
+def linear_value(acc, c, alpha, beta, bias, col_bias):
+    x = acc * alpha if alpha is not None else acc
+    if c is not None:
+        x = x + (c * beta if beta is not None else c)
+    if bias is not None:
+        x = x + bias
+    if col_bias is not None:
+        x = x + col_bias
+    return x
 
-    tRS_rD is mutated in place (acc dtype). alpha/beta are scalar-or-pointer params
-    (None means the term's default: alpha absent, beta = 1.0). The vec operands are
-    register fragments shaped like tRS_rD. Shared by GemmDefaultEpiMixin and the
-    split-K staged reduction kernel (quack/split_k_reduce.py) so the two apply
-    bitwise-identical math.
-    """
-    if const_expr(alpha is not None):
-        a = utils.load_scalar_or_pointer(alpha)
-        rD = tRS_rD.load() * a
-        tRS_rD.store(rD)
-    # Apply C with beta scaling
-    if const_expr(tRS_rC is not None):
-        if const_expr(
-            beta is None and tRS_rC.element_type.width == 16 and tRS_rD.element_type == Float32
-        ):
-            # Plain 16-bit C add: scalar adds so the widen folds into the add
-            # (PTX add.rn.f32.{f16,bf16} -> FHADD on SM100/SM120 — exact, so
-            # bitwise-identical to cvt+add; pre-Blackwell lowers to the same
-            # cvt+FADD the TensorSSA form produced).
-            for i in cutlass.range(cute.size(tRS_rD), unroll_full=True):
-                tRS_rD[i] = tRS_rD[i] + tRS_rC[i].to(tRS_rD.element_type)
-        else:
-            rD = tRS_rD.load()
-            if const_expr(beta is None):
-                # beta is None, default behavior: add C (beta=1.0)
-                rD += tRS_rC.load().to(tRS_rD.element_type)
-            else:
-                b = utils.load_scalar_or_pointer(beta)
-                rD += b * tRS_rC.load().to(tRS_rD.element_type)
-            tRS_rD.store(rD)
-    if const_expr(tDrRowVec is not None):
-        for i in cutlass.range(cute.size(tDrRowVec), unroll_full=True):
-            tRS_rD[i] += tDrRowVec[i]
-    if const_expr(tDrColVec is not None):
-        for i in cutlass.range(cute.size(tDrColVec), unroll_full=True):
-            tRS_rD[i] += tDrColVec[i]
+
+@cute.jit
+def apply_linear_epilogue(tRS_rD, tRS_rC, alpha, beta, rowvec, colvec):
+    """Fragment adapter for the symmetric mirror and the split-K reducer."""
+    a = utils.load_scalar_or_pointer(alpha) if const_expr(alpha is not None) else None
+    b = utils.load_scalar_or_pointer(beta) if const_expr(beta is not None) else None
+    for i in cutlass.range(cute.size(tRS_rD), unroll_full=True):
+        c = tRS_rC[i].to(tRS_rD.element_type) if const_expr(tRS_rC is not None) else None
+        row = rowvec[i] if const_expr(rowvec is not None) else None
+        col = colvec[i] if const_expr(colvec is not None) else None
+        tRS_rD[i] = linear_value(tRS_rD[i], c, a, b, row, col)
 
 
 class GemmDefaultEpiMixin(ComposableEpiMixin):

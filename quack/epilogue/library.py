@@ -58,6 +58,7 @@ from quack.epilogue.quantize_out import BlockScaleFactorStore
 from quack.epilogue.rotary import rotary_cos_sin_load
 from quack.epilogue.math import pack, pexp, unpack
 from quack.epilogue.frontend import gemm_epilogue
+from quack.gemm_default_epi import linear_value
 
 
 @gemm_epilogue(outputs=("postact",))
@@ -656,6 +657,26 @@ def _make_linear_act_mod(activation, gated: bool, sr: bool):
     )(linear_act_epi)
 
 
+@gemm_epilogue(
+    extra_ops=(
+        Scalar("sr_seed", dtype=Int32),
+        BlockScaleFactorStore("mSFD"),
+        Scalar("sfd_norm_const", neutral=1.0),
+        BlockScaleFactorStore("mSFDCol", direction="col"),
+    ),
+)
+def linear(
+    acc,
+    c=Tile(),
+    alpha=Scalar(neutral=1.0),
+    beta=Scalar(neutral=1.0),
+    bias=RowVec(),
+    col_bias=ColVec(),
+):
+    """D = alpha * acc + beta * C + bias + col_bias, all terms optional."""
+    return {"D": linear_value(acc, c, alpha, beta, bias, col_bias)}
+
+
 def _make_linear_d_mod(sr: bool):
     def linear_d_epi(
         acc,
@@ -725,7 +746,8 @@ def _make_norm_act_mod(activation, gated: bool, sr: bool):
 def _make_dact_mod(activation, has_reduce: bool):
     dact = dact_fn_map[activation]
 
-    def dact_epi(acc, c, mColVecBroadcast=ColVec()):
+    def dact_epi(acc, c, mColVecBroadcast=ColVec(), alpha=Scalar(neutral=1.0)):
+        acc = acc * alpha if alpha is not None else acc
         dout = acc * mColVecBroadcast if mColVecBroadcast is not None else acc
         if dact is None:
             dx, out = dout, c
@@ -747,7 +769,8 @@ def _make_dact_mod(activation, has_reduce: bool):
 def _make_dgated_mod(activation, has_reduce: bool):
     dgate = dgate_fn_map[activation]
 
-    def dgated_epi(acc, c, mColVecBroadcast=ColVec()):
+    def dgated_epi(acc, c, mColVecBroadcast=ColVec(), alpha=Scalar(neutral=1.0)):
+        acc = acc * alpha if alpha is not None else acc
         x, y = unpack(c)
         dout = acc * mColVecBroadcast if mColVecBroadcast is not None else acc
         dx, dy, out = dgate(x, y, dout)
