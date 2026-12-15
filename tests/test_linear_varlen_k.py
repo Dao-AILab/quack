@@ -3,8 +3,8 @@ import math
 import pytest
 import torch
 
+from quack.gemm_config import GemmConfig
 from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
-from quack.gemm import gemm as quack_gemm
 from quack.gemm_interface import (
     gemm,
     gemm_ref,
@@ -54,7 +54,7 @@ def generate_A_with_gather(m, total_k, device, dtype, gather_A=False):
     return A, A_idx
 
 
-def run_lowlevel_varlen_k_gemm(
+def run_pinned_varlen_k_gemm(
     A,
     B,
     out,
@@ -68,28 +68,21 @@ def run_lowlevel_varlen_k_gemm(
     dynamic_persistent=False,
     use_tma_gather=False,
 ):
-    device_capacity = get_device_capacity(A.device)[0]
-    tile_count_semaphore = (
-        torch.zeros(1, dtype=torch.int32, device=A.device)
-        if dynamic_persistent and device_capacity == 9
-        else None
-    )
-    quack_gemm(
+    gemm(
         A,
-        B,
-        out,
-        C=None,
-        tile_count_semaphore=tile_count_semaphore,
-        tile_M=tile_M,
-        tile_N=tile_N,
-        tile_K=tile_K,
-        cluster_M=cluster_M,
-        cluster_N=1,
-        persistent=True,
-        is_dynamic_persistent=dynamic_persistent,
+        B.mT,
+        out=out,
+        config=GemmConfig(
+            tile_m=tile_M,
+            tile_n=tile_N,
+            cluster_m=cluster_M,
+            pingpong=False,
+            is_dynamic_persistent=dynamic_persistent,
+            tile_k=tile_K,
+            use_tma_gather=use_tma_gather,
+        ),
         cu_seqlens_k=cu_seqlens_k,
         A_idx=A_idx,
-        use_tma_gather=use_tma_gather,
     )
 
 
@@ -100,13 +93,13 @@ def test_varlen_k_output_batch_count():
 
     def run(count):
         out = a.new_empty((count, 128, 128))
-        run_lowlevel_varlen_k_gemm(a, b, out, cu, None, tile_M=128, tile_N=128, cluster_M=1)
+        run_pinned_varlen_k_gemm(a, b, out, cu, None, tile_M=128, tile_N=128, cluster_M=1)
         return out
 
     ref = torch.stack([x.float() @ y.float().T for x, y in zip(a.chunk(2, 1), b.chunk(2, 1))])
     torch.testing.assert_close(run(2), ref.bfloat16(), atol=1e-2, rtol=1e-2)
     for count in (1, 3):
-        with pytest.raises(ValueError, match="varlen_k D.*num_seqs=2"):
+        with pytest.raises(ValueError, match=r"D must have shape \(2, 128, 128\)"):
             run(count)
 
 
@@ -144,7 +137,7 @@ def test_gemm_varlen_k_tma_gather_matches_cpasync(
     out_cpasync = torch.empty((num_groups, m, n), device=device, dtype=input_dtype)
     out_tma = torch.empty_like(out_cpasync)
 
-    run_lowlevel_varlen_k_gemm(
+    run_pinned_varlen_k_gemm(
         A,
         B,
         out_cpasync,
@@ -156,7 +149,7 @@ def test_gemm_varlen_k_tma_gather_matches_cpasync(
         dynamic_persistent=dynamic_persistent,
         use_tma_gather=False,
     )
-    run_lowlevel_varlen_k_gemm(
+    run_pinned_varlen_k_gemm(
         A,
         B,
         out_tma,
@@ -206,7 +199,7 @@ def test_gemm_varlen_k_tma_gather_tile_k128(tile_cluster):
     B = B_ref.T
     out_tma = torch.empty((num_groups, m, n), device=device, dtype=input_dtype)
 
-    run_lowlevel_varlen_k_gemm(
+    run_pinned_varlen_k_gemm(
         A,
         B,
         out_tma,
@@ -623,7 +616,7 @@ def test_gemm_varlen_k_gather_poisoned_col0(use_tma_gather, tile_cluster):
     B = torch.randn((n, total_k), device=device, dtype=torch.bfloat16) / math.sqrt(total_k)
     B = B.T.contiguous().T  # n-major
     out = torch.empty((len(seqlens), m, n), device=device, dtype=torch.bfloat16)
-    run_lowlevel_varlen_k_gemm(
+    run_pinned_varlen_k_gemm(
         A_src,
         B,
         out,

@@ -10,6 +10,7 @@ import dataclasses
 import functools
 
 import pytest
+from functools import partial
 from quack.epilogue.ops import (
     ColVecLoad,
     ColVecReduce,
@@ -90,6 +91,7 @@ from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacit
 # SM120 has no TMA multicast, so its GEMM takes only 1x1 clusters. QUACK_ARCH-aware: the
 # H100 CI leg with QUACK_ARCH=120 builds the SM120 kernel too.
 _SM120 = torch.cuda.is_available() and get_device_capacity(torch.device("cuda"))[0] == 12
+_tile = partial(GemmConfig, cluster_m=1, pingpong=False, is_dynamic_persistent=False)
 _CLUSTER_M = 1 if _SM120 else 2  # cluster_M for these tests: 2, or 1 on SM120
 _needs_multicast = pytest.mark.skipif(_SM120, reason="SM120 has no TMA multicast (1x1 clusters)")
 
@@ -764,15 +766,13 @@ def test_epi_mod_norm_gelu(batched):
     rstd = torch.rand((l if batched else 1, m), device=device, dtype=torch.float32) + 0.5
     weight = torch.randn((l if batched else 1, n), device=device, dtype=torch.float32)
 
-    norm_gelu.gemm(
+    norm_gelu(
         A,
-        B,
-        D,
-        epi_args=dict(rstd=rstd, weight=weight, postact=postact),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=_CLUSTER_M,
-        cluster_N=1,
+        B.mT,
+        out={"D": D, "postact": postact},
+        config=_tile(tile_m=128, tile_n=256, cluster_m=_CLUSTER_M),
+        rstd=rstd,
+        weight=weight,
     )
 
     x_ref = torch.einsum("...mk,...nk->...mn", A.float(), B.float())
@@ -787,18 +787,13 @@ def test_epi_mod_norm_gelu(batched):
     if batched:
         D2 = torch.empty_like(D)
         postact2 = torch.empty_like(postact)
-        norm_act_mod(
-            "gelu_tanh_approx", gated=False, has_c=False, has_rowvec=True, has_colvec=True
-        ).gemm(
+        norm_act_mod("gelu_tanh_approx", gated=False)(
             A,
-            B,
-            D2,
-            None,
-            epi_args=dict(mAuxOut=postact2, mRowVecBroadcast=weight, mColVecBroadcast=rstd),
-            tile_M=128,
-            tile_N=256,
-            cluster_M=_CLUSTER_M,
-            cluster_N=1,
+            B.mT,
+            out={"D": D2, "mAuxOut": postact2},
+            config=_tile(tile_m=128, tile_n=256, cluster_m=_CLUSTER_M),
+            mRowVecBroadcast=weight,
+            mColVecBroadcast=rstd,
         )
         _rel_check(D, D2.float(), "D vs handwritten", tol=1e-3)
         _rel_check(postact, postact2.float(), "postact vs handwritten", tol=1e-3)
@@ -879,9 +874,7 @@ def test_epi_mod_async_compile(through_pool):
     for label, mod, eargs, expected in cases:
         D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
         _, compiled = through_pool(
-            lambda: mod.gemm(
-                A, B, D, epi_args=eargs, tile_M=128, tile_N=128, cluster_M=1, cluster_N=1
-            )
+            lambda: mod(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=128), **eargs)
         )
         assert compiled == 1, f"{label}: the compile did not go through the pool"
         _rel_check(D, expected, label)
@@ -915,11 +908,9 @@ def test_library_mods_ship_to_a_fresh_process(tmp_path):
         for name, value in vars(module).items()
         if isinstance(value, EpiMod)
     }
-    epi_mods["linear_act_mod"] = library.linear_act_mod(
-        "gelu_tanh_approx", gated=False, has_c=True, has_rowvec=False, has_colvec=True
-    )
-    epi_mods["dact_mod"] = library.dact_mod("relu", has_scale=True, has_reduce=True)
-    epi_mods["sq_reduce_mod"] = library.sq_reduce_mod(has_c=False, has_rowvec=True, has_aux=True)
+    epi_mods["linear_act_mod"] = library.linear_act_mod("gelu_tanh_approx", gated=False)
+    epi_mods["dact_mod"] = library.dact_mod("relu", has_reduce=True)
+    epi_mods["sq_reduce_mod"] = library.sq_reduce_mod(has_aux=True)
     epi_mods["gated_quant_mod"] = library.gated_quant_mod("geglu")
     transforms = [_lce_dx_scale, _lce_dw_scale, dropout_a(0.3), W4_FORMATS["qtip2s"]]
 
@@ -965,16 +956,12 @@ def test_epi_mod_factory_local():
     A = torch.randn((l, m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
     B = torch.randn((l, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
     D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
-    build(1.5).gemm(
-        A, B, D, epi_args=dict(alpha=2.0), tile_M=128, tile_N=256, cluster_M=1, cluster_N=1
-    )
+    build(1.5)(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=256), alpha=2.0)
     ref = 2.0 * torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + 1.5
     _rel_check(D, ref, "D")
     # Same factory, different closure value: distinct digest, distinct kernel.
     D2 = torch.empty_like(D)
-    build(-4.0).gemm(
-        A, B, D2, epi_args=dict(alpha=2.0), tile_M=128, tile_N=256, cluster_M=1, cluster_N=1
-    )
+    build(-4.0)(A, B.mT, out={"D": D2}, config=_tile(tile_m=128, tile_n=256), alpha=2.0)
     _rel_check(D2, ref - 5.5, "D (different closure)")
 
 
@@ -995,18 +982,21 @@ def test_epi_mod_add_to_output():
 
     A = torch.randn((m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
     B = torch.randn((n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
-    kw = dict(epi_args={}, tile_M=128, tile_N=256, cluster_M=1, cluster_N=1)
     delta = torch.empty((m, n), device=device, dtype=torch.float32)
-    _ident_ao.gemm(A, B, delta, **kw)  # plain-store mint
+    _ident_ao(A, B.mT, out={"D": delta}, config=_tile(tile_m=128, tile_n=256))  # plain-store mint
     D0 = torch.randn((m, n), device=device, dtype=torch.float32)
     D = D0.clone()
-    _ident_ao.gemm(A, B, D, add_to_output=True, **kw)
+    _ident_ao(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=256), add_to_output=True)
     assert torch.equal(D, D0 + delta), "reduce-add store not bitwise vs host f32 add"
-    _ident_ao.gemm(A, B, D, add_to_output=True, **kw)  # warm-path replay
+    _ident_ao(
+        A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=256), add_to_output=True
+    )  # warm-path replay
     assert torch.equal(D, D0 + delta + delta), "warm add_to_output replay broke accumulation"
     C = torch.zeros((m, n), device=device, dtype=torch.float32)
     with pytest.raises(ValueError, match="no C operand"):
-        _ident_ao.gemm(A, B, D, C, add_to_output=True, **kw)
+        _ident_ao(
+            A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=256), add_to_output=True, C=C
+        )
     # eager __call__ surface: accumulator must be caller-provided
     D2 = D0.clone()
     out = _ident_ao(A, B.mT, out={"D": D2}, add_to_output=True, tuned=False)
@@ -1025,17 +1015,7 @@ def test_epi_mod_scalar_and_c(alpha):
     C = torch.randn((l, m, n), device=device, dtype=torch.bfloat16)
     D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
 
-    scaled_residual.gemm(
-        A,
-        B,
-        D,
-        C,
-        epi_args=dict(alpha=alpha),
-        tile_M=128,
-        tile_N=192,
-        cluster_M=1,
-        cluster_N=1,
-    )
+    scaled_residual(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=192), alpha=alpha, C=C)
 
     ref = alpha * torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + C.float()
     _rel_check(D, ref, "D")
@@ -1083,16 +1063,7 @@ def test_epi_mod_act_factory():
     for mod, act_ref in ((relu_mod, torch.relu), (relu_sq_mod, lambda x: torch.relu(x) ** 2)):
         D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
         postact = torch.empty_like(D)
-        mod.gemm(
-            A,
-            B,
-            D,
-            epi_args=dict(postact=postact),
-            tile_M=128,
-            tile_N=192,
-            cluster_M=1,
-            cluster_N=1,
-        )
+        mod(A, B.mT, out={"D": D, "postact": postact}, config=_tile(tile_m=128, tile_n=192))
         _rel_check(D, ref, "D")
         _rel_check(postact, act_ref(ref), "postact")
 
@@ -1108,16 +1079,12 @@ def test_epi_mod_dact():
     dx = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
     postact = torch.empty_like(dx)
 
-    dgelu_mod.gemm(
+    dgelu_mod(
         dout,
-        W,
-        dx,
-        preact,
-        epi_args=dict(postact=postact),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=_CLUSTER_M,
-        cluster_N=1,
+        W.mT,
+        out={"D": dx, "postact": postact},
+        config=_tile(tile_m=128, tile_n=256, cluster_m=_CLUSTER_M),
+        C=preact,
     )
 
     x = preact.float()
@@ -1130,16 +1097,12 @@ def test_epi_mod_dact():
 
     dx2 = torch.empty_like(dx)
     postact2 = torch.empty_like(postact)
-    dact_mod("gelu_tanh_approx").gemm(
+    dact_mod("gelu_tanh_approx")(
         dout,
-        W,
-        dx2,
-        preact,
-        epi_args=dict(mAuxOut=postact2),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=_CLUSTER_M,
-        cluster_N=1,
+        W.mT,
+        out={"D": dx2, "mAuxOut": postact2},
+        config=_tile(tile_m=128, tile_n=256, cluster_m=_CLUSTER_M),
+        C=preact,
     )
     _rel_check(dx, dx2.float(), "dx vs handwritten", tol=1e-3)
     _rel_check(postact, postact2.float(), "postact vs handwritten", tol=1e-3)
@@ -1164,16 +1127,13 @@ def test_epi_mod_dgelu_dbias(m):
     m_tiles = (m + cta_tile_M - 1) // cta_tile_M
     dbias = torch.empty((l, m_tiles, n), device=device, dtype=torch.float32)
 
-    dgelu_dbias_mod.gemm(
+    dgelu_dbias_mod(
         dout,
-        W,
-        dx,
-        preact,
-        epi_args=dict(postact=postact, dbias=dbias),
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=cluster_M,
-        cluster_N=1,
+        W.mT,
+        out={"D": dx, "postact": postact},
+        config=_tile(tile_m=tile_M, tile_n=tile_N, cluster_m=cluster_M),
+        dbias=dbias,
+        C=preact,
     )
 
     x = preact.float()
@@ -1205,15 +1165,13 @@ def test_epi_mod_rms_fused(tile_N):
     n_tiles = (n + tile_N - 1) // tile_N
     sqsum = torch.empty((l, m, n_tiles), device=device, dtype=torch.float32)
 
-    rms_fused.gemm(
+    rms_fused(
         A,
-        B,
-        D,
-        epi_args=dict(weight=weight, premult=premult, sqsum=sqsum),
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=cluster_M,
-        cluster_N=cluster_N,
+        B.mT,
+        out={"D": D, "premult": premult},
+        config=_tile(tile_m=tile_M, tile_n=tile_N, cluster_m=cluster_M, cluster_n=cluster_N),
+        weight=weight,
+        sqsum=sqsum,
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
@@ -1227,16 +1185,13 @@ def test_epi_mod_rms_fused(tile_N):
     D2 = torch.empty_like(D)
     premult2 = torch.empty_like(premult)
     sqsum2 = torch.empty_like(sqsum)
-    sq_reduce_mod(has_c=False, has_rowvec=True, has_aux=True).gemm(
+    sq_reduce_mod(has_aux=True)(
         A,
-        B,
-        D2,
-        None,
-        epi_args=dict(mColVecReduce=sqsum2, mRowVecBroadcast=weight, mAuxOut=premult2),
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=cluster_M,
-        cluster_N=cluster_N,
+        B.mT,
+        out={"D": D2, "mAuxOut": premult2},
+        config=_tile(tile_m=tile_M, tile_n=tile_N, cluster_m=cluster_M, cluster_n=cluster_N),
+        mColVecReduce=sqsum2,
+        mRowVecBroadcast=weight,
     )
     _rel_check(D, D2.float(), "D vs handwritten", tol=1e-3)
     _rel_check(premult, premult2.float(), "premult vs handwritten", tol=1e-3)
@@ -1256,15 +1211,12 @@ def test_epi_mod_gated_swiglu(cluster_M):
     B = torch.randn((l, N, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
     postact = torch.empty((l, m, N // 2), device=device, dtype=torch.bfloat16)
 
-    swiglu_mod.gemm(
+    swiglu_mod(
         A,
-        B,
-        None,
-        epi_args=dict(postact=postact),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=cluster_M,
-        cluster_N=1,
+        B.mT,
+        out={"postact": postact},
+        config=_tile(tile_m=128, tile_n=256, cluster_m=cluster_M),
+        store_d=False,
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
@@ -1273,16 +1225,12 @@ def test_epi_mod_gated_swiglu(cluster_M):
     _rel_check(postact, ref, "postact")
 
     postact2 = torch.empty_like(postact)
-    linear_act_mod("swiglu", gated=True, has_c=False, has_rowvec=False, has_colvec=False).gemm(
+    linear_act_mod("swiglu", gated=True)(
         A,
-        B,
-        None,
-        None,
-        epi_args=dict(mAuxOut=postact2),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=cluster_M,
-        cluster_N=1,
+        B.mT,
+        out={"mAuxOut": postact2},
+        config=_tile(tile_m=128, tile_n=256, cluster_m=cluster_M),
+        store_d=False,
     )
     _rel_check(postact, postact2.float(), "postact vs handwritten", tol=1e-3)
 
@@ -1300,15 +1248,13 @@ def test_epi_mod_gated_operands_and_d(cluster_M):
     rstd = torch.rand((l, m), device=device, dtype=torch.float32) + 0.5
     bias = torch.randn((l, N), device=device, dtype=torch.float32)  # interleaved gate/up
 
-    norm_swiglu_mod.gemm(
+    norm_swiglu_mod(
         A,
-        B,
-        D,
-        epi_args=dict(rstd=rstd, bias=bias, postact=postact),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=cluster_M,  # see cluster_M note on test_epi_mod_gated_swiglu
-        cluster_N=1,
+        B.mT,
+        out={"D": D, "postact": postact},
+        config=_tile(tile_m=128, tile_n=256, cluster_m=cluster_M),
+        rstd=rstd,
+        bias=bias,
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
@@ -1338,8 +1284,12 @@ def test_epi_mod_gated_full_width_output(cluster_M):
     postact = A.new_empty((l, m, n // 2))
     # Only the half-width postact requires N-major storage.
     preact = A.new_empty((l, n, m)).mT
-    tile = dict(tile_M=128, tile_N=256, cluster_M=cluster_M, cluster_N=1)
-    swiglu_preact_mod.gemm(A, B, D, epi_args=dict(postact=postact, preact=preact), **tile)
+    swiglu_preact_mod(
+        A,
+        B.mT,
+        out={"D": D, "postact": postact, "preact": preact},
+        config=_tile(tile_m=128, tile_n=256, cluster_m=cluster_M),
+    )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
     gate, up = x[..., 0::2], x[..., 1::2]
@@ -1350,7 +1300,13 @@ def test_epi_mod_gated_full_width_output(cluster_M):
     _rel_check(postact, ref, "postact")
 
     postact2 = torch.empty_like(postact)
-    swiglu_mod.gemm(A, B, None, epi_args=dict(postact=postact2), **tile)
+    swiglu_mod(
+        A,
+        B.mT,
+        out={"postact": postact2},
+        config=_tile(tile_m=128, tile_n=256, cluster_m=cluster_M),
+        store_d=False,
+    )
     assert torch.equal(postact, postact2)
 
 
@@ -1373,16 +1329,12 @@ def test_epi_mod_dgated():
     out_mod = torch.empty_like(preact)
     postact = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
 
-    dswiglu_mod.gemm(
+    dswiglu_mod(
         dout_in,
-        W,
-        out_mod,
-        preact,
-        epi_args=dict(postact=postact),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=1,
-        cluster_N=1,
+        W.mT,
+        out={"D": out_mod, "postact": postact},
+        config=_tile(tile_m=128, tile_n=256),
+        C=preact,
     )
 
     dout = torch.einsum("lmk,lnk->lmn", dout_in.float(), W.float())
@@ -1394,16 +1346,12 @@ def test_epi_mod_dgated():
 
     out_hand = torch.empty_like(preact)
     postact_hand = torch.empty_like(postact)
-    dgated_mod("swiglu", has_scale=False, has_reduce=False).gemm(
+    dgated_mod("swiglu", has_reduce=False)(
         dout_in,
-        W,
-        out_hand,
-        preact,
-        epi_args=dict(mAuxOut=postact_hand),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=1,
-        cluster_N=1,
+        W.mT,
+        out={"D": out_hand, "mAuxOut": postact_hand},
+        config=_tile(tile_m=128, tile_n=256),
+        C=preact,
     )
     _rel_check(out_mod.float(), out_hand.float(), "D vs handwritten", tol=1e-3)
     _rel_check(postact, postact_hand.float(), "postact vs handwritten", tol=1e-3)
@@ -1425,16 +1373,14 @@ def test_epi_mod_dgated_norm_reduce(tile_N):
     n_tiles = (n + tile_N - 1) // tile_N
     dsum = torch.empty((l, m, n_tiles), device=device, dtype=torch.float32)
 
-    dswiglu_norm_mod.gemm(
+    dswiglu_norm_mod(
         dout_in,
-        W,
-        out_mod,
-        preact,
-        epi_args=dict(rstd=rstd, postact=postact, dsum=dsum),
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        W.mT,
+        out={"D": out_mod, "postact": postact},
+        config=_tile(tile_m=tile_M, tile_n=tile_N),
+        rstd=rstd,
+        dsum=dsum,
+        C=preact,
     )
 
     dout = torch.einsum("lmk,lnk->lmn", dout_in.float(), W.float())
@@ -1452,16 +1398,14 @@ def test_epi_mod_dgated_norm_reduce(tile_N):
     out_hand = torch.empty_like(preact)
     postact_hand = torch.empty_like(postact)
     dsum_hand = torch.empty_like(dsum)
-    dgated_mod("swiglu", has_scale=True, has_reduce=True).gemm(
+    dgated_mod("swiglu", has_reduce=True)(
         dout_in,
-        W,
-        out_hand,
-        preact,
-        epi_args=dict(mAuxOut=postact_hand, mColVecBroadcast=rstd, mColVecReduce=dsum_hand),
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        W.mT,
+        out={"D": out_hand, "mAuxOut": postact_hand},
+        config=_tile(tile_m=tile_M, tile_n=tile_N),
+        mColVecBroadcast=rstd,
+        mColVecReduce=dsum_hand,
+        C=preact,
     )
     _rel_check(out_mod.float(), out_hand.float(), "D vs handwritten", tol=1e-3)
     _rel_check(postact, postact_hand.float(), "postact vs handwritten", tol=1e-3)
@@ -1530,18 +1474,16 @@ def test_epi_mod_dgated_moe(tile_N, activation):
     dbias_g = torch.empty((l, m_tiles, n), device=device, dtype=torch.float32)
     dbias_u = torch.empty((l, m_tiles, n), device=device, dtype=torch.float32)
 
-    mod.gemm(
+    mod(
         dout_in,
-        W,
-        out_mod,
-        preact,
-        epi_args=dict(
-            score=score, postact=postact, dscore=dscore, dbias_g=dbias_g, dbias_u=dbias_u
-        ),
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        W.mT,
+        out={"D": out_mod, "postact": postact},
+        config=_tile(tile_m=tile_M, tile_n=tile_N),
+        score=score,
+        dscore=dscore,
+        dbias_g=dbias_g,
+        dbias_u=dbias_u,
+        C=preact,
     )
 
     dout = torch.einsum("lmk,lnk->lmn", dout_in.float(), W.float())
@@ -1578,16 +1520,13 @@ def test_epi_mod_dswiglu_dpreact():
     n_tiles = (n + tile_N - 1) // tile_N
     dsum = torch.empty((l, m, n_tiles), device=device, dtype=torch.float32)
 
-    dswiglu_dpreact_mod.gemm(
+    dswiglu_dpreact_mod(
         dout_in,
-        W,
-        out_mod,
-        preact,
-        epi_args=dict(postact=postact, dsum=dsum),
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        W.mT,
+        out={"D": out_mod, "postact": postact},
+        config=_tile(tile_m=tile_M, tile_n=tile_N),
+        dsum=dsum,
+        C=preact,
     )
 
     dout = torch.einsum("lmk,lnk->lmn", dout_in.float(), W.float())
@@ -1610,16 +1549,7 @@ def test_epi_mod_residual_tileload():
     res = torch.randn((l, m, n), device=device, dtype=torch.bfloat16)
     D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
 
-    residual_epi.gemm(
-        A,
-        B,
-        D,
-        epi_args=dict(res=res),
-        tile_M=128,
-        tile_N=192,
-        cluster_M=1,
-        cluster_N=1,
-    )
+    residual_epi(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=192), res=res)
 
     ref = torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + res.float()
     _rel_check(D, ref, "D")
@@ -1642,16 +1572,7 @@ def test_epi_mod_rope():
     table[..., 0::2] = ang.cos()
     table[..., 1::2] = ang.sin()
 
-    rope_epi.gemm(
-        A,
-        B,
-        D,
-        epi_args=dict(table=table),
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-    )
+    rope_epi(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=128), table=table)
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
     x1, x2 = x[..., 0::2], x[..., 1::2]
@@ -1675,15 +1596,8 @@ def test_epi_mod_lse_partials():
     sexp = torch.empty((l, m, n_tiles), device=device, dtype=torch.float32)
     scale = 8.0  # logits stay small enough for the no-online-max variant
 
-    lse_partial_epi.gemm(
-        A,
-        B,
-        D,
-        epi_args=dict(scale=scale, sexp=sexp),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+    lse_partial_epi(
+        A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=tile_N), scale=scale, sexp=sexp
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
@@ -1705,16 +1619,7 @@ def test_epi_mod_amax_reduce(n, tile_N):
     n_tiles = (n + tile_N - 1) // tile_N
     amax = torch.empty((l, m, n_tiles), device=device, dtype=torch.float32)
 
-    amax_epi.gemm(
-        A,
-        B,
-        D,
-        epi_args=dict(amax=amax),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
-    )
+    amax_epi(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=tile_N), amax=amax)
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
     pad = n_tiles * tile_N - n
@@ -1763,9 +1668,7 @@ def test_epi_mod_colvec_exclude(dtype):
         idx[6] = 2**32 + 127  # low 32 bits alone would exclude the first tile's min
     d = torch.empty(m, n, device=a.device, dtype=a.dtype)
     out = {name: torch.empty(m, 2, device=a.device) for name in ("lo", "hi", "ss")}
-    _exclude_epi.gemm(
-        a, b, d, epi_args=dict(omit=idx, **out), tile_M=128, tile_N=128, cluster_M=1, cluster_N=1
-    )
+    _exclude_epi(a, b.mT, out={"D": d}, config=_tile(tile_m=128, tile_n=128), omit=idx, **out)
     ref = a.float() @ b.float().T
     torch.testing.assert_close(d.float(), ref, atol=0, rtol=0)
     masked = idx[:, None] == torch.arange(n, device=a.device)[None, :]
@@ -1907,15 +1810,14 @@ def test_epi_mod_rope_apply_rowsum():
     n_tiles = n // tile_N
     rowsum = torch.empty((l, m, n_tiles), device=device, dtype=torch.float32)
 
-    rope_rowsum_epi.gemm(
+    rope_rowsum_epi(
         A,
-        B,
-        D,
-        epi_args=dict(rope=table, alpha=alpha, rowsum=rowsum),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=tile_N),
+        rope=table,
+        alpha=alpha,
+        rowsum=rowsum,
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
@@ -1970,16 +1872,7 @@ def test_epi_mod_online_lse(n, regime, check_oob):
     lse = torch.empty((l, m, n_tiles), device=device, dtype=torch.float32)
 
     mod = lse_epi if check_oob else lse_nocheck_epi
-    mod.gemm(
-        A,
-        B,
-        D,
-        epi_args=dict(scale=scale, lse=lse),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
-    )
+    mod(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=tile_N), scale=scale, lse=lse)
 
     logits = torch.einsum("lmk,lnk->lmn", A.float(), B.float()) * scale
     if regime == "overflow":
@@ -2017,11 +1910,17 @@ def test_epi_mod_stochastic_rounding():
     A = torch.randn((l, m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
     B = torch.randn((l, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
     ref = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
-    cfg = dict(tile_M=128, tile_N=256, cluster_M=1, cluster_N=1)
 
     def run(mode, seed):
         D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
-        sr_epi.gemm(A, B, D, epi_args=dict(sr_seed=seed), rounding_mode=mode, **cfg)
+        sr_epi(
+            A,
+            B.mT,
+            out={"D": D},
+            config=_tile(tile_m=128, tile_n=256),
+            rounding_mode=mode,
+            sr_seed=seed,
+        )
         return D
 
     D_rn = run(RoundingMode.RN, 42)
@@ -2087,15 +1986,14 @@ def test_epi_mod_lse_target(n, target_dtype):
     sentinel = -12345.0
     target_logit = torch.full((l, m), sentinel, device=device, dtype=torch.float32)
 
-    lse_target_epi.gemm(
+    lse_target_epi(
         A,
-        B,
-        D,
-        epi_args=dict(target=target, lse=lse, target_logit=target_logit),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=tile_N),
+        target=target,
+        lse=lse,
+        target_logit=target_logit,
     )
 
     logits = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
@@ -2156,16 +2054,7 @@ def test_epi_mod_rope_table_op(tile_N, tma):
     table = torch.stack([ang.cos(), ang.sin()], dim=-1).reshape(m, head_dim).contiguous()
 
     mod = rope_table_epi if tma else rope_table_ldg_epi
-    mod.gemm(
-        A,
-        B,
-        D,
-        epi_args=dict(cs=table, bias=bias),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
-    )
+    mod(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=tile_N), cs=table, bias=bias)
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + bias.unsqueeze(-2)
     xp = x.unflatten(-1, (heads, head_dim // 2, 2))
@@ -2205,15 +2094,14 @@ def test_epi_mod_rope_posfreq(tile_N):
     )
     freq = make_interleaved_inv_freq(inv_freq, n)
 
-    rope_posfreq_bias_epi.gemm(
+    rope_posfreq_bias_epi(
         A,
-        B,
-        D,
-        epi_args=dict(pos=pos, freq=freq.expand(l, n), bias=bias),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=tile_N),
+        pos=pos,
+        freq=freq.expand(l, n),
+        bias=bias,
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + bias.unsqueeze(-2)
@@ -2254,15 +2142,14 @@ def test_epi_mod_rope_posfreq_packed_qkv(tile_N):
     )
     freq = make_interleaved_inv_freq(inv_freq, qk_dim, v_dim)
 
-    rope_posfreq_bias_epi.gemm(
+    rope_posfreq_bias_epi(
         A,
-        B,
-        D,
-        epi_args=dict(pos=pos, freq=freq.expand(l, n), bias=bias),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=tile_N),
+        pos=pos,
+        freq=freq.expand(l, n),
+        bias=bias,
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + bias.unsqueeze(-2)
@@ -2299,15 +2186,14 @@ def test_epi_mod_rope_posfreq_partial():
     )
     freq = make_interleaved_inv_freq(inv_freq, n, head_dim=head_dim)
 
-    rope_posfreq_bias_epi.gemm(
+    rope_posfreq_bias_epi(
         A,
-        B,
-        D,
-        epi_args=dict(pos=pos, freq=freq.expand(l, n), bias=bias),
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=128),
+        pos=pos,
+        freq=freq.expand(l, n),
+        bias=bias,
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + bias.unsqueeze(-2)
@@ -2341,15 +2227,15 @@ def test_epi_mod_rope_posfreq_scaled():
     )
     freq = make_interleaved_inv_freq(inv_freq, n)
 
-    rope_posfreq_scaled_epi.gemm(
+    rope_posfreq_scaled_epi(
         A,
-        B,
-        D,
-        epi_args=dict(pos=pos, freq=freq.expand(l, n), bias=bias, scale=mscale),
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=128),
+        pos=pos,
+        freq=freq.expand(l, n),
+        bias=bias,
+        scale=mscale,
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + bias.unsqueeze(-2)
@@ -2388,17 +2274,16 @@ def test_epi_mod_xpos_posfreq_packed_qkv():
     freq = make_interleaved_inv_freq(inv_freq, q_dim + k_dim, v_dim)
     logz = make_xpos_log_scale(head_dim, q_dim, k_dim, v_dim, device=device)
 
-    xpos_posfreq_epi.gemm(
+    xpos_posfreq_epi(
         A,
-        B,
-        D,
-        epi_args=dict(
-            pos=pos, dpos=dpos, freq=freq.expand(l, n), logz=logz.expand(l, n), bias=bias
-        ),
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=128),
+        pos=pos,
+        dpos=dpos,
+        freq=freq.expand(l, n),
+        logz=logz.expand(l, n),
+        bias=bias,
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + bias.unsqueeze(-2)
@@ -2443,21 +2328,16 @@ def test_epi_mod_mrope_posfreq():
     )
     freq_t, freq_h, freq_w = make_mrope_inv_freq(inv_freq, sections, n)
 
-    mrope_posfreq_epi.gemm(
+    mrope_posfreq_epi(
         A,
-        B,
-        D,
-        epi_args=dict(
-            **pos,
-            freq_t=freq_t.expand(l, n),
-            freq_h=freq_h.expand(l, n),
-            freq_w=freq_w.expand(l, n),
-            bias=bias,
-        ),
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=128),
+        freq_t=freq_t.expand(l, n),
+        freq_h=freq_h.expand(l, n),
+        freq_w=freq_w.expand(l, n),
+        bias=bias,
+        **pos,
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + bias.unsqueeze(-2)
@@ -2521,16 +2401,14 @@ def test_epi_mod_qknorm_prepass(tile_N, head_dim, pingpong):
     D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
     rstd_out = torch.empty((l, m, heads), device=device, dtype=torch.float32)
 
-    qknorm_epi.gemm(
+    qknorm_epi(
         A,
-        B,
-        D,
-        epi_args=dict(qk=w, w=w.repeat(heads), rstd_out=rstd_out),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
-        pingpong=pingpong,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=tile_N, pingpong=pingpong),
+        qk=w,
+        w=w.repeat(heads),
+        rstd_out=rstd_out,
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
@@ -2542,8 +2420,8 @@ def test_epi_mod_qknorm_prepass(tile_N, head_dim, pingpong):
     if tile_N == 128 and head_dim == 128 and not pingpong:
         # The weightless primitive: acc * rstd alone. qk's host arg is only
         # the group width — the plain-int form.
-        head_rmsnorm_epi.gemm(
-            A, B, D, epi_args=dict(qk=head_dim), tile_M=128, tile_N=tile_N, cluster_M=1, cluster_N=1
+        head_rmsnorm_epi(
+            A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=tile_N), qk=head_dim
         )
         _rel_check(D, _qknorm_ref(x, torch.ones_like(w), 1e-6), "D (unweighted)")
 
@@ -2592,19 +2470,14 @@ def test_epi_mod_scaled_exp_prepass_stats_out():
     max_log2_out = torch.empty_like(sum_exp)
     group_descriptor = torch.empty(tile_N, device=device, dtype=torch.float32)
 
-    scaled_exp_epi.gemm(
+    scaled_exp_epi(
         A,
-        B,
-        D,
-        epi_args=dict(
-            max_log2=group_descriptor,
-            sum_exp=sum_exp,
-            max_log2_out=max_log2_out,
-        ),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=tile_N),
+        max_log2=group_descriptor,
+        sum_exp=sum_exp,
+        max_log2_out=max_log2_out,
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float()).unflatten(-1, (-1, tile_N))
@@ -2642,21 +2515,16 @@ def test_epi_mod_scaled_exp_target(n):
     sentinel = -54321.0
     target_logit = torch.full((m,), sentinel, device=device, dtype=torch.float32)
 
-    scaled_exp_target_epi.gemm(
+    scaled_exp_target_epi(
         A,
-        B,
-        D,
-        epi_args=dict(
-            max_log2=tile_N,
-            sum_exp=sum_exp,
-            max_log2_out=max_log2_out,
-            target=target,
-            target_logit=target_logit,
-        ),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=tile_N),
+        max_log2=tile_N,
+        sum_exp=sum_exp,
+        max_log2_out=max_log2_out,
+        target=target,
+        target_logit=target_logit,
     )
 
     x = torch.einsum("mk,nk->mn", A.float(), B.float())
@@ -2696,25 +2564,23 @@ def test_epi_mod_qknorm_rope_prepass(pingpong, tma, save_preact):
     table = torch.stack([ang.cos(), ang.sin()], dim=-1).reshape(m, head_dim).contiguous()
 
     mod = qk_rope_epi if tma else qk_rope_ldg_epi
-    epi_args = dict(cs=table, qk=w, w=w.repeat(heads))
+    outputs = {"D": D}
     if save_preact:
         # A paired output can save both lanes at accumulator precision.
-        epi_args["preact"] = torch.empty_like(D, dtype=torch.float32)
-    mod.gemm(
+        outputs["preact"] = torch.empty_like(D, dtype=torch.float32)
+    mod(
         A,
-        B,
-        D,
-        epi_args=epi_args,
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        pingpong=pingpong,
+        B.mT,
+        out=outputs,
+        config=_tile(tile_m=128, tile_n=128, pingpong=pingpong),
+        cs=table,
+        qk=w,
+        w=w.repeat(heads),
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
     if save_preact:
-        torch.testing.assert_close(epi_args["preact"], x, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(outputs["preact"], x, atol=1e-5, rtol=1e-5)
     y = _qknorm_ref(x, w, 1e-6)
     yp = y.unflatten(-1, (heads, head_dim // 2, 2))
     c = ang.cos()[None, :, None, :]
@@ -2742,17 +2608,15 @@ def test_epi_mod_split_k_norm_gelu(split_k, split_k_mode):
     rstd = torch.rand((l, m), device=device, dtype=torch.float32) + 0.5
     weight = torch.randn((l, n), device=device, dtype=torch.float32)
 
-    norm_gelu.gemm(
+    norm_gelu(
         A,
-        B,
-        D,
-        epi_args=dict(rstd=rstd, weight=weight, postact=postact),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D, "postact": postact},
+        config=_tile(tile_m=128, tile_n=256),
         split_k=split_k,
         split_k_mode=SplitKMode[split_k_mode.upper()],
+        rstd=rstd,
+        weight=weight,
     )
 
     x_ref = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
@@ -2781,17 +2645,15 @@ def test_epi_mod_qknorm_prepass_split_k(split_k, split_k_mode):
     D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
 
     def run():
-        qknorm_epi.gemm(
+        qknorm_epi(
             A,
-            B,
-            D,
-            epi_args=dict(qk=w, w=w.repeat(heads)),
-            tile_M=128,
-            tile_N=128,
-            cluster_M=1,
-            cluster_N=1,
+            B.mT,
+            out={"D": D},
+            config=_tile(tile_m=128, tile_n=128),
             split_k=split_k,
             split_k_mode=SplitKMode[split_k_mode.upper()],
+            qk=w,
+            w=w.repeat(heads),
         )
         return D.clone()
 
@@ -2824,17 +2686,16 @@ def test_epi_mod_qknorm_rope_prepass_split_k():
     ang = pos[:, None] * inv_freq[None, :]
     table = torch.stack([ang.cos(), ang.sin()], dim=-1).reshape(m, head_dim).contiguous()
 
-    qk_rope_epi.gemm(
+    qk_rope_epi(
         A,
-        B,
-        D,
-        epi_args=dict(cs=table, qk=w, w=w.repeat(heads)),
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=128),
         split_k=4,
         split_k_mode=SplitKMode.SERIAL,
+        cs=table,
+        qk=w,
+        w=w.repeat(heads),
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
@@ -2856,15 +2717,11 @@ def test_epi_mod_split_k_separate_rejected():
     B = torch.empty((1, 128, 512), device=device, dtype=torch.bfloat16)
     D = torch.empty((1, 128, 128), device=device, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="SEPARATE"):
-        relu_mod.gemm(
+        relu_mod(
             A,
-            B,
-            D,
-            epi_args=dict(postact=torch.empty_like(D)),
-            tile_M=128,
-            tile_N=128,
-            cluster_M=1,
-            cluster_N=1,
+            B.mT,
+            out={"D": D, "postact": torch.empty_like(D)},
+            config=_tile(tile_m=128, tile_n=128),
             split_k=2,
             split_k_mode=SplitKMode.SEPARATE,
         )
@@ -2888,31 +2745,27 @@ def test_epi_mod_rms_block_pipeline():
     resid_out = torch.empty_like(P)
     n_tiles = n1 // tile_N1
     sqsum = torch.empty((l, m, n_tiles), device=device, dtype=torch.float32)
-    rms_partial_epi.gemm(
+    rms_partial_epi(
         x,
-        W1,
-        P,
-        resid,
-        epi_args=dict(weight=w, resid_out=resid_out, sqsum=sqsum),
-        tile_M=128,
-        tile_N=tile_N1,
-        cluster_M=1,
-        cluster_N=1,
+        W1.mT,
+        out={"D": P, "resid_out": resid_out},
+        config=_tile(tile_m=128, tile_n=tile_N1),
+        weight=w,
+        sqsum=sqsum,
+        C=resid,
     )
     # host-side rstd finalize (stands in for rms_final_reduce)
     rstd = torch.rsqrt(sqsum.sum(-1) / n1 + eps)  # (l, m)
 
     # GEMM2: postact = swiglu((P @ W2^T) * rstd)
     postact = torch.empty((l, m, pairs), device=device, dtype=torch.bfloat16)
-    rstd_swiglu_epi.gemm(
+    rstd_swiglu_epi(
         P,
-        W2,
-        None,
-        epi_args=dict(rstd=rstd, postact=postact),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=1,
-        cluster_N=1,
+        W2.mT,
+        out={"postact": postact},
+        config=_tile(tile_m=128, tile_n=256),
+        store_d=False,
+        rstd=rstd,
     )
 
     # torch reference of the whole block
@@ -2949,15 +2802,15 @@ def test_epi_mod_rms_bwd_link():
     D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
     n_tiles = n // tile_N
     dots = torch.empty((l, m, n_tiles), device=device, dtype=torch.float32)
-    rms_bwd_partial_epi.gemm(
+    rms_bwd_partial_epi(
         dz,
-        W2t,
-        D,
-        epi_args=dict(y=y, rstd=rstd, w=w, dots=dots),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        W2t.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=tile_N),
+        y=y,
+        rstd=rstd,
+        w=w,
+        dots=dots,
     )
 
     dyhat = torch.einsum("lmk,lnk->lmn", dz.float(), W2t.float())
@@ -3007,16 +2860,14 @@ def test_epi_mod_varlen_norm_gelu():
     rstd = torch.rand(total_m, device=device, dtype=torch.float32) + 0.5  # rank-1 varlen colvec
     weight = torch.randn((len(seqlens), n), device=device, dtype=torch.float32)
 
-    norm_gelu.gemm(
+    norm_gelu(
         A,
-        B,
-        D,
-        epi_args=dict(rstd=rstd, weight=weight, postact=postact),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D, "postact": postact},
+        config=_tile(tile_m=128, tile_n=256),
         cu_seqlens_m=cu,
+        rstd=rstd,
+        weight=weight,
     )
 
     x = _varlen_ref_x(A, B, cu)
@@ -3038,17 +2889,15 @@ def test_epi_mod_varlen_rms_partial():
     n_tiles = n // tile_N
     sqsum = torch.empty((total_m, n_tiles), device=device, dtype=torch.float32)
 
-    rms_partial_epi.gemm(
+    rms_partial_epi(
         A,
-        B,
-        D,
-        resid,
-        epi_args=dict(weight=w, resid_out=resid_out, sqsum=sqsum),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D, "resid_out": resid_out},
+        config=_tile(tile_m=128, tile_n=tile_N),
         cu_seqlens_m=cu,
+        weight=w,
+        sqsum=sqsum,
+        C=resid,
     )
 
     y = _varlen_ref_x(A, B, cu) + resid.float()
@@ -3075,18 +2924,14 @@ def test_epi_mod_varlen_rope(use_tma):
     table = torch.stack([ang.cos(), ang.sin()], dim=-1).reshape(total_m, head_dim).contiguous()
 
     mod = rope_table_epi if use_tma else rope_table_ldg_epi
-    mod.gemm(
+    mod(
         A,
-        B,
-        D,
-        epi_args=dict(
-            cs=table, bias=torch.zeros((len(seqlens), n), device=device, dtype=torch.float32)
-        ),
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=128),
         cu_seqlens_m=cu,
+        cs=table,
+        bias=torch.zeros((len(seqlens), n), device=device, dtype=torch.float32),
     )
 
     x = _varlen_ref_x(A, B, cu)
@@ -3298,15 +3143,11 @@ def test_epi_mod_multi_output_mixed_dtype():
     D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
     y1 = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
     y2 = torch.empty((l, m, n), device=device, dtype=torch.float32)  # mixed dtype
-    dual_out.gemm(
+    dual_out(
         A,
-        B,
-        D,
-        epi_args=dict(y1=y1, y2=y2),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=_CLUSTER_M,
-        cluster_N=1,
+        B.mT,
+        out={"D": D, "y1": y1, "y2": y2},
+        config=_tile(tile_m=128, tile_n=256, cluster_m=_CLUSTER_M),
     )
     ref = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
     _rel_check(D, ref, "D")
@@ -3353,16 +3194,13 @@ def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong, cluster_M):
     m_tiles = (m + cta_tile_M - 1) // cta_tile_M
     colsum = torch.full(shape3(l, m_tiles, n), float("nan"), device=device)
 
-    _rowsum_mod.gemm(
+    _rowsum_mod(
         A,
-        B,
-        D,
-        epi_args=dict(y=y, colsum=colsum),
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=cluster_M,
-        cluster_N=1,
-        pingpong=pingpong,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=tile_M, tile_n=tile_N, cluster_m=cluster_M, pingpong=pingpong),
+        y=y,
+        colsum=colsum,
     )
 
     eq = "lmk,lnk->lmn" if batched else "mk,nk->mn"
@@ -3478,16 +3316,13 @@ def test_epi_mod_rms_bwd_apply(last):
     dw = torch.empty((l, m_tiles, n), device=device, dtype=torch.float32)
     mod = rms_bwd_apply_last_epi if last else rms_bwd_apply_epi
     epi_args = dict(y=y, w=w, corr=corr, dw=dw)
-    mod.gemm(
+    mod(
         dgu,
-        Wt,
-        D,
-        None if last else c,
-        epi_args=epi_args,
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        Wt.mT,
+        out={"D": D},
+        config=_tile(tile_m=tile_M, tile_n=tile_N),
+        C=None if last else c,
+        **epi_args,
     )
 
     da = torch.einsum("lmk,lnk->lmn", dgu.float(), Wt.float())
@@ -3518,16 +3353,17 @@ def test_epi_mod_rms_bwd_entry():
     n_tiles, m_tiles = n // tile_N, m // tile_M
     dots = torch.empty((l, m, n_tiles), device=device, dtype=torch.float32)
     dw = torch.empty((l, m_tiles, n), device=device, dtype=torch.float32)
-    rms_bwd_entry_epi.gemm(
+    rms_bwd_entry_epi(
         dqkv,
-        Wt,
-        D,
-        c,
-        epi_args=dict(y=y, rstd=rstd, w=w, dots=dots, dw=dw),
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        Wt.mT,
+        out={"D": D},
+        config=_tile(tile_m=tile_M, tile_n=tile_N),
+        y=y,
+        rstd=rstd,
+        w=w,
+        dots=dots,
+        dw=dw,
+        C=c,
     )
 
     da = torch.einsum("lmk,lnk->lmn", dqkv.float(), Wt.float())
@@ -3581,7 +3417,7 @@ def test_epi_mod_rstd_rope_posfreq(with_rstd, tile_N):
     if with_rstd:
         epi_args["rstd"] = rstd
     mod = rstd_rope_posfreq_epi if with_rstd else rope_posfreq_epi
-    mod.gemm(A, B, D, epi_args=epi_args, tile_M=128, tile_N=tile_N, cluster_M=1, cluster_N=1)
+    mod(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=tile_N), **epi_args)
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
     if with_rstd:
@@ -3621,15 +3457,12 @@ def test_epi_mod_rstd_gated_preact(activation):
     D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
     postact = torch.empty((l, m, pairs), device=device, dtype=torch.bfloat16)
 
-    rstd_gated_preact_mod(activation).gemm(
+    rstd_gated_preact_mod(activation)(
         A,
-        B,
-        D,
-        epi_args=dict(rstd=rstd, postact=postact),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D, "postact": postact},
+        config=_tile(tile_m=128, tile_n=tile_N),
+        rstd=rstd,
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
@@ -3659,16 +3492,14 @@ def test_epi_mod_dgated_rstd_preact(tile_N, activation):
     n_tiles = (n + tile_N - 1) // tile_N
     dsum = torch.empty((l, m, n_tiles), device=device, dtype=torch.float32)
 
-    dgated_rstd_preact_mod(activation).gemm(
+    dgated_rstd_preact_mod(activation)(
         ds_in,
-        W,
-        dGU,
-        preact,
-        epi_args=dict(rstd=rstd, postact=postact, dsum=dsum),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        W.mT,
+        out={"D": dGU, "postact": postact},
+        config=_tile(tile_m=128, tile_n=tile_N),
+        rstd=rstd,
+        dsum=dsum,
+        C=preact,
     )
 
     ds = torch.einsum("lmk,lnk->lmn", ds_in.float(), W.float())
@@ -3703,16 +3534,7 @@ def test_epi_mod_rstd_lse(regime):
     n_tiles = (n + tile_N - 1) // tile_N
     lse = torch.empty((l, m, n_tiles), device=device, dtype=torch.float32)
 
-    rstd_lse_epi.gemm(
-        A,
-        B,
-        D,
-        epi_args=dict(rstd=rstd, lse=lse),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
-    )
+    rstd_lse_epi(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=tile_N), rstd=rstd, lse=lse)
 
     logits = torch.einsum("lmk,lnk->lmn", A.float(), B.float()) * rstd.unsqueeze(-1)
     if regime == "negative":
@@ -3758,12 +3580,19 @@ def test_epi_mod_ln_affine(activation):
     wg = torch.randn((1, n), device=device)
     wb = torch.randn((1, n), device=device)
     D = torch.empty((m, n), device=device, dtype=torch.bfloat16)
-    args = dict(s=s, t=t, wg=wg, wb=wb)
     if activation is not None:
         postact = torch.empty_like(D)
-        args["postact"] = postact
     mod = ln_affine_act_mod(activation) if activation is not None else ln_affine_epi
-    mod.gemm(A, B, D, epi_args=args, tile_M=128, tile_N=256, cluster_M=1, cluster_N=1)
+    mod(
+        A,
+        B.mT,
+        out={"D": D, "postact": postact if activation is not None else None},
+        config=_tile(tile_m=128, tile_n=256),
+        s=s,
+        t=t,
+        wg=wg,
+        wb=wb,
+    )
 
     x = A.float() @ B.float().mT
     z = x * s[0][:, None] - t[0][:, None] * wg[0] + wb[0]
@@ -3791,16 +3620,16 @@ def test_epi_mod_ln_partial():
     n_tiles = n // tile_N
     hsum = torch.empty((m, n_tiles), device=device, dtype=torch.float32)
     sqsum = torch.empty_like(hsum)
-    ln_partial_epi.gemm(
+    ln_partial_epi(
         A,
-        B,
-        D,
-        C,
-        epi_args=dict(bias=bias, weight=weight, resid_out=resid, hsum=hsum, sqsum=sqsum),
-        tile_M=128,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D, "resid_out": resid},
+        config=_tile(tile_m=128, tile_n=tile_N),
+        bias=bias,
+        weight=weight,
+        hsum=hsum,
+        sqsum=sqsum,
+        C=C,
     )
     y = A.float() @ B.float().mT + bias[0] + C.float()
     _rel_check(resid, y, "resid_out")
@@ -3837,16 +3666,8 @@ def test_epi_mod_dact_ln_stats(activation, sinks):
         args["dwb"] = torch.empty((m // tile_M, n), device=device, dtype=torch.float32)
     if sinks == "full":
         args["dwg"] = torch.empty((m // tile_M, n), device=device, dtype=torch.float32)
-    dact_ln_stats_mod(activation, sinks).gemm(
-        A,
-        B,
-        D,
-        z,
-        epi_args=args,
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+    dact_ln_stats_mod(activation, sinks)(
+        A, B.mT, out={"D": D}, config=_tile(tile_m=tile_M, tile_n=tile_N), C=z, **args
     )
     dp = A.float() @ B.float().mT
     zf = z.float().detach().requires_grad_()
@@ -3883,16 +3704,8 @@ def test_epi_mod_dact_dbias(activation):
     z = torch.randn((m, n), device=device, dtype=torch.bfloat16)  # saved preact
     D = torch.empty((m, n), device=device, dtype=torch.bfloat16)
     dwb = torch.empty((m // tile_M, n), device=device, dtype=torch.float32)
-    dact_dbias_mod(activation).gemm(
-        A,
-        B,
-        D,
-        z,
-        epi_args=dict(dwb=dwb),
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+    dact_dbias_mod(activation)(
+        A, B.mT, out={"D": D}, config=_tile(tile_m=tile_M, tile_n=tile_N), dwb=dwb, C=z
     )
     dp = A.float() @ B.float().mT
     zf = z.float().detach().requires_grad_()
@@ -3925,16 +3738,8 @@ def test_epi_mod_ln_bwd_apply(sinks):
     args = dict(y=y, w=w, corr_mul=cm, corr_add=ca, dw=dw)
     if sinks == "full":
         args["dbias"] = torch.empty_like(dw)
-    ln_bwd_apply_mod(sinks).gemm(
-        A,
-        B,
-        D,
-        C,
-        epi_args=args,
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+    ln_bwd_apply_mod(sinks)(
+        A, B.mT, out={"D": D}, config=_tile(tile_m=tile_M, tile_n=tile_N), C=C, **args
     )
     da = A.float() @ B.float().mT
     dh = da * w[0] + C.float() + y.float() * cm[0][:, None] + ca[0][:, None]
@@ -3976,17 +3781,14 @@ def test_epi_mod_varlen_rowvec_sink():
         dtype=torch.float32,
     )
     assert dwb.shape == (m // cta_m + num_seqs, n)
-    mod.gemm(
+    mod(
         A,
-        B,
-        D,
-        z,
-        epi_args=dict(dwb=dwb),
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=tile_M, tile_n=tile_N),
         cu_seqlens_m=cu,
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        dwb=dwb,
+        C=z,
     )
     dwb_seq = op.host_finalize_varlen(dwb, cu, cta_m)
     assert dwb_seq.shape == (num_seqs, n)
@@ -4050,18 +3852,16 @@ def test_epi_mod_varlen_gather_rowvec_sink(use_tma_gather, cluster_M):
         device=device,
         dtype=torch.float32,
     )
-    _colsum_mod.gemm(
+    _colsum_mod(
         A_src,
-        B,
-        D,
-        epi_args=dict(colsum=colsum),
+        B.mT,
+        out={"D": D},
+        config=_tile(
+            tile_m=tile_M, tile_n=tile_N, cluster_m=cluster_M, use_tma_gather=use_tma_gather
+        ),
         cu_seqlens_m=cu,
         A_idx=A_idx,
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=cluster_M,
-        cluster_N=1,
-        use_tma_gather=use_tma_gather,
+        colsum=colsum,
     )
     seq = op.host_finalize_varlen(colsum, cu, cta_m)
     refD = torch.cat(
@@ -4113,16 +3913,15 @@ def test_epi_mod_varlen_m_acc_prepass():
     w = torch.randn(head_dim, device=device, dtype=torch.float32).abs() + 0.5
     D = torch.empty((total_m, n), device=device, dtype=torch.bfloat16)
     rstd_out = torch.empty((total_m, heads), device=device, dtype=torch.float32)
-    qknorm_epi.gemm(
+    qknorm_epi(
         A,
-        B,
-        D,
-        epi_args=dict(qk=w, w=w.repeat(heads), rstd_out=rstd_out),
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=128),
         cu_seqlens_m=cu,
+        qk=w,
+        w=w.repeat(heads),
+        rstd_out=rstd_out,
     )
     x = _varlen_ref_x(A, B, cu)
     _rel_check(D, _qknorm_ref(x, w, 1e-6), "D")
