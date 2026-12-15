@@ -367,6 +367,21 @@ def copy(
         loc=loc,
         ip=ip,
     )
+    # CuTe iterates over RestV, not AtomV. A narrower atom (e.g. cp.async
+    # on a 256-bit partition) must move the extra chunks into RestV.
+    atom_elems = cute.size(copy_atom.layout_src_tv)
+    if atom_elems < num_copy_elems:
+        src = cute.logical_divide(src, (atom_elems,), loc=loc, ip=ip)
+        dst = cute.logical_divide(dst, (atom_elems,), loc=loc, ip=ip)
+        if pred is not None:
+            repeats = num_copy_elems // atom_elems
+            pred = cute.make_tensor(
+                pred.iterator,
+                cute.make_layout(
+                    ((repeats, pred.shape[0]), *pred.shape[1:]),
+                    stride=((0, pred.stride[0]), *pred.stride[1:]),
+                ),
+            )
     cute.copy(copy_atom, src, dst, pred=pred, loc=loc, ip=ip, **kwargs)
 
 
