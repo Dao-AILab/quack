@@ -34,13 +34,45 @@ def objects(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_module_and_keyword_identity(objects):
-    def make(module, bias):
+def test_factory_closures_are_memory_only(objects, monkeypatch):
+    def make(scale):
+        @jit.jit_cache
+        def compile_scale():
+            return Scale(scale)
+
+        return compile_scale
+
+    double, triple = make(2), make(3)
+    assert double()(7) == 14
+    assert triple()(7) == 21
+    assert double()(8) == 16 and double.cache_info().hits == 1
+    assert not list(objects.rglob("*.o"))
+
+    # A pool must not try to import a factory-local function either.
+    pool = ac.CompilePool(executor=object())
+    monkeypatch.setattr(ac, "_active_pool", pool)
+    with ac.pool_scope():
+        assert make(5)()(7) == 35
+    assert pool.n_submitted == 0 and not pool._jobs
+    assert [f.reason for f in ac.drain_fallbacks()] == ["unshippable"]
+    assert not list(objects.rglob("*.o"))
+
+
+def test_module_and_keyword_identity(objects, monkeypatch):
+    from types import ModuleType
+
+    def make(name, bias):
+        module = ModuleType(name)
+        module.__file__ = __file__
+        monkeypatch.setitem(sys.modules, name, module)
+
         def compile_scale(*args, **kwargs):
             return Scale(bias + (kwargs["axis"] if kwargs else -args[0][1]))
 
-        compile_scale.__module__ = module
-        return jit.jit_cache(compile_scale)
+        compile_scale.__module__ = name
+        compile_scale.__qualname__ = "compile_scale"
+        module.compile_scale = jit.jit_cache(compile_scale)
+        return module.compile_scale
 
     left, right = make("a", 10), make("b", 20)
     for _ in range(2):
@@ -52,18 +84,21 @@ def test_module_and_keyword_identity(objects):
     assert len(list(objects.rglob("*.o"))) == 3
 
 
+@jit.jit_cache
+def _from_callable(get_value):
+    return Scale(get_value())
+
+
 def test_unpicklable_key_keeps_memory_cache(objects):
-    @jit.jit_cache
-    def compile_scale(get_value):
-        return Scale(get_value())
+    _from_callable.cache_clear()
 
     def factor():
         return 7
 
     with pytest.warns(RuntimeWarning, match="cannot prepare object cache"):
-        assert compile_scale(factor)(4) == 28
-    assert compile_scale(factor)(5) == 35
-    assert compile_scale.cache_info().hits == 1 and not list(objects.rglob("*.o"))
+        assert _from_callable(factor)(4) == 28
+    assert _from_callable(factor)(5) == 35
+    assert _from_callable.cache_info().hits == 1 and not list(objects.rglob("*.o"))
 
 
 def test_strict_summary_does_not_merge_unkeyed_calls(monkeypatch):
@@ -84,30 +119,29 @@ def test_strict_summary_does_not_merge_unkeyed_calls(monkeypatch):
 def test_failed_repair_preserves_the_object(objects, monkeypatch):
     calls = []
 
-    @jit.jit_cache
-    def compile_scale(value):
+    def fail(value):
         calls.append(value)
-        if len(calls) > 1:
-            raise RuntimeError("compiler failed")
-        return Scale(value)
+        raise RuntimeError("compiler failed")
 
-    assert compile_scale(7)(4) == 28
-    assert compile_scale(7)(5) == 35
-    assert compile_scale.cache_info().hits == 1
-    compile_scale.cache_clear()
+    _scale.cache_clear()
+    assert _scale(7)(4) == 28
+    assert _scale(7)(5) == 35
+    assert _scale.cache_info().hits == 1
+    _scale.cache_clear()
     with monkeypatch.context() as m:
 
         def oom(path):
             raise RuntimeError("reader out of memory")
 
         m.setattr(jit, "_load", oom)
+        m.setattr(sys.modules[__name__], "Scale", fail)
         with (
             pytest.warns(RuntimeWarning, match="reader out of memory"),
             pytest.raises(RuntimeError, match="compiler failed"),
         ):
-            compile_scale(7)
-    assert compile_scale(7)(4) == 28
-    assert calls == [7, 7]
+            _scale(7)
+    assert _scale(7)(4) == 28
+    assert calls == [7]
 
 
 def test_mismatched_environment_cannot_publish(objects):
@@ -322,13 +356,10 @@ def test_replay_preserves_worker_failure_in_nested_scope(objects, monkeypatch, f
 
 def test_suppressed_unpicklable_compile_is_reported(objects, monkeypatch):
     monkeypatch.setattr(ac, "_active_pool", ac.CompilePool(executor=object()))
-
-    @jit.jit_cache
-    def compile_local(get_value):
-        return Scale(get_value())
+    _from_callable.cache_clear()
 
     with ac.suppress_pool(), pytest.warns(RuntimeWarning, match="cannot prepare object cache"):
-        assert compile_local(lambda: 3)(4) == 12
+        assert _from_callable(lambda: 3)(4) == 12
     assert [f.reason for f in ac.drain_fallbacks()] == ["unshippable"]
 
 

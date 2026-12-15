@@ -45,7 +45,7 @@ CacheInfo = namedtuple("CacheInfo", ["hits", "misses", "maxsize", "currsize"])
 
 
 def _hash_source_dir(h, root: Path) -> None:
-    """Hash all Python sources under *root* into *h*."""
+    """Hash Python sources under root. Register directory symlink targets separately."""
     if not root.is_dir():
         raise FileNotFoundError(f"Missing compile source directory: {root}")
     h.update(b"\0root\0")
@@ -279,6 +279,35 @@ def _build(path, compile_fn, *, worker=False):
         return kernel, True
 
 
+def _compiler_binding(module, qualname):
+    """Resolve exactly the function supplied to jit_cache, including other decorators."""
+    obj = module
+    for part in qualname.split("."):
+        obj = getattr(obj, part)
+    # With cached = jit_cache(decorated), the module still binds decorated.
+    return getattr(obj, "__quack_compile__", obj)
+
+
+def _importable(fn):
+    module = sys.modules.get(fn.__module__)
+    if fn.__module__ in ("__main__", "__mp_main__") or not getattr(module, "__file__", None):
+        return False
+    try:
+        return _compiler_binding(module, fn.__qualname__) is fn
+    except AttributeError:
+        return False  # e.g. a factory-local closure
+
+
+def _memory_only(fn, args, kwargs, reason):
+    from quack.cache import async_compile as ac
+
+    start = time.monotonic()
+    kernel = fn(*args, **kwargs)
+    if ac._current_pool() is not None:
+        ac.record_fallback(None, fn.__qualname__, "unshippable", reason, time.monotonic() - start)
+    return kernel, True
+
+
 def _resolve(fn, args, kwargs):
     """Memory miss: return (kernel, compiled_locally) or defer the caller."""
     if not _state.CACHE_ENABLED:
@@ -286,20 +315,18 @@ def _resolve(fn, args, kwargs):
 
     from quack.cache import async_compile as ac
 
-    # A hashable in-memory argument (e.g. a local class) need not have
-    # a pickle representation. Don't require a disk key to run locally.
+    # A name that cannot identify the compiler in a worker is no safer for
+    # a disk lookup, even when there is no pool. Keep per-wrapper memory hits.
+    if not _importable(fn):
+        reason = f"{fn.__module__}.{fn.__qualname__} is not importable"
+        return _memory_only(fn, args, kwargs, reason)
     try:
-        sha = _key_to_hash((fn.__module__, fn.__qualname__, args, tuple(sorted(kwargs.items()))))
+        identity = (fn.__module__, fn.__qualname__, args, tuple(sorted(kwargs.items())))
+        sha = _key_to_hash(identity)
         directory = get_cache_path().resolve() / _compute_source_fingerprint()
     except (pickle.PicklingError, OSError) as exc:
         warnings.warn(f"quack cache: cannot prepare object cache: {exc}", RuntimeWarning)
-        start = time.monotonic()
-        kernel = fn(*args, **kwargs)
-        if ac._current_pool() is not None:
-            ac.record_fallback(
-                None, fn.__qualname__, "unshippable", str(exc), time.monotonic() - start
-            )
-        return kernel, True
+        return _memory_only(fn, args, kwargs, str(exc))
     _mark_in_use(directory)
     path = directory / f"{sha}.o"
 
@@ -339,7 +366,16 @@ _KW = object()
 
 
 def jit_cache(fn):
-    """Cache a tensor-free compile function; only the consumer chooses the path."""
+    """Cache a tensor-free compiler by its explicit specialization arguments.
+
+    Disk and worker reuse require a stable module-level binding (including a
+    static method). Local factories, __main__ and unresolvable names use only
+    the wrapper's memory cache. We don't fingerprint captured values, mutable
+    globals, dynamic rebinding or arbitrary decorator state. Pass everything
+    that can change the code as an argument and keep it immutable. Register
+    downstream Python source trees (including directory symlink targets) in
+    EXTRA_SOURCE_DIRS before the first disk lookup.
+    """
     cache = _KernelCache()
     hits = misses = 0
 

@@ -227,12 +227,13 @@ def test_jit_cache_lock_serializes_redundant_compiles(tmp_path):
         **os.environ,
         "QUACK_CACHE_DIR": str(cache_dir),
         "QUACK_CACHE_ENABLED": "1",
+        "PYTHONPATH": os.pathsep.join(filter(None, [str(tmp_path), os.getenv("PYTHONPATH")])),
     }
 
     N = 8
     procs = [
         subprocess.Popen(
-            [sys.executable, str(child_script)],
+            [sys.executable, "-c", "import child"],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -264,14 +265,22 @@ def test_jit_cache_lock_serializes_redundant_compiles(tmp_path):
     )
 
 
+def _compile_stub(key):
+    from pathlib import Path
+
+    class _Compiled:
+        def export_to_c(self, object_file_path, function_name):
+            Path(object_file_path).write_bytes(b"placeholder-o")
+
+    return _Compiled()
+
+
 def test_warm_load_marks_fingerprint_dir_in_use(tmp_path, monkeypatch):
     """A process that only reads a warm cache still bumps the fingerprint
     directory's mtime. A load adds no directory entries, so without the bump
     the directory keeps the mtime of its last compile, and CI's mtime-based
     prune (shared across runners) can delete a directory another run is
     reading."""
-    from pathlib import Path
-
     import cutlass.cute as cute
 
     import quack.cache as cache_state
@@ -283,25 +292,18 @@ def test_warm_load_marks_fingerprint_dir_in_use(tmp_path, monkeypatch):
     # The .o written below is a placeholder; loading it returns a stub.
     monkeypatch.setattr(cute.runtime, "load_module", lambda path, enable_tvm_ffi=True: {"func": 1})
 
-    class _Compiled:
-        def export_to_c(self, object_file_path, function_name):
-            Path(object_file_path).write_bytes(b"placeholder-o")
-
-    @jit.jit_cache
-    def _compile_stub(key):
-        return _Compiled()
-
-    _compile_stub("k")  # cold: compile + export
+    cached = jit.jit_cache(_compile_stub)
+    cached("k")  # cold: compile + export
     fingerprint_dir = tmp_path / jit._compute_source_fingerprint()
     assert any(fingerprint_dir.glob("*.o"))
 
     # A later process: nothing in memory, directory last modified a week ago.
-    _compile_stub.cache_clear()
+    cached.cache_clear()
     jit._mark_in_use.cache_clear()
     week_ago = fingerprint_dir.stat().st_mtime - 8 * 86400
     os.utime(fingerprint_dir, (week_ago, week_ago))
 
-    assert _compile_stub("k") == 1  # warm load, no new directory entries
+    assert cached("k") == 1  # warm load, no new directory entries
     assert fingerprint_dir.stat().st_mtime > week_ago + 7 * 86400
 
 

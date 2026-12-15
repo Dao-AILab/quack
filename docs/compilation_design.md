@@ -26,7 +26,7 @@ arguments to decide where its output should go.
 
 ```text
 memory hit  → return the callable
-disk off    → compile locally and remember the callable
+disk off or no stable compiler binding → compile locally and remember the callable
 disk hit    → load and remember the callable
 disk miss   → if a pool is available, join or submit work for this path
                 defer: yield the work item; retry the lookup when ready
@@ -71,6 +71,14 @@ Keep the full compiler target, including suffixes such as `a`. Compare the targe
 latched by the DSL, not just `CUTE_DSL_ARCH` or the current device ordinal. Two
 GPUs with the same target can share objects. Reject an incompatible target at
 device selection rather than reusing a memory hit or retargeting a live executor.
+
+**Compiler identity.** Before looking on disk or submitting work, resolve the
+module and qualified name back to the compiler. If that lookup fails or names a
+different callable, use only the wrapper's memory cache. In particular, two
+closures returned by `make(2)` and `make(3)` can have the same qualified name.
+For persistent reuse, define one importable compiler and pass `2` or `3` as a
+specialization argument. The JIT doesn't infer dependencies on mutable globals,
+captured state or directory symlinks. Register symlink targets as source roots.
 
 **Specialization.** Include the module because two libraries can both define
 `Softmax.compile`. Keep positional and keyword arguments separate in both cache
@@ -179,15 +187,22 @@ including queueing and foreign writers. Budget for both queue and build time
 trades slower detection of a hung compiler for a bound that requires no guess
 about who owns a lock or when a future actually started. A foreign lock that
 comes and goes neither spends a separate compile allowance nor restarts the
-clock. An executor that completes no job for a whole budget is bypassed on
-subsequent misses. One external lock or a slow job in a progressing pool
-doesn't disable the executor. This bounds waiting, not the subsequent local build.
+clock. This bounds waiting, not the subsequent local build.
+
+**Executor health is independent of a job's deadline.** Start the stall clock
+before the first outstanding local submission, including the cost of starting
+workers. Only a finished future advances it, even if its original waiter has
+already given up. More submissions, a foreign publication and timed-out waits
+aren't progress. If outstanding local work makes no progress for a whole stall
+interval, bypass the executor and stop its workers if QuACK owns them. Never
+stop a borrowed executor. The watchdog is checked on submit, poll and shutdown;
+it is not a background timer.
 
 Retire terminal entries from the in-flight table. A deferred caller keeps the
 job handle, not the exception or its traceback. On failure it compiles that
 path locally, remembering the failure across further attempts of this work
-item. A later independent miss can try again. A timeout doesn't kill a running worker;
-a late publication still follows the same lock and recheck.
+item. A later independent miss can try again. A single job timeout in a healthy
+pool doesn't kill a worker; a late publication still follows the same lock and recheck.
 
 Keep per-attempt diagnostics separate from the table. On local
 failure, attach the worker error to the original exception. On local success,

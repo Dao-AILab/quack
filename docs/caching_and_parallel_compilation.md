@@ -59,7 +59,10 @@ process, calling the same kernel config twice skips compilation and disk I/O ent
 
 ### Disk Cache
 
-On an in-memory miss, the JIT hashes a pickled tuple containing the compile
+Only importable compiler bindings participate in disk caching and worker
+submission. Factory-local functions and `__main__` stay in memory. Put varying
+values in explicit arguments rather than captured state. For an eligible
+in-memory miss, the JIT hashes a pickled tuple containing the compile
 function's module and qualified name, positional arguments and sorted keyword items. `_disk_key` substitutes
 `__quack_cache_key__()` where available, including inside tuples, so two equivalent
 mods can identify the same object without relying on Python object identity.
@@ -151,10 +154,11 @@ visibility to a caller and that caller's permission to replay are separate:
   offload fails. A failed worker is not proof of an invalid kernel. If local
   compilation fails too, its exception carries the worker's error as a note.
 
-The pool checks for completion before checking the job’s single 780 s
-deadline, which includes queueing and other processes' work. A timed-out job
-falls back locally for that path. A broken executor, or one with no progress
-for a whole timeout, is bypassed on future misses. A work item gets a synchronous attempt
+The pool checks for completion before checking a job's 780 s deadline,
+including queueing and other processes' work. A timed-out job falls back locally
+for that path. Separately, a broken executor or one with outstanding work and
+no completed future for 780 s is bypassed on future misses. On a detected stall,
+only QuACK-owned workers are stopped. A work item gets a synchronous attempt
 after 20 consecutive repeats or 256 distinct specializations. A new specialization
 resets the repeat counter; changing the cache directory does not. See the
 [replay policy](compilation_design.md#only-the-caller-knows-whether-replay-is-safe).

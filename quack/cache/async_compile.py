@@ -87,6 +87,7 @@ class CompilePending(BaseException):
 
 
 _JOB_TIMEOUT = 600.0 + 180.0  # one bound for queueing, foreign compilers and execution
+_STALL_TIMEOUT = _JOB_TIMEOUT  # independent: no local future has completed in this interval
 _MAX_REPEAT_DEFERRALS = 20
 _MAX_SPECIALIZATIONS = 256
 
@@ -117,6 +118,7 @@ class CompilePool:
         self._started = False
         self._unavailable = None
         self.n_submitted = self._done = self._failed = 0
+        self._outstanding = 0
         self._last_progress = None
         self._errors = []
         self._executor = executor
@@ -137,14 +139,34 @@ class CompilePool:
             except (OSError, RuntimeError) as exc:
                 self._unavailable = str(exc)
 
+    def _check_progress(self, now):
+        """The executor clock belongs to real futures, not artifact waiters."""
+        if self._unavailable or not self._outstanding:
+            return
+        if now - self._last_progress >= _STALL_TIMEOUT:
+            self._unavailable = "compile pool stopped making progress"
+            if self._own_executor:
+                # shutdown(wait=False) alone still joins running workers at exit.
+                _worker.stop_stalled(self._executor)
+
+    def _completed(self, job):
+        with self._lock:
+            self._outstanding -= 1
+            self._last_progress = time.monotonic()
+            # Retire the delivery even if its caller abandoned the sweep. If
+            # the waiter already gave up, this still counts as real progress.
+            self.poll(job)
+
     def get_or_submit(self, path: Path, fn, args, kwargs, deadline=None) -> Job:
         with self._lock:
             if job := self._jobs.get(path):
                 return job
+            requested = time.monotonic()
+            self._check_progress(requested)
             job = Job(path, fn.__qualname__)
             if deadline is not None:
                 job.deadline = deadline
-                if time.monotonic() >= deadline:
+                if requested >= deadline:
                     job.outcome = ("failed", f"pool timed out waiting for {job.sha[:12]}")
                     return job
             if self._unavailable:
@@ -152,12 +174,6 @@ class CompilePool:
                 return job
             if _flock_held_exclusively(str(path.with_suffix(".lock"))):
                 self._jobs[path] = job
-                return job
-            if "<locals>" in fn.__qualname__ or fn.__module__ == "__main__":
-                job.outcome = (
-                    "unshippable",
-                    f"{fn.__module__}.{fn.__qualname__} is not importable",
-                )
                 return job
             try:
                 payload = cloudpickle.dumps((args, kwargs))
@@ -176,13 +192,12 @@ class CompilePool:
                 self._unavailable = f"{type(exc).__name__}: {exc}"
                 job.outcome = ("failed", self._unavailable)
                 return job
-            if self.n_submitted == self._done:
-                self._last_progress = time.monotonic()
+            if not self._outstanding:
+                self._last_progress = requested  # include startup and submit latency
+            self._outstanding += 1
             self.n_submitted += 1
             self._jobs[path] = job
-            # A caller can abandon a sweep before polling again. Retire completed
-            # deliveries even then; outstanding waiters keep the same handle.
-            job.future.add_done_callback(lambda _: self.poll(job))
+            job.future.add_done_callback(lambda _: self._completed(job))
             return job
 
     def _finished_without_file(self, future, path):
@@ -213,26 +228,23 @@ class CompilePool:
                 outcome = ("retry", None)
             elif future is not None and future.done():
                 outcome = self._finished_without_file(future, path)
-            elif future is not None and self._unavailable:
-                outcome = ("failed", self._unavailable)
-            elif (now := time.monotonic()) >= job.deadline:
-                outcome = ("failed", f"pool timed out waiting for {job.sha[:12]}")
-                # One slow job or a foreign lock needn't poison a healthy pool.
-                # A whole budget without progress must not repeat for every key.
-                if future is not None and self._last_progress is not None:
-                    if now - self._last_progress >= _JOB_TIMEOUT:
-                        self._unavailable = "compile pool stopped making progress"
-            elif future is None and not _flock_held_exclusively(str(path.with_suffix(".lock"))):
-                outcome = ("retry", None)  # foreign release; preserve deadline on resubmission
             else:
-                return "pending", None
+                now = time.monotonic()
+                if future is not None:
+                    self._check_progress(now)
+                if future is not None and self._unavailable:
+                    outcome = ("failed", self._unavailable)
+                elif now >= job.deadline:
+                    outcome = ("failed", f"pool timed out waiting for {job.sha[:12]}")
+                elif future is None and not _flock_held_exclusively(str(path.with_suffix(".lock"))):
+                    outcome = ("retry", None)  # foreign release; keep the original deadline
+                else:
+                    return "pending", None
 
             job.outcome = outcome
             if self._jobs.get(path) is job:
                 del self._jobs[path]
             if future is not None:
-                if future.done() or outcome[0] == "retry":
-                    self._last_progress = time.monotonic()
                 job.future = None
                 self._done += 1
                 if outcome[1]:
@@ -252,6 +264,7 @@ class CompilePool:
 
     def shutdown(self):
         with self._lock:
+            self._check_progress(time.monotonic())
             self._unavailable = "executor shut down"
             if self._own_executor and self._executor is not None:
                 self._executor.shutdown(wait=False, cancel_futures=True)

@@ -13,6 +13,8 @@ Scope and rationale: [compilation](../docs/compilation_design.md),
 - [x] Keep optional scalar keys distinct; namespace tuning records by module and function.
 - [x] Reuse OOM heuristics in local tuning, launch and dispatch caches only.
 - [x] Warn and keep in-memory decisions on tuning record read or publication failures.
+- [x] Keep non-importable compilers memory-only; separate job deadlines from
+  executor progress and stop owned workers on a detected pool-wide stall.
 
 ## Remaining validation and limits
 
@@ -23,9 +25,9 @@ Scope and rationale: [compilation](../docs/compilation_design.md),
   bytes for specific configurations, not every occupancy hint.
 - The environment fingerprints versions and compiler settings, not the contents
   of an external compiler binary. Use isolated roots for custom toolchains.
-- Check the 780 s end-to-end watchdog on congested nodes. It avoids inferring
-  execution phases from locks but can take longer to detect a stalled worker.
-  Fallback bounds waiting on a job, not interpreter shutdown with a stuck child.
+- Check the 780 s stall interval under contention. Detection relies on polling,
+  submission or explicit shutdown, not a background monitor. On Python <3.14,
+  stopping owned workers depends on CPython's executor process table.
 - Strict CI attributes fallbacks to one pytest item at a time (including helper
   threads); concurrent independent sessions in one process would need scoped logs.
 

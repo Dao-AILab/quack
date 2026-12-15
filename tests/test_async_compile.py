@@ -1663,15 +1663,23 @@ def test_join_by_artifact_not_specialization(tmp_path):
     assert jobs[0] is jobs[1] is jobs[2] and jobs[3] is not jobs[0]
 
 
-def test_stalled_local_executor_does_not_wait_again(monkeypatch, tmp_path):
+@pytest.mark.parametrize("submit_seconds", [0, 3])
+def test_stalled_local_executor_does_not_wait_again(monkeypatch, tmp_path, submit_seconds):
     from types import SimpleNamespace
     from quack.cache import async_compile as ac
 
     now = 0
     monkeypatch.setattr(ac, "time", SimpleNamespace(monotonic=lambda: now))
-    pool = CompilePool(executor=_Executor())
+
+    class SlowSubmit(_Executor):
+        def submit(self, *args):
+            nonlocal now
+            now += submit_seconds
+            return super().submit(*args)
+
+    pool = CompilePool(executor=SlowSubmit())
     first = pool.get_or_submit(tmp_path / "first.o", _alias_probe_compile, (), {})
-    now = 1
+    now += 1
     second = pool.get_or_submit(tmp_path / "second.o", _alias_probe_compile, (), {})
     now = first.deadline
     assert pool.poll(first)[0] == "failed"
@@ -1679,6 +1687,62 @@ def test_stalled_local_executor_does_not_wait_again(monkeypatch, tmp_path):
     last = pool.get_or_submit(tmp_path / "last.o", _alias_probe_compile, (), {})
     assert pool.poll(last)[0] == "failed" and pool.n_submitted == 2
     assert not pool._jobs
+
+
+def test_executor_progress_is_independent_of_artifact_deadlines(monkeypatch, tmp_path):
+    """Late completions count, but giving up and observing a file do not."""
+    from types import SimpleNamespace
+    from quack.cache import async_compile as ac
+
+    now = 0
+    monkeypatch.setattr(ac, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(ac, "_STALL_TIMEOUT", 10)
+    pool = CompilePool(executor=_Executor())
+    first = pool.get_or_submit(tmp_path / "slow.o", _alias_probe_compile, (), {}, deadline=4)
+    future = first.future
+    now = 5
+    assert pool.poll(first)[0] == "failed" and not pool._unavailable
+    second = pool.get_or_submit(tmp_path / "second.o", _alias_probe_compile, (), {})
+    now = 8
+    future.set_result(None)  # real completion even though first's waiter already left
+    now = 11
+    assert pool.poll(second)[0] == "pending"
+    second.path.write_bytes(b"foreign writer")
+    assert pool.poll(second)[0] == "retry"
+    now = 18
+    last = pool.get_or_submit(tmp_path / "last.o", _alias_probe_compile, (), {})
+    assert pool.poll(last)[0] == "failed" and pool.n_submitted == 2
+
+
+@pytest.mark.long_running
+def test_stalled_owned_pool_releases_worker_and_lock(monkeypatch, tmp_path):
+    """A blocked compiler must not keep the lock or hang interpreter exit."""
+    from concurrent.futures.process import BrokenProcessPool
+    from quack.cache import async_compile as ac, jit
+
+    pool = CompilePool(1)
+    release = tmp_path / "release"
+    path = tmp_path / jit._compute_source_fingerprint() / "blocked.o"
+    lock = str(path.with_suffix(".lock"))
+    try:
+        job = pool.get_or_submit(path, _held_probe_compile, (str(release),), {})
+        future = job.future
+        deadline = time.monotonic() + 120
+        while not _flock_held_exclusively(lock):
+            assert pool.poll(job)[0] == "pending"
+            assert time.monotonic() < deadline, "worker never took the lock"
+            time.sleep(0.01)
+
+        monkeypatch.setattr(ac, "_STALL_TIMEOUT", 0)
+        assert pool.poll(job)[0] == "failed"
+        with pytest.raises(BrokenProcessPool):
+            future.result(timeout=15)
+        assert not _flock_held_exclusively(lock) and not path.exists()
+        jit._build(path, _FakeKernel, worker=True)
+        assert path.read_bytes() == b"fake object file"
+    finally:
+        release.touch()
+        pool.shutdown()
 
 
 def test_borrowed_executor_survives_pool_shutdown():
