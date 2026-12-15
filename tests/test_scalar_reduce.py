@@ -7,6 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from quack.gemm_config import GemmConfig, SplitKMode, cta_tile_shape_m, default_config
 from quack.epilogue.frontend import gemm_epilogue
 from quack.epilogue.library import (
     dswiglu_stats_epi,
@@ -17,8 +18,7 @@ from quack.epilogue.library import (
 )
 from quack.epilogue.ops import ColVecReduce, RowVecReduce, ScalarReduce
 from quack.epilogue.math import pack, unpack
-from quack.gemm_config import SplitKMode
-from quack.gemm_runtime.autotune import _slice_sinks, sink_arg_shapes
+from quack.gemm_runtime.autotune import sink_arg_shapes, slice_sinks
 
 _IS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
 _IS_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
@@ -145,16 +145,19 @@ def test_linear_stats_epi_partials(batched, m, n, k, cluster_m):
     sqsum = torch.empty(part_shape, dtype=torch.float32, device="cuda")
     amax = torch.empty(part_shape, dtype=torch.float32, device="cuda")
 
-    linear_stats_epi.gemm(
+    linear_stats_epi(
         A,
-        B,
-        D,
-        epi_args={"sqsum": sqsum, "amax": amax},
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=cluster_m,
-        cluster_N=1,
-        pingpong=False,
+        B.mT,
+        out={"D": D},
+        config=GemmConfig(
+            tile_m=tile_M,
+            tile_n=tile_N,
+            cluster_m=cluster_m,
+            pingpong=False,
+            is_dynamic_persistent=False,
+        ),
+        sqsum=sqsum,
+        amax=amax,
     )
 
     ref = _ref_gemm(A, B)
@@ -307,16 +310,19 @@ def test_scalar_reduce_dless_persistent():
     cta_tile_M = 128
     sqsum = torch.empty((m // cta_tile_M, n // tile_N), dtype=torch.float32, device="cuda")
 
-    _scalar_sqsum_dless_epi.gemm(
+    _scalar_sqsum_dless_epi(
         A,
-        B,
-        None,
-        epi_args={"sqsum": sqsum},
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=cluster_M,
-        cluster_N=1,
-        pingpong=False,
+        B.mT,
+        out={},
+        config=GemmConfig(
+            tile_m=tile_M,
+            tile_n=tile_N,
+            cluster_m=cluster_M,
+            pingpong=False,
+            is_dynamic_persistent=False,
+        ),
+        store_d=False,
+        sqsum=sqsum,
     )
     ref = _ref_gemm(A, B)
     ref_tiles = (ref * ref).view(m // cta_tile_M, cta_tile_M, n // tile_N, tile_N).sum(dim=(1, 3))
@@ -487,16 +493,15 @@ def test_scalar_reduce_sm100_2cta_cta_m64():
     sq = torch.empty((m_tiles, n_tiles), dtype=torch.float32, device="cuda")
     am = torch.empty((m_tiles, n_tiles), dtype=torch.float32, device="cuda")
 
-    linear_stats_epi.gemm(
+    linear_stats_epi(
         A,
-        B,
-        D,
-        epi_args={"sqsum": sq, "amax": am},
-        tile_M=128,
-        tile_N=128,
-        cluster_M=2,
-        cluster_N=1,
-        pingpong=False,
+        B.mT,
+        out={"D": D},
+        config=GemmConfig(
+            tile_m=128, tile_n=128, cluster_m=2, pingpong=False, is_dynamic_persistent=False
+        ),
+        sqsum=sq,
+        amax=am,
     )
     ref = _ref_gemm(A, B)
     torch.testing.assert_close(sq.sum(), (ref * ref).sum(), atol=5e-2, rtol=1e-2)
@@ -508,16 +513,17 @@ def test_scalar_reduce_host_validate():
     A = torch.randn(m, k, dtype=torch.bfloat16, device="cuda") * 0.1
     B = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.1
     D = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+    # A 2x2 partial grid on every arch. A two-CTA 128-row tile on SM100
+    # would need four rows and fail shape validation before dtype/stride.
+    cfg = GemmConfig(
+        tile_m=128, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+    )
     bad_dtype = torch.empty((2, 2), dtype=torch.bfloat16, device="cuda")
     with pytest.raises(ValueError, match="must be float32"):
-        linear_stats_epi.gemm(
-            A, B, D, epi_args={"sqsum": bad_dtype}, tile_M=128, tile_N=128, pingpong=False
-        )
+        linear_stats_epi(A, B.mT, out={"D": D}, config=cfg, sqsum=bad_dtype)
     bad_stride = torch.empty((2, 2), dtype=torch.float32, device="cuda").T
     with pytest.raises(ValueError, match="unit inner stride"):
-        linear_stats_epi.gemm(
-            A, B, D, epi_args={"sqsum": bad_stride}, tile_M=128, tile_N=128, pingpong=False
-        )
+        linear_stats_epi(A, B.mT, out={"D": D}, config=cfg, sqsum=bad_stride)
 
 
 @pytest.mark.parametrize("mode", [SplitKMode.SERIAL, SplitKMode.PARALLEL])
@@ -564,16 +570,15 @@ def test_scalar_stats_sm90_pingpong():
     sqsum = torch.empty((m // 128, n // 128), dtype=torch.float32, device="cuda")
     amax = torch.empty((m // 128, n // 128), dtype=torch.float32, device="cuda")
 
-    linear_stats_epi.gemm(
+    linear_stats_epi(
         A,
-        B,
-        D,
-        epi_args={"sqsum": sqsum, "amax": amax},
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        pingpong=True,
+        B.mT,
+        out={"D": D},
+        config=GemmConfig(
+            tile_m=128, tile_n=128, cluster_m=1, pingpong=True, is_dynamic_persistent=False
+        ),
+        sqsum=sqsum,
+        amax=amax,
     )
     ref = _ref_gemm(A, B)
     torch.testing.assert_close(sqsum.sum(), (ref * ref).sum(), atol=5e-2, rtol=1e-2)
@@ -582,14 +587,13 @@ def test_scalar_stats_sm90_pingpong():
 
 def test_scalar_reduce_sink_arg_shapes_and_slice():
     """Autotuner worst-case allocation and per-config slicing for ScalarReduce."""
-    from quack.gemm_config import default_config
-
     m, n = 300, 312
     shapes = sink_arg_shapes(linear_stats_epi, m, n, device="cuda")
     assert set(shapes) == {"sqsum", "amax"}
     bufs = {k: torch.empty(s, dtype=torch.float32, device="cuda") for k, s in shapes.items()}
     cfg = default_config("cuda")
-    views = _slice_sinks(linear_stats_epi, bufs, cfg, (m,), n)
+    tile_m = cta_tile_shape_m(cfg.tile_m, cfg.cluster_m, cfg.device_capacity)
+    views = slice_sinks(linear_stats_epi, bufs, (m,), n, tile_m, cfg.tile_n, None)
     for name in ("sqsum", "amax"):
         assert views[name].shape <= bufs[name].shape
         assert views[name].ndim == 2

@@ -415,20 +415,25 @@ def test_gemm_caller_sink_is_bound_like_an_output():
     _check_dispatch(_delta(op, s0), 3, misses=1)
 
 
-def test_gemm_undersized_caller_sink_raises():
-    """A partial buffer too small for the config's tiling is rejected by the body."""
+@pytest.mark.parametrize("columns", [1, 32])
+def test_gemm_pinned_caller_sink_extent(columns):
+    """A pinned config requires exact partials, even when tuned is left on."""
     from quack.epilogue.library import sq_reduce_mod
 
     sq = sq_reduce_mod()
     A, B = _g(192, 256), _g(256, 1024)
     cfg = default_config(B.device)
-    bad = torch.empty((192, 1), device="cuda", dtype=torch.float32)
+    bad = torch.empty((192, columns), device="cuda", dtype=torch.float32)
     fn = lambda a, b, s: sq(a, b, config=cfg, tuned=True, mColVecReduce=s)["D"]
     with pytest.raises(ValueError, match="Invalid GemmConfig|mColVecReduce|shape"):
         fn(A, B, bad)
     c = torch.compile(fn, fullgraph=True)
     with pytest.raises(Exception, match="Invalid GemmConfig|mColVecReduce|shape"):
         c(A, B, bad)
+    sink = torch.empty((192, -(-1024 // cfg.tile_n)), device=A.device)
+    ref = _mm(A, B)
+    _close(c(A, B, sink), ref)
+    torch.testing.assert_close(sink.sum(-1), ref.square().sum(-1), atol=1e-2, rtol=6e-2)
 
 
 class _AlignedRows(RowVecLoad):
