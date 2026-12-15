@@ -1346,16 +1346,16 @@ def test_gemm_norm_act_colvec_and_rowvec(input_dtype, M, N, K, tile_M, tile_N):
         input_dtype
     )
     out = torch.empty(1, M, N, dtype=input_dtype, device=device)
-    norm_act_mod(None, gated=False, has_c=False, has_rowvec=True, has_colvec=True).gemm(
+    norm_act_mod(None, gated=False)(
         A,
-        B,
-        None,
-        None,
-        epi_args=dict(mAuxOut=out, mRowVecBroadcast=rowvec, mColVecBroadcast=colvec),
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"mAuxOut": out},
+        config=GemmConfig(
+            tile_m=tile_M, tile_n=tile_N, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+        ),
+        store_d=False,
+        mRowVecBroadcast=rowvec,
+        mColVecBroadcast=colvec,
     )
     # Bf16 dot-product noise tolerance: pre-fix this same test saw absolute
     # errors of >1e3 because some output tiles were entirely zeroed out.

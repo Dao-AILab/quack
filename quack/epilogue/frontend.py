@@ -208,11 +208,9 @@ import inspect
 import sys
 from typing import NamedTuple, Optional
 
-
 import cutlass.cute as cute
 import torch
 from torch import Tensor
-import torch.nn.functional as F
 
 from quack.blockscaled.operand import BlockScaledOperand
 from quack.cute_dsl_utils import get_device_capacity, mlir_namedtuple, torch2cute_dtype_map
@@ -229,6 +227,20 @@ from quack.epilogue.ops import (
 )
 from quack.epilogue.math import F2, F16Lanes, Pair, pack, unpack  # noqa: F401  (re-exports)
 from quack.epilogue.visit import _EpiModMixinBase
+from quack.gemm_runtime.geometry import (
+    alloc_outputs,
+    alloc_sink,
+    batch_scales,
+    blockscaled_output_dtype,
+    finalize_sink,
+    fold_per_tensor_scales,
+    output_shape,
+    pad_packed_inputs,
+    require_shape as _require_shape,
+    storage_shape,
+    storage_width,
+    validate_blockscaled_pair,
+)
 from quack.gemm_runtime.host import (
     BoundedPlanCache,
     GemmEpiPlan,
@@ -240,7 +252,10 @@ from quack.gemm_runtime.identity import (
     function_semantic_key as _function_semantic_key,
 )
 from quack.gemm_config import (
+    GemmConfig,
     SplitKMode,
+    config_supports,
+    split_k_request,
     cta_tile_shape_m,
     default_config,
 )
@@ -249,7 +264,13 @@ from quack.gemm_sm80 import GemmSm80
 from quack.gemm_sm90 import GemmSm90
 from quack.gemm_sm100 import GemmSm100
 from quack.gemm_sm120 import GemmSm120
-from quack.operand_transform.host import PackedWeight, TransformedOperand, as_transform_mod
+from quack.operand_transform.host import (
+    PackedWeight,
+    TransformedOperand,
+    as_transform_mod,
+    check_w4_alignment,
+    check_w4_matrix,
+)
 from quack.operand_transform.transform import TransformAOperand
 from quack.rounding import RoundingMode
 
@@ -295,19 +316,6 @@ def _infer_kind(name, value, m, n, varlen_m=False):
     )
 
 
-def _require_shape(name, tensor, expected):
-    if tensor is None:
-        return
-    actual = tuple(tensor.shape)
-    expected = tuple(expected)
-    if actual != expected:
-        raise ValueError(f"{name} must have shape {expected}, got {actual}")
-
-
-def _tile_shape(batch, m, n, varlen_m):
-    return (m, n) if varlen_m or batch is None else (batch, m, n)
-
-
 def _validate_packed_tensor(name, tensor):
     if tensor.dtype not in (torch.float16, torch.bfloat16):
         raise TypeError(f"{name} must be float16 or bfloat16 in packed_cd_b16x2 mode")
@@ -317,8 +325,40 @@ def _validate_packed_tensor(name, tensor):
         raise ValueError(f"{name} storage offset and outer strides must permit a float32 view")
 
 
+def _operand_key(ops, operands):
+    keys = []
+    for name, value in operands.items():
+        if isinstance(value, Tensor):
+            key = tensor_key(value)
+        else:
+            op = ops.get(name)
+            if type(op) is Scalar:
+                # The op fixes the dtype. Only presence (including a neutral
+                # immediate) changes the launch signature; pointers key above.
+                key = value is not None and (op.neutral is None or value != op.neutral)
+            else:
+                key = op.host_arg_key(value) if op is not None else value is not None
+        keys.append((name, key))
+    keys.sort()
+    return tuple(keys)
+
+
+def _clip_allocated_outputs(result, provided, sinks, n):
+    """Only newly allocated tile outputs lose a packed weight's N padding."""
+    for name in result:
+        if name not in provided and name not in sinks:
+            buf = result[name]
+            result[name] = buf[..., : storage_width(n, buf.dtype)]
+
+
+def _output_key(out):
+    if len(out) == 1 and "D" in out:
+        return tensor_key(out["D"])
+    return tuple(sorted((name, tensor_key(t)) for name, t in out.items()))
+
+
 def _mod_gemm_key(A, B, D, C, epi_args, epi_key_overrides, *tail) -> tuple:
-    """Plan-cache key for EpiMod.gemm, built from raw call inputs only (no
+    """Plan-cache key for EpiMod._gemm, built from raw call inputs only (no
     validation, no kind inference): full tensor metadata for the GEMM operands
     and every epi_args entry (tensor metadata subsumes the inferred kinds and
     the shape checks; scalars key by presence — their compile mode arrives via
@@ -529,6 +569,13 @@ class EpiMod(GemmMod):
     # HERE, not as a bare attribute (see GemmMod._PROCESS_LOCAL_CACHES).
     _PROCESS_LOCAL_CACHES = ("_minted", "_plan_cache", "_call_cache", "_sink_shape_cache")
 
+    @property
+    def is_linear(self):
+        # Only the library linear expression has a standalone SEPARATE reducer.
+        from quack.epilogue.library import linear
+
+        return self is linear
+
     def _mint(
         self,
         kind_sig,
@@ -668,63 +715,23 @@ class EpiMod(GemmMod):
         self._minted[key] = cls
         return cls
 
-    def _unpack_blockscaled_pair(self, A, B, operands, *, caller: str, copy_operands: bool = False):
+    def _unpack_blockscaled_pair(self, A, B, operands, *, caller: str):
         """Unpack a ``BlockScaledOperand`` pair into ``(A, B, SFA, SFB, fmt_a, fmt_b, operands)``.
 
         Validates ``quant_dim`` and folds any NVFP4 ``per_tensor_scale`` into
-        ``operands["alpha"]`` (non-mutating when ``copy_operands=True``).
+        ``operands["alpha"]``.
         """
-        if not (isinstance(A, BlockScaledOperand) and isinstance(B, BlockScaledOperand)):
-            raise TypeError("BlockScaledOperand must be passed for both A and B")
-        if A.quant_dim != -1:
-            raise ValueError("BlockScaledOperand A must have quant_dim=-1")
-        if B.quant_dim != -2:
-            raise ValueError("BlockScaledOperand B must have quant_dim=-2")
+        validate_blockscaled_pair(A, B)
         if A.per_tensor_scale is not None or B.per_tensor_scale is not None:
             if "alpha" not in self.valid_kwargs:
                 raise ValueError(
                     f"{caller} cannot fold BlockScaledOperand per_tensor_scale "
                     "without an 'alpha' parameter"
                 )
-            pts = A.per_tensor_scale
-            if B.per_tensor_scale is not None:
-                pts = B.per_tensor_scale if pts is None else pts * B.per_tensor_scale
-            pts = pts.reshape(1)
-            if copy_operands:
-                operands = dict(operands)
-            existing_alpha = operands.get("alpha")
-            operands["alpha"] = pts if existing_alpha is None else existing_alpha * pts
+            operands["alpha"] = fold_per_tensor_scales(operands.get("alpha"), A, B)
         return A.qdata, B.qdata, A.scale, B.scale, A.format.name, B.format.name, operands
 
-    def gemm_tuned(self, A, B, D, C=None, *, epi_args: dict, b_kn: bool = False):
-        """Autotuned gemm(): config-space sweep via quack.gemm_runtime.autotune (lazy
-        import — this module sits below gemm_config in the import graph).
-        Unpacks :class:`BlockScaledOperand` pairs directly (with ``b_kn=True``).
-        Returns TunedModGemm(plan, config, sinks); see tuned_mod_gemm."""
-        from quack.gemm_runtime.autotune import tuned_mod_gemm
-
-        sfa = sfb = bs_format_a = bs_format_b = None
-        if isinstance(A, BlockScaledOperand) or isinstance(B, BlockScaledOperand):
-            A, B, sfa, sfb, bs_format_a, bs_format_b, epi_args = self._unpack_blockscaled_pair(
-                A, B, epi_args, caller=f"{self.fn.__name__}.gemm_tuned()", copy_operands=True
-            )
-            b_kn = True
-
-        return tuned_mod_gemm(
-            self,
-            A,
-            B,
-            D,
-            C,
-            epi_args=epi_args,
-            b_kn=b_kn,
-            SFA=sfa,
-            SFB=sfb,
-            bs_format_a=bs_format_a,
-            bs_format_b=bs_format_b,
-        )
-
-    def gemm(
+    def _gemm(
         self,
         A,
         B,
@@ -732,24 +739,15 @@ class EpiMod(GemmMod):
         C=None,
         *,
         epi_args: dict,
-        tile_M: int = 128,
-        tile_N: int = 256,
-        cluster_M: int = 2,
-        cluster_N: int = 1,
-        tile_K: Optional[int] = None,
-        num_warps: Optional[int] = None,
-        pingpong: bool = False,
-        persistent: bool = True,
-        is_dynamic_persistent: bool = False,
-        max_swizzle_size: int = 8,
+        config: GemmConfig,
+        dynamic_scheduler=False,
         tile_count_semaphore=None,
         cu_seqlens_m=None,
         cu_seqlens_k=None,
         A_idx=None,
+        batch_idx_permute=None,
         rounding_mode: int = RoundingMode.RN,
         epi_key_overrides=None,  # {op_name: key} when the caller owns the key rule (scalar modes)
-        b_kn: bool = False,  # B passed (k, n) / (l, k, n), relabeled at trace time (dense SM90+)
-        use_tma_gather: bool = False,
         concat_layout=None,
         SFA=None,  # blockscaled scale factors, see quack.gemm
         SFB=None,
@@ -757,8 +755,7 @@ class EpiMod(GemmMod):
         # are passed) — the descriptors drive validation and the MMA dtypes.
         bs_format_a=None,
         bs_format_b=None,
-        swap_ab=False,  # swap-at-trace: requires b_kn (B given (k, n)); element mode, sink-less
-        split_k: int = 1,  # K-dim split factor (SERIAL/PARALLEL only; see quack.gemm)
+        split_k=None,
         split_k_mode: int = SplitKMode.SERIAL,
         add_to_output: bool = False,  # D += result via the TMA reduce-add store atom
         #                               (cp.reduce.async.bulk — no C load, half the
@@ -770,7 +767,7 @@ class EpiMod(GemmMod):
         # call contract unchanged. Layout-owning (packed-weight) transforms
         # flip the slots: caller A = ACTIVATIONS (m, k), caller B = the
         # repacked BLOB from fmt.prepare (+ its SF strip via transform_sf);
-        # D and tile-shaped epi operands stay caller-oriented (m, n_full) —
+        # C, D and tile-shaped epi operands stay caller-oriented (m, n_full) —
         # kernel m is the weight/output-channel dim, so caller row/col vec
         # labels flip exactly like swap_ab.
         transform_a=None,
@@ -783,6 +780,13 @@ class EpiMod(GemmMod):
         # one spelling per value in the mint key (the torch custom op passes
         # an int): see "Staying async-compilable" in the module docstring
         rounding_mode = RoundingMode(rounding_mode)
+        tile_M, tile_N, tile_K = config.tile_m, config.tile_n, config.tile_k
+        cluster_M, cluster_N = config.cluster_m, config.cluster_n
+        swap_ab = config.swap_ab
+        is_dynamic_persistent = config.dynamic(dynamic_scheduler)
+        split_k = split_k_request(split_k, split_k_mode, D is not None, config)
+        if not config.use_pdl:
+            post_init_attrs = (*post_init_attrs, ("use_pdl", False))
         varlen_m = cu_seqlens_m is not None
         varlen_k = cu_seqlens_k is not None
         varlen = varlen_m or varlen_k
@@ -809,14 +813,14 @@ class EpiMod(GemmMod):
             if swap_ab:
                 raise ValueError("transform_a + swap_ab: not supported")
             if owned_fmt is not None:
-                if pingpong:
+                if config.pingpong:
                     raise ValueError("layout-owning transform_a does not support pingpong")
                 if self.mode != "element" or active_sink_names_pre or self.prepass is not None:
                     raise ValueError(
                         "layout-owning transform_a supports element-mode sink-less epilogues only"
                     )
-                if C is not None:
-                    raise ValueError("layout-owning transform_a + C operand: not supported yet")
+                check_w4_matrix("C", C, allow_col_major=True)
+                check_w4_matrix("D", D)
             resolved = transform_a.resolve_operands(A, B, transform_sf, tile_M, tile_K)
             A_slot, B_slot, A = resolved.a_slot, resolved.b_slot, resolved.A
             arg_sf, tile_K, n_over = resolved.arg_sf, resolved.tile_k, resolved.n_gemm
@@ -827,6 +831,13 @@ class EpiMod(GemmMod):
         SFA_slot, SFB_slot = (SFB, SFA) if swap_ab else (SFA, SFB)
         if tile_count_semaphore is not None and not is_dynamic_persistent:
             raise ValueError("tile_count_semaphore requires is_dynamic_persistent=True")
+        use_d_as_c = False
+        if ag_args is not None:
+            from quack.gemm_tvm_ffi_utils import validate_ag_geometry
+
+            if varlen or gather_A or not config.persistent or get_device_capacity(A.device)[0] < 9:
+                raise ValueError("AllGather+GEMM requires a dense persistent GEMM on SM90+")
+            validate_ag_geometry(A, ag_args, tile_M, cluster_M)
         if add_to_output:
             if C is not None:
                 raise ValueError("add_to_output accumulates onto D (no C operand); pass C=None")
@@ -837,24 +848,30 @@ class EpiMod(GemmMod):
                     "add_to_output needs an f32/f16/bf16 D (cp.reduce.async.bulk add), "
                     f"got {D.dtype}"
                 )
+            if get_device_capacity(A.device)[0] == 8:
+                if not self.is_linear:
+                    raise ValueError("SM80 add_to_output requires the linear epilogue")
+                C, add_to_output, use_d_as_c = D, False, True
         if split_k > 1:
             split_k_mode = SplitKMode(split_k_mode)
+            if get_device_capacity(A.device)[0] < 9:
+                raise ValueError("split_k > 1 requires SM90+")
             if split_k_mode == SplitKMode.SEPARATE:
-                raise ValueError(
-                    "epilogue-mod GEMM does not support SplitKMode.SEPARATE (the separate "
-                    "reduction kernel cannot run epi mods); use SERIAL or PARALLEL"
-                )
-            if gather_A or swap_ab or ag_args is not None:
-                raise ValueError("split_k does not support gather_A/swap_ab/ag")
+                if not self.is_linear or transform_a is not None or varlen_m:
+                    raise ValueError(
+                        "split_k SEPARATE requires linear GEMM without transforms or varlen_m"
+                    )
+                if blockscaled:
+                    raise NotImplementedError("block-scaled split_k does not support SEPARATE")
+                if D.dtype == torch.float4_e2m1fn_x2:
+                    raise ValueError("split_k SEPARATE requires an unpacked D")
+            if gather_A or ag_args is not None:
+                raise ValueError("split_k does not support gather_A/ag")
             if rounding_mode != RoundingMode.RN:
                 raise ValueError("split_k does not support stochastic rounding")
-            if D is None:
-                raise ValueError("split_k requires the D output tensor")
         if swap_ab:
             from quack.gemm_runtime.autotune import active_sfd_flags, has_packed_fp4_out
 
-            if not b_kn:
-                raise ValueError("swap_ab requires b_kn=True (B passed (k, n))")
             if varlen_m or gather_A:
                 raise ValueError("swap_ab does not support varlen_m or gather_A")
             if blockscaled and (varlen_k or get_device_capacity(A.device)[0] not in (10, 11)):
@@ -883,30 +900,21 @@ class EpiMod(GemmMod):
             C,
             epi_args,
             epi_key_overrides,
-            tile_M,
-            tile_N,
-            tile_K,
-            num_warps,
-            cluster_M,
-            cluster_N,
-            pingpong,
-            persistent,
+            config,
             is_dynamic_persistent,
-            max_swizzle_size,
             A.device,
             tensor_key(cu_seqlens_m),
             tensor_key(cu_seqlens_k),
-            gather_A,
+            tensor_key(A_idx),
+            tensor_key(batch_idx_permute),
+            use_d_as_c,
             rounding_mode,
-            b_kn,
-            use_tma_gather,
             concat_key,
             tuple(post_init_attrs),
             tensor_key(SFA),
             tensor_key(SFB),
             bs_format_a,
             bs_format_b,
-            swap_ab,
             split_k,
             int(split_k_mode),
             add_to_output,
@@ -944,6 +952,7 @@ class EpiMod(GemmMod):
                     C,
                     epi_args,
                     ag_args=ag_args,
+                    batch_idx_permute=batch_idx_permute,
                     tile_count_semaphore=tile_count_semaphore,
                     cu_seqlens_m=cu_seqlens_m,
                     cu_seqlens_k=cu_seqlens_k,
@@ -953,14 +962,23 @@ class EpiMod(GemmMod):
                     split_k_buffers=split_k_buffers,
                 )
             return plan
+        if batch_idx_permute is not None:
+            batch = (
+                cu_seqlens_m.shape[0] - 1
+                if varlen_m
+                else cu_seqlens_k.shape[0] - 1
+                if varlen_k
+                else A.shape[0]
+                if A.ndim == 3
+                else 1
+            )
+            _require_shape("batch_idx_permute", batch_idx_permute, (batch,))
         if blockscaled:
             if gather_A:
                 raise ValueError("blockscaled GEMM does not support gather_A yet")
             if tile_K is not None:
                 raise ValueError("blockscaled GEMM derives tile_K from the MMA instruction")
         if varlen_m:
-            if not persistent:
-                raise ValueError("varlen_m requires persistent=True")
             num_seqs = cu_seqlens_m.shape[0] - 1
             if B.ndim != 3 or B.shape[0] != num_seqs:
                 raise ValueError(
@@ -975,15 +993,15 @@ class EpiMod(GemmMod):
         if varlen_k:
             if A.ndim != 2 or A.stride(-2) != 1:
                 raise ValueError("varlen_k: A is (m, total_k), m-major")
-            b_nmajor = (B.stride(-1) == 1) if b_kn else (B.stride(-2) == 1)
-            if B.ndim != 2 or not b_nmajor:
-                raise ValueError("varlen_k: B is (total_k, n)/(n, total_k), n-major")
+            if B.ndim != 2 or B.stride(-1) != 1:
+                raise ValueError("varlen_k: B is (total_k, n), n-major")
         if gather_A:
             if not varlen:
                 raise ValueError("gather_A requires varlen")
             if cluster_N != 1:
                 raise ValueError("gather_A requires cluster_N=1")
-        n_gemm = n_over if n_over is not None else (B.shape[-1] if b_kn else B.shape[-2])
+        base_shape = output_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx, n_override=n_over)
+        m, n_gemm = base_shape[-2:]
         # Kernel coords under swap-at-trace (and layout-owning transforms):
         # kernel m = caller n, kernel n = caller m. Shape checks on
         # D/C/outputs stay caller-oriented (the tensors cross natively; the
@@ -1012,29 +1030,13 @@ class EpiMod(GemmMod):
                 raise TypeError("C must be float16 or bfloat16 in packed_cd_b16x2 mode")
             post_init_attrs = (*post_init_attrs, ("implicit_dtype", torch2cute_dtype_map[C.dtype]))
         n = n_gemm
-        if varlen_m:
-            # total_m for operand inference (colvec length); A rows differ
-            # under gather_A, so prefer an output's leading extent, falling back
-            # to A_idx / A when store_d=False with no aux tile outputs (e.g. stats-only).
-            ref_t = (
-                D
-                if D is not None
-                else next(
-                    (epi_args.get(o) for o in self.outputs if epi_args.get(o) is not None),
-                    A_idx if gather_A else A,
-                )
-            )
-            m = ref_t.shape[0]
-        else:
-            m = A.shape[-2]
         # Inference/vec-check dims in kernel coords; base_shape (D/C/outputs)
         # stays caller-oriented (swap-at-trace transposes those at trace).
         m_i, n_i = (n_gemm, m) if (swap_ab or owned_fmt is not None) else (m, n_gemm)
         batch = cu_seqlens_k.shape[0] - 1 if varlen_k else (B.shape[0] if B.ndim == 3 else None)
-        base_shape = _tile_shape(batch, m, n_gemm, varlen_m)
         if packed_c:
             if C.stride(-1) == 1 or varlen_m:
-                packed_shape = _tile_shape(batch, m, 2 * n_gemm, varlen_m)
+                packed_shape = (*base_shape[:-1], 2 * n_gemm)
                 _require_shape("C", C, packed_shape)
                 _require_shape("D", D, packed_shape)
                 _validate_packed_tensor("C", C)
@@ -1044,7 +1046,7 @@ class EpiMod(GemmMod):
                 # AB-swapped callers pass m-major C/D: the 16-bit pairs pack
                 # along the contiguous M dim (the trace halves M instead of N;
                 # same layout the hand-written dgated host's .mT views built).
-                packed_shape = _tile_shape(batch, 2 * m, n_gemm, varlen_m)
+                packed_shape = (*base_shape[:-2], 2 * m, n_gemm)
                 _require_shape("C", C, packed_shape)
                 _require_shape("D", D, packed_shape)
                 if C.stride(-2) != 1 or D.stride(-2) != 1:
@@ -1058,18 +1060,8 @@ class EpiMod(GemmMod):
                 packed_form = "m"
         else:
             _require_shape("C", C, base_shape)
-            d_shape = (
-                (*base_shape[:-1], base_shape[-1] // 2)
-                if (D is not None and D.dtype == torch.float4_e2m1fn_x2)
-                else base_shape
-            )
-            _require_shape("D", D, d_shape)
-            if owned_fmt is not None and D is not None:
-                div_d = 16 // D.element_size()
-                if D.stride(-1) != 1 or (D.shape[0] > 1 and D.stride(0) % div_d != 0):
-                    raise ValueError(
-                        "layout-owning transform_a: D must be row-major with 16B-aligned row stride"
-                    )
+            if D is not None:
+                _require_shape("D", D, storage_shape(base_shape, D.dtype))
         device_capacity = get_device_capacity(A.device)
         active_outputs = []
         for out_name, store in self.output_ops.items():
@@ -1080,7 +1072,7 @@ class EpiMod(GemmMod):
                 raise ValueError(f"missing epilogue output buffer '{out_name}'")
             active_outputs.append(out_name)
             out_n = store.storage_n(n_gemm, aux.dtype)
-            _require_shape(out_name, aux, _tile_shape(batch, m, out_n, varlen_m))
+            _require_shape(out_name, aux, (*base_shape[:-1], out_n))
             store.validate_output(aux, D, tile_N, device_capacity[0])
         active_outputs = tuple(active_outputs)
         # Swap-at-trace relabels pinned vec pins into KERNEL coordinates: a
@@ -1189,7 +1181,7 @@ class EpiMod(GemmMod):
                 )
             alloc = getattr(op, "sink_alloc_shape", None)
             if alloc is not None:
-                lead_k = (m,) if varlen_m or batch is None else (batch, m)
+                lead_k = base_shape[:-1]
                 num_seqs_k = (
                     cu_seqlens_m.shape[0] - 1
                     if varlen_m and getattr(op, "folds_m", False)
@@ -1215,11 +1207,25 @@ class EpiMod(GemmMod):
                     )
             epi_values[sink_name] = epi_args[sink_name]
         active_sinks = tuple(active_sinks)
+        quantized = set()
         for op in self.extra_ops:
             owner = self._quant_op_owner.get(op.name)
             if owner is not None and owner not in active_outputs:
                 continue
             if epi_args.get(op.name) is not None and not op.is_inactive_value(epi_args[op.name]):
+                target = getattr(op, "quant_output", None)
+                if target is not None:
+                    if target in quantized:
+                        raise ValueError(f"multiple scale-factor stores for {target}")
+                    quantized.add(target)
+                    if target == "D" and (split_k != 1 or add_to_output):
+                        raise ValueError("quantized D does not support split_k or add_to_output")
+                    op.validate_scale_buffer(
+                        epi_args[op.name],
+                        D if target == "D" else epi_args[target],
+                        cu_seqlens_m,
+                        device_capacity[0],
+                    )
                 validate = getattr(op, "host_validate", None)
                 if validate is not None:
                     validate(
@@ -1235,8 +1241,6 @@ class EpiMod(GemmMod):
                 epi_values[op.name] = epi_args[op.name]
         kind_sig = tuple(kind_sig)
 
-        if is_dynamic_persistent and device_capacity[0] == 9 and tile_count_semaphore is None:
-            raise ValueError("SM90 dynamic persistent scheduling requires tile_count_semaphore")
         sf_dtype = sf_vec_size = None
         a_mma_dtype = b_mma_dtype = None
         if blockscaled:
@@ -1261,7 +1265,7 @@ class EpiMod(GemmMod):
                 device_capacity,
                 num_batches=num_batches,
                 varlen_k=varlen_k,
-                b_kn=b_kn,
+                b_kn=True,
                 fmt_a=fmt_a,
                 fmt_b=fmt_b,
             )
@@ -1331,21 +1335,22 @@ class EpiMod(GemmMod):
             tile_N=tile_N,
             cluster_M=cluster_M,
             cluster_N=cluster_N,
+            cluster_K=config.cluster_k,
             tile_K=tile_K,
-            num_warps=num_warps,
-            pingpong=pingpong,
-            persistent=persistent,
+            num_warps=config.num_warps,
+            pingpong=config.pingpong,
+            persistent=config.persistent,
             is_dynamic_persistent=is_dynamic_persistent,
-            max_swizzle_size=max_swizzle_size,
+            max_swizzle_size=config.max_swizzle_size,
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             gather_A=gather_A,
             # slot-A relabels via a_transposed (swap_ab); owned transforms
             # pass B (= caller A activations) natively (n, k)
-            b_kn=b_kn and not swap_ab and owned_fmt is None,
+            b_kn=not swap_ab and owned_fmt is None,
             swap_ab=swap_ab,
             transform_a=transform_a,
-            use_tma_gather=use_tma_gather,
+            use_tma_gather=config.use_tma_gather,
             concat_layout=slot_concat,
             sf_dtype=sf_dtype,
             sf_vec_size=sf_vec_size,
@@ -1358,6 +1363,8 @@ class EpiMod(GemmMod):
             minted_by=(self, mint_key),
             packed_cd=packed_form,
             has_ag=ag_args is not None,
+            has_batch_idx_permute=batch_idx_permute is not None,
+            use_d_as_c=use_d_as_c,
             split_k=split_k,
             split_k_mode=split_k_mode,
         )
@@ -1371,6 +1378,7 @@ class EpiMod(GemmMod):
                 C,
                 epi_values,
                 ag_args=ag_args,
+                batch_idx_permute=batch_idx_permute,
                 tile_count_semaphore=tile_count_semaphore,
                 cu_seqlens_m=cu_seqlens_m,
                 cu_seqlens_k=cu_seqlens_k,
@@ -1381,19 +1389,26 @@ class EpiMod(GemmMod):
             )
         return plan
 
-    # ── Torch-facing interface (Tier 4 surface) ──────────────────────────
-    # One interface parameterized by the epilogue object (see HANDOFF Tier 4):
-    # eager ``__call__`` (autotunes via quack.gemm_runtime.autotune, allocates missing
-    # outputs), ``plan()`` -> EpiPlan (resolve once; ``run()`` makes zero host
-    # decisions). B is (k, n) logical at this surface — the torch convention —
-    # with the physical layout free.
-
-    def _lead_shape(self, A, cu_seqlens_m, A_idx, cu_seqlens_k=None):
-        if cu_seqlens_m is not None:
-            return ((A_idx.shape[0] if A_idx is not None else A.shape[0]),)
-        if cu_seqlens_k is not None:
-            return (cu_seqlens_k.shape[0] - 1, A.shape[0])
-        return tuple(A.shape[:-1])
+    def _build_launch_plan(
+        self, A, B, D, C, *, cfg, epi_args, cu_seqlens_m=None, dynamic_scheduler=False
+    ):
+        # Bridge the native launch-slot protocol until it can consume plan directly.
+        out = {k: v for k, v in epi_args.items() if k in self.outputs}
+        if D is not None:
+            out["D"] = D
+        operands = {k: v for k, v in epi_args.items() if k not in out}
+        plan = self.plan(
+            A,
+            B,
+            c=C,
+            out=out,
+            config=cfg,
+            cu_seqlens_m=cu_seqlens_m,
+            dynamic_scheduler=dynamic_scheduler,
+            split_k=1,
+            **operands,
+        )
+        return plan.gemm_plan, {}
 
     def _default_config(self, A, B, transform_a, m_act=None):
         """Per-arch default config; the transform handle may override (the
@@ -1404,40 +1419,6 @@ class EpiMod(GemmMod):
                 return cfg
         return default_config(A.device)
 
-    def _alloc_outputs(
-        self,
-        out,
-        A,
-        B,
-        C,
-        store_d,
-        out_dtype,
-        cu_seqlens_m,
-        A_idx,
-        n_override=None,
-        active_outputs=None,
-        cu_seqlens_k=None,
-    ):
-        """Fill in the outputs the caller left out; out= buffers win."""
-        out = dict(out) if out else {}
-        n = B.shape[-1] if n_override is None else n_override
-        lead = self._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k)
-        dt = out_dtype if out_dtype is not None else A.dtype
-        if store_d and out.get("D") is None:
-            if self.mode == "packed_cd_b16x2":
-                if C is None:
-                    raise ValueError("packed_cd_b16x2 requires C; D matches its shape/dtype")
-                out["D"] = torch.empty_like(C)
-            else:
-                d_n = n // 2 if dt == torch.float4_e2m1fn_x2 else n
-                out["D"] = torch.empty((*lead, d_n), dtype=dt, device=A.device)
-        eff_outputs = self.outputs if active_outputs is None else active_outputs
-        for name in eff_outputs:
-            if out.get(name) is None:
-                aux_n = self.output_ops[name].storage_n(n, dt)
-                out[name] = torch.empty((*lead, aux_n), dtype=dt, device=A.device)
-        return out
-
     def _autotune_synthetic(
         self,
         A_syn,
@@ -1446,8 +1427,7 @@ class EpiMod(GemmMod):
         C_syn,
         *,
         epi_args,
-        b_kn,
-        dynamic_scheduler,
+        dynamic_scheduler=False,
         active_sinks=(),
         l_b=0,
         m_b=0,
@@ -1476,73 +1456,15 @@ class EpiMod(GemmMod):
             D_syn,
             C_syn,
             epi_args=epi_args,
-            b_kn=b_kn,
             dynamic_scheduler=dynamic_scheduler,
             concat_layout=concat_layout,
+            rounding_mode=rounding_mode,
+            split_k=split_k,
+            split_k_mode=split_k_mode,
+            add_to_output=add_to_output,
             resolve_only=True,
         )
-        return cfg, 1
-
-    def _build_launch_plan(
-        self,
-        A_syn,
-        B_syn,
-        D_syn,
-        C_syn,
-        *,
-        cfg,
-        epi_args,
-        cu_seqlens_m=None,
-        dynamic_scheduler: bool = False,
-    ):
-        varlen_m = cu_seqlens_m is not None
-        active_sinks = tuple(s for s in self.sinks if epi_args.get(s) is not None)
-        lead = self._lead_shape(A_syn, cu_seqlens_m, None)
-        self._validate_explicit_config(
-            cfg,
-            A=A_syn,
-            transform_a=None,
-            n_full=B_syn.shape[-1],
-            m=lead[-1],
-            n=B_syn.shape[-1],
-            lead=lead,
-            cu_seqlens_m=cu_seqlens_m,
-            A_idx=None,
-            SFA=None,
-            b_kn=True,
-            sfd=False,
-            sfd_col=False,
-            outputs=(D_syn, *(epi_args.get(k) for k in self.outputs)),
-            active_sinks=active_sinks,
-            caller_sinks={},
-            operands=epi_args,
-            caller="dispatch",
-        )
-        dyn = bool(dynamic_scheduler or cfg.is_dynamic_persistent)
-        plan = self.gemm(
-            A_syn,
-            B_syn,
-            D_syn,
-            C_syn,
-            epi_args=epi_args,
-            tile_M=cfg.tile_m,
-            tile_N=cfg.tile_n,
-            tile_K=cfg.tile_k,
-            num_warps=cfg.num_warps,
-            cluster_M=cfg.cluster_m,
-            cluster_N=cfg.cluster_n,
-            pingpong=cfg.pingpong,
-            persistent=True,
-            is_dynamic_persistent=dyn,
-            max_swizzle_size=cfg.max_swizzle_size,
-            cu_seqlens_m=cu_seqlens_m,
-            b_kn=True,
-            swap_ab=cfg.swap_ab,
-            split_k=1,
-            use_tma_gather=cfg.use_tma_gather,
-            _launch=False,
-        )
-        return plan, {}
+        return cfg, cfg.split_k if split_k is None else split_k
 
     def _alloc_sinks(
         self,
@@ -1551,133 +1473,87 @@ class EpiMod(GemmMod):
         n,
         config,
         device,
-        blockscaled=False,
-        num_seqs=None,
-        active_sinks=None,
+        blockscaled,
+        *,
+        num_seqs,
+        active_sinks,
     ):
         """Reduce partials are config-shaped scratch, not outputs: allocated
         per call (stream-safe, graph-pool friendly). A caller-provided buffer
         (same name in operands) is used as-is and returned raw. ``num_seqs``
         (varlen_m only): dim==1 partials are per-sequence tile-prefix rows."""
         bufs = {}
-        eff_sinks = self.sinks if active_sinks is None else active_sinks
-        cap_major = get_device_capacity(device)[0]
-        for name in eff_sinks:
-            op = self.sinks[name]
-            if epi_args.get(name) is not None:
-                continue
-            cta_tile_m = cta_tile_shape_m(config.tile_m, config.cluster_m, cap_major, blockscaled)
-            shape = op.sink_alloc_shape(
-                lead,
-                n,
-                cta_tile_m,
-                config.tile_n,
-                num_seqs=num_seqs if getattr(op, "folds_m", False) else None,
-            )
-            # NOTE: for full-vector sinks (ColVecSelect), rows the kernel never
-            # writes (out-of-range select indices) stay uninitialized — callers
-            # who care pass the buffer.
-            bufs[name] = epi_args[name] = op.sink_alloc_buffer(shape, device)
+        if not active_sinks:
+            return bufs
+        tile_m = cta_tile_shape_m(
+            config.tile_m, config.cluster_m, get_device_capacity(device)[0], blockscaled
+        )
+        for name in active_sinks:
+            if epi_args.get(name) is None:
+                bufs[name] = epi_args[name] = alloc_sink(
+                    self.sinks[name], lead, n, tile_m, config.tile_n, num_seqs, device
+                )
         return bufs
 
     def _finalize_sink(self, name, buf, cu_seqlens_m, plan):
-        """Fold a sink's partial buffer to the user-visible value. Under
-        varlen_m, M-fold sinks use per-sequence segmented finalization
-        (-> (num_seqs, ...)); everything else keeps the op's plain host_finalize."""
-        op = self.sinks[name]
-        if cu_seqlens_m is not None:
-            finalize_varlen = getattr(op, "host_finalize_varlen", None)
-            if finalize_varlen is not None:
-                tile_m = cta_tile_shape_m(
-                    plan.tile_M, plan.cluster_M, plan.device_capacity_major, plan.blockscaled
-                )
-                return finalize_varlen(buf, cu_seqlens_m, tile_m)
-        finalize = getattr(op, "host_finalize", None)
-        return finalize(buf) if finalize is not None else buf
+        tile_m = cta_tile_shape_m(
+            plan.tile_M, plan.cluster_M, plan.device_capacity_major, plan.blockscaled
+        )
+        return finalize_sink(self.sinks[name], buf, cu_seqlens_m, tile_m)
 
-    def _iface_execute(self, config, dynamic_scheduler, ctx, _launch=True):
-        A, C, D = ctx["A"], ctx.get("C"), ctx.get("D")
-        dyn = dynamic_scheduler or config.is_dynamic_persistent
-        epi_args = dict(ctx["operands"])
-        active_outputs = ctx.get("active_outputs", self.outputs)
-        active_sinks = ctx.get("active_sinks", tuple(self.sinks))
-        for name in active_outputs:
-            epi_args[name] = ctx["out"][name]
-        blockscaled = ctx.get("SFA") is not None
-        cu_seqlens_m_ctx = ctx.get("cu_seqlens_m")
-        cu_seqlens_k_ctx = ctx.get("cu_seqlens_k")
-        sink_bufs = self._alloc_sinks(
-            epi_args,
-            ctx["lead"],
-            ctx["n"],
-            config,
-            A.device,
-            blockscaled,
-            num_seqs=None if cu_seqlens_m_ctx is None else cu_seqlens_m_ctx.shape[0] - 1,
-            active_sinks=active_sinks,
-        )
-        semaphore = (
-            torch.zeros(1, dtype=torch.int32, device=A.device)
-            if dyn and get_device_capacity(A.device)[0] <= 9
-            else None
-        )
-        A_bundle = ctx.get("A_bundle")  # runtime-operand transform: A crosses bundled
+    def _launch_config(
+        self,
+        config,
+        A,
+        B,
+        D,
+        C,
+        *,
+        dynamic_scheduler,
+        split_k,
+        transform_a,
+        transform_operands,
+        _launch=True,
+        **kwargs,
+    ):
+        """Lower a pinned tile the same way for a trial, a plan and a real call."""
         from quack.gemm_runtime.autotune import effective_split_k
 
-        eff_sk = effective_split_k(
-            ctx.get("split_k"),
+        dyn = config.dynamic(dynamic_scheduler)
+        sem = (
+            torch.zeros(1, dtype=torch.int32, device=A.device)
+            if _launch and dyn and get_device_capacity(A.device)[0] <= 9
+            else None
+        )
+        if transform_a is not None and transform_a.needs_operands:
+            A = transform_a.bundle(A, transform_operands, config.tile_m, config.tile_k)
+        splits = effective_split_k(
+            split_k,
             config,
             has_d=D is not None,
-            varlen_m=cu_seqlens_m_ctx is not None,
-            varlen_k=cu_seqlens_k_ctx is not None,
-            gather_A=ctx.get("A_idx") is not None,
-            rounding_mode=ctx["rounding_mode"],
+            gather_A=kwargs.get("A_idx") is not None,
+            rounding_mode=kwargs["rounding_mode"],
         )
-        plan = self.gemm(
-            A if A_bundle is None else A_bundle,
-            ctx["B_d"],
+        return self._gemm(
+            A,
+            B,
             D,
             C,
-            epi_args=epi_args,
-            tile_M=config.tile_m,
-            tile_N=config.tile_n,
-            tile_K=None if blockscaled else config.tile_k,
-            num_warps=config.num_warps,
-            cluster_M=config.cluster_m,
-            cluster_N=config.cluster_n,
-            pingpong=config.pingpong,
-            persistent=True,
-            is_dynamic_persistent=dyn,
-            max_swizzle_size=config.max_swizzle_size,
-            tile_count_semaphore=semaphore,
-            cu_seqlens_m=cu_seqlens_m_ctx,
-            cu_seqlens_k=cu_seqlens_k_ctx,
-            A_idx=ctx.get("A_idx"),
-            SFA=ctx.get("SFA"),
-            SFB=ctx.get("SFB"),
-            bs_format_a=ctx.get("bs_format_a"),
-            bs_format_b=ctx.get("bs_format_b"),
-            rounding_mode=ctx["rounding_mode"],
-            epi_key_overrides=ctx["epi_key_overrides"],
-            b_kn=ctx["b_kn"],
-            swap_ab=config.swap_ab,
-            split_k=eff_sk,
-            split_k_mode=ctx.get("split_k_mode", SplitKMode.SERIAL),
-            use_tma_gather=config.use_tma_gather,
-            concat_layout=ctx.get("concat_layout"),
-            transform_a=ctx.get("transform_a"),
-            transform_sf=ctx.get("transform_sf"),
-            add_to_output=ctx.get("add_to_output", False),
+            config=config,
+            dynamic_scheduler=dynamic_scheduler,
+            tile_count_semaphore=sem,
+            split_k=splits,
+            transform_a=transform_a,
             _launch=_launch,
+            **kwargs,
         )
-        return config, dyn, plan, sink_bufs
 
     def __call__(
         self,
         A,
         B,  # (k, n) or (l, k, n) — torch convention; physical layout free
-        C=None,
         *,
+        c=None,
         out=None,  # {name: buffer} incl. "D"; missing entries are allocated
         out_dtype=None,
         store_d=True,
@@ -1687,14 +1563,16 @@ class EpiMod(GemmMod):
         cu_seqlens_m=None,
         cu_seqlens_k=None,
         A_idx=None,
+        batch_idx_permute=None,
+        ag_args=None,
         SFA=None,
         SFB=None,
-        bs_format_a=None,  # BlockScaledFormat names (see EpiMod.gemm)
+        bs_format_a=None,  # BlockScaledFormat names (see EpiMod._gemm)
         bs_format_b=None,
         rounding_mode=RoundingMode.RN,
         epi_key_overrides=None,
         concat_layout=None,  # tensors whose non-contiguous dim is concat [gate; up]
-        transform_a=None,  # A-operand transform (see EpiMod.gemm); with a
+        transform_a=None,  # A-operand transform (see EpiMod._gemm); with a
         transform_sf=None,  # layout-owning transform, B is the repacked blob
         transform_operands=None,  # {name: tensor} for a runtime-operand transform_a
         add_to_output=False,  # D += result via the TMA reduce-add store atom
@@ -1703,6 +1581,7 @@ class EpiMod(GemmMod):
         m_bins=None,  # configurable dynamic-M buckets under torch.compile
         split_k=None,  # None = auto (config.split_k), or explicit >= 1 (SERIAL/PARALLEL)
         split_k_mode=SplitKMode.SERIAL,
+        _prepare=False,
         **operands,  # epilogue operand tensors/scalars by fn-parameter name
     ):
         """Eager torch-facing call: resolve config (autotune via
@@ -1712,10 +1591,8 @@ class EpiMod(GemmMod):
         ``host_finalize`` (partials are internal scratch) unless the caller
         passed the partial buffer as an operand.
 
-        The tuned path covers the non-SR, non-explicit-split-K surface (see
-        quack.gemm_runtime.autotune, incl. varlen/gather/blockscaled/concat,
-        A-operand transforms and dynamic_scheduler=True); other calls resolve
-        with the explicit ``config=`` or ``select_valid_config``.
+        An explicit config pins the tile. Prepared and collective calls never
+        benchmark; otherwise tuned calls use the shared mod tuner.
 
         Under ``torch.compile`` the call records ``quack::gemm_epi_f`` (or
         mutating ``quack::gemm_epi`` for caller-supplied buffers; see
@@ -1725,12 +1602,26 @@ class EpiMod(GemmMod):
         (with ``_module_locator`` for cross-process graphs), runtime operand
         tensors ride the op's input list, and the bundle is rebuilt inside the
         op body."""
+        C = c
         if operands:
             unknown = set(operands) - self.valid_kwargs
             if unknown:
                 raise TypeError(
                     f"{self.fn.__name__}() got unexpected epilogue operand(s): {sorted(unknown)}"
                 )
+        split_k = split_k_request(split_k, split_k_mode, store_d, config)
+        if ag_args is not None:
+            if torch.compiler.is_compiling():
+                raise NotImplementedError("AllGather gates require eager or prepared replay")
+            if config is None:
+                raise ValueError("ag_args requires an explicit config; never tune live collectives")
+        if (
+            C is None
+            and "beta" in operands
+            and self.is_linear
+            and not self.ops["beta"].is_inactive_value(operands["beta"])
+        ):
+            raise ValueError("beta requires c")
         if want_outputs is not None:
             if isinstance(want_outputs, (str, bytes)):
                 raise TypeError("want_outputs must be an iterable of output names, not a string")
@@ -1756,16 +1647,26 @@ class EpiMod(GemmMod):
                 raise ValueError("PackedWeight already supplies transform_a/transform_sf")
             transform_a = B.mod
             transform_sf = B.sf
-            n_out_clip = B.n_out
+            if B.n_out is not None:
+                n_pad_clip = B.padded_n
+                if B.n_out != n_pad_clip:
+                    n_out_clip = B.logical_n
             B = B.blob
 
         if isinstance(A, BlockScaledOperand) or isinstance(B, BlockScaledOperand):
             A, B, SFA, SFB, bs_format_a, bs_format_b, operands = self._unpack_blockscaled_pair(
                 A, B, operands, caller=f"{self.fn.__name__}()"
             )
+            SFA, SFB = batch_scales(
+                SFA, SFB, A.ndim == 3 or cu_seqlens_m is not None or cu_seqlens_k is not None
+            )
             if out_dtype is None:
-                out_dtype = C.dtype if C is not None else torch.bfloat16
+                out_dtype = blockscaled_output_dtype(C)
 
+        # Own the result map and drop absent optional stores in one pass.
+        # Avoid membership in out.values(): that calls Tensor.__eq__.
+        if out:
+            out = {k: v for k, v in out.items() if v is not None}
         active_outputs = (
             self.outputs
             if not self.optional_outputs
@@ -1789,12 +1690,18 @@ class EpiMod(GemmMod):
             )
         )
 
-        owned_fmt = None
+        if store_d and out and out.get("D") is not None and not active_outputs:
+            # Supplied D determines the storage dtype in both gemm and direct
+            # mod calls. An allocation hint cannot select a different plan.
+            out_dtype = out["D"].dtype
+        if _prepare:
+            for name in active_outputs:
+                if out.get(name) is None:
+                    raise ValueError(f"plan() requires a buffer for output {name!r}")
         transform_key = None
         if transform_a is not None:
             if not hasattr(transform_a, "semantic_digest"):
                 transform_a = as_transform_mod(transform_a)
-            owned_fmt = transform_a.owned_fmt
             transform_key = transform_a.plan_key()
         needs_transform_operands = transform_a is not None and transform_a.needs_operands
         if needs_transform_operands:
@@ -1802,7 +1709,7 @@ class EpiMod(GemmMod):
                 raise ValueError(
                     "__call__ builds the operand bundle itself from the resolved config: "
                     "pass the plain (M, K) A plus transform_operands={name: tensor} "
-                    "(pre-built bundles go to mod.gemm)"
+                    "(pre-built bundles go to mod._gemm)"
                 )
             if not transform_operands:
                 raise ValueError(
@@ -1811,7 +1718,7 @@ class EpiMod(GemmMod):
                 )
         elif transform_operands:
             raise ValueError("transform_operands requires a transform_a with declared args")
-        if split_k not in (None, 1) and split_k_mode == SplitKMode.SEPARATE:
+        if split_k not in (None, 1) and split_k_mode == SplitKMode.SEPARATE and not self.is_linear:
             raise ValueError(
                 "epilogue-mod GEMM does not support SplitKMode.SEPARATE; use SERIAL or PARALLEL"
             )
@@ -1821,39 +1728,18 @@ class EpiMod(GemmMod):
             if not store_d or out is None or out.get("D") is None:
                 raise ValueError('add_to_output requires the accumulator as out={"D": buf}')
 
-        provided_out = frozenset(k for k, v in (out or {}).items() if v is not None)
-        n_pad_clip = None
         if n_out_clip is not None:
-            n_pad_clip = transform_a.padded_n(B)
-            if n_out_clip != n_pad_clip:
-                for k_o in provided_out:
-                    v_o = out[k_o]
-                    if v_o.shape[-1] != n_pad_clip:
-                        raise ValueError(
-                            f"PackedWeight with padded N (n_out={n_out_clip} < n_full={n_pad_clip}) "
-                            f"requires out=None or n_full-wide output buffers, got {k_o!r} "
-                            f"with shape {tuple(v_o.shape)}"
-                        )
-                pad_n = n_pad_clip - n_out_clip
-                m_act = A.shape[-2]
-                for k_op, v_op in list(operands.items()):
-                    if not isinstance(v_op, torch.Tensor) or k_op in self.sinks:
-                        continue
-                    op_def = self.ops.get(k_op)
-                    is_row_or_tile = (
-                        op_def.fn_port in ("row", "tile")
-                        if op_def is not None
-                        else (
-                            (
-                                v_op.ndim == 2
-                                and v_op.shape[-1] == n_out_clip
-                                and m_act != n_out_clip
-                            )
-                            or (v_op.ndim in (2, 3) and v_op.shape[-2:] == (m_act, n_out_clip))
-                        )
+            provided_out = tuple(out or ())
+            for name in provided_out:
+                if out[name].shape[-1] != n_pad_clip:
+                    raise ValueError(
+                        f"PackedWeight with padded N (n_out={n_out_clip} < n_full={n_pad_clip}) "
+                        f"requires out=None or n_full-wide output buffers, got {name!r} "
+                        f"with shape {tuple(out[name].shape)}"
                     )
-                    if is_row_or_tile and v_op.shape[-1] == n_out_clip:
-                        operands[k_op] = F.pad(v_op, (0, pad_n))
+            C = pad_packed_inputs(
+                self, A.shape[-2], n_out_clip, n_pad_clip, C, operands, prepare=_prepare
+            )
 
         if torch.compiler.is_compiling():
             if epi_key_overrides is not None:
@@ -1877,6 +1763,7 @@ class EpiMod(GemmMod):
                 cu_seqlens_m=cu_seqlens_m,
                 cu_seqlens_k=cu_seqlens_k,
                 A_idx=A_idx,
+                batch_idx_permute=batch_idx_permute,
                 SFA=SFA,
                 SFB=SFB,
                 bs_format_a=bs_format_a,
@@ -1893,15 +1780,13 @@ class EpiMod(GemmMod):
                 split_k=split_k,
                 split_k_mode=split_k_mode,
             )
-            if n_out_clip is not None and n_out_clip != n_pad_clip:
-                for k_out in list(result):
-                    if k_out not in provided_out and k_out not in self.sinks:
-                        result[k_out] = result[k_out][..., :n_out_clip]
+            if n_out_clip is not None:
+                _clip_allocated_outputs(result, provided_out, self.sinks, n_out_clip)
             return result
 
         # ── Eager warm fast path: one metadata key -> captured launch recipe.
         ck = None
-        if not needs_transform_operands:
+        if not _prepare and not (config is None and tuned and m_bins is not None):
             all_ops_map = self._all_ops_map
             packed_parity = (
                 (
@@ -1919,24 +1804,8 @@ class EpiMod(GemmMod):
                 tensor_key(B),
                 tensor_key(C),
                 packed_parity,
-                tuple(
-                    sorted(
-                        (
-                            kk,
-                            tensor_key(v)
-                            if hasattr(v, "stride")
-                            else (
-                                all_ops_map[kk].host_arg_key(v)
-                                if kk in all_ops_map
-                                else (v is not None)
-                            ),
-                        )
-                        for kk, v in operands.items()
-                    )
-                ),
-                None
-                if out is None
-                else tuple(sorted((kk, tensor_key(v)) for kk, v in out.items())),
+                _operand_key(all_ops_map, operands) if operands else (),
+                _output_key(out) if out else (),
                 active_outputs,
                 active_sinks,
                 out_dtype,
@@ -1948,6 +1817,8 @@ class EpiMod(GemmMod):
                 tensor_key(cu_seqlens_m),
                 tensor_key(cu_seqlens_k),
                 tensor_key(A_idx),
+                tensor_key(batch_idx_permute),
+                ag_args is not None,
                 tensor_key(SFA),
                 tensor_key(SFB),
                 bs_format_a,
@@ -1956,6 +1827,9 @@ class EpiMod(GemmMod):
                 None if epi_key_overrides is None else tuple(sorted(epi_key_overrides.items())),
                 transform_key,
                 tensor_key(transform_sf),
+                tuple(sorted((k, v.device, tensor_key(v)) for k, v in transform_operands.items()))
+                if transform_operands
+                else None,
                 add_to_output,
                 split_k,
                 int(SplitKMode.SERIAL if split_k == 1 else split_k_mode),
@@ -1963,89 +1837,119 @@ class EpiMod(GemmMod):
             )
             entry = self._call_cache.get(ck)
             if entry is not None:
-                plan, recipes, sink_shapes, b_kn_c, swapped, sem_dyn = entry
-                outs = dict(out) if out else {}
+                replay, recipes, sink_shapes = entry
+                plan = replay.gemm_plan
+                outs = out or {}
                 for name, shape, stride, dt in recipes:
                     if outs.get(name) is None:
                         outs[name] = torch.empty_strided(shape, stride, dtype=dt, device=A.device)
-                epi_values = dict(operands)
-                for name in active_outputs:
-                    epi_values[name] = outs[name]
                 sink_bufs = {}
                 for name, shape in sink_shapes:
-                    if epi_values.get(name) is None:
-                        buf = self.sinks[name].sink_alloc_buffer(shape, A.device)
-                        sink_bufs[name] = epi_values[name] = buf
-                if owned_fmt is not None:
-                    if B.data_ptr() % 16 != 0 or (
-                        transform_sf is not None and transform_sf.data_ptr() % 16 != 0
-                    ):
-                        raise ValueError("repacked W4 blob/SF data_ptr must be 16-byte aligned")
-                    A_slot = TransformAOperand(B, transform_sf)
-                    B_slot = A
-                else:
-                    B_w = B if b_kn_c else B.mT
-                    A_slot = B_w if swapped else A
-                    B_slot = A if swapped else B_w
-                sem = torch.zeros(1, dtype=torch.int32, device=A.device) if sem_dyn else None
-                run_gemm_epi_plan(
-                    plan,
-                    A_slot,
-                    B_slot,
-                    outs.get("D") if store_d else None,
+                    sink_bufs[name] = self.sinks[name].sink_alloc_buffer(shape, A.device)
+                if sink_bufs:
+                    operands.update(sink_bufs)
+                replay._replay(
+                    A,
+                    B,
                     C,
-                    epi_values,
-                    tile_count_semaphore=sem,
-                    cu_seqlens_m=cu_seqlens_m,
-                    cu_seqlens_k=cu_seqlens_k,
-                    A_idx=A_idx,
-                    SFA=SFB if swapped else SFA,
-                    SFB=SFA if swapped else SFB,
+                    outs,
+                    operands,
+                    cu_seqlens_m,
+                    cu_seqlens_k,
+                    A_idx,
+                    batch_idx_permute,
+                    ag_args,
+                    SFA,
+                    SFB,
+                    transform_sf,
+                    transform_operands,
+                    torch.zeros(1, dtype=torch.int32, device=A.device)
+                    if plan.scheduler_uses_semaphore
+                    else None,
                 )
-                result = dict(outs) if store_d else {kk: v for kk, v in outs.items() if kk != "D"}
-                if n_out_clip is not None and n_out_clip != n_pad_clip:
-                    for k_out in list(result):
-                        if k_out not in provided_out and k_out not in self.sinks:
-                            result[k_out] = result[k_out][..., :n_out_clip]
+                result = outs if store_d else {kk: v for kk, v in outs.items() if kk != "D"}
+                if n_out_clip is not None:
+                    _clip_allocated_outputs(result, provided_out, self.sinks, n_out_clip)
                 for name, buf in sink_bufs.items():
                     result[name] = self._finalize_sink(name, buf, cu_seqlens_m, plan)
                 return result
 
-        varlen_m = cu_seqlens_m is not None
-        varlen_k = cu_seqlens_k is not None
-        b_kn = get_device_capacity(A.device)[0] >= 9
-        B_d = B if (b_kn or owned_fmt is not None) else B.mT
         n_override = transform_a.padded_n(B) if transform_a is not None else None
-        out = self._alloc_outputs(
-            out,
-            A,
-            B,
-            C,
-            store_d,
-            out_dtype,
-            cu_seqlens_m,
-            A_idx,
-            n_override=n_override,
-            active_outputs=active_outputs,
-            cu_seqlens_k=cu_seqlens_k,
-        )
+        shape = output_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx, n_override=n_override)
+        provided_out = tuple(out or ())
+        out = alloc_outputs(self, shape, A, C, out, store_d, out_dtype, active_outputs)
         D = out.get("D") if store_d else None
-        lead = self._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k)
-        n = B.shape[-1] if n_override is None else n_override
-        use_tuner = (
-            tuned
-            and config is None
-            and rounding_mode == RoundingMode.RN
-            and epi_key_overrides is None
-            and not add_to_output
-            and split_k in (None, 1)
+        lead, n = shape[:-1], shape[-1]
+        if config is None and tuned and m_bins is not None:
+            from quack.gemm_runtime.autotune import slice_sinks
+            from quack.gemm_runtime.torch_op import resolve_bucketed_config
+
+            caller_sinks = {k: operands[k] for k in active_sinks if operands.get(k) is not None}
+            config, split_k = resolve_bucketed_config(
+                self,
+                A,
+                B,
+                C,
+                out=out,
+                out_dtype=out_dtype,
+                store_d=store_d,
+                tuned=True,
+                dynamic_scheduler=dynamic_scheduler,
+                concat_layout=concat_layout,
+                cu_seqlens_m=cu_seqlens_m,
+                cu_seqlens_k=cu_seqlens_k,
+                A_idx=A_idx,
+                batch_idx_permute=batch_idx_permute,
+                SFA=SFA,
+                rounding_mode=rounding_mode,
+                operands=operands,
+                add_to_output=add_to_output,
+                m_bins=m_bins,
+                active_outputs=active_outputs,
+                active_sinks=active_sinks,
+                caller_sink_map=caller_sinks,
+                transform_a=transform_a,
+                transform_operands=transform_operands,
+                split_k=split_k,
+                split_k_mode=split_k_mode,
+                bucket_nk=False,
+            )
+            if caller_sinks:
+                tile_m = cta_tile_shape_m(
+                    config.tile_m,
+                    config.cluster_m,
+                    get_device_capacity(A.device)[0],
+                    SFA is not None,
+                )
+                num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
+                operands.update(
+                    slice_sinks(self, caller_sinks, lead, n, tile_m, config.tile_n, num_seqs)
+                )
+        launch_args = dict(
+            cu_seqlens_m=cu_seqlens_m,
+            cu_seqlens_k=cu_seqlens_k,
+            A_idx=A_idx,
+            batch_idx_permute=batch_idx_permute,
+            split_k=split_k,
+            split_k_mode=split_k_mode,
+            rounding_mode=rounding_mode,
+            add_to_output=add_to_output,
+            dynamic_scheduler=dynamic_scheduler,
+            SFA=SFA,
+            SFB=SFB,
+            bs_format_a=bs_format_a,
+            bs_format_b=bs_format_b,
+            concat_layout=concat_layout,
+            transform_a=transform_a,
+            transform_sf=transform_sf,
+            transform_operands=transform_operands,
         )
-        if use_tuner:
+        epi_args = dict(operands)
+        for name in active_outputs:
+            epi_args[name] = out[name]
+        if tuned and config is None and epi_key_overrides is None:
             from quack.gemm_runtime.autotune import sink_arg_shapes, tuned_mod_gemm
 
-            epi_args = dict(operands)
-            for name in active_outputs:
-                epi_args[name] = out[name]
             owned_sinks = {}
             if active_sinks:
                 l = lead[0] if len(lead) == 2 else None
@@ -2073,123 +1977,54 @@ class EpiMod(GemmMod):
                     )
                     shapes = {k: v for k, v in all_shapes.items() if k in active_sinks}
                     cache[shape_key] = shapes
-                for name, shape in shapes.items():
+                for name, sink_shape in shapes.items():
                     if epi_args.get(name) is None:
-                        epi_args[name] = self.sinks[name].sink_alloc_buffer(shape, A.device)
+                        epi_args[name] = self.sinks[name].sink_alloc_buffer(sink_shape, A.device)
                         owned_sinks[name] = True
-            res = tuned_mod_gemm(
-                self,
-                A,
-                B_d,
-                D,
-                C,
-                epi_args=epi_args,
-                b_kn=b_kn,
-                cu_seqlens_m=cu_seqlens_m,
-                cu_seqlens_k=cu_seqlens_k,
-                A_idx=A_idx,
-                dynamic_scheduler=dynamic_scheduler,
-                SFA=SFA,
-                SFB=SFB,
-                bs_format_a=bs_format_a,
-                bs_format_b=bs_format_b,
-                concat_layout=concat_layout,
-                transform_a=transform_a,
-                transform_sf=transform_sf,
-                transform_operands=transform_operands,
-            )
+            res = tuned_mod_gemm(self, A, B, D, C, epi_args=epi_args, **launch_args)
             sink_bufs = {name: res.sinks[name] for name in owned_sinks}
             cfg_used, plan_used = res.config, res.plan
         else:
-            ctx = dict(
-                A=A,
-                B_d=B_d,
-                C=C,
-                D=D,
-                out=out,
-                operands=dict(operands),
-                active_outputs=active_outputs,
-                active_sinks=active_sinks,
-                n=n,
-                lead=lead,
-                b_kn=b_kn,
-                cu_seqlens_m=cu_seqlens_m,
-                cu_seqlens_k=cu_seqlens_k,
-                A_idx=A_idx,
-                SFA=SFA,
-                SFB=SFB,
-                bs_format_a=bs_format_a,
-                bs_format_b=bs_format_b,
-                rounding_mode=rounding_mode,
-                epi_key_overrides=epi_key_overrides,
-                concat_layout=concat_layout,
-                transform_a=transform_a,
-                transform_sf=transform_sf,
-                add_to_output=add_to_output,
-                split_k=split_k,
-                split_k_mode=split_k_mode,
+            from quack.gemm_runtime.autotune import resolve_mod_config
+
+            cfg_used = resolve_mod_config(
+                self, config, A, B, D, C, epi_args, active_sinks, **launch_args
             )
-            from quack.gemm_runtime.autotune import active_sfd_flags
-
-            caller_sinks = {k: operands[k] for k in active_sinks if operands.get(k) is not None}
-            sfd_active, sfd_col_active, sfd_min_tile_n = active_sfd_flags(self, operands)
-            if config is not None:
-                self._validate_explicit_config(
-                    config,
-                    A=A,
-                    transform_a=transform_a,
-                    n_full=n_override,
-                    m=lead[-1],
-                    n=n,
-                    lead=lead,
-                    cu_seqlens_m=cu_seqlens_m,
-                    cu_seqlens_k=cu_seqlens_k,
-                    A_idx=A_idx,
-                    SFA=SFA,
-                    b_kn=b_kn,
-                    sfd=sfd_active,
-                    sfd_col=sfd_col_active,
-                    sfd_min_tile_n=sfd_min_tile_n,
-                    outputs=(D, *(out.get(k) for k in active_outputs)),
-                    active_sinks=active_sinks,
-                    caller_sinks=caller_sinks,
-                    operands=operands,
-                    caller=self.fn.__name__,
-                )
-                cfg = config
-            else:
-                from quack.gemm_runtime.autotune import has_packed_fp4_out, select_valid_config
-
-                cfg = select_valid_config(
-                    self,
-                    A.device,
-                    lead[-1],
-                    n,
-                    active_sinks,
-                    A=A,
-                    B=B,
-                    transform_a=transform_a,
-                    blockscaled=SFA is not None,
-                    gather_A=A_idx is not None,
-                    varlen_m=varlen_m,
-                    varlen_k=varlen_k,
-                    packed_out=has_packed_fp4_out((D, *(out.get(k) for k in active_outputs))),
-                    b_kn=b_kn,
-                    sfd=sfd_active,
-                    sfd_col=sfd_col_active,
-                    sfd_min_tile_n=sfd_min_tile_n,
-                    lead=lead,
-                    num_seqs=None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1,
-                    caller_sinks=caller_sinks,
-                    operands=operands,
-                    allow_oversized_sinks=False,
-                    split_k=split_k or 1,
-                    allow_small_m_swap=not concat_layout,
-                )
-            if needs_transform_operands:
-                ctx["A_bundle"] = transform_a.bundle(A, transform_operands, cfg.tile_m, cfg.tile_k)
-            _, _, plan_used, sink_bufs = self._iface_execute(cfg, dynamic_scheduler, ctx)
-            cfg_used = cfg
+            sink_bufs = self._alloc_sinks(
+                epi_args,
+                lead,
+                n,
+                cfg_used,
+                A.device,
+                SFA is not None,
+                num_seqs=None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1,
+                active_sinks=active_sinks,
+            )
+            plan_used = self._launch_config(
+                cfg_used,
+                A,
+                B,
+                D,
+                C,
+                epi_args=epi_args,
+                epi_key_overrides=epi_key_overrides,
+                ag_args=ag_args,
+                _launch=not _prepare,
+                **launch_args,
+            )
+        replay = EpiPlan(
+            gemm_plan=plan_used,
+            device=A.device,
+            config=cfg_used,
+            out_names=active_outputs,
+            swapped=cfg_used.swap_ab,
+            transform_a=transform_a,
+            scratch=sink_bufs if _prepare else None,
+            sinks=tuple(self.sinks[name] for name in active_sinks) if _prepare else (),
+            store_d=store_d,
+        )
+        if _prepare:
+            return replay
         if ck is not None:
             recipes = tuple(
                 (name, t.shape, t.stride(), t.dtype)
@@ -2197,275 +2032,26 @@ class EpiMod(GemmMod):
                 if name not in provided_out
             )
             sink_shapes = tuple((name, b.shape) for name, b in sink_bufs.items())
-            self._call_cache[ck] = (
-                plan_used,
-                recipes,
-                sink_shapes,
-                b_kn,
-                cfg_used.swap_ab,
-                (dynamic_scheduler or cfg_used.is_dynamic_persistent)
-                and get_device_capacity(A.device)[0] <= 9,
-            )
+            self._call_cache[ck] = replay, recipes, sink_shapes
         result = dict(out) if store_d else {k: v for k, v in out.items() if k != "D"}
-        if n_out_clip is not None and n_out_clip != n:
-            for k_out in list(result):
-                if k_out not in provided_out and k_out not in self.sinks:
-                    result[k_out] = result[k_out][..., :n_out_clip]
+        if n_out_clip is not None:
+            _clip_allocated_outputs(result, provided_out, self.sinks, n_out_clip)
         for name, buf in sink_bufs.items():
             result[name] = self._finalize_sink(name, buf, cu_seqlens_m, plan_used)
         return result
 
-    def _validate_explicit_config(
-        self,
-        config,
-        *,
-        A,
-        transform_a,
-        n_full,
-        m,
-        n,
-        lead,
-        cu_seqlens_m,
-        A_idx,
-        SFA,
-        b_kn,
-        sfd,
-        sfd_col,
-        sfd_min_tile_n=32,
-        outputs=(),
-        active_sinks,
-        caller_sinks,
-        operands,
-        caller,
-        cu_seqlens_k=None,
-    ):
-        from quack.gemm_runtime.autotune import config_valid, has_packed_fp4_out
+    def plan(self, A, B, *, out, **kwargs):
+        """Prepare the same call without tuning or launching. Supply all tile outputs.
 
-        cap = get_device_capacity(A.device)[0]
-        if config_valid(
-            config,
-            device_capacity=cap,
-            mod=self,
-            transform_a=transform_a,
-            n_full=n_full,
-            m=m,
-            n=n,
-            lead=lead,
-            num_seqs=None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1,
-            gather_A=A_idx is not None,
-            varlen_m=cu_seqlens_m is not None,
-            varlen_k=cu_seqlens_k is not None,
-            blockscaled=SFA is not None,
-            packed_out=has_packed_fp4_out(outputs),
-            b_kn=b_kn,
-            sfd=sfd,
-            sfd_col=sfd_col,
-            sfd_min_tile_n=sfd_min_tile_n,
-            allow_tma_gather=True,
-            active_sinks=active_sinks,
-            caller_sinks=caller_sinks,
-            operands=operands,
-            exact_caller_sinks=True,
-        ):
-            return
-        if config.swap_ab and (self.mode != "element" or active_sinks or self.prepass is not None):
-            raise ValueError("swap_ab supports prepass-less element-mode sink-less epilogues only")
-        if transform_a is not None and cap not in (9, 12):
-            raise ValueError(f"transform_a requires SM90 or SM120 (got SM{cap * 10})")
-        raise ValueError(f"Invalid GemmConfig for {caller}: {config}")
-
-    def plan(
-        self,
-        A,
-        B,  # (k, n) logical, as in __call__
-        C=None,
-        *,
-        out,  # REQUIRED: buffers for D + every declared output (their
-        #        metadata selects the kernel); no "D" entry = no D store
-        config=None,  # explicit GemmConfig; None = per-arch default. No
-        #               autotuning here (autotune via an eager call, or pass
-        #               the tuned config) — plan() never launches.
-        dynamic_scheduler=False,
-        cu_seqlens_m=None,
-        cu_seqlens_k=None,
-        A_idx=None,
-        SFA=None,
-        SFB=None,
-        bs_format_a=None,  # BlockScaledFormat names (see EpiMod.gemm)
-        bs_format_b=None,
-        rounding_mode=RoundingMode.RN,
-        epi_key_overrides=None,
-        concat_layout=None,
-        transform_a=None,  # A-operand transform (see EpiMod.gemm); with a
-        transform_sf=None,  # layout-owning transform, B is the repacked blob
-        transform_operands=None,  # {name: tensor}, as in __call__ (bundle built here)
-        add_to_output=False,  # D += result via the TMA reduce-add store atom (see EpiMod.gemm)
-        split_k=None,
-        split_k_mode=SplitKMode.SERIAL,
-        **operands,
-    ):
-        """Resolve (and compile on a cold cache) WITHOUT launching; returns an
-        :class:`EpiPlan` whose ``run()`` makes zero host decisions. Default
-        reduce scratch is allocated here and attached to the plan (pass fresh
-        ``scratch=`` to run() for concurrent streams)."""
-        if operands:
-            unknown = set(operands) - self.valid_kwargs
-            if unknown:
-                raise TypeError(
-                    f"{self.fn.__name__}.plan() got unexpected epilogue operand(s): {sorted(unknown)}"
-                )
-        if isinstance(A, TransformedOperand):
-            if transform_a is not None or transform_operands is not None:
-                raise ValueError("TransformedOperand already supplies transform_a/operands")
-            transform_a = A.mod
-            transform_operands = A.operands or None
-            A = A.data
-        if isinstance(B, PackedWeight):
-            if transform_a is not None or transform_sf is not None:
-                raise ValueError("PackedWeight already supplies transform_a/transform_sf")
-            transform_a = B.mod
-            transform_sf = B.sf
-            B = B.blob
-        if isinstance(A, BlockScaledOperand) or isinstance(B, BlockScaledOperand):
-            A, B, SFA, SFB, bs_format_a, bs_format_b, operands = self._unpack_blockscaled_pair(
-                A, B, operands, caller=f"{self.fn.__name__}.plan()"
+        Missing reduction scratch and any scheduler counter are allocated once.
+        Pass independent scratch and counters for replay on concurrent streams.
+        """
+        if torch.compiler.is_compiling():
+            raise NotImplementedError(
+                "Prepare GEMM plans outside torch.compile; call the mod inside"
             )
-        varlen_m = cu_seqlens_m is not None
-        varlen_k = cu_seqlens_k is not None
-        b_kn = get_device_capacity(A.device)[0] >= 9
-        B_d = B if b_kn else B.mT
-        if transform_a is not None:
-            transform_a = as_transform_mod(transform_a)
-        out = dict(out)
-        D = out.get("D")
-        active_outputs = []
-        for name in self.outputs:
-            if out.get(name) is None:
-                if name in self.optional_outputs:
-                    continue
-                raise ValueError(f"plan() requires a buffer for output {name!r}")
-            active_outputs.append(name)
-        active_outputs = tuple(active_outputs)
-        active_sinks = tuple(
-            n for n in self.sinks if n not in self.optional_sinks or operands.get(n) is not None
-        )
-        n = B.shape[-1]
-        n_full_plan = None
-        A_bundle = None
-        if transform_a is not None:
-            if transform_a.owned_fmt is not None:
-                B_d = B  # the blob crosses kernel-native
-                n = n_full_plan = transform_a.padded_n(B)
-        from quack.gemm_runtime.autotune import (
-            active_sfd_flags,
-            has_packed_fp4_out,
-            select_valid_config,
-        )
-
-        lead_plan = self._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k)
-        caller_sinks_plan = {k: operands[k] for k in active_sinks if operands.get(k) is not None}
-        sfd_plan, sfd_col_plan, sfd_min_tile_n_plan = active_sfd_flags(self, operands)
-        if config is not None:
-            self._validate_explicit_config(
-                config,
-                A=A,
-                transform_a=transform_a,
-                n_full=n_full_plan,
-                m=lead_plan[-1],
-                n=n,
-                lead=lead_plan,
-                cu_seqlens_m=cu_seqlens_m,
-                cu_seqlens_k=cu_seqlens_k,
-                A_idx=A_idx,
-                SFA=SFA,
-                b_kn=b_kn,
-                sfd=sfd_plan,
-                sfd_col=sfd_col_plan,
-                sfd_min_tile_n=sfd_min_tile_n_plan,
-                outputs=(D, *(out.get(k) for k in active_outputs)),
-                active_sinks=active_sinks,
-                caller_sinks=caller_sinks_plan,
-                operands=operands,
-                caller=f"{self.fn.__name__}.plan()",
-            )
-            cfg = config
-        else:
-            cfg = select_valid_config(
-                self,
-                A.device,
-                lead_plan[-1],
-                n,
-                active_sinks,
-                A=A,
-                B=B,
-                transform_a=transform_a,
-                blockscaled=SFA is not None,
-                gather_A=A_idx is not None,
-                varlen_m=varlen_m,
-                varlen_k=varlen_k,
-                packed_out=has_packed_fp4_out((D, *(out.get(k) for k in active_outputs))),
-                b_kn=b_kn,
-                sfd=sfd_plan,
-                sfd_col=sfd_col_plan,
-                sfd_min_tile_n=sfd_min_tile_n_plan,
-                lead=lead_plan,
-                num_seqs=None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1,
-                caller_sinks=caller_sinks_plan,
-                operands=operands,
-                allow_oversized_sinks=False,
-                split_k=split_k or 1,
-                allow_small_m_swap=not concat_layout,
-            )
-        dyn = dynamic_scheduler or cfg.is_dynamic_persistent
-        if transform_a is not None and transform_a.owned_fmt is None and transform_a.needs_operands:
-            if not transform_operands:
-                raise ValueError(
-                    f"transform_a {transform_a.name!r} declares "
-                    "runtime operands: pass transform_operands={name: tensor}"
-                )
-            A_bundle = transform_a.bundle(A, transform_operands, cfg.tile_m, cfg.tile_k)
-        ctx = dict(
-            A=A,
-            A_bundle=A_bundle,
-            B_d=B_d,
-            C=C,
-            D=D,
-            out=out,
-            operands=dict(operands),
-            active_outputs=active_outputs,
-            active_sinks=active_sinks,
-            n=n,
-            lead=self._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k),
-            b_kn=b_kn,
-            cu_seqlens_m=cu_seqlens_m,
-            cu_seqlens_k=cu_seqlens_k,
-            A_idx=A_idx,
-            SFA=SFA,
-            SFB=SFB,
-            bs_format_a=bs_format_a,
-            bs_format_b=bs_format_b,
-            rounding_mode=rounding_mode,
-            epi_key_overrides=epi_key_overrides,
-            concat_layout=concat_layout,
-            transform_a=transform_a,
-            transform_sf=transform_sf,
-            add_to_output=add_to_output,
-            split_k=split_k,
-            split_k_mode=split_k_mode,
-        )
-        _, _, gemm_plan, sink_bufs = self._iface_execute(cfg, dyn, ctx, _launch=False)
-        return EpiPlan(
-            gemm_plan=gemm_plan,
-            config=cfg,
-            out_names=active_outputs,
-            b_kn=b_kn,
-            swapped=cfg.swap_ab,
-            transform_a=transform_a,
-            transform_sf=transform_sf,
-            scratch={
-                **sink_bufs,
-                **{k: v for k, v in ctx["operands"].items() if k in active_sinks},
-            },
+        return self(
+            A, B, out=out, store_d=out.get("D") is not None, tuned=False, _prepare=True, **kwargs
         )
 
 
@@ -2548,68 +2134,100 @@ def gemm_epilogue(
 
 
 class EpiPlan:
-    """Prepared launch for one metadata class (the decode / CUDA-graph entry
-    point). ``run()`` performs zero host decisions by construction: no key, no
-    compile-cache probe, no allocation — only the B relabel the compiled
-    signature demands (off SM90+/varlen) and the launch. Tensors must match
-    the metadata plan() saw; that promise is the caller's (an interface layer
-    holding this plan keys for it)."""
+    """A prepared launch or the pointer-free recipe on an eager cache hit.
+
+    Replay skips config selection and compilation. Callers must rebind the same
+    active ports, scalar modes, tensor metadata and aliases. Only explicit
+    plans own default reduction scratch and scheduler counters.
+    """
 
     __slots__ = (
         "gemm_plan",
         "config",
         "out_names",
-        "b_kn",
         "scratch",
+        "sinks",
+        "tile_count_semaphore",
         "swapped",
         "transform_a",
-        "transform_sf",
+        "store_d",
     )
 
     def __init__(
         self,
         *,
         gemm_plan,
+        device,
         config,
         out_names,
-        b_kn,
         scratch,
+        sinks=(),
         swapped=False,
         transform_a=None,
-        transform_sf=None,
+        store_d=True,
     ):
         self.gemm_plan = gemm_plan
         self.config = config
         self.out_names = out_names
-        self.b_kn = b_kn
         self.swapped = swapped
         self.transform_a = transform_a
-        self.transform_sf = transform_sf
+        self.store_d = store_d
         # Default reduce partial buffers, allocated at plan(). Shared across
         # run() calls on one stream; pass scratch= for concurrent streams.
         self.scratch = scratch
+        self.sinks = sinks
+        # The dynamic scheduler resets its counter on completion. Like reduce
+        # scratch, this default is reusable on one ordered stream only.
+        self.tile_count_semaphore = (
+            torch.zeros(1, dtype=torch.int32, device=device)
+            if scratch is not None and gemm_plan.scheduler_uses_semaphore
+            else None
+        )
+
+    def alloc_split_k_buffers(self, D, *, cu_seqlens_m=None):
+        """Allocate a private (semaphore, workspace) pair for SERIAL or PARALLEL replay."""
+        return self.gemm_plan.alloc_split_k_buffers(D, cu_seqlens_m=cu_seqlens_m)
 
     def run(
         self,
         A,
         B,  # (k, n) logical, as given to plan()
-        C=None,
         *,
+        c=None,
         out,
         scratch=None,
+        split_k_buffers=None,
         tile_count_semaphore=None,
         cu_seqlens_m=None,
         cu_seqlens_k=None,
         A_idx=None,
+        batch_idx_permute=None,
+        ag_args=None,
         SFA=None,
         SFB=None,
         transform_sf=None,
         transform_operands=None,
         **operands,
     ):
-        D = out.get("D")
+        """Rebind live inputs. Concurrent streams need disjoint scratch and counters.
+
+        Optional split_k_buffers come from alloc_split_k_buffers. SERIAL resets its
+        semaphore; PARALLEL additionally needs a zeroed workspace on every launch.
+        """
+        if split_k_buffers is not None and (
+            self.gemm_plan.split_k <= 1 or self.gemm_plan.staged_split_k
+        ):
+            raise ValueError("split_k_buffers require in-kernel split_k > 1")
         epi_values = dict(self.scratch if scratch is None else scratch)
         epi_values.update(operands)
+        for op in self.sinks:
+            buf = epi_values.get(op.name)
+            if buf is None:
+                raise ValueError(f"run() requires the caller's sink buffer {op.name!r}")
+            # Only plan-owned buffers are per-call. Explicit buffers may be
+            # accumulating a statistic across launches.
+            if buf is self.scratch.get(op.name) and getattr(op, "atomic", False):
+                buf.fill_(op._identity())
         if type(A) is not Tensor or type(B) is not Tensor:
             if isinstance(A, TransformedOperand):
                 transform_operands = A.operands or None
@@ -2618,38 +2236,68 @@ class EpiPlan:
                 transform_sf = B.sf
                 B = B.blob
             if isinstance(A, BlockScaledOperand) and isinstance(B, BlockScaledOperand):
-                SFA, SFB = A.scale, B.scale
+                SFA, SFB = batch_scales(
+                    A.scale,
+                    B.scale,
+                    A.ndim == 3 or cu_seqlens_m is not None or cu_seqlens_k is not None,
+                )
                 if A.per_tensor_scale is not None or B.per_tensor_scale is not None:
-                    pts = A.per_tensor_scale
-                    if B.per_tensor_scale is not None:
-                        pts = B.per_tensor_scale if pts is None else pts * B.per_tensor_scale
-                    pts = pts.reshape(1)
-                    ex = epi_values.get("alpha")
-                    epi_values["alpha"] = pts if ex is None else ex * pts
+                    epi_values["alpha"] = fold_per_tensor_scales(epi_values.get("alpha"), A, B)
                 A, B = A.qdata, B.qdata
-        if self.transform_a is not None:
-            sf_use = self.transform_sf if transform_sf is None else transform_sf
-            if self.transform_a.owned_fmt is not None:
-                resolved = self.transform_a.resolve_operands(
-                    A, B, sf_use, self.config.tile_m, self.config.tile_k
-                )
-                A_slot, B_slot = resolved.a_slot, resolved.b_slot
-            else:
-                B_d = B if self.b_kn else B.mT
-                A_in = (
-                    self.transform_a.bundle(
-                        A, transform_operands, self.config.tile_m, self.config.tile_k
-                    )
-                    if self.transform_a.needs_operands
-                    else A
-                )
-                resolved = self.transform_a.resolve_operands(
-                    A_in, B_d, sf_use, self.config.tile_m, self.config.tile_k
-                )
-                A_slot, B_slot = resolved.a_slot, resolved.b_slot
+        self._replay(
+            A,
+            B,
+            c,
+            out,
+            epi_values,
+            cu_seqlens_m,
+            cu_seqlens_k,
+            A_idx,
+            batch_idx_permute,
+            ag_args,
+            SFA,
+            SFB,
+            transform_sf,
+            transform_operands,
+            self.tile_count_semaphore if tile_count_semaphore is None else tile_count_semaphore,
+            split_k_buffers,
+        )
+
+    def _replay(
+        self,
+        A,
+        B,
+        C,
+        out,
+        epi_values,
+        cu_seqlens_m,
+        cu_seqlens_k,
+        A_idx,
+        batch_idx_permute,
+        ag_args,
+        SFA,
+        SFB,
+        transform_sf,
+        transform_operands,
+        tile_count_semaphore,
+        split_k_buffers=None,
+    ):
+        """Bind live pointers identically for a prepared call and a warm eager hit."""
+        D = out.get("D") if self.store_d else None
+        if self.transform_a is not None and self.transform_a.owned_fmt is not None:
+            if (transform_sf is not None) != (self.transform_a.owned_fmt.sf_words > 0):
+                raise ValueError("PackedWeight replay requires matching scale factors")
+            check_w4_alignment("A", A)
+            check_w4_alignment("blob", B)
+            check_w4_alignment("sf", transform_sf)
+            check_w4_alignment("C", C)
+            check_w4_alignment("D", D)
+            A_slot, B_slot = TransformAOperand(B, transform_sf), A
         else:
-            if not self.b_kn:
-                B = B.mT
+            if self.transform_a is not None and self.transform_a.needs_operands:
+                A = self.transform_a.bundle(
+                    A, transform_operands, self.config.tile_m, self.config.tile_k
+                )
             A_slot = B if self.swapped else A
             B_slot = A if self.swapped else B
         for name in self.out_names:
@@ -2664,9 +2312,12 @@ class EpiPlan:
             C,
             epi_values,
             tile_count_semaphore=tile_count_semaphore,
+            split_k_buffers=split_k_buffers,
             cu_seqlens_m=cu_seqlens_m,
             cu_seqlens_k=cu_seqlens_k,
             A_idx=A_idx,
+            batch_idx_permute=batch_idx_permute,
+            ag_args=ag_args,
             SFA=SFB if self.swapped else SFA,
             SFB=SFA if self.swapped else SFB,
         )
@@ -2675,8 +2326,8 @@ class EpiPlan:
 class StaticEpi:
     """Rung-3 escape hatch: the same plan/run interface for a hand-written
     GEMM class (custom EpiOps, dataflow the fn contract can't express). Power
-    API: no operand inference and no allocation — B arrives dispatch-shaped
-    (n, k) unless b_kn, epi_args are explicit, outputs are epi_args entries.
+    API: B is (K, N) as for every other plan. There is no operand inference
+    or allocation: epi_args are explicit and include auxiliary outputs.
     Requires every op with a host argument to implement the host schema trio
     (host_arg_key / host_fake_arg / host_call_arg)."""
 
@@ -2700,17 +2351,35 @@ class StaticEpi:
         epi_args,
         config=None,
         dynamic_scheduler=False,
-        b_kn=False,
         varlen_m=False,
         varlen_k=False,
         gather_A=False,
         epi_key_overrides=None,
     ):
+        if torch.compiler.is_compiling():
+            raise NotImplementedError("Prepare GEMM plans outside torch.compile")
+        # A static class cannot acquire additional ports. In particular,
+        # GemmDefaultSm* are identity specializations, not dynamic linear mods.
+        unknown = set(epi_args) - {op.name for op in self.GemmCls._epi_ops}
+        if unknown:
+            raise ValueError(f"Unknown static epilogue arguments: {sorted(unknown)}")
+        ports = getattr(self.GemmCls, "_epi_mod_operands", None)
+        if C is not None and ports is not None and "c" not in dict(ports):
+            raise ValueError("Static epilogue has no C port; use linear.plan for a residual")
         cfg = config if config is not None else default_config(A.device)
-        dyn = dynamic_scheduler or cfg.is_dynamic_persistent
+        capacity = get_device_capacity(A.device)
+        if (
+            cfg.swap_ab
+            or cfg.split_k != 1
+            or not config_supports(
+                cfg, device_capacity=capacity[0], gather_A=gather_A, varlen_m=varlen_m
+            )
+        ):
+            raise ValueError(f"Invalid GemmConfig for StaticEpi: {cfg}")
+        dyn = cfg.dynamic(dynamic_scheduler)
         gemm_plan = build_gemm_epi_plan(
             self.GemmCls,
-            get_device_capacity(A.device),
+            capacity,
             A,
             B,
             D,
@@ -2723,20 +2392,22 @@ class StaticEpi:
             num_warps=cfg.num_warps,
             cluster_M=cfg.cluster_m,
             cluster_N=cfg.cluster_n,
+            cluster_K=cfg.cluster_k,
             pingpong=cfg.pingpong,
-            persistent=True,
+            persistent=cfg.persistent,
             is_dynamic_persistent=dyn,
+            b_kn=True,
+            post_init_attrs=() if cfg.use_pdl else (("use_pdl", False),),
             max_swizzle_size=cfg.max_swizzle_size,
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             gather_A=gather_A,
-            b_kn=b_kn,
         )
         return EpiPlan(
             gemm_plan=gemm_plan,
+            device=A.device,
             config=cfg,
             out_names=(),
-            b_kn=True,  # B is already dispatch-shaped: run() must not relabel
             scratch={},
         )
 

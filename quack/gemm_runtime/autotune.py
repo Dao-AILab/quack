@@ -2,11 +2,10 @@
 """Generic autotuning for @gemm_epilogue mods.
 
 ``tuned_mod_gemm(mod, A, B, D, C, epi_args=...)`` sweeps the arch's GemmConfig
-space directly through ``mod.gemm()`` with the existing Autotuner machinery
+space directly through ``mod._gemm()`` with the existing Autotuner machinery
 (CUDA-graph L2-cold bench, async-compile pool overlap, disk cache under
 ``$QUACK_AUTOTUNE_CACHE_DIR``, default ``$QUACK_CACHE_DIR``) — no per-variant
-torch interface layer involved. Any mod
-gets tuning for free; ``mod.gemm_tuned(...)`` is the method form.
+torch interface layer involved. Plain GEMM is the library linear mod.
 
 Mechanics that make the generic path work with the Autotuner:
 
@@ -22,17 +21,12 @@ Mechanics that make the generic path work with the Autotuner:
 * Reject only known tile/operand mismatches. Other validation errors
   propagate instead of silently excluding a candidate.
 
-varlen_m/gather_A tune through this path (cu_seqlens_m/A_idx are top-level
-tensor kwargs, so they key and clone like any operand); swap_ab rides
-swap-at-trace for element-mode sink-less mods; ``dynamic_scheduler=True``
-forces dynamic-persistent scheduling on every candidate (matching the old
-per-variant tuned wrappers); blockscaled SFA/SFB sweeps the
-_blockscaled_ok-pruned space; ``concat_layout`` enters the tuner key (the
-old per-variant tuners aliased concat/non-concat winners); A-operand
-transforms tune through it too (the handle's semantic digest keys the tuner,
-``transform_a.config_ok`` + geometry validation prune the space, and
+Ragged offsets and gather indices are ordinary tensor arguments. The tuning
+key also captures concat layout, scheduler policy and transform identity.
+``config_valid`` filters by hardware, transform and epilogue constraints;
 runtime-operand bundles are rebuilt per config so their strip views bake the
-candidate tiles). Not supported (yet): split_k.
+candidate tiles. Explicit split-K, rounding and reduce-add all key the
+same tuner. Eligible dense linear calls expand the split factors when requested.
 """
 
 from __future__ import annotations
@@ -46,7 +40,9 @@ import torch
 from quack.autotuner import AutotuneConfig, Autotuner, ConfigRejected
 from quack.cute_dsl_utils import get_device_capacity, get_device_multiprocessor_count
 from quack.dsl.static import is_static, to_static
+from quack.gemm_runtime.geometry import output_shape
 from quack.gemm_config import (
+    SplitKMode,
     GemmConfig,
     _default_config_for_cap,
     blockscaled_config_ok,
@@ -156,8 +152,6 @@ def effective_split_k(
     config: GemmConfig,
     *,
     has_d: bool = True,
-    varlen_m: bool = False,
-    varlen_k: bool = False,
     gather_A: bool = False,
     rounding_mode: int = 0,
 ) -> int:
@@ -169,14 +163,7 @@ def effective_split_k(
     """
     if requested is not None:
         return requested
-    if (
-        has_d
-        and not varlen_m
-        and not varlen_k
-        and not gather_A
-        and int(rounding_mode) == 0
-        and not config.swap_ab
-    ):
+    if has_d and not gather_A and int(rounding_mode) == 0:
         return config.split_k
     return 1
 
@@ -254,7 +241,6 @@ def config_valid(
     varlen_k: bool = False,
     blockscaled: bool = False,
     packed_out: bool = False,
-    b_kn: bool = True,
     sfd: bool = False,
     sfd_col: bool = False,
     sfd_min_tile_n: int = 32,
@@ -313,8 +299,7 @@ def config_valid(
     if mod is not None:
         if getattr(mod, "swap_at_trace", True) and c.swap_ab:
             if (
-                not b_kn
-                or varlen_m
+                varlen_m
                 or gather_A
                 or mod.mode != "element"
                 or bool(active_sinks)
@@ -336,7 +321,7 @@ def config_valid(
                     active = (
                         not op.is_inactive_value(operands.get(op.name))
                         if operands is not None
-                        else True
+                        else not getattr(mod, "is_linear", False)
                     )
                     if active:
                         return False
@@ -417,8 +402,7 @@ def dedup_scheduler_configs(configs, dynamic_scheduler):
 def expand_split_k_configs(configs, A, B, device_capacity: int, blockscaled: bool = False):
     """Add ``split_k > 1`` variants of each surviving config for occupancy-starved shapes.
 
-    Moved from ``gemm_interface.prune_invalid_gemm_configs`` so ``split_k=None``
-    (autotuned split-K) expands candidates next to ``config_valid``. When total
+    With ``split_k=None`` the tuner expands candidates after config validation. When total
     output tiles ``ntiles`` are fewer than ``sm_count``, emits ``split_k`` in
     ``(2, 4, 8, 16)`` up to ``4 * sm_count`` total CTAs while keeping at least
     two K-tiles per split (``2 * s <= k_tiles``).
@@ -538,7 +522,6 @@ def select_valid_config(
     varlen_m: bool = False,
     varlen_k: bool = False,
     packed_out: bool = False,
-    b_kn: bool = True,
     sfd: bool = False,
     sfd_col: bool = False,
     sfd_min_tile_n: int = 32,
@@ -549,6 +532,7 @@ def select_valid_config(
     allow_oversized_sinks: bool = False,
     split_k: int = 1,
     allow_small_m_swap: bool = True,
+    pure_linear: bool = False,
     device_capacity: Optional[int] = None,
 ) -> GemmConfig:
     """Pick the default ``GemmConfig`` for ``(mod, dev, dims)``, falling back to
@@ -583,7 +567,6 @@ def select_valid_config(
             varlen_k=varlen_k,
             blockscaled=blockscaled,
             packed_out=packed_out,
-            b_kn=b_kn,
             sfd=sfd,
             sfd_col=sfd_col,
             sfd_min_tile_n=sfd_min_tile_n,
@@ -597,12 +580,26 @@ def select_valid_config(
         (True, False) if (caller_sinks and allow_oversized_sinks) else (not allow_oversized_sinks,)
     )
     if (
+        pure_linear
+        and getattr(mod, "is_linear", False)
+        and transform_a is None
+        and not (blockscaled or varlen_m or varlen_k or gather_A or sfd or sfd_col or packed_out)
+    ):
+        try:
+            from quack.nvmmh_heuristic import nvmmh_default_config
+
+            candidate = nvmmh_default_config(A, B, cap)
+        except (ImportError, OSError, RuntimeError):
+            candidate = None
+        if candidate is not None and _ok(candidate, True, allow_swap=True):
+            return candidate
+    if (
         allow_small_m_swap
         and transform_a is None
         and cap in (10, 11)
         and A is not None
         and not (varlen_m or varlen_k or gather_A or sfd or sfd_col or packed_out or active_sinks)
-        and (split_k == 1 or mod is None or not getattr(mod, "swap_at_trace", True))
+        and (split_k == 1 or mod is None or getattr(mod, "is_linear", False))
         and (blockscaled or A.dtype in _SMALL_M_SWAP_DENSE_DTYPES)
     ):
         m_sw = bucket_dim(m_chk, m_bins) if m_bins is not None else m_chk
@@ -668,18 +665,6 @@ def select_valid_config(
     raise ValueError(f"No valid GemmConfig found for m={m_chk}, n={n_chk} on device capacity {cap}")
 
 
-def _gemm_shape(A, B, b_kn, A_idx, cu_seqlens_k, transform_a):
-    """Output leading dimensions and N, before epilogue-specific packing."""
-    # For packed weights B is a blob. Its trailing dims describe a cell, not N.
-    n = transform_a.padded_n(B) if transform_a is not None else None
-    if n is None:
-        n = B.shape[-1] if b_kn else B.shape[-2]
-    m = A_idx.shape[0] if A_idx is not None and cu_seqlens_k is None else A.shape[-2]
-    if cu_seqlens_k is not None:
-        return (cu_seqlens_k.shape[0] - 1, m), n
-    return ((A.shape[0], m) if A.ndim == 3 else (m,)), n
-
-
 def _sink_slice(buf, shape):
     """The leading `shape` view of a worst-case sink buffer."""
     if tuple(buf.shape) == tuple(shape):
@@ -739,8 +724,9 @@ def _mod_constraints(mod, transform_a, kwargs):
     cu_seqlens_k = kwargs.get("cu_seqlens_k")
     varlen_m = cu_seqlens_m is not None
     varlen_k = cu_seqlens_k is not None
-    b_kn = kwargs.get("b_kn", False)
-    lead, n_gemm = _gemm_shape(A, B, b_kn, A_idx, cu_seqlens_k, transform_a)
+    n_override = transform_a.padded_n(B) if transform_a is not None else None
+    shape = output_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx, n_override=n_override)
+    lead, n_gemm = shape[:-1], shape[-1]
     num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
     active_sinks = tuple(
         name
@@ -759,7 +745,6 @@ def _mod_constraints(mod, transform_a, kwargs):
         varlen_k=varlen_k,
         blockscaled=blockscaled,
         packed_out=has_packed_fp4_out(kwargs.get(name) for name in ("D", *mod.outputs)),
-        b_kn=b_kn,
         sfd=sfd,
         sfd_col=sfd_col,
         sfd_min_tile_n=sfd_min_tile_n,
@@ -768,6 +753,51 @@ def _mod_constraints(mod, transform_a, kwargs):
         operands=kwargs,
     )
     return lead[-1], n_gemm, constraints
+
+
+def resolve_mod_config(mod, config, A, B, D, C, epi_args, active_sinks, **kwargs):
+    """Use the tuner's exact constraints for explicit tiles and heuristic selection."""
+    transform_a = kwargs["transform_a"]
+    m, n, constraints = _mod_constraints(mod, transform_a, dict(kwargs, A=A, B=B, D=D, **epi_args))
+    # Auto-allocated optional sinks are not in epi_args until the tile is known.
+    constraints["active_sinks"] = active_sinks
+    if config is None:
+        return select_valid_config(
+            mod,
+            A.device,
+            m,
+            n,
+            A=A,
+            B=B,
+            transform_a=transform_a,
+            transform_operands=kwargs["transform_operands"],
+            split_k=kwargs["split_k"] or 1,
+            allow_small_m_swap=not kwargs["concat_layout"],
+            pure_linear=C is None
+            and not kwargs["add_to_output"]
+            and epi_args.get("bias") is None
+            and epi_args.get("col_bias") is None,
+            **constraints,
+        )
+    n_full = n if transform_a is not None and transform_a.owned_fmt is not None else None
+    if config_valid(
+        config,
+        mod=mod,
+        transform_a=transform_a,
+        n_full=n_full,
+        m=m,
+        n=n,
+        allow_tma_gather=True,
+        exact_caller_sinks=True,
+        **constraints,
+    ):
+        return config
+    if config.swap_ab and (mod.mode != "element" or active_sinks or mod.prepass is not None):
+        raise ValueError("swap_ab supports prepass-less element-mode sink-less epilogues only")
+    cap = constraints["device_capacity"]
+    if transform_a is not None and cap not in (9, 12):
+        raise ValueError(f"transform_a requires SM90 or SM120 (got SM{cap * 10})")
+    raise ValueError(f"Invalid GemmConfig for {mod.fn.__name__}: {config}")
 
 
 def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
@@ -789,7 +819,30 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
             **constraints,
         )
     ]
-    return dedup_scheduler_configs(configs, kwargs.get("dynamic_scheduler", False))
+    configs = dedup_scheduler_configs(configs, kwargs.get("dynamic_scheduler", False))
+    if (
+        kwargs.get("split_k", 1) is None
+        and mod.is_linear
+        and transform_a is None
+        and kwargs.get("D") is not None
+        and not kwargs.get("rounding_mode", 0)
+        # The staged reducer only supports ordinary inputs and unpacked D.
+        and not (
+            kwargs.get("split_k_mode") == SplitKMode.SEPARATE
+            and (constraints["blockscaled"] or constraints["packed_out"])
+        )
+        and not any(constraints[k] for k in ("varlen_m", "varlen_k", "gather_A", "sfd", "sfd_col"))
+        and constraints["device_capacity"] >= 9
+    ):
+        B = kwargs["B"]
+        configs = expand_split_k_configs(
+            configs,
+            kwargs["A"],
+            B,
+            constraints["device_capacity"],
+            blockscaled=constraints["blockscaled"],
+        )
+    return configs
 
 
 def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
@@ -799,10 +852,14 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
         D=None,
         C=None,
         mod_digest=None,
-        b_kn=False,
         cu_seqlens_m=None,
         cu_seqlens_k=None,
         A_idx=None,
+        batch_idx_permute=None,
+        split_k=1,
+        split_k_mode=SplitKMode.SERIAL,
+        rounding_mode=0,
+        add_to_output=False,
         dynamic_scheduler=False,
         SFA=None,
         SFB=None,
@@ -819,61 +876,44 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
         epi_args = {name: epi_flat[name] for name in epi_names}
         sinks = {}
         if mod.sinks:
-            lead, n = _gemm_shape(A, B, b_kn, A_idx, cu_seqlens_k, transform_a)
+            n_override = transform_a.padded_n(B) if transform_a is not None else None
+            shape = output_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx, n_override=n_override)
             tile_m = cta_tile_shape_m(c.tile_m, c.cluster_m, c.device_capacity, SFA is not None)
             num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
-            sinks = slice_sinks(mod, epi_args, lead, n, tile_m, c.tile_n, num_seqs)
+            sinks = slice_sinks(mod, epi_args, shape[:-1], shape[-1], tile_m, c.tile_n, num_seqs)
             epi_args.update(sinks)
-        dyn = c.is_dynamic_persistent or dynamic_scheduler
-        # SM90 dynamic-persistent scheduling consumes a semaphore; a fresh
-        # zeros(1) per call is the gemm_interface pattern (under the CUDA-graph
-        # bench the captured memset re-zeros it on every replay).
-        sem = None
-        if dyn and get_device_capacity(A.device)[0] <= 9:
-            sem = torch.zeros(1, dtype=torch.int32, device=A.device)
-        B_pass, bkn_pass = B, b_kn
-        if c.swap_ab and not b_kn:
-            B_pass, bkn_pass = B.mT, True  # swap_ab requires B given (k, n)
-        A_pass = A
-        if transform_a is not None and transform_a.needs_operands:
-            from quack.operand_transform.kinds import StripGeometryError
+        from quack.operand_transform.kinds import StripGeometryError
 
-            try:
-                A_pass = transform_a.bundle(
-                    A, {n: epi_flat[f"ta__{n}"] for n in ta_names}, c.tile_m, c.tile_k
-                )
-            except StripGeometryError as exc:
-                raise ConfigRejected(str(exc)) from exc
-        plan = mod.gemm(
-            A_pass,
-            B_pass,
-            D,
-            C,
-            epi_args=epi_args,
-            tile_M=c.tile_m,
-            tile_N=c.tile_n,
-            tile_K=None if SFA is not None else c.tile_k,
-            cluster_M=c.cluster_m,
-            cluster_N=c.cluster_n,
-            pingpong=c.pingpong,
-            is_dynamic_persistent=dyn,
-            max_swizzle_size=c.max_swizzle_size,
-            num_warps=c.num_warps,
-            tile_count_semaphore=sem,
-            cu_seqlens_m=cu_seqlens_m,
-            cu_seqlens_k=cu_seqlens_k,
-            A_idx=A_idx,
-            SFA=SFA,
-            SFB=SFB,
-            bs_format_a=bs_format_a,
-            bs_format_b=bs_format_b,
-            concat_layout=concat_layout,
-            b_kn=bkn_pass,
-            swap_ab=c.swap_ab,
-            use_tma_gather=c.use_tma_gather,
-            transform_a=transform_a,
-            transform_sf=transform_sf,
-        )
+        try:
+            plan = mod._launch_config(
+                c,
+                A,
+                B,
+                D,
+                C,
+                epi_args=epi_args,
+                dynamic_scheduler=dynamic_scheduler,
+                cu_seqlens_m=cu_seqlens_m,
+                cu_seqlens_k=cu_seqlens_k,
+                A_idx=A_idx,
+                batch_idx_permute=batch_idx_permute,
+                split_k=split_k,
+                split_k_mode=split_k_mode,
+                rounding_mode=rounding_mode,
+                add_to_output=add_to_output,
+                SFA=SFA,
+                SFB=SFB,
+                bs_format_a=bs_format_a,
+                bs_format_b=bs_format_b,
+                concat_layout=concat_layout,
+                transform_a=transform_a,
+                transform_sf=transform_sf,
+                transform_operands={n: epi_flat[f"ta__{n}"] for n in ta_names}
+                if ta_names
+                else None,
+            )
+        except StripGeometryError as exc:
+            raise ConfigRejected(str(exc)) from exc
         return TunedModGemm(plan, c, sinks)
 
     fn.__name__ = f"mod_{mod._ident}"
@@ -897,20 +937,22 @@ def _mod_fallback(mod, transform_a, ta_names, /, **kwargs):
         allow_oversized_sinks=True,
         **constraints,
     )
-    # The mod tuner launches unsplit GEMMs. A W4 default can also carry a
-    # suggested split for the separate automatic split-K API (not used here).
+    import warnings
+
+    warnings.warn("quack: autotuning fell back to the default config", RuntimeWarning, stacklevel=2)
+    # Search expansion is opt-in. The fallback always has an unsplit candidate.
     return AutotuneConfig(config=replace(cfg, split_k=1))
 
 
-def _get_tuner(mod, epi_names, has_c, device, transform_a=None, ta_names=(), non_tensor_epi_key=()):
+def _get_tuner(mod, epi_names, device, transform_a=None, ta_names=()):
+    # Key only the generated trial function and candidate space. The tuner
+    # itself keys C's metadata and epi_host_key per call.
     key = (
         mod.semantic_digest,
         epi_names,
-        has_c,
         get_device_capacity(device)[0],
         getattr(transform_a, "semantic_digest", None),
         ta_names,
-        non_tensor_epi_key,
     )
     tuner = _MOD_TUNERS.get(key)
     if tuner is None:
@@ -918,7 +960,10 @@ def _get_tuner(mod, epi_names, has_c, device, transform_a=None, ta_names=(), non
             _make_tuned_fn(mod, epi_names, transform_a, ta_names),
             key=[
                 "mod_digest",
-                "b_kn",
+                "split_k",
+                "split_k_mode",
+                "rounding_mode",
+                "add_to_output",
                 "dynamic_scheduler",
                 "concat_layout",
                 "bs_format_a",
@@ -943,10 +988,14 @@ def tuned_mod_gemm(
     C=None,
     *,
     epi_args,
-    b_kn=False,
     cu_seqlens_m=None,
     cu_seqlens_k=None,
     A_idx=None,
+    batch_idx_permute=None,
+    split_k=1,
+    split_k_mode=SplitKMode.SERIAL,
+    rounding_mode=0,
+    add_to_output=False,
     dynamic_scheduler=False,
     SFA=None,
     SFB=None,
@@ -962,9 +1011,9 @@ def tuned_mod_gemm(
     transform_operands=None,
     resolve_only=False,
 ):
-    """Autotuned ``mod.gemm``: sweep the arch's config space on the first call
+    """Autotuned ``mod._gemm``: sweep the arch's config space on the first call
     per (mod, tensor metadata), then run the winner (warm calls replay through
-    mod.gemm's own plan cache). Reduce-sink buffers in ``epi_args`` must be
+    mod._gemm's own plan cache). Reduce-sink buffers in ``epi_args`` must be
     allocated at the sweep's worst case — see ``sink_arg_shapes``. Returns
     TunedModGemm(plan, config, sinks) with the winning config's sink views.
     Synthetic trace-time callers request only the config via resolve_only."""
@@ -981,19 +1030,21 @@ def tuned_mod_gemm(
         for k in epi_names
         if k in all_ops and not isinstance(epi_args[k], torch.Tensor)
     )
-    tuner = _get_tuner(
-        mod, epi_names, C is not None, A.device, transform_a, ta_names, non_tensor_epi_key
-    )
+    tuner = _get_tuner(mod, epi_names, A.device, transform_a, ta_names)
     kwargs = dict(
         A=A,
         B=B,
         D=D,
         C=C,
         mod_digest=mod.semantic_digest,
-        b_kn=b_kn,
         cu_seqlens_m=cu_seqlens_m,
         cu_seqlens_k=cu_seqlens_k,
         A_idx=A_idx,
+        batch_idx_permute=batch_idx_permute,
+        split_k=split_k,
+        split_k_mode=split_k_mode if split_k != 1 else SplitKMode.SERIAL,
+        rounding_mode=rounding_mode,
+        add_to_output=add_to_output,
         dynamic_scheduler=dynamic_scheduler,
         SFA=SFA,
         SFB=SFB,

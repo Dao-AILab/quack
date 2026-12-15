@@ -83,7 +83,7 @@ mods compose with the jit-cache machinery.
 Torch surfaces: ``EpiMod.__call__``/``plan`` take ``transform_a=mod`` plus
 ``transform_operands={name: tensor}`` for runtime-operand mods (raw values —
 the TransformAOperand bundle is built there from the resolved config; only
-``mod.gemm`` takes pre-built bundles). Under torch.compile the same call
+``mod._gemm`` takes pre-built bundles). Under torch.compile the same call
 records the single ``quack::gemm_epi`` custom op: mods cross by
 ``semantic_digest`` (registered at construction; bind the mod to a module
 global for graphs that must survive a fresh process) and operand tensors
@@ -215,7 +215,7 @@ class DropoutAMod(TransformModBase):
     reproducible by any kernel and invariant under split-k. MASK-ONLY — fold
     1/(1-p) into the epilogue. The (2,) int64 [seed, offset] CUDA tensor is
     the runtime operand, riding the TransformAOperand bundle's sf slot
-    (``args`` declares it so the generic host plumbing — mod.gemm unpack,
+    (``args`` declares it so the generic host plumbing — mod._gemm unpack,
     trace fakes, plan keys — treats it like any strip operand)."""
 
     args = (("seed", "seed_i64x2"),)

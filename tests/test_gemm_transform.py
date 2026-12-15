@@ -18,7 +18,7 @@ import pytest
 import torch
 
 from quack.cute_dsl_utils import get_device_capacity
-from quack.gemm_default_epi import GemmDefaultSm90, GemmDefaultSm120
+from quack.gemm import GemmDefaultSm90, GemmDefaultSm120
 
 _ARCH = get_device_capacity(torch.device("cuda"))[0] if torch.cuda.is_available() else 0
 pytestmark = pytest.mark.skipif(
@@ -576,27 +576,38 @@ def test_strip_tuning_oom_uses_compatible_tile(monkeypatch, tmp_path):
     monkeypatch.setattr(tuning, "_MOD_TUNERS", {})
     monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
     a, b, strip, scaled = _make_colvec_strip_case(192, 256, 256, tile_k=64)
-    for sign in (1, -1):
-        out = identity(
-            a * sign,
-            b.mT,
+    with pytest.warns(RuntimeWarning, match="autotuning fell back"):
+        for sign in (1, -1):
+            out = identity(
+                a * sign,
+                b.mT,
+                transform_a=_colvec_ktile_scale_a,
+                transform_operands={"u": strip},
+                tuned=True,
+            )
+            ref = (scaled.float() * sign) @ b.float().mT
+            torch.testing.assert_close(out["D"].float(), ref, atol=3e-2, rtol=1e-3)
+    assert attempts == [1]
+
+    # Binning must use the live strip to select a compatible tile too.
+    def bucketed(a, b, strip):
+        return identity(
+            a,
+            b,
             transform_a=_colvec_ktile_scale_a,
             transform_operands={"u": strip},
             tuned=True,
-        )
-        ref = (scaled.float() * sign) @ b.float().mT
-        torch.testing.assert_close(out["D"].float(), ref, atol=3e-2, rtol=1e-3)
-    assert attempts == [1]
+            m_bins=(256,),
+        )["D"]
+
+    for fn in (bucketed, torch.compile(bucketed, fullgraph=True)):
+        d = fn(a, b.mT, strip)
+        torch.testing.assert_close(d.float(), scaled.float() @ b.float().mT, atol=3e-2, rtol=1e-3)
 
 
 def test_a_transform_args_epi_mod_gemm():
-    """Runtime-operand transforms compose with @gemm_epilogue fns through
-    mod.gemm: A crosses as the transform_a_operand bundle and the epilogue
-    runs on the strip-rescaled accumulator — the LCE dx pattern (colvec_ktile
-    strip + fused per-row fp32 v multiply). Bitwise vs the same epi mod on
-    host-prescaled A. The eager __call__ surface takes the RAW operand
-    tensors (transform_operands=) and builds the bundle itself from the
-    resolved config; pre-built bundles there are rejected."""
+    """LCE dx pattern: transformed A + per-row fp32 scale, including warm replay."""
+    from quack.operand_transform import TransformedOperand
     from quack.gemm_config import GemmConfig
     from quack.epilogue.frontend import gemm_epilogue
     from quack.operand_transform.host import transform_a_operand
@@ -609,29 +620,21 @@ def test_a_transform_args_epi_mod_gemm():
     A, B, strip, A_pre = _make_colvec_strip_case(m, n, k, tile_k=64, seed=13)
     v = torch.rand(1, m, device="cuda", dtype=torch.float32) + 0.5
     bundle = transform_a_operand(_colvec_ktile_scale_a, A, {"u": strip}, 128, 64)
-    kw = dict(epi_args=dict(v=v), tile_M=128, tile_N=128, cluster_M=1, cluster_N=1)
-    D_t = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
-    _vscale.gemm(bundle, B, D_t, transform_a=_colvec_ktile_scale_a, **kw)
-    # warm path replays the plan cache with the bundle A slot
-    _vscale.gemm(bundle, B, D_t, transform_a=_colvec_ktile_scale_a, **kw)
-    D_ref = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
-    _vscale.gemm(A_pre.contiguous(), B, D_ref, **kw)
-    torch.cuda.synchronize()
-    ref = ((A_pre.float() @ B.float().mT) * v.mT.float()).to(torch.bfloat16)
-    torch.testing.assert_close(D_t.float(), ref.float(), atol=3e-2, rtol=1e-3)
-    assert torch.equal(D_t, D_ref), "strip transform + colvec epi not bitwise vs prescaled A"
-    with pytest.raises(ValueError, match="runtime operands"):
-        _vscale.gemm(A, B, D_t, transform_a=_colvec_ktile_scale_a, **kw)
-    # eager __call__: raw operands in, bundle built from the (pinned) config
     cfg = GemmConfig(
         tile_m=128,
         tile_n=128,
         tile_k=64,
         cluster_m=1,
-        cluster_n=1,
         pingpong=False,
         is_dynamic_persistent=False,
     )
+    D_ref = _vscale(A_pre.contiguous(), B.mT, config=cfg, v=v)["D"]
+    ref = ((A_pre.float() @ B.float().mT) * v.mT.float()).to(torch.bfloat16)
+    torch.testing.assert_close(D_ref.float(), ref.float(), atol=3e-2, rtol=1e-3)
+    for sign in (1, -1):
+        operand = TransformedOperand(A, _colvec_ktile_scale_a, u=sign * strip)
+        actual = _vscale(operand, B.mT, config=cfg, v=v)["D"]
+        assert torch.equal(actual, sign * D_ref)
     out = _vscale(
         A,
         B.mT,
@@ -640,7 +643,7 @@ def test_a_transform_args_epi_mod_gemm():
         config=cfg,
         v=v,
     )
-    assert torch.equal(out["D"], D_ref), "__call__ transform_operands not bitwise vs mod.gemm"
+    assert torch.equal(out["D"], D_ref), "__call__ transform_operands not bitwise vs prescaled A"
     with pytest.raises(ValueError, match="bundle"):
         _vscale(bundle, B.mT, transform_a=_colvec_ktile_scale_a, config=cfg, v=v)
     with pytest.raises(ValueError, match="runtime operands"):
@@ -762,39 +765,26 @@ def test_a_transform_epi_mod_composition():
 def _dropout_via_identity(A, seed, offset, p, tile_mnk=(128, 128, 64), pingpong=False, split_k=1):
     """B = I recovers the masked A exactly: D[m, j] = mask(m, j) * A[m, j]
     (under split-k too: only the split containing k = j contributes). Runs
-    through mod.gemm — the seed bundle exercises the full host path (fakes,
-    plan keys, warm cache)."""
-    from quack.epilogue.frontend import gemm_epilogue
-    from quack.operand_transform import dropout_a
-    from quack.operand_transform.host import transform_a_operand
-
-    global _ident_epi
-    if "_ident_epi" not in globals():
-
-        @gemm_epilogue()
-        def _ident_epi(acc):
-            return {"D": acc}
+    through the public transformed operand path, including the seed pointer."""
+    from quack.gemm_config import GemmConfig
+    from quack.gemm_interface import gemm
+    from quack.operand_transform import TransformedOperand, dropout_a
 
     m, k = A.shape
     B = torch.eye(k, dtype=A.dtype, device="cuda")
     D = torch.empty(m, k, dtype=A.dtype, device="cuda")
     seed_t = torch.tensor([seed, offset], dtype=torch.int64, device="cuda")
     mod_t = dropout_a(p)
-    bundle = transform_a_operand(mod_t, A, {"seed": seed_t}, tile_mnk[0], tile_mnk[2])
-    _ident_epi.gemm(
-        bundle,
-        B,
-        D,
-        epi_args={},
-        transform_a=mod_t,
-        tile_M=tile_mnk[0],
-        tile_N=tile_mnk[1],
-        tile_K=tile_mnk[2],
-        cluster_M=1,
-        cluster_N=1,
+    cfg = GemmConfig(
+        tile_m=tile_mnk[0],
+        tile_n=tile_mnk[1],
+        tile_k=tile_mnk[2],
+        cluster_m=1,
         pingpong=pingpong,
+        is_dynamic_persistent=False,
         split_k=split_k,
     )
+    gemm(TransformedOperand(A, mod_t, seed=seed_t), B.mT, out=D, config=cfg)
     torch.cuda.synchronize()
     return D
 
@@ -835,7 +825,7 @@ def test_dropout_semantics_and_determinism():
         aux=seed_t,
     )
     torch.cuda.synchronize()
-    assert torch.equal(D1, D_direct), "mod.gemm and host-plan masks differ"
+    assert torch.equal(D1, D_direct), "gemm and host-plan masks differ"
 
 
 def test_dropout_mask_is_canonical():
@@ -865,8 +855,8 @@ def test_dropout_p_zero_and_scale_via_epi():
     # 1/(1-p) folded into the epilogue (the mainloop is mask-only); *2 is a
     # pow2 so the fused fp32 scale == scaling the masked bf16 result exactly
     from quack.epilogue.frontend import gemm_epilogue
-    from quack.operand_transform import dropout_a
-    from quack.operand_transform.host import transform_a_operand
+    from quack.gemm_config import GemmConfig
+    from quack.operand_transform import TransformedOperand, dropout_a
 
     @gemm_epilogue()
     def _drop_scale_epi(acc):
@@ -877,18 +867,10 @@ def test_dropout_p_zero_and_scale_via_epi():
     seed_t = torch.tensor([77, 0], dtype=torch.int64, device="cuda")
     Dt = torch.empty(m, k, dtype=torch.bfloat16, device="cuda")
     mod_t = dropout_a(p)
-    bundle = transform_a_operand(mod_t, A, {"seed": seed_t}, 128, 64)
-    _drop_scale_epi.gemm(
-        bundle,
-        B,
-        Dt,
-        epi_args={},
-        transform_a=mod_t,
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
+    cfg = GemmConfig(
+        tile_m=128, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=False
     )
+    _drop_scale_epi(TransformedOperand(A, mod_t, seed=seed_t), B.mT, out={"D": Dt}, config=cfg)
     D_mask = _dropout_via_identity(A, 77, 0, p)
     torch.cuda.synchronize()
     ref = (D_mask.float() * 2.0).to(torch.bfloat16)

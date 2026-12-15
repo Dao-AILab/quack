@@ -1264,7 +1264,7 @@ class _DefaultGemmMod(GemmMod):
         self,
         A,
         B,
-        C=None,
+        c=None,
         *,
         out=None,
         out_dtype=None,
@@ -1291,6 +1291,7 @@ class _DefaultGemmMod(GemmMod):
         split_k_mode=SplitKMode.SERIAL,
         **operands,
     ):
+        C = c
         if torch.compiler.is_compiling():
             D_in = out.get("D") if out else None
             if D_in is not None:
@@ -1457,7 +1458,6 @@ def gemm(
         res = mod(
             A,
             B,
-            None,
             out=None if out is None else {"D": out},
             out_dtype=out_dtype,
             store_d=True,
@@ -2221,7 +2221,7 @@ def gemm_act(
     mod(
         A,
         B,
-        C=C,
+        c=C,
         out={"D": preact_out, "mAuxOut": postact_out},
         store_d=preact_out is not None,
         concat_layout=_resolve_bias_concat_key(bias, concat_layout),
@@ -2386,7 +2386,7 @@ def gemm_dact(
     res = mod(
         A,
         B,
-        C=PreAct,
+        c=PreAct,
         out={"D": dx_out, "mAuxOut": postact_out},
         config=config,
         tuned=tuned,
@@ -2683,7 +2683,7 @@ class _SymmetricGemmMod(GemmMod):
         self,
         A,
         B,
-        C=None,
+        c=None,
         *,
         out=None,
         out_dtype=None,
@@ -2706,6 +2706,7 @@ class _SymmetricGemmMod(GemmMod):
         add_to_output=False,
         **operands,
     ):
+        C = c
         if torch.compiler.is_compiling():
             if config is not None:
                 from quack.gemm_runtime.torch_op import get_device_capacity as _cap_const
@@ -2925,7 +2926,7 @@ def gemm_rms(
     partials = mod(
         A,
         B,
-        C=C,
+        c=C,
         out=outputs,
         config=config,
         tuned=tuned,
@@ -3014,7 +3015,7 @@ def gemm_norm_act(
     mod(
         A,
         B,
-        C=C,
+        c=C,
         out={"D": preact_out, "mAuxOut": postact_out},
         store_d=preact_out is not None,
         config=config,

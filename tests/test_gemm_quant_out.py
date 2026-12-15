@@ -15,6 +15,8 @@ the quantization step.
 import pytest
 import torch
 
+from quack.epilogue.library import linear
+from quack.gemm_config import GemmConfig
 from quack.gemm_interface import gemm
 from quack.blockscaled import BlockScaledFormat, BlockScaledOperand
 from quack.blockscaled.quantize import dequant_operand, unpack_scale_blocked_to_2d
@@ -477,7 +479,6 @@ def test_quant_out_transposed(fmt):
 def test_quant_out_16dp_row():
     """tile_m 64 (16dp256b tmem load): row SFD stays bit-exact; the layout-
     derived store width falls back to byte stores (thread slots interleave)."""
-    from quack.gemm import gemm as gemm_lowlevel
 
     torch.manual_seed(0)
     m, n, k = 256, 256, 128
@@ -487,7 +488,15 @@ def test_quant_out_16dp_row():
     SFD = torch.full((1, 2, 2, 32, 4, 4), 255, dtype=torch.uint8, device="cuda").view(
         torch.float8_e8m0fnu
     )
-    gemm_lowlevel(A, B, D, None, None, 64, 128, 1, 1, SFD=SFD)
+    linear._gemm(
+        A,
+        B.mT,
+        D,
+        config=GemmConfig(
+            tile_m=64, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+        ),
+        epi_args={"mSFD": SFD},
+    )
     torch.cuda.synchronize()
     ref = A[0].float() @ B[0].float().T
     q_ref, sf_ref, _ = quant_ref(ref, "mxfp8_e4m3")
@@ -598,16 +607,15 @@ def test_quant_postact_gated(fmt, activation):
     sf = torch.empty(
         l, ceil_div(m, 128), ceil_div(n_post, 4 * vec), 32, 4, 4, dtype=sf_dtype, device="cuda"
     )
-    gated_quant_mod(activation).gemm(
-        A,
-        B,
-        None,
-        epi_args=dict(postact=postact, postact_sf=sf),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=1,
-        cluster_N=1,
+    mod = gated_quant_mod(activation)
+    cfg = GemmConfig(
+        tile_m=128, tile_n=256, cluster_m=1, pingpong=False, is_dynamic_persistent=False
     )
+    # A short scale tensor silently truncates stores. Validate the gated
+    # logical width, not the GEMM width or the number of packed bytes.
+    with pytest.raises(ValueError, match="postact_sf shape"):
+        mod(A, B.mT, out={"postact": postact}, config=cfg, store_d=False, postact_sf=sf[:, :, :-1])
+    mod(A, B.mT, out={"postact": postact}, config=cfg, store_d=False, postact_sf=sf)
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
     act = {"swiglu": torch.nn.functional.silu, "reglu": torch.relu}[activation]
     post_ref = act(x[..., 0::2]) * x[..., 1::2]
@@ -648,15 +656,16 @@ def test_quant_postact_nvfp4_norm_const():
         dtype=torch.float8_e4m3fn,
         device="cuda",
     )
-    swiglu_quant_mod.gemm(
+    swiglu_quant_mod(
         A,
-        B,
-        None,
-        epi_args=dict(postact=postact, postact_sf=sf, sfd_norm_const=1.0 / pts),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"postact": postact},
+        config=GemmConfig(
+            tile_m=128, tile_n=256, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+        ),
+        store_d=False,
+        postact_sf=sf,
+        sfd_norm_const=1.0 / pts,
     )
     sf_2d = unpack_scale_blocked_to_2d(sf, m, n_post // 16).float()
     scale = sf_2d.repeat_interleave(16, -1) * pts
@@ -817,15 +826,19 @@ def test_quant_postact_gated_tile_n(tile_n_exact_data, fmt, tile_n, tile_m, clus
         dtype=torch.uint8,
         device="cuda",
     ).view(sf_dtype)
-    gated_quant_mod("reglu").gemm(
+    gated_quant_mod("reglu")(
         A.unsqueeze(0),
-        B.unsqueeze(0),
-        None,
-        epi_args=dict(postact=postact, postact_sf=sf),
-        tile_M=tile_m,
-        tile_N=tile_n,
-        cluster_M=cluster_m,
-        cluster_N=1,
+        B.unsqueeze(0).mT,
+        out={"postact": postact},
+        config=GemmConfig(
+            tile_m=tile_m,
+            tile_n=tile_n,
+            cluster_m=cluster_m,
+            pingpong=False,
+            is_dynamic_persistent=False,
+        ),
+        store_d=False,
+        postact_sf=sf,
     )
     sf_2d = unpack_scale_blocked_to_2d(sf, m, n_post // vec)[0]
     assert torch.equal(sf_2d.view(torch.uint8), sf_ref), "SF bytes mismatch"
@@ -865,7 +878,6 @@ def test_quant_out_tile_n_192_ragged_n(n):
 
 def test_quant_out_16dp_tile_n_192():
     """tile_m=64 (16dp256b) + tile_n=192: fractional SF atoms along both M and N."""
-    from quack.gemm import gemm as gemm_lowlevel
 
     torch.manual_seed(0)
     m, n, k = 256, 576, 576
@@ -875,7 +887,15 @@ def test_quant_out_16dp_tile_n_192():
     SFD = torch.full(
         (1, ceil_div(m, 128), ceil_div(n, 128), 32, 4, 4), 0x55, dtype=torch.uint8, device="cuda"
     ).view(torch.float8_e8m0fnu)
-    gemm_lowlevel(A, B, D, None, None, 64, 192, 1, 1, SFD=SFD)
+    linear._gemm(
+        A,
+        B.mT,
+        D,
+        config=GemmConfig(
+            tile_m=64, tile_n=192, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+        ),
+        epi_args={"mSFD": SFD},
+    )
     torch.cuda.synchronize()
     ref = A[0].float() @ B[0].float().T
     q_ref, sf_ref, _ = quant_ref(ref, "mxfp8_e4m3")
@@ -1049,17 +1069,13 @@ def test_swiglu_quant_mod_gemm_tuned(mode):
     if mode == "mxfp8":
         A = BlockScaledOperand.quantize(a_hp, fmt)
         W = BlockScaledOperand.quantize(w_hp, fmt)
-        swiglu_quant_mod.gemm_tuned(
-            A, W.mT, None, epi_args={"postact": postact, "postact_sf": postact_sf}
-        )
+        swiglu_quant_mod(A, W.mT, store_d=False, out={"postact": postact}, postact_sf=postact_sf)
         pre_ref = A.dequantize(torch.float32) @ W.dequantize(torch.float32).T
     else:
         qa = a_hp.to(torch.float8_e4m3fn)
         qw = w_hp.to(torch.float8_e4m3fn)
-        # b_kn=False with square (512, 512) qw.mT gives stride=(1, 512) -> N-major B.
-        swiglu_quant_mod.gemm_tuned(
-            qa, qw.mT, None, epi_args={"postact": postact, "postact_sf": postact_sf}
-        )
+        # Logical (K,N) row-major B is the same N-major input as kernel-native qw.mT.
+        swiglu_quant_mod(qa, qw, store_d=False, out={"postact": postact}, postact_sf=postact_sf)
         pre_ref = qa.float() @ qw.mT.float().T
 
     post_ref = torch.nn.functional.silu(pre_ref[..., 0::2]) * pre_ref[..., 1::2]

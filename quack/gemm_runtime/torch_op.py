@@ -377,7 +377,6 @@ def _cold_resolve_config(
                 D_syn,
                 C_syn,
                 epi_args=epi_args,
-                b_kn=True,
                 dynamic_scheduler=dyn_sched,
                 active_sinks=active_sink_list,
                 l_b=l_b,
@@ -488,7 +487,7 @@ def _gemm_epi_impl(
         mod(
             named["A"],
             named["B"],
-            C,
+            c=C,
             out=out,
             store_d=m["store_d"],
             config=cfg,
@@ -1033,7 +1032,7 @@ def _gemm_epi_n_resolve(k):
                     return BODY
             else:
                 default_cfg_fn = getattr(mod, "_default_launch_config", None)
-                lead = mod._lead_shape(A_s, cu_s, None)
+                lead = output_shape(A_s, B_s, cu_s)[:-1]
                 cfg = (
                     default_cfg_fn(A_s, B_s, C_s, epi, varlen, cap)
                     if default_cfg_fn is not None
