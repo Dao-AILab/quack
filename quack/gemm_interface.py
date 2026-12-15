@@ -46,6 +46,7 @@ from quack.gemm_runtime.autotune import (
     symmetric_config_valid,
 )
 from quack.gemm_runtime.geometry import (
+    alloc_outputs,
     output_shape as _gemm_out_shape,
     storage_shape as _fp4_storage_shape,
 )
@@ -2635,33 +2636,7 @@ def _gemm_symmetric_execute(
     bs_format_a: Optional[str] = None,
     bs_format_b: Optional[str] = None,
 ):
-    varlen_k = cu_seqlens_k is not None
     capacity = get_device_capacity(A.device)[0]
-    sm90_plus = capacity >= 9
-    b_kn = sm90_plus
-    if not b_kn:
-        B = B.mT
-    dense_2d = (
-        sm90_plus
-        and not varlen_k
-        and A.ndim == 2
-        and B.ndim == 2
-        and out.ndim == 2
-        and (C is None or C.ndim == 2)
-    )
-    if not dense_2d:
-        if A.ndim == 2 and not varlen_k:
-            A = A.unsqueeze(0)
-        if B.ndim == 2 and not varlen_k:
-            B = B.unsqueeze(0)
-        if out.ndim == 2:
-            out = out.unsqueeze(0)
-        if C is not None and C.ndim == 2:
-            C = C.unsqueeze(0)
-        if SFA is not None and SFA.ndim == 5 and not varlen_k:
-            SFA = SFA.unsqueeze(0)
-        if SFB is not None and SFB.ndim == 5 and not varlen_k:
-            SFB = SFB.unsqueeze(0)
     if config is not None:
         _validate_symmetric_config(config, capacity, SFA is not None)
         tile_m, tile_n = config.tile_m, config.tile_n
@@ -2669,7 +2644,7 @@ def _gemm_symmetric_execute(
         pingpong = config.pingpong
         max_swizzle = config.max_swizzle_size
         tile_k = config.tile_k
-        dyn_p = dynamic_scheduler or config.is_dynamic_persistent
+        dyn_p = config.dynamic(dynamic_scheduler)
     else:
         tile_m, tile_n, cluster_m, pingpong = _symmetric_gemm_config(capacity)
         cluster_n, max_swizzle, tile_k = 1, 8, None
@@ -2677,7 +2652,7 @@ def _gemm_symmetric_execute(
     semaphore = (
         torch.zeros(1, dtype=torch.int32, device=A.device) if (dyn_p and capacity <= 9) else None
     )
-    plan = gemm_symmetric_dispatch(
+    return gemm_symmetric_dispatch(
         A,
         B,
         out,
@@ -2689,7 +2664,8 @@ def _gemm_symmetric_execute(
         cluster_N=cluster_n,
         tile_K=tile_k,
         pingpong=pingpong,
-        persistent=True,
+        persistent=config.persistent if config is not None else True,
+        use_pdl=config.use_pdl if config is not None else True,
         is_dynamic_persistent=dyn_p,
         max_swizzle_size=max_swizzle,
         alpha=alpha,
@@ -2698,10 +2674,9 @@ def _gemm_symmetric_execute(
         SFB=SFB,
         bs_format_a=bs_format_a,
         bs_format_b=bs_format_b,
-        b_kn=b_kn,
+        b_kn=True,
         cu_seqlens_k=cu_seqlens_k,
     )
-    return plan, b_kn, dense_2d, dyn_p and capacity <= 9
 
 
 class _SymmetricGemmMod(GemmMod):
@@ -2773,7 +2748,6 @@ class _SymmetricGemmMod(GemmMod):
         bs_format_b,
         operands,
     ):
-        varlen_k = cu_seqlens_k is not None
         D_in = out.get("D") if out else None
         alpha = operands.get("alpha", 1.0)
         beta = operands.get("beta", 1.0)
@@ -2796,59 +2770,27 @@ class _SymmetricGemmMod(GemmMod):
         )
         entry = self._call_cache.get(ck)
         if entry is not None:
-            dplan, out_shape_c, out_dtype_c, b_kn_c, dense_2d_c, sem_dyn = entry
-            D = (
-                D_in
-                if D_in is not None
-                else torch.empty(out_shape_c, dtype=out_dtype_c, device=A.device)
-            )
-            A_w = A
-            B_w = B if b_kn_c else B.mT
-            D_w, C_w = D, C
-            SFA_w, SFB_w = SFA, SFB
-            if not dense_2d_c:
-                if A_w.ndim == 2 and not varlen_k:
-                    A_w = A_w.unsqueeze(0)
-                if B_w.ndim == 2 and not varlen_k:
-                    B_w = B_w.unsqueeze(0)
-                if D_w.ndim == 2:
-                    D_w = D_w.unsqueeze(0)
-                if C_w is not None and C_w.ndim == 2:
-                    C_w = C_w.unsqueeze(0)
-                if SFA_w is not None and SFA_w.ndim == 5 and not varlen_k:
-                    SFA_w = SFA_w.unsqueeze(0)
-                if SFB_w is not None and SFB_w.ndim == 5 and not varlen_k:
-                    SFB_w = SFB_w.unsqueeze(0)
-            sem = torch.zeros(1, dtype=torch.int32, device=A.device) if sem_dyn else None
-            epi_values = (
-                None
-                if dplan.epi_static is not None
-                else {
-                    "mAuxOut": None if dplan.device_capacity_major >= 9 else D_w.mT,
-                    "alpha": alpha,
-                    "beta": beta,
-                }
-            )
+            plan, shape, dtype = entry
+            D = D_in if D_in is not None else torch.empty(shape, dtype=dtype, device=A.device)
             run_gemm_epi_plan(
-                dplan,
-                A_w,
-                B_w,
-                D_w,
-                C_w,
-                epi_values,
-                tile_count_semaphore=sem,
+                plan,
+                A,
+                B,
+                D,
+                C,
+                None if plan.epi_static is not None else {"alpha": alpha, "beta": beta},
+                tile_count_semaphore=torch.zeros(1, dtype=torch.int32, device=A.device)
+                if plan.scheduler_uses_semaphore
+                else None,
                 cu_seqlens_k=cu_seqlens_k,
-                SFA=SFA_w,
-                SFB=SFB_w,
+                SFA=SFA,
+                SFB=SFB,
             )
             return {"D": D}
 
-        D = (
-            D_in
-            if D_in is not None
-            else self._alloc_outputs(None, A, B, C, True, out_dtype, cu_seqlens_k=cu_seqlens_k)["D"]
-        )
-        dplan, b_kn_c, dense_2d_c, sem_dyn = _gemm_symmetric_execute(
+        shape = _gemm_out_shape(A, B, cu_seqlens_k=cu_seqlens_k)
+        D = alloc_outputs(self, shape, A, C, out, True, out_dtype, ())["D"]
+        plan = _gemm_symmetric_execute(
             A,
             B,
             D,
@@ -2863,7 +2805,7 @@ class _SymmetricGemmMod(GemmMod):
             bs_format_a=bs_format_a,
             bs_format_b=bs_format_b,
         )
-        self._call_cache[ck] = (dplan, tuple(D.shape), D.dtype, b_kn_c, dense_2d_c, sem_dyn)
+        self._call_cache[ck] = (plan, shape, D.dtype)
         return {"D": D}
 
     def __call__(

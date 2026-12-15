@@ -164,8 +164,8 @@ class GemmBase:
         .unsqueeze() views. Varlen calls must leave it False — their rank-2
         operands are flattened, not unbatched.
 
-        ``self.b_transposed`` (SM90+): mB crossed the boundary in the caller's
-        (k, n[, l]) or varlen_k (total_k, n) orientation and is transposed to
+        ``self.b_transposed``: mB crossed the boundary in the caller's
+        ([l,] k, n) or varlen_k (total_k, n) orientation and is transposed to
         kernel order (n, k[, l]) here, saving the host a per-call .mT view.
         """
         mA, mB, mD, mC = (self.permute_batch_last(t, append_batch_if_2d) for t in (mA, mB, mD, mC))
