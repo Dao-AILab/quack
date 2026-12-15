@@ -32,12 +32,12 @@ constraints anchor the rationale where noted.
 | D3 | **Transpose = qdata stride-swap view; scale untouched.** The blocked `(rm, rk, 32, 4, 4)` scale atom is not view-transposable; scale is defined as "always blocked along K in either orientation". Preserves the load-bearing `weight.T` / `qw.mT` idiom. qdata<->scale shape coupling is validated at gemm dispatch time (`validate_blockscaled_sf`), NOT at construction - varlen padded scale buffers must stay constructible. |
 | D4 | **Format = frozen dataclass descriptor** (`BlockScaledFormat`), not an enum: storage dtype, elem bits, packing, scale dtype, sf_vec_size, k-alignment are *data per format*. New formats are data, not code. Registry + singletons; legacy string names (`"mxfp8"`) coerce. The original positional `elems_per_container` field remains in place for source/pickle compatibility; `storage_layout` versions layouts that it cannot express (packed fp6). |
 | D5 | **Format crosses the custom-op boundary explicitly** as a scalar `bs_format: str` op-schema arg. Formats are never derived from tensor dtypes (no `SF_DTYPE_TO_VEC_SIZE` table, no fp4 `A.dtype` logical-K special case, no `gemm_blockscaled_ref` sf-vec ternary); `_sf_decode` is format-driven - this kills the "uint8 scale view decoded as e8m0 => NVFP4 silently runs as vec-32 MXFP8" trap. There is NO dtype->format inference site anywhere (the tuple path's `_legacy_format_from_dtypes`, the last one, was deleted with tuple support - D10). |
-| D6 | **MXFP6 operands are packed only.** `mxfp6_e2m3_packed` / `mxfp6_e3m2_packed` use `storage_layout="packed_lsb_v1"`: a little-endian 6-bit stream with element i at bits [6i, 6i+6), the CUTLASS SubbyteReference layout (`pack_uint6`/`unpack_uint6`). Packed gmem crosses FFI as raw `torch.uint8` of shape `(..., 3K/4)`. |
+| D6 | **FP4 and FP6 operands are packed only.** MXFP4 and NVFP4 use `torch.float4_e2m1fn_x2` with two values per byte, low nibble first. `mxfp6_e2m3_packed` / `mxfp6_e3m2_packed` use `storage_layout="packed_lsb_v1"`: a little-endian 6-bit stream with element i at bits [6i, 6i+6), the CUTLASS SubbyteReference layout (`pack_uint6`/`unpack_uint6`). Packed gmem crosses FFI as raw `torch.uint8` of shape `(..., 3K/4)`. |
 | D7 | **Loud failure, explicit surface.** No aten interception: torch ops reject the non-tensor container with a plain `TypeError`; the supported surface is the explicit methods (`mT`/`T`/`transpose` restricted to last-two-dims, `to(device)` - dtype conversion raises pointing at `dequantize()`, `clone`, `dequantize`). **No dequantize fallback** in a kernels library. Targeted `TypeError` guards at non-blockscaled entry points (`gemm_dact`, `gemm_symmetric`, `gemm_rms`, `gemm_norm_act`) for message quality. |
 | D8 | **`per_tensor_scale` is a field** (NVFP4 only). `gemm` folds `pts_A * pts_B` into alpha at the unwrap site via the existing *tensor-alpha* path (no `.item()` sync; nvfp4-with-pts compiles the tensor-alpha kernel variant). |
 | D9 | **torch.compile support via pytree registration** plus a normal inlineable construction helper for in-graph quantize. Pytree context is a versioned, JSON-safe encoding of every descriptor field, `orig_dtype`, and `quant_dim`, so custom/legacy formats survive `treespec_dumps`/`treespec_loads`; origin/main's old `(format_name, dtype, quant_dim)` context remains readable. It must not use `allow_in_graph`: that makes Dynamo treat the helper as an opaque op, whose non-Tensor `BlockScaledOperand` return is illegal under `fullgraph=True`. `_sf_encode` (e8m0->uint8 view across the op boundary, an Inductor `decompose_auto_functionalized` workaround) sits at the unwrap site. |
 | D10 | **Containers are the only blockscaled operand form**: `(data, scale_factor)` tuples/lists are rejected at the unwrap site with a `TypeError` pointing at `BlockScaledOperand.from_parts`. Every blockscaled operand is therefore construction-validated before it reaches a GEMM. `blockscaled_quantize` / `blockscaled_quantize_dim0` keep their raw `(q, sf)` returns - they are quantizers, not operand constructors (changing the return silently corrupts `qa, sfa = ...` call sites); wrap via `from_parts`, or use `BlockScaledOperand.quantize` directly. The TVM-FFI direct path (`compile_blockscaled_gemm_tvm_ffi`) is plain-tensors-only forever. |
-| D11 | **A and B carry independent formats end-to-end** (`bs_format_a` / `bs_format_b` through every layer, including the op schemas). Pair *legality* is hardware fact, owned by `mma_kind_for_pair` in `operand.py`, which rejects byte-container compatibility formats and returns `"mxf8f6f4"` for every kernel-ready non-nvfp4, non-both-mxfp4 pair (PTX: `mxf4nvf4` and `mxf4` need matching element types; `mxf8f6f4` mixes fp8/fp6/fp4 freely, with sub-byte operands TMA-unpacked from packed gmem into padded SMEM groups). Pair *implementation* is enforced **per-architecture**: each `gemm_smXXX` kernel class owns the asserts for the (A, B, SF, D) dtype combinations it supports (`GemmSm100.is_valid_dtypes_and_scale_factor_vec_size`, asserted in its blockscaled setup path; different SM versions support different mx dtypes). SM100's matrix admits **mixed fp8 pairs (e4m3 x e5m2, both orders)**: the DSL's `MmaMXF8F6F4Op` takes independent a/b dtypes, and instruction-K is kind-derived (mxf4/mxf4nvf4 => 64 elements, mxf8f6f4 => 32), not element-width-derived. **Mixed pairs involving fp4/fp6 run via the TMA-unpack path** (section 6): packed gmem + `internal_type=Uint8` + byte-domain SMEM; the `a/b_mma_dtype` split through both compile paths carries the packed-fp6 boundary dtype. `validate_blockscaled_sf` checks per-operand dtypes and cross-checks logical K via the formats' `logical_k` mapping - packings may differ. |
+| D11 | **A and B carry independent formats end-to-end** (`bs_format_a` / `bs_format_b` through every layer, including the op schemas). Pair *legality* is hardware fact, owned by `mma_kind_for_pair` in `operand.py`, which returns `"mxf8f6f4"` for every kernel-ready non-nvfp4, non-both-mxfp4 pair (PTX: `mxf4nvf4` and `mxf4` need matching element types; `mxf8f6f4` mixes fp8/fp6/fp4 freely, with sub-byte operands TMA-unpacked from packed gmem into padded SMEM groups). Pair *implementation* is enforced **per-architecture**: each `gemm_smXXX` kernel class owns the asserts for the (A, B, SF, D) dtype combinations it supports (`GemmSm100.is_valid_dtypes_and_scale_factor_vec_size`, asserted in its blockscaled setup path; different SM versions support different mx dtypes). SM100's matrix admits **mixed fp8 pairs (e4m3 x e5m2, both orders)**: the DSL's `MmaMXF8F6F4Op` takes independent a/b dtypes, and instruction-K is kind-derived (mxf4/mxf4nvf4 => 64 elements, mxf8f6f4 => 32), not element-width-derived. **Mixed pairs involving fp4/fp6 run via the TMA-unpack path** (section 6): packed gmem + `internal_type=Uint8` + byte-domain SMEM; the `a/b_mma_dtype` split through both compile paths carries the packed-fp6 boundary dtype. `validate_blockscaled_sf` checks per-operand dtypes and cross-checks logical K via the formats' `logical_k` mapping - packings may differ. |
 | D12 | **Blockscaled output D is a first-class API**: `out_dtype: torch.dtype \| BlockScaledFormat \| str` on `gemm`/`gemm_add`/`gemm_act(+postact_dtype)`; the op-schema plumbing is `SFD` (mutated) + `bs_format_d`, completing the (a, b, d) format triple. See section 7. |
 
 ### Rejected alternatives
@@ -60,7 +60,6 @@ constraints anchor the rationale where noted.
 - **Byte-container gmem formats for new GEMMs** (one uint8 byte per fp4/fp6
   element): rejected because TMA unpack consumes packed gmem directly (section 6), so
   byte containers would only double (fp4) or inflate by 4/3 (fp6) the gmem traffic.
-  Only `mxfp4_byte` remains registered for host-side conversion via `to_packed()`.
 
 ### Out of scope
 
@@ -86,11 +85,11 @@ class BlockScaledFormat:
     qdata_dtype: torch.dtype     # e4m3 | e5m2 | float4_e2m1fn_x2 | uint8
     cutlass_dtype_name: str      # CuTe-DSL MMA element type (may differ from storage: fp6)
     elem_bits: int               # 8 | 4 | 6
-    elems_per_container: int     # legacy positional contract; 2 for fp4x2, else 1
+    elems_per_container: int     # 2 for fp4x2, else 1
     scale_dtype: torch.dtype     # float8_e8m0fnu | float8_e4m3fn
     sf_vec_size: int             # 32 | 16 (also the min logical-K divisibility)
     has_per_tensor_scale: bool   # nvfp4 only
-    storage_layout: str | None   # "packed_lsb_v1" for *_packed fp6; None is legacy
+    storage_layout: str | None   # "packed_lsb_v1" for *_packed fp6; None for fp4x2 and fp8
 ```
 
 - Hashable/picklable -> usable as dynamo guard ctx and kernel-cache key material; only
@@ -98,11 +97,10 @@ class BlockScaledFormat:
 - `logical_k(storage_k)` / `storage_k(logical_k)` map between the logical element
   extent and the storage extent. Container layouts use `elems_per_container`; the
   versioned packed-fp6 layout uses the 4-elements-per-3-bytes bit ratio that an integer
-  field cannot express. `is_packed` and `is_byte_container` distinguish those paths.
+  field cannot express. `is_packed` is true for both fp4 and fp6.
   `to_cutlass_dtype()` (lazy
   cutlass import: `Float8E4M3FN`, `Float8E5M2`, `Float4E2M1FN`, `Float6E2M3FN`,
-  `Float6E3M2FN`); `from_name`, `from_cutlass_dtypes`. Dtype-triple lookup filters
-  byte containers and therefore resolves fp6 to the explicit packed descriptor.
+  `Float6E3M2FN`); `from_name`, `from_cutlass_dtypes`.
 - Kernel support is NOT a registry property: descriptors are registered and
   constructible (checkpoints, round-trips) independently of any kernel, and whether a
   GEMM can execute a given (A, B, D) dtype combination is asserted per-architecture
@@ -110,14 +108,8 @@ class BlockScaledFormat:
   kind::mxf8f6f4 - see section 6).
 - E5M2: `quantize` encodes via `to_mx(..., elem_dtype=torch.float8_e5m2)`
   (fp8_max 57344, max_pow2 15); `from_parts` also works for pre-quantized data.
-- **Migrating MXFP6 from quack-kernels 0.6.2–0.6.5:** `mxfp6_e2m3`, `mxfp6_e3m2`
-  and their `_byte` aliases are retired, not aliases for packed data. Use
-  `MXFP6_E2M3_PACKED` / `MXFP6_E3M2_PACKED` and `to_mxfp6_e2m3_packed` /
-  `to_mxfp6_e3m2_packed`. Already packed checkpoints need no changes.
-  Load byte-format operands with 0.6.5, call `op.to_packed()` and re-save the result.
-  For raw uint8 codes, use `quack.blockscaled.quantize.pack_uint6` with K last
-  (transpose before and after for K-first); keep the scales unchanged. Never
-  relabel bytes: 96 byte codes would be misread as 128 packed values.
+- Raw FP6 codes can be packed with `quack.blockscaled.quantize.pack_uint6` along K.
+  Never relabel unpacked bytes: 96 byte codes would be misread as 128 packed values.
 
 ```python
 @dataclass(frozen=True, eq=False)        # plain container, not a Tensor
@@ -377,7 +369,7 @@ shape or smoke checks alone.
   at dequantize); `.mT`/`.T`/`transpose` round-trips with the SAME scale object; loud
   TypeError from torch ops; repr; deepcopy; save/`load(weights_only=True)`; pytree
   round-trip (orientation flag included), including JSON TreeSpec serialization for
-  custom and legacy formats; rejection guards at the non-blockscaled entry points.
+  custom and registered formats; rejection guards at the non-blockscaled entry points.
 - Interface (`tests/test_gemm_blockscaled.py`): the dtype matrix runs on
   containers (the only operand form); a negative test pins the tuple/list
   `TypeError` (removal regression); regression tests encoding the failure modes the

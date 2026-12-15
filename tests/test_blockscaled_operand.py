@@ -15,7 +15,6 @@ import torch
 from quack.blockscaled.operand import (
     BLOCKSCALED_FORMAT_REGISTRY,
     MXFP4,
-    MXFP4_BYTE,
     MXFP6_E2M3_PACKED,
     MXFP6_E3M2_PACKED,
     MXFP8_E4M3,
@@ -45,13 +44,10 @@ def _quantize(fmt, m=256, k=256, batched=False, seed=0):
 
 
 def test_format_registry_and_legacy_names():
-    import quack.blockscaled as blockscaled
-
     assert BlockScaledFormat.from_name("mxfp8") is MXFP8_E4M3  # legacy short name
     assert BlockScaledFormat.from_name("nvfp4") is NVFP4
+    assert BlockScaledFormat.from_name("mxfp4") is MXFP4
     assert BlockScaledFormat.from_name("mxfp6_e2m3_packed") is MXFP6_E2M3_PACKED
-    assert blockscaled.MXFP4_BYTE is MXFP4_BYTE
-    assert blockscaled.to_mxfp4_byte is not None
     with pytest.raises(ValueError, match="unknown blockscaled format"):
         BlockScaledFormat.from_name("fp8")
     for fmt in BLOCKSCALED_FORMAT_REGISTRY.values():
@@ -67,8 +63,6 @@ def test_format_k_mapping():
     assert NVFP4.storage_k(384) == 192
     for fmt in (MXFP6_E2M3_PACKED, MXFP6_E3M2_PACKED):
         assert fmt.storage_k(384) == 288 and fmt.logical_k(288) == 384
-    assert not MXFP4_BYTE.is_packed and MXFP4_BYTE.is_byte_container
-    assert MXFP4_BYTE.storage_k(384) == 384 and MXFP4_BYTE.logical_k(384) == 384
     # non-whole mappings are loud errors (fp6 rows are whole 3-byte groups)
     with pytest.raises(ValueError, match="whole storage"):
         MXFP6_E2M3_PACKED.storage_k(30)  # 180 bits: not whole bytes
@@ -79,11 +73,10 @@ def test_format_k_mapping():
 def test_format_legacy_positional_order_and_validation():
     """The public constructor keeps the origin/main positional field order."""
     fmt = BlockScaledFormat(
-        "legacy_fp4", torch.uint8, "Float4E2M1FN", 4, 1, torch.float8_e8m0fnu, 32
+        "custom_fp4", torch.float4_e2m1fn_x2, "Float4E2M1FN", 4, 2, torch.float8_e8m0fnu, 32
     )
-    assert fmt.elems_per_container == 1
+    assert fmt.elems_per_container == 2 and fmt.is_packed
     assert fmt.scale_dtype == torch.float8_e8m0fnu and fmt.sf_vec_size == 32
-    assert fmt.storage_layout is None and fmt.is_byte_container
     # A call written against the short-lived signature without
     # elems_per_container must fail, not silently shift all later fields.
     with pytest.raises(TypeError, match="elems_per_container"):
@@ -227,7 +220,6 @@ def test_fp6_byte_code_migration(fmt, values, codes):
     migrated = BlockScaledOperand.from_parts(pack_uint6(raw), packed.scale, fmt)
     assert torch.equal(migrated.qdata, packed.qdata)
     assert torch.equal(migrated.dequantize(torch.float32), x)
-    assert packed.to_packed() is packed
     for name in (fmt.name.removesuffix("_packed"), fmt.name.replace("_packed", "_byte")):
         assert name not in BLOCKSCALED_FORMAT_REGISTRY and name not in QUANTIZERS
         assert not hasattr(blockscaled, name.upper())
@@ -273,34 +265,22 @@ def test_packed_fp6_quantize_roundtrip(fmt_name, max_tol, norm_tol):
     assert torch.equal(t.mT.dequantize(torch.float32), dq.mT)
 
 
-def test_fp4_byte_container_compatibility_roundtrip_and_gemm_rejection():
-    from quack.blockscaled.operand import mma_kind_for_pair
+def test_mxfp4_packed_codes():
+    from quack.blockscaled.quantize import dequant_operand
 
-    m, k = 7, 96
-    torch.manual_seed(0)
-    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * k**-0.5
-    t = BlockScaledOperand.quantize(x, MXFP4_BYTE)
-    assert t.qdata.dtype == torch.uint8 and t.qdata.shape == (m, k)
-    assert t.shape == (m, k) and t.quant_dim == -1
-    dq = t.dequantize(torch.float32)
-    rel = ((dq - x.float()).abs().max() / x.float().abs().max()).item()
-    assert rel < 0.6
-    packed = t.to_packed()
-    assert packed.format is MXFP4 and packed.shape == t.shape
-    assert packed.qdata.shape[-1] == MXFP4.storage_k(k)
-    assert torch.equal(packed.dequantize(torch.float32), dq)
-    with pytest.raises(ValueError, match="byte-per-element.*host-side compatibility"):
-        mma_kind_for_pair(t.format, MXFP8_E4M3)
+    # Unit scale, low nibble first: E2M1 codes 2, 10, 6, 15.
+    x = torch.tensor([[1.0, -1.0, 4.0, -6.0] * 8], device="cuda")
+    packed = BlockScaledOperand.quantize(x, MXFP4)
+    assert packed.qdata.view(torch.uint8).tolist() == [[0xA2, 0xF6] * 8]
+    assert torch.equal(packed.dequantize(torch.float32), x)
 
-
-def test_to_packed_rejects_custom_recipe():
-    from dataclasses import replace
-
-    _, byte = _quantize(MXFP4_BYTE, m=7, k=128)
-    custom_vec64 = replace(MXFP4_BYTE, name="customer_fp4_vec64", sf_vec_size=64)
-    custom = BlockScaledOperand.from_parts(byte.qdata, byte.scale, custom_vec64)
-    with pytest.raises(ValueError, match="recipe.*does not match"):
-        custom.to_packed()
+    raw = torch.tensor([[2, 10, 6, 15] * 8], device="cuda", dtype=torch.uint8)
+    with pytest.raises(ValueError, match="unknown blockscaled format"):
+        BlockScaledOperand.from_parts(raw, packed.scale, "mxfp4_byte")
+    with pytest.raises(TypeError, match="float4_e2m1fn_x2"):
+        BlockScaledOperand.from_parts(raw, packed.scale, MXFP4)
+    with pytest.raises(ValueError, match="packed-fp6"):
+        dequant_operand(raw, MXFP4)
 
 
 def test_e5m2_from_parts_and_quantizer():
@@ -431,7 +411,7 @@ def test_removed_fp6_serialization(fmt):
     name = fmt.name.removesuffix("_packed")
     ctx["format"].update(name=name, storage_layout=None)
     for old_ctx in (ctx, (name, packed.orig_dtype, packed.quant_dim)):
-        with pytest.raises(ValueError, match="to_packed"):
+        with pytest.raises(ValueError, match=f"removed; use {fmt.name}"):
             _unflatten(children, old_ctx)
 
     # Reproduce a released descriptor, bypassing today's constructor validation.
@@ -444,21 +424,14 @@ def test_removed_fp6_serialization(fmt):
         torch.load(buf, weights_only=True)
 
 
-def test_feature_head_fp4_pickle_migration():
-    feature_fp4 = object.__new__(BlockScaledFormat)
-    feature_fp4.__setstate__(
-        {
-            "name": "mxfp4",
-            "qdata_dtype": torch.float4_e2m1fn_x2,
-            "cutlass_dtype_name": "Float4E2M1FN",
-            "elem_bits": 4,
-            "scale_dtype": torch.float8_e8m0fnu,
-            "sf_vec_size": 32,
-            "has_per_tensor_scale": False,
-        }
-    )
-    assert feature_fp4 == MXFP4
-    assert feature_fp4.elems_per_container == 2 and feature_fp4.storage_layout is None
+def test_reject_unpacked_fp4_pickle():
+    old = object.__new__(BlockScaledFormat)
+    vars(old).update(vars(MXFP4), name="mxfp4_byte", qdata_dtype=torch.uint8, elems_per_container=1)
+    buf = io.BytesIO()
+    torch.save(old, buf)
+    buf.seek(0)
+    with pytest.raises(ValueError, match="FP4 requires packed"):
+        torch.load(buf, weights_only=True)
 
 
 def test_pytree_roundtrip():
@@ -483,7 +456,7 @@ def test_pytree_roundtrip():
     assert rt6.shape == t6.shape
 
 
-def test_pytree_treespec_json_roundtrip_preserves_custom_and_legacy_formats():
+def test_pytree_treespec_json_roundtrip_preserves_custom_and_registered_formats():
     import json
 
     import torch.utils._pytree as pytree
@@ -501,7 +474,7 @@ def test_pytree_treespec_json_roundtrip_preserves_custom_and_legacy_formats():
     )
     custom = BlockScaledOperand.from_parts(packed.qdata, packed.scale, custom_fmt)
 
-    for op in (custom, BlockScaledOperand.quantize(packed.dequantize(), MXFP4_BYTE)):
+    for op in (custom, BlockScaledOperand.quantize(packed.dequantize(), MXFP4)):
         leaves, spec = pytree.tree_flatten(op)
         dumped = pytree.treespec_dumps(spec)
         json.loads(dumped)  # the entire context must be JSON-safe
@@ -530,8 +503,6 @@ def test_mma_kind_for_pair():
     assert mma_kind_for_pair(MXFP4, MXFP8_E4M3) == "mxf8f6f4"
     assert mma_kind_for_pair(MXFP8_E5M2, MXFP4) == "mxf8f6f4"
     assert mma_kind_for_pair(MXFP4, MXFP6_E2M3_PACKED) == "mxf8f6f4"
-    with pytest.raises(ValueError, match="byte-per-element"):
-        mma_kind_for_pair(MXFP4_BYTE, MXFP8_E4M3)
     # nvfp4 pairs only with itself (e4m3 scales / vec 16 are per-kind)
     with pytest.raises(ValueError, match="mxf4nvf4"):
         mma_kind_for_pair(NVFP4, MXFP8_E4M3)

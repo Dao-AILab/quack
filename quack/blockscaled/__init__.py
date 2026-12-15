@@ -17,7 +17,6 @@ rejected with a TypeError). Design doc: ``AI/blockscaled_api.md``.
 from quack.blockscaled.operand import (  # noqa: F401
     BLOCKSCALED_FORMAT_REGISTRY,
     MXFP4,
-    MXFP4_BYTE,
     MXFP6_E2M3_PACKED,
     MXFP6_E3M2_PACKED,
     MXFP8_E4M3,
@@ -35,8 +34,6 @@ from quack.blockscaled.quantize import (  # noqa: F401
     to_mx_dim0,
     to_mx_dim0_compiled,
     to_mxfp4,
-    to_mxfp4_byte,
-    to_mxfp4_byte_compiled,
     to_mxfp4_compiled,
     to_mxfp6_e2m3_packed,
     to_mxfp6_e2m3_packed_compiled,

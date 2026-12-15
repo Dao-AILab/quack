@@ -3718,10 +3718,6 @@ class GemmSm100(GemmTmaBase):
             return can_implement
         # Blockscaled: everything derives from the format descriptors.
         fmt_a, fmt_b = a_dtype, b_dtype
-        # Deprecated byte-container sub-byte formats are host-side migration
-        # inputs only; actual dispatch rejects them before kernel selection.
-        if fmt_a.is_byte_container or fmt_b.is_byte_container:
-            return False
         # tcgen05 blockscaled MMA accumulates in f32 only.
         if acc_dtype is not Float32:
             return False
