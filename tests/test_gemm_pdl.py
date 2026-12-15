@@ -19,8 +19,9 @@ from cutlass import Float32, Int32, Int64
 from cutlass._mlir.dialects import nvvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from quack.epilogue.library import linear
+from quack.gemm_config import GemmConfig
 from quack.compile_utils import make_fake_tensor as fake_tensor
-from quack.gemm import gemm
 
 requires_sm90_plus = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
@@ -197,19 +198,14 @@ def test_pdl_varlen_m(dynamic, pingpong):
         s, e = new_cu[g], new_cu[g + 1]
         ref[s:e] = A[s:e].float() @ B[g].float().T
 
-    cfg = dict(
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        persistent=True,
-        is_dynamic_persistent=dynamic,
-        pingpong=pingpong,
-        cu_seqlens_m=cu,
+    cfg = GemmConfig(
+        tile_m=128, tile_n=128, cluster_m=1, pingpong=pingpong, is_dynamic_persistent=dynamic
     )
+    inputs = dict(out={"D": D}, cu_seqlens_m=cu)
+    plan = linear.plan(A, B.mT, config=cfg, **inputs)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     cu.copy_(cu_new)
-    gemm(A, B, D, None, None, **cfg)
+    plan.run(A, B.mT, **inputs)
     torch.cuda.synchronize()
     p1(cu, cu_new, Int64(0), stream)
     torch.cuda.synchronize()
@@ -221,7 +217,7 @@ def test_pdl_varlen_m(dynamic, pingpong):
         D.fill_(float("nan"))
         torch.cuda.synchronize()
         p1(cu, cu_new, Int64(SPIN_CYCLES), stream)
-        gemm(A, B, D, None, None, **cfg)
+        plan.run(A, B.mT, **inputs)
         torch.cuda.synchronize()
         assert (D.float() - ref).nan_to_num(nan=float("inf")).abs().max().item() < tol
 
@@ -255,21 +251,20 @@ def test_pdl_varlen_m_gather_a(use_tma_gather):
         s, e = new_cu[g], new_cu[g + 1]
         ref[s:e] = A_ref[s:e].float() @ B[g].float().T
 
-    cfg = dict(
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        persistent=True,
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        pingpong=False,
         is_dynamic_persistent=False,
-        cu_seqlens_m=cu,
-        A_idx=idx,
         use_tma_gather=use_tma_gather,
     )
+    inputs = dict(out={"D": D}, cu_seqlens_m=cu, A_idx=idx)
+    plan = linear.plan(A_src, B.mT, config=cfg, **inputs)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     cu.copy_(cu_new)
     idx.copy_(idx_new)
-    gemm(A_src, B, D, None, None, **cfg)
+    plan.run(A_src, B.mT, **inputs)
     torch.cuda.synchronize()
     p2(cu, cu_new, idx, idx_new, Int64(0), stream)
     torch.cuda.synchronize()
@@ -282,7 +277,7 @@ def test_pdl_varlen_m_gather_a(use_tma_gather):
         D.fill_(float("nan"))
         torch.cuda.synchronize()
         p2(cu, cu_new, idx, idx_new, Int64(SPIN_CYCLES), stream)
-        gemm(A_src, B, D, None, None, **cfg)
+        plan.run(A_src, B.mT, **inputs)
         torch.cuda.synchronize()
         assert (D.float() - ref).nan_to_num(nan=float("inf")).abs().max().item() < tol
 
@@ -315,19 +310,14 @@ def test_pdl_varlen_k(dynamic, pingpong):
         s, e = new_cu[g], new_cu[g + 1]
         ref[g] = A[:, s:e].float() @ B[:, s:e].float().T
 
-    cfg = dict(
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        persistent=True,
-        is_dynamic_persistent=dynamic,
-        pingpong=pingpong,
-        cu_seqlens_k=cu,
+    cfg = GemmConfig(
+        tile_m=128, tile_n=128, cluster_m=1, pingpong=pingpong, is_dynamic_persistent=dynamic
     )
+    inputs = dict(out={"D": D}, cu_seqlens_k=cu)
+    plan = linear.plan(A, B.mT, config=cfg, **inputs)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     cu.copy_(cu_new)
-    gemm(A, B, D, None, None, **cfg)
+    plan.run(A, B.mT, **inputs)
     torch.cuda.synchronize()
     p1(cu, cu_new, Int64(0), stream)
     torch.cuda.synchronize()
@@ -339,7 +329,7 @@ def test_pdl_varlen_k(dynamic, pingpong):
         D.fill_(float("nan"))
         torch.cuda.synchronize()
         p1(cu, cu_new, Int64(SPIN_CYCLES), stream)
-        gemm(A, B, D, None, None, **cfg)
+        plan.run(A, B.mT, **inputs)
         torch.cuda.synchronize()
         assert (D.float() - ref).nan_to_num(nan=float("inf")).abs().max().item() < tol
 
@@ -359,16 +349,20 @@ def test_pdl_dense_k_zero_war(persistent):
     D = torch.full((1, 128, 128), 7.0, device=dev, dtype=torch.float32)
     obs = torch.zeros(1, device=dev, dtype=torch.float32)
 
-    cfg = dict(
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        persistent=persistent,
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=1,
+        pingpong=False,
         is_dynamic_persistent=False,
+        persistent=persistent,
     )
+    inputs = dict(
+        out={"D": D},
+    )
+    plan = linear.plan(A, B.mT, config=cfg, **inputs)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    gemm(A, B, D, None, None, **cfg)
+    plan.run(A, B.mT, **inputs)
     torch.cuda.synchronize()
     p_read(D.view(-1), obs, Int64(0), stream)
     torch.cuda.synchronize()
@@ -378,7 +372,7 @@ def test_pdl_dense_k_zero_war(persistent):
         obs.fill_(-1.0)
         torch.cuda.synchronize()
         p_read(D.view(-1), obs, Int64(SPIN_CYCLES), stream)
-        gemm(A, B, D, None, None, **cfg)
+        plan.run(A, B.mT, **inputs)
         torch.cuda.synchronize()
         assert obs.item() == 7.0, f"K=0 GEMM overwrote D before predecessor read it: {obs.item()}"
         assert torch.equal(D, torch.zeros_like(D))
@@ -393,7 +387,6 @@ def test_pdl_dropout_aux_raw():
         pytest.skip("dropout A-transform is SM90/SM120 only")
 
     from quack.epilogue.library import identity_epi
-    from quack.gemm_config import GemmConfig
     from quack.operand_transform import dropout_a
 
     _, _, _, p_i64 = _producers()
@@ -463,17 +456,13 @@ def test_pdl_batch_idx_permute(dynamic):
     perm = perm_new.clone()
 
     ref = torch.stack([A[g].float() @ B[g].float().T for g in range(L)])
-    cfg = dict(
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        persistent=True,
-        is_dynamic_persistent=dynamic,
-        batch_idx_permute=perm,
+    cfg = GemmConfig(
+        tile_m=128, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=dynamic
     )
+    inputs = dict(out={"D": D}, batch_idx_permute=perm)
+    plan = linear.plan(A, B.mT, config=cfg, **inputs)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    gemm(A, B, D, None, None, **cfg)
+    plan.run(A, B.mT, **inputs)
     torch.cuda.synchronize()
     p1(perm, perm_new, Int64(0), stream)
     torch.cuda.synchronize()
@@ -485,7 +474,7 @@ def test_pdl_batch_idx_permute(dynamic):
         D.fill_(float("nan"))
         torch.cuda.synchronize()
         p1(perm, perm_new, Int64(SPIN_CYCLES), stream)
-        gemm(A, B, D, None, None, **cfg)
+        plan.run(A, B.mT, **inputs)
         torch.cuda.synchronize()
         assert (D.float() - ref).nan_to_num(nan=float("inf")).abs().max().item() < tol
 
@@ -543,18 +532,14 @@ def test_pdl_sm100_2cta_cluster_varlen_m():
         s, e = new_cu[g], new_cu[g + 1]
         ref[s:e] = A[s:e].float() @ B[g].float().T
 
-    cfg = dict(
-        tile_M=256,
-        tile_N=256,
-        cluster_M=2,
-        cluster_N=1,
-        persistent=True,
-        is_dynamic_persistent=True,
-        cu_seqlens_m=cu,
+    cfg = GemmConfig(
+        tile_m=256, tile_n=256, cluster_m=2, pingpong=False, is_dynamic_persistent=True
     )
+    inputs = dict(out={"D": D}, cu_seqlens_m=cu)
+    plan = linear.plan(A, B.mT, config=cfg, **inputs)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     cu.copy_(cu_new)
-    gemm(A, B, D, None, None, **cfg)
+    plan.run(A, B.mT, **inputs)
     torch.cuda.synchronize()
     p1(cu, cu_new, Int64(0), stream)
     torch.cuda.synchronize()
@@ -566,7 +551,7 @@ def test_pdl_sm100_2cta_cluster_varlen_m():
         D.fill_(float("nan"))
         torch.cuda.synchronize()
         p1(cu, cu_new, Int64(SPIN_CYCLES), stream)
-        gemm(A, B, D, None, None, **cfg)
+        plan.run(A, B.mT, **inputs)
         torch.cuda.synchronize()
         assert (D.float() - ref).nan_to_num(nan=float("inf")).abs().max().item() < tol
 
@@ -596,19 +581,15 @@ def test_pdl_sm90_dynamic_semaphore_varlen_m():
         s, e = new_cu[g], new_cu[g + 1]
         ref[s:e] = A[s:e].float() @ B[g].float().T
 
-    cfg = dict(
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        persistent=True,
-        is_dynamic_persistent=True,
-        cu_seqlens_m=cu,
+    cfg = GemmConfig(
+        tile_m=128, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=True
     )
+    inputs = dict(out={"D": D}, cu_seqlens_m=cu)
+    plan = linear.plan(A, B.mT, config=cfg, **inputs)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     cu.copy_(cu_new)
     sem.zero_()
-    gemm(A, B, D, None, sem, **cfg)
+    plan.run(A, B.mT, tile_count_semaphore=sem, **inputs)
     torch.cuda.synchronize()
     p1(cu, cu_new, Int64(0), stream)
     torch.cuda.synchronize()
@@ -621,7 +602,7 @@ def test_pdl_sm90_dynamic_semaphore_varlen_m():
         D.fill_(float("nan"))
         torch.cuda.synchronize()
         p1(cu, cu_new, Int64(SPIN_CYCLES), stream)
-        gemm(A, B, D, None, sem, **cfg)
+        plan.run(A, B.mT, tile_count_semaphore=sem, **inputs)
         torch.cuda.synchronize()
         assert (D.float() - ref).nan_to_num(nan=float("inf")).abs().max().item() < tol
 
@@ -648,18 +629,13 @@ def test_pdl_device_scalar_alpha(pingpong):
     alpha = alpha_new.clone()
 
     ref = 3.0 * (A[0].float() @ B[0].float().T).unsqueeze(0)
-    cfg = dict(
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        persistent=True,
-        is_dynamic_persistent=False,
-        pingpong=pingpong,
-        alpha=alpha,
+    cfg = GemmConfig(
+        tile_m=128, tile_n=128, cluster_m=1, pingpong=pingpong, is_dynamic_persistent=False
     )
+    inputs = dict(out={"D": D}, alpha=alpha)
+    plan = linear.plan(A, B.mT, config=cfg, **inputs)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    gemm(A, B, D, None, None, **cfg)
+    plan.run(A, B.mT, **inputs)
     torch.cuda.synchronize()
     p1(alpha.view(torch.int32), alpha_new.view(torch.int32), Int64(0), stream)
     torch.cuda.synchronize()
@@ -671,6 +647,6 @@ def test_pdl_device_scalar_alpha(pingpong):
         D.fill_(float("nan"))
         torch.cuda.synchronize()
         p1(alpha.view(torch.int32), alpha_new.view(torch.int32), Int64(SPIN_CYCLES), stream)
-        gemm(A, B, D, None, None, **cfg)
+        plan.run(A, B.mT, **inputs)
         torch.cuda.synchronize()
         assert (D.float() - ref).nan_to_num(nan=float("inf")).abs().max().item() < tol

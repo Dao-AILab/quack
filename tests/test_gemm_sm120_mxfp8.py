@@ -24,17 +24,12 @@ so the tests run on SM120 only.
 import pytest
 import torch
 
+from quack.epilogue.library import linear
 from quack.blockscaled.operand import BlockScaledFormat, BlockScaledOperand
 from quack.blockscaled.utils import blockscaled_quantize
 from quack.cute_dsl_utils import get_device_capacity
 from quack.gemm_config import GemmConfig
-from quack.gemm_interface import (
-    _prep_blockscaled,
-    _sf_batch_canonicalize,
-    _unpack_operand,
-    gemm_blockscaled_ref,
-    gemm_tuned,
-)
+from quack.gemm_interface import gemm, gemm_blockscaled_ref
 
 _ARCH = get_device_capacity(torch.device("cuda"))[0] if torch.cuda.is_available() else 0
 # get_device_capacity honors the QUACK_ARCH proxy override, but the blockscaled
@@ -63,27 +58,7 @@ def _quantized_operands(fmt, m, n, k, batched=False, seed=0):
 
 
 def _gemm_with_config(A, B, config=None):
-    """gemm(A, B, tuned=False) with a forced GemmConfig (the public wrapper
-    exposes no config knob)."""
-    opA, opB = _unpack_operand(A), _unpack_operand(B)
-    Ad, Bd = opA.data, opB.data
-    SFA, SFB, bs_format_a, bs_format_b = _prep_blockscaled(opA, opB)
-    SFA, SFB = _sf_batch_canonicalize(SFA, SFB, Ad.ndim == 3)
-    out_shape = (
-        (Ad.shape[0], Bd.shape[-1]) if Ad.ndim == 2 else (Ad.shape[0], Ad.shape[-2], Bd.shape[-1])
-    )
-    out = torch.empty(out_shape, dtype=torch.bfloat16, device=Ad.device)
-    gemm_tuned.fn(
-        Ad,
-        Bd,
-        out,
-        SFA=SFA,
-        SFB=SFB,
-        bs_format_a=bs_format_a,
-        bs_format_b=bs_format_b,
-        config=config,
-    )
-    return out
+    return gemm(A, B, tuned=False, config=config, out_dtype=torch.bfloat16)
 
 
 def _sm120_config(tile_m, tile_n, pingpong=False):
@@ -194,8 +169,8 @@ def test_sm120_dense_fp8_b_n_major_tiles(tile_mn, pingpong):
     config = _sm120_config(*tile_mn, pingpong=pingpong)
     out_kmaj = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
     out_nmaj = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
-    gemm_tuned.fn(A, B_kmaj, out_kmaj, config=config)
-    gemm_tuned.fn(A, B_nmaj, out_nmaj, config=config)
+    gemm(A, B_kmaj, out=out_kmaj, config=config)
+    gemm(A, B_nmaj, out=out_nmaj, config=config)
     ref = A.float() @ W.float().t()
     rel = _rel_err(out_kmaj, ref)
     assert rel < 5e-3, f"tile={tile_mn} pingpong={pingpong}: rel_err={rel}"
@@ -210,25 +185,22 @@ def test_sm120_cluster_rejected(fmt):
     """Clusters other than 1x1 are rejected up front. Before, the multicast loads compiled
     to driver syscalls: correct but pointless for fp8, and a device-side assertion for
     fp4 (emulate_tma: INVALID_DESCRIPTOR_FORMAT)."""
-    from quack.gemm import gemm as gemm_raw
 
     m = n = k = 512
     A = _mixed_operand(fmt, m, k, seed=0)
     W = _mixed_operand(fmt, n, k, seed=1)
     D = torch.empty(1, m, n, device="cuda", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match=r"cluster shape \(1, 1, 1\)"):
-        gemm_raw(
+        linear._gemm(
             A.qdata[None],
-            W.qdata[None],
+            W.qdata[None].mT,
             D,
-            None,
-            None,
-            tile_M=128,
-            tile_N=128,
-            cluster_M=2,
-            cluster_N=1,
+            config=GemmConfig(
+                tile_m=128, tile_n=128, cluster_m=2, pingpong=False, is_dynamic_persistent=False
+            ),
             SFA=A.scale[None],
             SFB=W.scale[None],
             bs_format_a=fmt,
             bs_format_b=fmt,
+            epi_args={},
         )

@@ -15,8 +15,10 @@ import math
 import pytest
 import torch
 
+from quack.epilogue.library import linear
+from quack.gemm_interface import gemm
+from quack.gemm_config import GemmConfig
 from quack.cute_dsl_utils import get_device_capacity
-from quack.gemm import gemm
 
 # QUACK_ARCH-aware, like test_gemm_transform: the fp8 warp-MMA path is
 # sm_89+ mma.sync, so it compiles and runs correctly on the H100 CI proxy
@@ -40,20 +42,18 @@ def _run(m, n, k, dtype, tile_mn, tile_k=None, pingpong=False, split_k=1):
     A = (torch.randn(m, k, device="cuda") / math.sqrt(k)).to(dtype)
     B = (torch.randn(n, k, device="cuda") / math.sqrt(k)).to(dtype)
     D = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
-    # split_k requires batched operands (the raw 2D-unbatched path asserts)
-    batch = lambda t: t.unsqueeze(0) if split_k != 1 else t
     gemm(
-        batch(A),
-        batch(B),
-        batch(D),
-        None,
-        None,
-        tile_mn[0],
-        tile_mn[1],
-        1,
-        1,
-        tile_K=tile_k,
-        pingpong=pingpong,
+        A,
+        B.mT,
+        out=D,
+        config=GemmConfig(
+            tile_m=tile_mn[0],
+            tile_n=tile_mn[1],
+            cluster_m=1,
+            pingpong=pingpong,
+            is_dynamic_persistent=False,
+            tile_k=tile_k,
+        ),
         split_k=split_k,
     )
     torch.cuda.synchronize()
@@ -98,7 +98,14 @@ def test_fp8_long_k_accum_drift():
     A = torch.rand(m, k, device="cuda").mul(0.5).to(torch.float8_e4m3fn)
     B = torch.rand(n, k, device="cuda").mul(0.5).to(torch.float8_e4m3fn)
     D = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
-    gemm(A, B, D, None, None, 128, 128, 1, 1)
+    gemm(
+        A,
+        B.mT,
+        out=D,
+        config=GemmConfig(
+            tile_m=128, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+        ),
+    )
     torch.cuda.synchronize()
     ref = A.float() @ B.float().mT
     rel = ((D.float() - ref) / ref).abs().max().item()
@@ -118,7 +125,14 @@ def test_fp8_mixed_e4m3_e5m2(tile_m):
     A = (torch.randn(m, k, device="cuda") / math.sqrt(k)).to(torch.float8_e4m3fn)
     B = (torch.randn(n, k, device="cuda") / math.sqrt(k)).to(torch.float8_e5m2)
     D = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
-    gemm(A, B, D, None, None, tile_m, 128, 1, 1)
+    gemm(
+        A,
+        B.mT,
+        out=D,
+        config=GemmConfig(
+            tile_m=tile_m, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+        ),
+    )
     torch.cuda.synchronize()
     ref = A.float() @ B.float().mT
     atol = ref.abs().max().item() * 2**-7 + 1e-6
@@ -134,4 +148,17 @@ def test_fp8_cluster_rejected(cluster_mn):
     B = torch.randn(256, 512, device="cuda").to(torch.float8_e4m3fn)
     D = torch.empty(256, 256, dtype=torch.bfloat16, device="cuda")
     with pytest.raises(ValueError, match=r"cluster shape \(1, 1, 1\)"):
-        gemm(A, B, D, None, None, 128, 128, *cluster_mn)
+        linear._gemm(
+            A,
+            B.mT,
+            D,
+            config=GemmConfig(
+                tile_m=128,
+                tile_n=128,
+                cluster_m=cluster_mn[0],
+                cluster_n=cluster_mn[1],
+                pingpong=False,
+                is_dynamic_persistent=False,
+            ),
+            epi_args={},
+        )

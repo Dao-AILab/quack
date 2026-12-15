@@ -7,8 +7,9 @@ import math
 import pytest
 import torch
 
+from quack.epilogue.library import linear
+from quack.gemm_config import GemmConfig
 from quack.cute_dsl_utils import get_device_capacity
-from quack.gemm import gemm as quack_gemm
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or get_device_capacity(torch.device("cuda"))[0] not in (10, 11),
@@ -24,17 +25,18 @@ RTOL = 1e-3
 
 
 def _run_gemm(A, B, D, **kwargs):
-    quack_gemm(
+    linear(
         A,
-        B,
-        D,
-        C=None,
-        tile_count_semaphore=None,
-        tile_M=TILE_M,
-        tile_N=TILE_N,
-        cluster_M=CLUSTER_M,
-        cluster_N=CLUSTER_N,
-        persistent=True,
+        B.mT,
+        out={"D": D},
+        config=GemmConfig(
+            tile_m=TILE_M,
+            tile_n=TILE_N,
+            cluster_m=CLUSTER_M,
+            cluster_n=CLUSTER_N,
+            pingpong=False,
+            is_dynamic_persistent=False,
+        ),
         **kwargs,
     )
 
@@ -69,7 +71,7 @@ def test_gemm_bias(m, k, n):
     B = torch.randn(l, n, k, dtype=DTYPE, device="cuda") / math.sqrt(k)
     bias = torch.randn(l, n, dtype=DTYPE, device="cuda")
     D = torch.empty(l, m, n, dtype=DTYPE, device="cuda")
-    _run_gemm(A, B, D, rowvec_bias=bias)
+    _run_gemm(A, B, D, bias=bias)
     ref = (torch.bmm(A.float(), B.float().mT) + bias.float().unsqueeze(1)).to(DTYPE)
     torch.testing.assert_close(D, ref, atol=ATOL, rtol=RTOL)
 
@@ -87,19 +89,21 @@ def test_gemm_add(k, n):
     C = torch.randn(l, m, n, dtype=DTYPE, device="cuda")
     D = torch.empty(l, m, n, dtype=DTYPE, device="cuda")
     alpha, beta = 0.5, 0.7
-    quack_gemm(
+    linear(
         A,
-        B,
-        D,
-        C=C,
-        tile_count_semaphore=None,
-        tile_M=TILE_M,
-        tile_N=TILE_N,
-        cluster_M=CLUSTER_M,
-        cluster_N=CLUSTER_N,
-        persistent=True,
+        B.mT,
+        out={"D": D},
+        config=GemmConfig(
+            tile_m=TILE_M,
+            tile_n=TILE_N,
+            cluster_m=CLUSTER_M,
+            cluster_n=CLUSTER_N,
+            pingpong=False,
+            is_dynamic_persistent=False,
+        ),
         alpha=alpha,
         beta=beta,
+        c=C,
     )
     ref = (alpha * torch.bmm(A.float(), B.float().mT) + beta * C.float()).to(DTYPE)
     torch.testing.assert_close(D, ref, atol=ATOL, rtol=RTOL)
@@ -158,7 +162,7 @@ def test_gemm_varlen_m_bias(k, n):
     bias = torch.randn(num_groups, n, dtype=DTYPE, device="cuda")
     D = torch.empty(total_m, n, dtype=DTYPE, device="cuda")
 
-    _run_gemm(A, B, D, cu_seqlens_m=cu_seqlens_m, rowvec_bias=bias)
+    _run_gemm(A, B, D, cu_seqlens_m=cu_seqlens_m, bias=bias)
 
     ref_parts = []
     for i in range(num_groups):

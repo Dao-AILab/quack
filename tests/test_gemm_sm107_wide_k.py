@@ -8,13 +8,15 @@ import torch
 
 import cutlass
 
+from quack.epilogue.library import linear
+from quack.gemm_interface import gemm
+from quack.gemm_config import GemmConfig
 from quack.blockscaled.utils import (
     blockscaled_gemm_reference,
     create_blockscaled_operand_tensor,
     create_blockscaled_scale_tensor,
 )
-from quack.gemm import gemm
-from quack.gemm_default_epi import GemmDefaultSm100
+from quack.gemm import GemmDefaultSm100
 from quack.sm100_utils import MmaKind
 
 pytestmark = pytest.mark.skipif(
@@ -85,17 +87,18 @@ def test_blockscaled_wide_k(fmt, k, tile, cluster):
     _, mD = create_blockscaled_operand_tensor(l, m, n, False, cutlass.BFloat16, init="empty")
     sfa_ref, mSFA = create_blockscaled_scale_tensor(l, m, k, sf_vec_size, sf_dtype)
     sfb_ref, mSFB = create_blockscaled_scale_tensor(l, n, k, sf_vec_size, sf_dtype)
-    gemm(
-        mA.permute(2, 0, 1),  # batch-last (mn, k, l) -> (l, mn, k)
-        mB.permute(2, 0, 1),
-        mD.permute(2, 0, 1),
-        None,
-        None,
-        tile[0],
-        tile[1],
-        cluster[0],
-        cluster[1],
-        is_dynamic_persistent=True,
+    linear(
+        mA.permute(2, 0, 1),
+        mB.permute(2, 0, 1).mT,
+        out={"D": mD.permute(2, 0, 1)},
+        config=GemmConfig(
+            tile_m=tile[0],
+            tile_n=tile[1],
+            cluster_m=cluster[0],
+            cluster_n=cluster[1],
+            pingpong=False,
+            is_dynamic_persistent=True,
+        ),
         SFA=mSFA,
         SFB=mSFB,
         bs_format_a=fmt,
@@ -114,7 +117,19 @@ def test_fp8_dense_wide_k(dtype, tile, cluster):
     A = (torch.randn(m, k, device="cuda") / math.sqrt(k)).to(dtype)
     B = (torch.randn(n, k, device="cuda") / math.sqrt(k)).to(dtype)
     D = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
-    gemm(A, B, D, None, None, tile[0], tile[1], cluster[0], cluster[1])
+    gemm(
+        A,
+        B.mT,
+        out=D,
+        config=GemmConfig(
+            tile_m=tile[0],
+            tile_n=tile[1],
+            cluster_m=cluster[0],
+            cluster_n=cluster[1],
+            pingpong=False,
+            is_dynamic_persistent=False,
+        ),
+    )
     torch.cuda.synchronize()
     ref = A.float() @ B.float().mT
     torch.testing.assert_close(D.float(), ref, atol=ref.abs().max().item() * 2**-7, rtol=1e-2)
