@@ -156,13 +156,16 @@ def blockscaled_config_ok(c: GemmConfig, device_capacity: Optional[int] = None) 
     warp MMA)? THE single statement of the constraint set — all autotune and
     fallback paths call this."""
     cap = c.device_capacity if device_capacity is None else device_capacity
+    # Require whole scale atoms; validate_blockscaled_sf checks the actual vector size.
+    min_k = 128 if cap == 12 else 64
+    if c.tile_k is not None and (c.tile_k < min_k or c.tile_k % 64):
+        return False
     if cap == 12:
-        # SM120 warp-MMA blockscaled (MXFP8): the SF smem layouts and fragment
-        # partition helpers are whole-128-tile granular, and SM120 has no TMA multicast.
+        # SM120 warp-MMA blockscaled: SF smem/partition helpers are whole-128-tile
+        # granular, SM120 has no TMA multicast, and the mainloop requires >= 2
+        # k-blocks per tile (tile_k >= 128 for inst_K=64 FP4 and 4*32=128 MX).
         return (
-            not c.swap_ab  # blockscaled swap_ab is untested on SM120
-            and c.tile_k is None  # tile_k is derived from the SF atom column
-            and c.tile_m in (128, 256)
+            c.tile_m in (128, 256)
             and c.tile_n in (128, 256)
             and c.cluster_m == 1
             and c.cluster_n == 1
@@ -170,7 +173,6 @@ def blockscaled_config_ok(c: GemmConfig, device_capacity: Optional[int] = None) 
         )
     return (
         cap in (10, 11)
-        and c.tile_k is None  # tile_k is derived from the MMA instruction
         and c.tile_m in (128, 256)
         and (c.tile_m != 256 or c.cluster_m % 2 == 0)
         # SF tmem datapath is 64-N granular; tcgen05 MMA N is capped at 256

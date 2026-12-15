@@ -874,8 +874,6 @@ class EpiMod(GemmMod):
 
             if varlen_m or gather_A:
                 raise ValueError("swap_ab does not support varlen_m or gather_A")
-            if blockscaled and (varlen_k or get_device_capacity(A.device)[0] not in (10, 11)):
-                raise ValueError("blockscaled swap_ab requires non-varlen_k SM100/SM110 GEMM")
             if self.mode != "element" or active_sink_names_pre or self.prepass is not None:
                 raise ValueError(
                     "swap_ab supports prepass-less element-mode sink-less epilogues only"
@@ -973,11 +971,8 @@ class EpiMod(GemmMod):
                 else 1
             )
             _require_shape("batch_idx_permute", batch_idx_permute, (batch,))
-        if blockscaled:
-            if gather_A:
-                raise ValueError("blockscaled GEMM does not support gather_A yet")
-            if tile_K is not None:
-                raise ValueError("blockscaled GEMM derives tile_K from the MMA instruction")
+        if blockscaled and gather_A:
+            raise ValueError("blockscaled GEMM does not support gather_A yet")
         if varlen_m:
             num_seqs = cu_seqlens_m.shape[0] - 1
             if B.ndim != 3 or B.shape[0] != num_seqs:
@@ -1268,6 +1263,7 @@ class EpiMod(GemmMod):
                 b_kn=True,
                 fmt_a=fmt_a,
                 fmt_b=fmt_b,
+                tile_k=tile_K,
             )
             if swap_ab:
                 a_mma_dtype, b_mma_dtype = b_mma_dtype, a_mma_dtype

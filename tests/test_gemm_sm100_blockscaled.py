@@ -991,19 +991,27 @@ def test_config_valid_blockscaled_swap_ab(monkeypatch):
     )
     assert config_valid(cfg, device_capacity=10, blockscaled=True)
     assert config_valid(cfg, device_capacity=11, blockscaled=True)
-    # SM120 accepts (128, 128) 1x1 blockscaled without swap_ab, but rejects swap_ab.
+    # SM120 accepts (128, 128) 1x1 blockscaled both with and without swap_ab.
     sm120_base = dict(
         tile_m=128, tile_n=128, cluster_m=1, cluster_n=1, pingpong=True, device_capacity=12
     )
     assert config_valid(
         GemmConfig(swap_ab=False, **sm120_base), device_capacity=12, blockscaled=True
     )
-    assert not config_valid(
+    assert config_valid(
         GemmConfig(swap_ab=True, **sm120_base), device_capacity=12, blockscaled=True
     )
-    # Exclusions: varlen_m/varlen_k, packed FP4 output, SFD, non-element/sink epilogue mods.
+    # Custom tile_K multiples of 64 are accepted; non-multiples are rejected.
+    assert config_valid(
+        GemmConfig(tile_k=256, swap_ab=False, **sm120_base), device_capacity=12, blockscaled=True
+    )
+    assert not config_valid(
+        GemmConfig(tile_k=96, swap_ab=False, **sm120_base), device_capacity=12, blockscaled=True
+    )
+    # varlen_k is symmetric in A/B and SFA/SFB so blockscaled swap_ab is allowed;
+    # varlen_m, packed FP4 output, SFD, and non-element/sink epilogue mods stay excluded.
+    assert config_valid(cfg, device_capacity=10, blockscaled=True, varlen_k=True)
     assert not config_valid(cfg, device_capacity=10, blockscaled=True, varlen_m=True)
-    assert not config_valid(cfg, device_capacity=10, blockscaled=True, varlen_k=True)
     assert not config_valid(cfg, device_capacity=10, blockscaled=True, packed_out=True)
     assert not config_valid(cfg, device_capacity=10, blockscaled=False, packed_out=True)
     assert not config_valid(cfg, device_capacity=10, blockscaled=True, sfd=True)

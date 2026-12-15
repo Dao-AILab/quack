@@ -81,6 +81,7 @@ def validate_blockscaled_sf(
     *,
     fmt_a,
     fmt_b,
+    tile_k=None,
 ):
     """Validate blockscaled scale factors against kernel-layout operands.
 
@@ -145,6 +146,11 @@ def validate_blockscaled_sf(
         f"B dtype mismatch: {B.dtype} vs {fmt_b.name} qdata {fmt_b.qdata_dtype}"
     )
     sf_vec_size = fmt_a.sf_vec_size
+    if tile_k is not None and (tile_k <= 0 or tile_k % (4 * sf_vec_size)):
+        raise ValueError(
+            f"Blockscaled tile_K ({tile_k}) must be a positive multiple of "
+            f"4 * sf_vec_size ({4 * sf_vec_size})"
+        )
     sf_dtype = torch2cute_dtype_map[fmt_a.scale_dtype]
     # Operand shapes carry the storage K extent (fp4x2: K/2; packed fp6: 3K/4
     # bytes) while dlpack presents the logical extent to the kernel, so validate

@@ -750,10 +750,7 @@ class GemmSm100(GemmTmaBase):
             cute.zipped_divide(cute.make_layout(self.cta_tile_shape_mnk[:2]), self.epi_tile),
             mode=[1],
         )
-        if const_expr(self.overlap_accum_sf):
-            # Early release assumes one full-M subtile sweeping contiguous N columns left-to-right.
-            assert cute.size(self.epi_tile[0]) == self.cta_tile_shape_mnk[0]
-            assert self.epi_tile[1].stride == 1
+        if const_expr(self.blockscaled):
             tmem_null = cute.make_ptr(self.sf_dtype, 0, cutlass.AddressSpace.tmem)
             sfa_tmem_layout, sfb_tmem_layout = self._make_sf_tmem_layouts(
                 self.tiled_mma, self.sfa_smem_layout_staged, self.sfb_smem_layout_staged
@@ -761,11 +758,27 @@ class GemmSm100(GemmTmaBase):
             num_sf_tmem_cols = tcgen05.find_tmem_tensor_col_offset(
                 cute.make_tensor(tmem_null, sfa_tmem_layout)
             ) + tcgen05.find_tmem_tensor_col_offset(cute.make_tensor(tmem_null, sfb_tmem_layout))
-            # Release acc_pipeline once the epilogue has read past the SF columns.
-            self.acc_release_epi_idx = (
-                cute.ceil_div(num_sf_tmem_cols, cute.size(self.epi_tile[1])) - 1
-            )
-            assert 0 <= self.acc_release_epi_idx < epi_tile_num
+            if const_expr(self.overlap_accum_sf):
+                # Early release assumes one full-M subtile sweeping contiguous N columns left-to-right.
+                assert cute.size(self.epi_tile[0]) == self.cta_tile_shape_mnk[0]
+                assert self.epi_tile[1].stride == 1
+                assert num_sf_tmem_cols <= 256, (
+                    f"Blockscaled overlap TMEM overflow: SF needs {num_sf_tmem_cols} > 256 cols "
+                    f"(reduce tile_K={self.cta_tile_shape_mnk[2]})"
+                )
+                # Release acc_pipeline once the epilogue has read past the SF columns.
+                self.acc_release_epi_idx = (
+                    cute.ceil_div(num_sf_tmem_cols, cute.size(self.epi_tile[1])) - 1
+                )
+                assert 0 <= self.acc_release_epi_idx < epi_tile_num
+            else:
+                acc_tmem_cols = self.num_acc_stage * self.cta_tile_shape_mnk[1]
+                assert acc_tmem_cols + num_sf_tmem_cols <= self.num_tmem_alloc_cols, (
+                    f"Blockscaled TMEM overflow: acc ({acc_tmem_cols}) + SF ({num_sf_tmem_cols}) "
+                    f"> {self.num_tmem_alloc_cols} cols (reduce tile_K={self.cta_tile_shape_mnk[2]} "
+                    f"or tile_N={self.cta_tile_shape_mnk[1]})"
+                )
+                self.acc_release_epi_idx = epi_tile_num - 1
         else:
             self.acc_release_epi_idx = epi_tile_num - 1
 

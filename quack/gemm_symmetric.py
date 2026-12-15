@@ -256,7 +256,6 @@ def _build_gemm_symmetric_plan(
     sf_batched = True
     sfa_batched = sfb_batched = None
     if SFA is not None:
-        assert tile_K is None, "blockscaled GEMM derives tile_K from the MMA instruction"
         fmt_a, fmt_b = resolve_blockscaled_formats(bs_format_a, bs_format_b)
         a_mma_dtype = fmt_a.to_cutlass_dtype()
         b_mma_dtype = fmt_b.to_cutlass_dtype()
@@ -271,6 +270,7 @@ def _build_gemm_symmetric_plan(
             b_kn=b_kn,
             fmt_a=fmt_a,
             fmt_b=fmt_b,
+            tile_k=tile_K,
         )
         sf_batched = SFA.ndim == 6
         sfa_batched = SFA.ndim == 6

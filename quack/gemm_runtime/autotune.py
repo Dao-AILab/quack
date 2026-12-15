@@ -270,13 +270,8 @@ def config_valid(
     if packed_out and c.swap_ab:
         # Sub-byte FP4 output is packed along caller N; swap_ab flips that axis to kernel M.
         return False
-    if blockscaled:
-        if (
-            gather_A
-            or (c.swap_ab and varlen_k)
-            or not blockscaled_config_ok(c, device_capacity=device_capacity)
-        ):
-            return False
+    if blockscaled and (gather_A or not blockscaled_config_ok(c, device_capacity=device_capacity)):
+        return False
     if (sfd or sfd_col) and not sfd_config_valid(
         c,
         device_capacity=device_capacity,

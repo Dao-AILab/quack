@@ -18,6 +18,7 @@ Layout contract (see quack/gemm_interface.py and AI/blockscaled_api.md):
 """
 
 import math
+from dataclasses import replace
 
 import pytest
 import torch
@@ -848,6 +849,82 @@ def test_blockscaled_gemm_swap_ab_split_k(fmt):
     )
     out = gemm(A, B, split_k=2, split_k_mode=SplitKMode.SERIAL, config=config, tuned=False)
     assert _rel_err(out, gemm_blockscaled_ref(A, B)) < 5e-3
+
+
+def test_blockscaled_gemm_varlen_k_swap_ab():
+    """varlen_k blockscaled (MXFP8) is symmetric in A/B and SFA/SFB, so swap_ab
+    matches the unswapped kernel bit-for-bit on SM100/SM110 and SM120."""
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap not in (10, 11, 12):
+        pytest.skip("requires SM100/SM110/SM120")
+    seqlens_k = [128, 320, 64, 256]
+    m, n = 128, 256
+    a_ref_list, b_ref_list, a_q, b_q, sfa, sfb, cu_k = create_blockscaled_varlen_k_operands(
+        len(seqlens_k),
+        128,
+        m,
+        n,
+        32,
+        cutlass.Float8E4M3FN,
+        cutlass.Float8E8M0FNU,
+        seqlens_k=seqlens_k,
+    )
+    A = BlockScaledOperand.from_parts(a_q, sfa, "mxfp8_e4m3", quant_dim=-1)
+    B = BlockScaledOperand.from_parts(b_q.mT, sfb, "mxfp8_e4m3", quant_dim=-2)
+    cfg = GemmConfig(
+        tile_n=128 if cap == 12 else 64, cluster_m=1, swap_ab=True, device_capacity=cap
+    )
+    out_sw = gemm(A, B, cu_seqlens_k=cu_k, config=cfg)
+    out_ns = gemm(A, B, cu_seqlens_k=cu_k, tuned=False)
+    assert torch.equal(out_sw, out_ns)
+    ref = torch.stack([ar @ br.T for ar, br in zip(a_ref_list, b_ref_list)], dim=0)
+    assert _rel_err(out_sw, ref) < 5e-3
+
+
+@pytest.mark.parametrize(
+    "fmt_a,fmt_b",
+    [
+        ("mxfp8_e4m3", "mxfp8_e4m3"),
+        ("mxfp4", "mxfp4"),
+        ("nvfp4", "nvfp4"),
+        ("mxfp8_e4m3", "mxfp4"),
+        ("mxfp6_e3m2_packed", "mxfp8_e4m3"),
+        ("mxfp6_e2m3_packed", "mxfp6_e2m3_packed"),
+    ],
+)
+def test_blockscaled_gemm_sm120_swap_ab(fmt_a, fmt_b):
+    """SM120 blockscaled swap_ab via swap_at_trace across MXFP8/MXFP4/NVFP4/FP6/mixed."""
+    if get_device_capacity(torch.device("cuda"))[0] != 12:
+        pytest.skip("requires SM120")
+    torch.manual_seed(0)
+    m, n, k = 256, 256, 512
+    A = BlockScaledOperand.quantize(
+        torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 0.05, fmt_a
+    )
+    B = BlockScaledOperand.quantize(
+        torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.05, fmt_b
+    ).mT
+    cfg = GemmConfig(tile_n=128, cluster_m=1, swap_ab=True, device_capacity=12)
+    out = gemm(A, B, config=cfg, tuned=False)
+    assert _rel_err(out, gemm_blockscaled_ref(A, B)) < 5e-3
+
+
+def test_blockscaled_gemm_custom_tile_k():
+    """Custom tile_K multiples of 4 * sf_vec_size work on SM100 and SM120."""
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap not in (10, 11, 12):
+        pytest.skip("requires SM100/SM110/SM120")
+    A, B = _quantized_operands("mxfp8_e4m3", 256, 256, 512, batched=False)
+    cfg = GemmConfig(tile_n=128, tile_k=256, cluster_m=1, pingpong=False, device_capacity=cap)
+    out = gemm(A, B, config=cfg)
+    assert _rel_err(out, gemm_blockscaled_ref(A, B)) < 5e-3
+    # Non-multiple of 4*32=128 is rejected cleanly for MXFP8.
+    with pytest.raises(ValueError, match=r"4 \* sf_vec_size"):
+        gemm(A, B, config=replace(cfg, tile_k=192))
+    if cap == 12:
+        # SM120 requires tile_K >= 128 (>= 2 MMA k-blocks even for NVFP4).
+        with pytest.raises(ValueError, match="Invalid GemmConfig"):
+            gemm(A, B, config=replace(cfg, tile_k=64))
 
 
 @pytest.mark.parametrize(
@@ -1724,8 +1801,6 @@ def test_blockscaled_split_k_ragged_k(fmt, K):
 
 
 def test_blockscaled_residual_contract(monkeypatch, tmp_path):
-    from dataclasses import replace
-
     import quack.gemm_runtime.autotune as tuning
 
     a, b = _quantized_operands("mxfp8_e4m3", 128, 128, 4096, False)
