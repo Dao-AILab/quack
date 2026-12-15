@@ -308,7 +308,9 @@ def test_tuned_w4_transform(small_space, clone_oom):
     device = "cuda"
     torch.random.manual_seed(43)
     fmt = W4_FORMATS["int4"]
-    n, k, m = 128, 512, 32
+    # At K=4096 the W4 heuristic suggests split-K, but this mod tuner only
+    # launches unsplit plans. Its cached config must describe the real plan.
+    n, k, m = 128, 4096, 16
     w = torch.randn(n, k, device=device, dtype=torch.float32) * 0.05
     q, sf = fmt.quantize_reference(w)
     blob, sfb = fmt.prepare(q, sf)
@@ -320,6 +322,7 @@ def test_tuned_w4_transform(small_space, clone_oom):
     )
     (choice,) = next(iter(epi_autotune._MOD_TUNERS.values())).cache.values()
     assert choice.kwargs["config"] == res.config
+    assert res.config.split_k == res.plan.split_k == 1
     assert not res.config.pingpong  # config_ok pruned the pingpong candidate
     ref = act.float() @ wd.float().t()
     assert (D.float() - ref).abs().max().item() < 2e-2 * ref.abs().max().item()

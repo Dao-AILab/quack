@@ -910,7 +910,9 @@ def _mod_fallback(mod, transform_a, ta_names, /, **kwargs):
         allow_oversized_sinks=True,
         **constraints,
     )
-    return AutotuneConfig(config=cfg)
+    # The mod tuner launches unsplit GEMMs. A W4 default can also carry a
+    # suggested split for the separate automatic split-K API (not used here).
+    return AutotuneConfig(config=replace(cfg, split_k=1))
 
 
 def _get_tuner(mod, epi_names, has_c, device, transform_a=None, ta_names=(), non_tensor_epi_key=()):

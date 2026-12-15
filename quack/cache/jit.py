@@ -58,7 +58,7 @@ def _hash_source_dir(h, root: Path) -> None:
         directory = Path(path)
         stat = directory.stat()
         ident = (stat.st_dev, stat.st_ino)
-        relative = directory.relative_to(root).as_posix().encode()
+        relative = os.fsencode(directory.relative_to(root).as_posix())
         if ident in seen:
             # Retargeting an alias between two already visited packages matters.
             # Use logical paths, not machine-specific inode numbers, in the digest.
@@ -70,7 +70,7 @@ def _hash_source_dir(h, root: Path) -> None:
         for name in sorted(files):
             src = directory / name
             if name.endswith(".py") and src.is_file():
-                h.update(b"file\0" + src.relative_to(root).as_posix().encode() + b"\0")
+                h.update(b"file\0" + os.fsencode(src.relative_to(root).as_posix()) + b"\0")
                 content = src.read_bytes()
                 h.update(len(content).to_bytes(8, "little"))
                 h.update(content)
@@ -92,17 +92,33 @@ def _source_roots() -> tuple[Path, ...]:
 
 
 @functools.cache
-def _arch_env() -> tuple[str, str]:
-    """Dispatch is a property of the device (or proxy), not the ptxas target."""
+def _compile_target() -> str:
+    """The target used by both offline packing and the DSL, without binding a GPU."""
     import torch
     from cutlass.cutlass_dsl import CuTeDSL
 
+    dsl = CuTeDSL._get_dsl()
+    dispatch = os.getenv("QUACK_ARCH")
+    # A GPU-less DSL otherwise defaults to sm_100a, even for QUACK_ARCH=90.
+    # Never infer the target from a dispatch override on a GPU proxy runner.
+    if dispatch and not os.getenv("CUTE_DSL_ARCH") and not torch.cuda.is_available():
+        cc = dispatch.strip().lower().removeprefix("sm").removeprefix("_")
+        if cc.isdigit() and int(cc) >= 90:
+            cc += "a"
+        dsl.envar.arch = f"sm_{cc}"
+    return dsl.get_arch_enum().name
+
+
+@functools.cache
+def _arch_env() -> tuple[str, str]:
+    """Dispatch is a property of the device (or proxy), not the ptxas target."""
+    import torch
+
     _check_device()
-    # The DSL snapshots CUTE_DSL_ARCH on import. Check what it will actually emit.
-    target = CuTeDSL._get_dsl().get_arch_enum().name
+    target = _compile_target()
     dispatch = os.getenv("QUACK_ARCH")
     if not dispatch:
-        if torch.cuda.is_available():
+        if not torch.cuda._is_in_bad_fork() and torch.cuda.is_available():
             major, minor = torch.cuda.get_device_capability()
             dispatch = f"{major}{minor}"
         else:
@@ -182,7 +198,9 @@ def _check_device(device=None):
                     ):
                         raise RuntimeError("QuACK requires one GPU architecture per process")
 
+                check(device)  # A rejected first call must not bind the process.
                 _device_guard = check
+                return
     if _device_guard:
         _device_guard(device)
 
@@ -297,6 +315,16 @@ def _build(path, compile_fn, *, worker=False):
         return kernel, True
 
 
+def _origin(module):
+    """Distinguish downstream modules with the same name in different source roots."""
+    filename = getattr(module, "__file__", None)
+    if not filename:
+        return None
+    path = Path(filename).resolve()
+    package = Path(__file__).resolve().parents[1]
+    return path.relative_to(package) if path.is_relative_to(package) else path
+
+
 def _compiler_binding(module, qualname):
     """Resolve exactly the function supplied to jit_cache, including other decorators."""
     obj = module
@@ -339,7 +367,8 @@ def _resolve(fn, args, kwargs):
         reason = f"{fn.__module__}.{fn.__qualname__} is not importable"
         return _memory_only(fn, args, kwargs, reason)
     try:
-        identity = (fn.__module__, fn.__qualname__, args, tuple(sorted(kwargs.items())))
+        origin = _origin(sys.modules[fn.__module__])
+        identity = (fn.__module__, origin, fn.__qualname__, args, tuple(sorted(kwargs.items())))
         sha = _key_to_hash(identity)
         directory = get_cache_path().resolve() / _compute_source_fingerprint()
     except (pickle.PicklingError, OSError) as exc:

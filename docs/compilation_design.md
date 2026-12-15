@@ -52,7 +52,7 @@ cannot outlive the kernel it references.
 
 ```text
 environment    = digest(sources, runtime ABI, dispatch arch, compiler target)
-specialization = digest(module, qualname, positional args, sorted keyword items)
+specialization = digest(module, module origin, qualname, positional args, sorted keyword items)
 path           = <absolute cache root>/<environment>/<specialization>.o
 ```
 
@@ -69,7 +69,9 @@ Dispatch and compilation targets answer different questions. A proxy test with
 `QUACK_ARCH=120` on H100 traces SM120 code but needs a binary loadable on SM90.
 Keep the full compiler target, including suffixes such as `a`. Compare the target
 latched by the DSL, not just `CUTE_DSL_ARCH` or the current device ordinal. Two
-GPUs with the same target can share objects. Reject an incompatible target at
+GPUs with the same target can share objects. With no GPU or explicit DSL target,
+`QUACK_ARCH` also supplies the compiler target for offline weight packing.
+Reject an incompatible target at
 device selection rather than reusing a memory hit or retargeting a live executor.
 
 **Compiler identity.** Before looking on disk or submitting work, resolve the
@@ -106,7 +108,10 @@ could now put incompatible code in the **right** directory.
    `sys.path` in a worker initializer is too late to fix an already imported
    package. Preload `quack.cache` without touching CUDA. The
    [worker initializer](../quack/cache/_worker.py) hides GPUs only in QuACK's
-   own workers, not in other processes using the same forkserver.
+   own workers, not in other processes using the same forkserver. When QuACK
+   starts the server, its preload hook signals readiness. The first caller waits
+   outside the pool lock, with the job's deadline, before entering CPython's
+   synchronous worker startup. An externally started server has no such hook.
 2. Give the initializer independent dispatch and compiler targets. **Send source
    roots with the request**, not at pool startup. Pytest prewarms the pool before
    collection imports downstream packages that register their sources. Freeze the

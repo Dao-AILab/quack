@@ -231,6 +231,8 @@ def through_pool(tmp_path, monkeypatch):
     monkeypatch.setattr(cache_state, "CACHE_ENABLED", True)
 
     def run(call, cold=(), timeout=180):
+        from unittest.mock import patch
+
         saved = [(fn, dict(fn.cache)) for fn in cold]
         for fn, _ in saved:
             fn.cache.clear()
@@ -244,27 +246,33 @@ def through_pool(tmp_path, monkeypatch):
                     # them, which on a cold, loaded run outlasts any fixed
                     # budget.
                     done, stalled_since = pool.stats()["done"], time.monotonic()
-                    replay = async_compile.Replay()
-                    while True:
-                        try:
-                            with replay.attempt():
-                                result = call()
-                            break
-                        except async_compile.CompilePending as exc:
-                            replay.defer(exc.job)
-                        while True:
-                            if (now_done := pool.stats()["done"]) != done:
-                                done, stalled_since = now_done, time.monotonic()
-                            # This fixture owns an isolated cache root. Keep its
-                            # job alive while the pool is draining the queue.
-                            job = replay.pending
-                            job.deadline = max(job.deadline, stalled_since + timeout)
-                            if replay.ready(pool):
-                                break
+                    poll = pool.poll
+
+                    def check_progress(job):
+                        nonlocal done, stalled_since
+                        if (now_done := pool.stats()["done"]) != done:
+                            done, stalled_since = now_done, time.monotonic()
+                        job.deadline = max(job.deadline, stalled_since + timeout)
+                        state, detail = poll(job)
+                        if state == "pending":
                             assert time.monotonic() - stalled_since < timeout, (
                                 f"the pool finished no compile in {timeout} s"
                             )
-                            time.sleep(0.2)
+                        return state, detail
+
+                    # The blocking and deferring paths (including helper threads)
+                    # share poll(), not the exception handler below.
+                    with patch.object(pool, "poll", check_progress):
+                        replay = async_compile.Replay()
+                        while True:
+                            try:
+                                with replay.attempt():
+                                    result = call()
+                                break
+                            except async_compile.CompilePending as exc:
+                                replay.defer(exc.job)
+                            while not replay.ready(pool):
+                                time.sleep(0.2)
                 failed = [
                     str(w.message) for w in caught if "async compile failed" in str(w.message)
                 ]

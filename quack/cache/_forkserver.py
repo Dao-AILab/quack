@@ -6,6 +6,7 @@ start ordinary Python subprocesses with the original import environment.
 
 import json
 import os
+from pathlib import Path
 
 if saved := os.environ.pop("_QUACK_SIDECAR_PATHS", None):
     paths = json.loads(saved)
@@ -14,3 +15,9 @@ if saved := os.environ.pop("_QUACK_SIDECAR_PATHS", None):
             os.environ.pop(key, None)
         else:
             os.environ[key] = paths[key]
+
+if ready := os.environ.pop("_QUACK_PRELOAD_READY", None):
+    try:
+        Path(ready).touch()
+    except FileNotFoundError:
+        pass  # The parent can exit during preload without ever submitting.

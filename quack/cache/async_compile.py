@@ -104,6 +104,13 @@ class Job:
     def sha(self):
         return self.path.stem
 
+    def join(self, deadline):
+        # A rejoining waiter can have less time left than a newer submission.
+        # Its shorter timeout must not retire the shared job.
+        if deadline is not None and deadline < self.deadline:
+            return Job(self.path, self.qualname, deadline, self.future)
+        return self
+
 
 class CompilePool:
     """One executor and its in-flight deliveries. Scopes borrow, never cancel."""
@@ -125,8 +132,8 @@ class CompilePool:
         if executor is None:
             try:
                 self._executor, self._method = _worker.make_executor(jobs)
-            except (OSError, RuntimeError) as exc:
-                self._unavailable = str(exc)
+            except (OSError, RuntimeError, EOFError) as exc:
+                self._unavailable = f"{type(exc).__name__}: {exc}"
 
     def prewarm(self):
         # Start the sidecar without waiting for the preload; spawn has no sidecar.
@@ -136,8 +143,8 @@ class CompilePool:
             try:
                 _worker.prewarm(self._executor, self._method)
                 self._started = True
-            except (OSError, RuntimeError) as exc:
-                self._unavailable = str(exc)
+            except (OSError, RuntimeError, EOFError) as exc:
+                self._unavailable = f"{type(exc).__name__}: {exc}"
 
     def _check_progress(self, now):
         """The executor clock belongs to real futures, not artifact waiters."""
@@ -160,7 +167,7 @@ class CompilePool:
     def get_or_submit(self, path: Path, fn, args, kwargs, deadline=None) -> Job:
         with self._lock:
             if job := self._jobs.get(path):
-                return job
+                return job.join(deadline)
             requested = time.monotonic()
             self._check_progress(requested)
             job = Job(path, fn.__qualname__)
@@ -181,12 +188,22 @@ class CompilePool:
                 job.outcome = ("unshippable", f"cannot serialize arguments: {exc}"[:800])
                 return job
             self.prewarm()
+        if self._method == "forkserver" and not self._unavailable:
+            try:
+                _worker.wait_for_preload(job.deadline)
+            except OSError as exc:
+                with self._lock:
+                    self._unavailable = str(exc)
+        with self._lock:
+            # A concurrent caller may have submitted while we waited.
+            if existing := self._jobs.get(path):
+                return existing.join(deadline)
             if self._unavailable:
                 job.outcome = ("failed", self._unavailable)
                 return job
             try:
                 job.future = _worker.submit(self._executor, path, fn, payload)
-            except (RuntimeError, OSError) as exc:
+            except (RuntimeError, OSError, EOFError) as exc:
                 # A dead executor also refuses the *next* key. Don't reserve a
                 # nonexistent job or borrow the broken executor in another sweep.
                 self._unavailable = f"{type(exc).__name__}: {exc}"
@@ -242,10 +259,11 @@ class CompilePool:
                     return "pending", None
 
             job.outcome = outcome
-            if self._jobs.get(path) is job:
+            job.future = None
+            tracked = self._jobs.get(path) is job
+            if tracked:
                 del self._jobs[path]
-            if future is not None:
-                job.future = None
+            if tracked and future is not None:
                 self._done += 1
                 if outcome[1]:
                     self._failed += 1
@@ -330,7 +348,9 @@ class Replay:
 
     def orphaned(self):
         for job, state, detail in self.results.values():
-            if state == "failed" and job.path not in self.claimed and not job.path.is_file():
+            if state == "retry" or job.path in self.claimed:
+                continue
+            if not job.path.is_file():
                 yield Fallback(job.sha, job.qualname, "never_built", detail, 0.0)
 
     @contextlib.contextmanager

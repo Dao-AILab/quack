@@ -646,7 +646,7 @@ _NEVER_BUILT_CONFTEST_SRC = textwrap.dedent(
         from quack.cache import async_compile as ac
 
         poll = ac.CompilePool.poll
-        failed = ("failed", "compile succeeded but .o was not exported")
+        failed = ("missing_object", "compile succeeded but .o was not exported")
         shas = {{c * 64 for c in "abc"}}
         ac.CompilePool.poll = lambda self, s: failed if s.sha in shas else poll(self, s)
     """
@@ -754,6 +754,12 @@ _PREWARM_PROBE_SRC = textwrap.dedent(
     while not (d / "started").exists():  # and, with nothing submitted, it started it
         assert time.monotonic() < deadline, "prewarm() did not start the sidecar"
         time.sleep(0.01)
+    # A submit before the preload completes must respect its budget. The
+    # synthetic preload cannot finish until this caller releases it below.
+    job = pool.get_or_submit(d / "cold.o", os.getpid, (), {}, time.monotonic() + 0.2)
+    state, detail = pool.poll(job)
+    assert state == "failed" and "preload" in detail, (state, detail)
+    assert not pool.n_submitted and not (d / "gave_up").exists()
     (d / "release").touch()
     with ProcessPoolExecutor(1, mp_context=get_context("forkserver")) as ex:
         assert ex.submit(os.getpid).result(timeout=60) != os.getpid()
@@ -850,6 +856,23 @@ def test_through_pool_waits_while_the_pool_progresses(through_pool, monkeypatch,
     else:
         with pytest.raises(AssertionError, match="finished no compile"):
             through_pool(call, timeout=0.4)
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+def test_through_pool_times_out_blocking_wait(through_pool, monkeypatch, tmp_path, threaded):
+    from concurrent.futures import ThreadPoolExecutor
+    from quack.cache import async_compile as ac
+
+    pool = CompilePool(executor=_Executor())
+    monkeypatch.setattr(ac, "_active_pool", pool)
+    monkeypatch.setattr(ac, "_JOB_TIMEOUT", 2)
+
+    def blocked():
+        with ac.wait_pool():
+            return ac.offload(tmp_path / "blocked.o", _alias_probe_compile, (), {})
+
+    with ThreadPoolExecutor(1) as other, pytest.raises(AssertionError, match="finished no compile"):
+        through_pool(lambda: other.submit(blocked).result() if threaded else blocked(), timeout=0.1)
 
 
 _STOP_TEST_SRC = textwrap.dedent(
@@ -1661,6 +1684,17 @@ def test_join_by_artifact_not_specialization(tmp_path):
         jobs = list(threads.map(submit, ["a", "a", "a", "b"]))
     assert len(executor.submitted) == 2
     assert jobs[0] is jobs[1] is jobs[2] and jobs[3] is not jobs[0]
+
+
+def test_rejoin_preserves_waiter_deadline(tmp_path):
+    pool = CompilePool(executor=_Executor())
+    path = tmp_path / "shared.o"
+    new = pool.get_or_submit(path, _alias_probe_compile, (), {})
+    old = pool.get_or_submit(path, _alias_probe_compile, (), {}, deadline=0)
+    assert pool.poll(old)[0] == "failed"
+    assert pool.poll(new)[0] == "pending" and pool.n_submitted == 1
+    path.write_bytes(b"complete")
+    assert pool.poll(new)[0] == "retry" and pool.stats()["done"] == 1
 
 
 @pytest.mark.parametrize("submit_seconds", [0, 3])

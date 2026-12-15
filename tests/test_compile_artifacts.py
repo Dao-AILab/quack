@@ -61,9 +61,9 @@ def test_factory_closures_are_memory_only(objects, monkeypatch):
 def test_module_and_keyword_identity(objects, monkeypatch):
     from types import ModuleType
 
-    def make(name, bias):
+    def make(name, bias, origin=__file__):
         module = ModuleType(name)
-        module.__file__ = __file__
+        module.__file__ = origin
         monkeypatch.setitem(sys.modules, name, module)
 
         def compile_scale(*args, **kwargs):
@@ -81,7 +81,10 @@ def test_module_and_keyword_identity(objects, monkeypatch):
         assert right(axis=2)(3) == 66
         left.cache_clear()
         right.cache_clear()
-    assert len(list(objects.rglob("*.o"))) == 3
+    # Same module and specialization as left, imported from a different tree.
+    other = make("a", 30, str(objects / "other" / "a.py"))
+    assert other(axis=2)(3) == 96
+    assert len(list(objects.rglob("*.o"))) == 4
 
 
 @jit.jit_cache
@@ -141,7 +144,7 @@ def test_failed_repair_preserves_the_object(objects, monkeypatch):
         ):
             _scale(7)
     assert _scale(7)(4) == 28
-    assert calls == [7]
+    assert calls == [7] and _scale.cache_info().hits == 1
 
 
 def test_mismatched_environment_cannot_publish(objects):
@@ -212,12 +215,52 @@ def test_target_capacity_uses_latched_dsl_arch(monkeypatch):
     from quack.cute_dsl_utils import get_compile_target_capacity, _parse_arch_str
 
     actual = CuTeDSL._get_dsl().get_arch_enum().name
+    monkeypatch.setattr(jit, "_device_guard", None)
     monkeypatch.setenv("CUTE_DSL_ARCH", "sm_90a" if actual != "sm_90a" else "sm_100a")
     get_compile_target_capacity.cache_clear()
     try:
         assert get_compile_target_capacity() == _parse_arch_str(actual)
+        assert jit._device_guard is None
     finally:
         get_compile_target_capacity.cache_clear()
+
+
+def test_offline_int4_packing_targets_hopper():
+    code = textwrap.dedent("""
+        import torch
+        from quack.blockscaled import nvfp4_utils as u
+        from quack.cache import jit
+        from quack.cute_dsl_utils import get_compile_target_capacity
+        from quack.operand_transform.formats import W4_FORMATS
+
+        assert get_compile_target_capacity() == (9, 0)
+        assert jit._arch_env() == ("90", "sm_90a")
+        q = torch.randint(0, 256, (128, 128), dtype=torch.uint8)
+        sf = torch.ones(128, 2, dtype=torch.bfloat16)
+        blob, _ = W4_FORMATS["int4"].prepare(q, sf)
+        torch.testing.assert_close(blob, u.repack_int4_weight(q, s2f6=False))
+    """)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", QUACK_ARCH="90")
+    env.pop("CUTE_DSL_ARCH", None)
+    subprocess.run([sys.executable, "-c", code], env=env, check=True, timeout=120)
+
+
+def test_rejected_device_does_not_bind_guard(monkeypatch):
+    import torch
+
+    device = 0
+    monkeypatch.setattr(jit, "_device_guard", None)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: device)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: [(9, 0), (10, 0)][i])
+    with pytest.raises(RuntimeError, match="one GPU architecture"):
+        jit._check_device(torch.device("cuda:1"))
+    assert jit._device_guard is None
+    device = 1
+    jit._check_device(torch.device("cuda:1"))
+    with pytest.raises(RuntimeError, match="one GPU architecture"):
+        jit._check_device(torch.device("cuda:0"))
 
 
 def test_explicit_cpu_target_never_initializes_cuda(objects, monkeypatch):
@@ -240,6 +283,22 @@ def test_missing_source_root_fails_before_scanning_package(tmp_path, monkeypatch
     monkeypatch.setattr(jit, "_hash_source_dir", unexpected_scan)
     with pytest.raises(FileNotFoundError, match="Missing compile source directory"):
         jit._fingerprint((tmp_path / "missing",))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX surrogate-escaped filenames")
+def test_non_utf8_source_paths(tmp_path):
+    import hashlib
+
+    def digest():
+        h = hashlib.sha256()
+        jit._hash_source_dir(h, tmp_path)
+        return h.digest()
+
+    sub = tmp_path / os.fsdecode(b"pkg-\xff")
+    sub.mkdir()
+    before = digest()
+    (sub / os.fsdecode(b"file-\xfe.py")).write_text("X = 1")
+    assert digest() != before
 
 
 @pytest.mark.parametrize("other_arch", [(9, 0), (10, 0)])

@@ -12,12 +12,14 @@ import json
 import os
 import pickle
 import sys
+import tempfile
 import threading
+import time
 import traceback
 import types
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
-from multiprocessing import get_context, process
+from multiprocessing import current_process, get_context, process
 from pathlib import Path
 from typing import NamedTuple
 
@@ -31,22 +33,16 @@ def _initialize(dispatch: str, target: str):
     # CUTLASS >= 4.6.2 snapshots CUTE_DSL_ARCH on import, before the initializer
     # runs under both spawn and forkserver. Pin the already-built singleton too.
     CuTeDSL._get_dsl().envar.arch = target
+    # Only the requested outer artifact belongs on disk. A nested compiler
+    # doesn't know the caller's cache directory or registered source roots.
+    import quack.cache
+
+    quack.cache.CACHE_ENABLED = False
 
 
 class WorkerError(NamedTuple):
     message: str
     incompatible: bool = False
-
-
-def _origin(module):
-    # Hashing registered source trees does not prove which checkout a
-    # long-lived worker imported. Compare the actual compiler module as well.
-    filename = getattr(module, "__file__", None)
-    if not filename:
-        return None
-    path = Path(filename).resolve()
-    package = Path(jit.__file__).resolve().parents[1]
-    return path.relative_to(package) if path.is_relative_to(package) else path
 
 
 def compile_artifact(
@@ -62,7 +58,7 @@ def compile_artifact(
                 incompatible=True,
             )
         obj = importlib.import_module(module)
-        actual_origin = _origin(obj)
+        actual_origin = jit._origin(obj)
         if origin is None or actual_origin != origin:
             return WorkerError(f"compiler origin mismatch: expected {origin}, got {actual_origin}")
         fn = jit._compiler_binding(obj, qualname)
@@ -76,6 +72,8 @@ def compile_artifact(
 
 
 def make_executor(jobs):
+    if current_process().daemon:
+        raise RuntimeError("daemonic processes cannot start compile workers")
     default = "spawn" if sys.platform == "win32" else "forkserver"
     ctx = get_context(os.environ.get("QUACK_ASYNC_COMPILE_START", default))
     if ctx.get_start_method() == "forkserver":
@@ -128,9 +126,19 @@ def _neutral_main():
                 sys.modules["__main__"] = main
 
 
+# All executors in this process share one forkserver. The first submit blocks
+# inside CPython until preload finishes, before there is a Future to poll.
+_preload_dir = None
+
+
 def _start_sidecar():
     """Older CPython forkservers drop sys_path and import from cwd (#225)."""
     from multiprocessing import forkserver
+
+    global _preload_dir
+    server = forkserver._forkserver
+    before = server._forkserver_pid
+    marker = tempfile.TemporaryDirectory(prefix="quack-preload-")
 
     original = Path(process.ORIGINAL_DIR or os.getcwd())
     paths = [str(original / p) for p in sys.path if isinstance(p, str)]
@@ -142,16 +150,39 @@ def _start_sidecar():
     # The server is a separate interpreter. Restore there too, before it
     # starts any children for other multiprocessing users.
     env["_QUACK_SIDECAR_PATHS"] = json.dumps(saved)
+    env["_QUACK_PRELOAD_READY"] = str(Path(marker.name) / "ready")
     saved["_QUACK_SIDECAR_PATHS"] = os.getenv("_QUACK_SIDECAR_PATHS")
+    saved["_QUACK_PRELOAD_READY"] = os.getenv("_QUACK_PRELOAD_READY")
     try:
         os.environ.update(env)
         forkserver.ensure_running()
+        if server._forkserver_pid != before:
+            _preload_dir = marker
     finally:
         for k, v in saved.items():
             if v is None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        if marker is not _preload_dir:
+            marker.cleanup()
+
+
+def wait_for_preload(deadline):
+    """Wait outside the pool and startup locks, only for a server we started."""
+    global _preload_dir
+    marker = _preload_dir
+    if marker is None:
+        return
+    ready = Path(marker.name) / "ready"
+    while marker is _preload_dir and not ready.is_file():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("compile forkserver preload timed out")
+        time.sleep(0.05)
+    with _start_lock:
+        if marker is _preload_dir:
+            _preload_dir = None
+            marker.cleanup()
 
 
 def prewarm(executor, method):
@@ -164,7 +195,7 @@ def prewarm(executor, method):
 
 def submit(executor, path, fn, payload):
     roots = jit._source_roots()
-    origin = _origin(sys.modules.get(fn.__module__))
+    origin = jit._origin(sys.modules.get(fn.__module__))
     with _neutral_main():
         return executor.submit(
             compile_artifact, path, fn.__module__, fn.__qualname__, payload, roots, origin

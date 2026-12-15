@@ -63,7 +63,8 @@ Only importable compiler bindings participate in disk caching and worker
 submission. Factory-local functions and `__main__` stay in memory. Put varying
 values in explicit arguments rather than captured state. For an eligible
 in-memory miss, the JIT hashes a pickled tuple containing the compile
-function's module and qualified name, positional arguments and sorted keyword items. `_disk_key` substitutes
+function's module, origin and qualified name, positional arguments and sorted
+keyword items. `_disk_key` substitutes
 `__quack_cache_key__()` where available, including inside tuples, so two equivalent
 mods can identify the same object without relying on Python object identity.
 
@@ -184,7 +185,8 @@ fresh interpreter instead.
   `QUACK_ARCH` selects the dispatch path; `CUTE_DSL_ARCH` selects the ptxas target
   and defaults to the physical GPU when available. For example, a CI proxy run
   with `QUACK_ARCH=120` on H100 must still produce objects loadable on SM90.
-  For CPU-only cross-compilation set both overrides explicitly. The worker
+  For CPU-only cross-compilation `QUACK_ARCH` also supplies the target in the
+  absence of an explicit `CUTE_DSL_ARCH`. The worker
   pins the parent's actual target on the DSL singleton even after early imports.
 - **Device-dependent launch attributes need care.**
   When `min_blocks_per_mp > 1` and `preferred_smem_carveout is None`, CuTe DSL's
@@ -208,7 +210,8 @@ fresh interpreter instead.
 - **`prewarm()`**: at `pytest_configure` the plugin starts the forkserver with
   `multiprocessing.forkserver.ensure_running()`. This returns without waiting for
   the preload, so imports overlap collection. Submitting a no-op would wait for the
-  first fork. Under `spawn`, `prewarm()` submits a no-op to start the first worker.
+  first fork. The first submission waits for our preload hook outside the pool
+  lock. Under `spawn`, `prewarm()` submits a no-op to start the first worker.
 
 ### Pool scopes
 

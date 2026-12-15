@@ -205,9 +205,9 @@ def get_compile_target_capacity() -> Tuple[int, int]:
     the SM120-dispatched code for sm_90a). Host packing and worker decode must
     agree even if the environment changes after the DSL latches its target.
     """
-    from quack.cache.jit import _arch_env
+    from quack.cache.jit import _compile_target
 
-    return _parse_arch_str(_arch_env()[1])
+    return _parse_arch_str(_compile_target())
 
 
 def _partition_fields(obj):
