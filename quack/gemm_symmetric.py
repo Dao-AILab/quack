@@ -9,7 +9,8 @@ import quack.layout_utils as layout_utils
 from quack.cute_dsl_utils import get_device_capacity, mlir_namedtuple
 from quack.epilogue.ops import Scalar, TileStore
 from quack.gemm_config import cta_tile_shape_m
-from quack.gemm_default_epi import GemmDefaultEpiMixin
+from quack.epilogue.mixin import ComposableEpiMixin
+from quack.gemm_default_epi import apply_linear_epilogue
 from quack.gemm_runtime.host import (
     BoundedPlanCache,
     GemmEpiPlan,
@@ -37,13 +38,12 @@ def _symmetric_offdiag_pred(gemm, tile_coord_mnkl):
     return square_tile_m != square_tile_n
 
 
-class GemmSymmetricMixin(GemmDefaultEpiMixin):
+class GemmSymmetricMixin(ComposableEpiMixin):
     """The default (linear) epilogue plus an aux output that is the transposed
     mirror of D (PostAct = D.mT) on a triangular tile schedule; the store
     predicate on the TileStore op skips the mirrored write on diagonal tiles.
-    On SM90+, when ``mAuxOut`` is omitted (``None``), ``rotate_batch_last``
-    derives ``mAuxOut = select(mD, [1, 0, 2])`` at trace time so callers avoid
-    any host ``D.mT`` view."""
+    ``rotate_batch_last`` derives the mirror from D at trace time, so it
+    needs no separate host tensor or launch argument."""
 
     _epi_ops = (
         Scalar("alpha", neutral=1.0),
@@ -59,6 +59,9 @@ class GemmSymmetricMixin(GemmDefaultEpiMixin):
         beta: Optional[Float32 | cute.Tensor] = None
         sr_seed: Optional[Int32 | cute.Tensor] = None
 
+    def epi_to_underlying_arguments(self, args, *, loc=None, ip=None):
+        return self.EpilogueParams(**self._epi_ops_to_params_dict(args))
+
     def get_scheduler_class(self, varlen_m: bool = False):
         return TriangularTileScheduler
 
@@ -72,7 +75,9 @@ class GemmSymmetricMixin(GemmDefaultEpiMixin):
 
     @cute.jit
     def epi_visit_subtile(self, params, epi_loop_tensors, tRS_rD, tRS_rC=None):
-        GemmDefaultEpiMixin.epi_visit_subtile(self, params, epi_loop_tensors, tRS_rD, tRS_rC)
+        apply_linear_epilogue(
+            tRS_rD, tRS_rC, epi_loop_tensors.get("alpha"), epi_loop_tensors.get("beta"), None, None
+        )
         # The mirrored output IS the (linear-epilogue) D values.
         return (tRS_rD,)
 
@@ -129,6 +134,7 @@ def gemm_symmetric(
     bs_format_b: Optional[str] = None,
     b_kn: bool = False,
     cu_seqlens_k: Optional[Tensor] = None,
+    use_pdl: bool = True,
 ) -> GemmEpiPlan:
     alpha_mode = scalar_mode(alpha)
     beta_mode = scalar_mode(beta)
@@ -156,6 +162,7 @@ def gemm_symmetric(
         bs_format_a,
         bs_format_b,
         b_kn,
+        use_pdl,
     )
     plan = _gemm_symmetric_plan_cache.get(key)
     if plan is None:
@@ -181,25 +188,17 @@ def gemm_symmetric(
             bs_format_a=bs_format_a,
             bs_format_b=bs_format_b,
             b_kn=b_kn,
+            use_pdl=use_pdl,
             cu_seqlens_k=cu_seqlens_k,
         )
         _gemm_symmetric_plan_cache[key] = plan
-    epi_values = (
-        None
-        if plan.epi_static is not None
-        else {
-            "mAuxOut": None if plan.device_capacity_major >= 9 else D.mT,
-            "alpha": alpha,
-            "beta": beta,
-        }
-    )
     run_gemm_epi_plan(
         plan,
         A,
         B,
         D,
         C,
-        epi_values,
+        None if plan.epi_static is not None else {"alpha": alpha, "beta": beta},
         tile_count_semaphore=tile_count_semaphore,
         cu_seqlens_k=cu_seqlens_k,
         SFA=SFA,
@@ -231,6 +230,7 @@ def _build_gemm_symmetric_plan(
     bs_format_a=None,
     bs_format_b=None,
     b_kn=False,
+    use_pdl=True,
     cu_seqlens_k=None,
 ) -> GemmEpiPlan:
     varlen_k = cu_seqlens_k is not None
@@ -238,9 +238,6 @@ def _build_gemm_symmetric_plan(
     assert device_capacity[0] in [8, 9, 10, 11, 12], (
         "Only SM8x, SM90, SM100, SM110, and SM120 are supported"
     )
-    trace_aux = device_capacity[0] >= 9
-    if b_kn:
-        assert device_capacity[0] >= 9, "b_kn requires SM90+"
     if varlen_k:
         assert A.ndim == 2 and A.stride(-2) == 1, "varlen_k requires A to be (m, total_k) m-major"
         assert B.ndim == 2 and ((B.stride(-1) == 1) if b_kn else (B.stride(-2) == 1)), (
@@ -282,11 +279,10 @@ def _build_gemm_symmetric_plan(
         assert B.ndim == 2 and D.ndim == 2 and (C is None or C.ndim == 2), (
             "2D (unbatched) A requires 2D B, D, and C"
         )
-        assert device_capacity[0] in [9, 10, 11, 12], "2D (unbatched) operands require SM90+"
 
     if is_dynamic_persistent and device_capacity[0] <= 9:
         assert tile_count_semaphore is not None, (
-            "Dynamic persistent tile scheduler in SM90 requires a semaphore in GMEM"
+            "Dynamic persistent tile scheduler on SM8x/SM90 requires a semaphore in GMEM"
         )
 
     cta_tm = cta_tile_shape_m(tile_M, cluster_M, device_capacity[0], SFA is not None)
@@ -294,13 +290,6 @@ def _build_gemm_symmetric_plan(
         f"gemm_symmetric requires a square cluster footprint (cta_tile_m * cluster_m == "
         f"tile_n * cluster_n), got {cta_tm * cluster_M} vs {tile_N * cluster_N}"
     )
-    # Transpose D so the "aux" output writes the mirrored off-diagonal tile;
-    # SM90+ relabels mD at trace time (GemmSymmetricMixin.rotate_batch_last).
-    epi_values = {
-        "mAuxOut": None if trace_aux else D.mT,
-        "alpha": alpha,
-        "beta": beta,
-    }
     return build_gemm_epi_plan(
         _SM_TO_SYMMETRIC_CLS[device_capacity[0]],
         device_capacity,
@@ -308,7 +297,8 @@ def _build_gemm_symmetric_plan(
         B,
         D,
         C,
-        epi_values=epi_values,
+        epi_values={"alpha": alpha, "beta": beta},
+        post_init_attrs=() if use_pdl else (("use_pdl", False),),
         tile_M=tile_M,
         tile_N=tile_N,
         cluster_M=cluster_M,

@@ -337,13 +337,12 @@ def make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len):
 #    tensor form; the trace rearranges it for the kernel:
 #      * batch-first (l, x, y) -> (x, y, l) rotation (GemmBase.rotate_batch_last)
 #      * dense rank-2 operands get a trivial (1, stride-0) batch mode appended
-#      * b_kn: B crosses as (k, n[, l]) and is transposed to (n, k, l)
+#      * b_kn: B crosses as ([l,] k, n) and is transposed to (n, k, l)
+#      * symmetric GEMM derives the mirrored store from D at trace time
 #      * unbatched 5-D scale factors get the batch mode prepended (SM100)
 #    Rule of thumb: NEVER add a torch view (.mT/.unsqueeze/.permute) to a warm
 #    path — each costs ~1-1.5us of dispatcher overhead per call. If the relabel
 #    is metadata-static, do it at trace time behind a compile flag instead.
-#    (Views that survive are semantic or fallbacks: swap_ab's out.mT, the
-#    non-2D rank promotion, varlen's flattened forms.)
 #
 # 2. PLAN TIME (first call per metadata signature; immutable NamedTuple in a
 #    per-entry-point dict): validation asserts, major/dtype derivation, config

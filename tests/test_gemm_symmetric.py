@@ -4,6 +4,40 @@ import pytest
 from quack.gemm_interface import gemm_symmetric
 
 
+def test_symmetric_sm80_caller_layout(monkeypatch):
+    """Use the SM80 host path up to compilation, then run on the available GPU."""
+    import quack.gemm_interface as gi
+    import quack.gemm_symmetric as sym
+
+    device = torch.device("cuda")
+    cap = gi.get_device_capacity(device)
+    build = sym.build_gemm_epi_plan
+
+    def build_on_device(cls, target, A, B, D, C, **kwargs):
+        assert cls is sym.GemmSymmetricSm80 and target == (8, 0)
+        assert A is a and B is b and D is d and C is c
+        assert kwargs["b_kn"] and kwargs["epi_values"].get("mAuxOut") is None
+        return build(sym._SM_TO_SYMMETRIC_CLS[cap[0]], cap, A, B, D, C, **kwargs)
+
+    monkeypatch.setattr(gi, "get_device_capacity", lambda device: (8, 0))
+    monkeypatch.setattr(sym, "get_device_capacity", lambda device: (8, 0))
+    monkeypatch.setattr(sym, "build_gemm_epi_plan", build_on_device)
+    monkeypatch.setattr(sym, "_gemm_symmetric_plan_cache", {})
+    monkeypatch.setattr(gi._SYMMETRIC_GEMM_MOD, "_call_cache", {})
+    torch.manual_seed(42)
+    for alpha in (0.5, 0.25):  # Cold plan and warm replay with fresh pointers.
+        a = torch.randn(256, 512, device=device, dtype=torch.bfloat16)
+        b = a.mT
+        c = a.new_empty(256, 256).normal_()
+        c = c + c.mT
+        d = torch.empty_like(c)
+        gemm_symmetric(a, b, C=c, out=d, alpha=alpha)
+        ref = alpha * (a.float() @ b.float()) + c.float()
+        baseline = alpha * (a @ b) + c
+        assert (d - ref).abs().max() <= 2 * (baseline - ref).abs().max() + 1e-6
+        torch.testing.assert_close(d, d.mT, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("L", [1, 3, 10])
 @pytest.mark.parametrize("M", [128, 512, 1024, 4096])

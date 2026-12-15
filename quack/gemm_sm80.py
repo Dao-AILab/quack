@@ -10,6 +10,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
+from cutlass import const_expr
 from cutlass.cute.nvgpu import warp
 
 from quack.cute_dsl_utils import per_cta_smem_capacity
@@ -146,9 +147,11 @@ class GemmSm80(GemmBase):
         scheduler_args: TileSchedulerOptions,
         varlen_args: Optional[VarlenArguments],
         stream: cuda.CUstream,
-        # unified signature across archs; blockscaled is SM120-only
         mSFA: Optional[cute.Tensor] = None,
         mSFB: Optional[cute.Tensor] = None,
     ):
         assert mSFA is None and mSFB is None, "mSFA/mSFB require a blockscaled GEMM"
+        mA, mB, mD, mC, epilogue_args = self.rotate_batch_last(
+            mA, mB, mD, mC, epilogue_args, append_batch_if_2d=const_expr(varlen_args is None)
+        )
         raise NotImplementedError("Gemm Sm80 is not implemented yet")
