@@ -45,17 +45,35 @@ CacheInfo = namedtuple("CacheInfo", ["hits", "misses", "maxsize", "currsize"])
 
 
 def _hash_source_dir(h, root: Path) -> None:
-    """Hash Python sources under root. Register directory symlink targets separately."""
+    """Hash reachable Python sources, following directory links without revisiting cycles."""
     if not root.is_dir():
         raise FileNotFoundError(f"Missing compile source directory: {root}")
+
+    def onerror(exc):
+        raise exc  # An incomplete scan is not a usable persistent cache key.
+
     h.update(b"\0root\0")
-    for src in sorted(root.rglob("*.py")):
-        if not src.is_file():
+    seen = {}
+    for path, dirs, files in os.walk(root, followlinks=True, onerror=onerror):
+        directory = Path(path)
+        stat = directory.stat()
+        ident = (stat.st_dev, stat.st_ino)
+        relative = directory.relative_to(root).as_posix().encode()
+        if ident in seen:
+            # Retargeting an alias between two already visited packages matters.
+            # Use logical paths, not machine-specific inode numbers, in the digest.
+            h.update(b"alias\0" + relative + b"\0" + seen[ident] + b"\0")
+            dirs.clear()
             continue
-        h.update(src.relative_to(root).as_posix().encode())
-        content = src.read_bytes()
-        h.update(len(content).to_bytes(8, "little"))
-        h.update(content)
+        seen[ident] = relative
+        dirs.sort()  # deterministic first visit, including when a link sorts first
+        for name in sorted(files):
+            src = directory / name
+            if name.endswith(".py") and src.is_file():
+                h.update(b"file\0" + src.relative_to(root).as_posix().encode() + b"\0")
+                content = src.read_bytes()
+                h.update(len(content).to_bytes(8, "little"))
+                h.update(content)
 
 
 @functools.cache
@@ -373,8 +391,8 @@ def jit_cache(fn):
     the wrapper's memory cache. We don't fingerprint captured values, mutable
     globals, dynamic rebinding or arbitrary decorator state. Pass everything
     that can change the code as an argument and keep it immutable. Register
-    downstream Python source trees (including directory symlink targets) in
-    EXTRA_SOURCE_DIRS before the first disk lookup.
+    downstream Python source trees in EXTRA_SOURCE_DIRS before the first disk
+    lookup. Directory links are followed, including targets outside the root.
     """
     cache = _KernelCache()
     hits = misses = 0

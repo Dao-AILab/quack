@@ -77,8 +77,10 @@ module and qualified name back to the compiler. If that lookup fails or names a
 different callable, use only the wrapper's memory cache. In particular, two
 closures returned by `make(2)` and `make(3)` can have the same qualified name.
 For persistent reuse, define one importable compiler and pass `2` or `3` as a
-specialization argument. The JIT doesn't infer dependencies on mutable globals,
-captured state or directory symlinks. Register symlink targets as source roots.
+specialization argument. The JIT doesn't infer dependencies on mutable globals
+or captured state. Source scans follow directory symlinks, including external
+targets. Repeated directories contribute a reference to their first logical
+path, so cycles terminate and retargeting a package alias changes the key.
 
 **Specialization.** Include the module because two libraries can both define
 `Softmax.compile`. Keep positional and keyword arguments separate in both cache

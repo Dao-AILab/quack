@@ -9,6 +9,7 @@ fast.
 
 from __future__ import annotations
 
+import hashlib
 import os
 
 import pytest
@@ -64,6 +65,52 @@ def test_jit_module_sees_live_flags():
 
     # `_state` should be the package object itself.
     assert jit_module._state is quack.cache
+
+
+def test_source_fingerprint_follows_directory_links(tmp_path):
+    from quack.cache.jit import _hash_source_dir
+
+    root = tmp_path / "src"
+    external = tmp_path / "external"
+    root.mkdir()
+    external.mkdir()
+    link = root / "linked"
+    try:
+        link.symlink_to(external, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows runner lacks symlink privileges")
+        raise
+
+    def fingerprint():
+        h = hashlib.sha256()
+        _hash_source_dir(h, root)
+        return h.digest()
+
+    helper = external / "helper.py"
+    helper.write_text("SCALE = 2\n")
+    before = fingerprint()
+    helper.write_text("SCALE = 3\n")
+    assert fingerprint() != before
+
+    # Follow the back edge once, without walking an infinite tree.
+    (external / "back").symlink_to(root, target_is_directory=True)
+    cyclic = fingerprint()
+    assert fingerprint() == cyclic
+    helper.write_text("SCALE = 4\n")
+    assert fingerprint() != cyclic
+
+    # Both targets are already reachable. Only the alias changes, not the
+    # set of source files or their contents.
+    for name in ("a", "b"):
+        (root / name).mkdir()
+        (root / name / "helper.py").write_text(f"NAME = {name!r}\n")
+    link.unlink()
+    link.symlink_to("a", target_is_directory=True)
+    first = fingerprint()
+    link.unlink()
+    link.symlink_to("b", target_is_directory=True)
+    assert fingerprint() != first
 
 
 def test_disk_cache_roots(tmp_path, monkeypatch):

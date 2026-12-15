@@ -71,6 +71,8 @@ The parent directory fingerprints QuACK and registered source trees, Python
 and host ABI, CUTLASS and TVM-FFI versions, PyTorch's CUDA version, ptxas path
 and options, dispatch architecture and actual DSL target. Register downstream
 source roots in `quack.cache.EXTRA_SOURCE_DIRS` before the first JIT disk lookup.
+Directory symlinks are followed, so choose roots whose linked trees should also
+participate in invalidation. Cycles and aliases do not cause repeated scans.
 Pool startup can precede registration. Keep sources and options fixed after that. Use a
 fresh process after edits and separate roots for external toolchains not
 distinguished by the fingerprint. The tuning cache has its own identity
