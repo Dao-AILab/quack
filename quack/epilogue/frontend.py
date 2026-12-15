@@ -44,12 +44,11 @@ guesses about vectorization.
   python scalar or 1-element tensor -> Scalar. ``c`` is reserved for the GEMM
   C operand. ``ops={name: EpiOp(...)}`` pins a name to an explicit op when
   inference is ambiguous (m == n) or the op is custom.
-* PAIRING (gated / dgated) is also inferred — aux buffer at half GEMM-N pairs
-  the accumulator over adjacent N columns; 16-bit C at twice GEMM-N packs C
-  and D two lanes per f32 element — and expressed in the body via
-  ``unpack``/``pack`` (see :class:`Pair`, whose arithmetic is lane-wise).
-  ``paired=("acc",)`` declares pairing when tensors give no signal (RoPE:
-  full-width D, no aux).
+* PAIRING is explicit. ``mode="acc_pair"`` groups adjacent N columns into a
+  :class:`Pair` per invocation. Aux outputs default to one scalar per pair
+  (half N); ``TileStore(name, paired=True)`` takes a Pair (full N, like D).
+  ``mode="packed_cd_b16x2"`` instead packs two 16-bit C/D lanes per f32
+  element. Use ``unpack``/``pack`` to access or construct the lanes.
 * SINKS: ``outputs=(names,)`` declares aux tile stores (each TileStore owns
   its own dtype/rounding, so multiple mixed-dtype outputs compose); ``reduces={name:
   ColVecReduce/RowVecReduce/ScalarReduce(name, combine="add"|"max"|"min", transform=None|"sq"|"abs")}`` declares reduce
@@ -57,6 +56,9 @@ guesses about vectorization.
   partials). Use ``transform="sq"`` for sum-of-squares (one fused FMA from a
   single fragment) or ``scaled=True`` for a binary product ``(val, scale)``
   so the fold is one fused ``fma(val, scale, acc)`` (never rounded on its own).
+  ``ColVecReduceExclude(name, idx_op=idx)`` skips one column per row. Declare
+  ``idx = ColVecLoad(...)`` in ``extra_ops`` and share it with ``ColVecSelect``
+  if you also need the selected values.
   ``outs={name: sink_op}`` is the general form for any sink op
   (e.g. OnlineLSEReduce's coupled (max, sum) accumulator).
 * PREPASS: ``prepass=fn2, prepass_outs=(names,)`` runs fn2 over the RAW
@@ -358,25 +360,34 @@ class EpiMod(GemmMod):
         vectorize=None,
     ):
         self.fn = fn
-        # ``outputs`` entries are names or TileStore instances (per-op config:
-        # rounding, predicate, quantize codec); a bare name gets a default
-        # TileStore.
+        paired = tuple(paired)
+        if paired:
+            if set(paired) != {"acc"}:
+                raise ValueError("paired= only supports ('acc',)")
+            if mode not in (None, "acc_pair"):
+                raise ValueError("paired=('acc',) conflicts with the requested mode")
+            mode = "acc_pair"
+        self.mode = "element" if mode is None else mode
+        if self.mode not in _EPI_MODES:
+            raise ValueError(f"unsupported epilogue mode {self.mode!r}; choose one of {_EPI_MODES}")
+        self.paired = ("acc",) if self.mode == "acc_pair" else ()
+
+        # Resolve width once for allocation, validation, autotuning and device stores.
         self.output_ops = {}
-        out_names = []
         quant_ops = []
         self._quant_op_owner = {}
         for out in outputs:
-            if isinstance(out, TileStore):
-                out_names.append(out.name)
-                self.output_ops[out.name] = out
-                if out.quant is not None:
-                    quant_ops.append(out.quant)
-                    self._quant_op_owner[out.quant.name] = out.name
-            else:
-                out_names.append(out)
-        self.outputs = tuple(out_names)
+            if not isinstance(out, TileStore):
+                out = TileStore(out)
+            if out.name in self.output_ops:
+                raise ValueError("duplicate output names")
+            self.output_ops[out.name] = out.bind_mode(self.mode)
+            if out.quant is not None:
+                quant_ops.append(out.quant)
+                self._quant_op_owner[out.quant.name] = out.name
+        self.outputs = tuple(self.output_ops)
         self.optional_outputs = frozenset(
-            name for name, op in self.output_ops.items() if getattr(op, "optional", False)
+            name for name, op in self.output_ops.items() if op.optional
         )
         # ``extra_ops``: ops the driver consumes that the fn never sees (e.g.
         # Scalar("sr_seed") feeding stochastic-rounding stores). An output's
@@ -393,17 +404,6 @@ class EpiMod(GemmMod):
         self.optional_sinks = frozenset(
             name for name, op in self.sinks.items() if getattr(op, "optional", False)
         )
-        paired = tuple(paired)
-        if paired:
-            if set(paired) != {"acc"}:
-                raise ValueError("paired= only supports ('acc',)")
-            if mode not in (None, "acc_pair"):
-                raise ValueError("paired=('acc',) conflicts with the requested mode")
-            mode = "acc_pair"
-        self.mode = "element" if mode is None else mode
-        if self.mode not in _EPI_MODES:
-            raise ValueError(f"unsupported epilogue mode {self.mode!r}; choose one of {_EPI_MODES}")
-        self.paired = ("acc",) if self.mode == "acc_pair" else ()
         # None = vectorize the fn loop where supported (SM100). False = escape
         # hatch for DSL vectorizer bugs (fused sincos, arith values reused
         # across pack lanes); free when mainloop-hidden, ~20pp when epilogue-
@@ -489,8 +489,6 @@ class EpiMod(GemmMod):
         all_names = set(self.operand_names) | set(self.outputs) | set(self.sinks)
         if all_names & reserved - {"D"}:
             raise ValueError(f"operand/output names may not use reserved names {reserved}")
-        if len(set(self.outputs)) != len(self.outputs):
-            raise ValueError("duplicate output names")
         for op in self.extra_ops:
             if not isinstance(op, EpiOp) or op.name in all_names:
                 raise ValueError(f"extra op {op!r} must be an EpiOp with a fresh name")
@@ -588,13 +586,7 @@ class EpiMod(GemmMod):
             elif kind != "c":
                 epi_ops.append(_KIND_TO_OP[kind](name))
         eff_out_set = set(eff_outputs)
-        for out_name in eff_outputs:
-            op = self.output_ops.get(out_name)
-            if op is None:
-                op = TileStore(out_name, gated=paired_acc)
-            elif paired_acc and not op.gated:
-                raise ValueError(f"output op {out_name!r} must be gated in acc_pair mode")
-            epi_ops.append(op)
+        epi_ops.extend(self.output_ops[name] for name in eff_outputs)
         for sink_name in eff_sinks:
             epi_ops.append(self.sinks[sink_name])
         for op in self.extra_ops:
@@ -1078,27 +1070,18 @@ class EpiMod(GemmMod):
                     raise ValueError(
                         "layout-owning transform_a: D must be row-major with 16B-aligned row stride"
                     )
+        device_capacity = get_device_capacity(A.device)
         active_outputs = []
-        for out_name in self.outputs:
-            if epi_args.get(out_name) is None:
-                if out_name in self.optional_outputs:
+        for out_name, store in self.output_ops.items():
+            aux = epi_args.get(out_name)
+            if aux is None:
+                if store.optional:
                     continue
                 raise ValueError(f"missing epilogue output buffer '{out_name}'")
             active_outputs.append(out_name)
-            aux = epi_args[out_name]
-            out_n = n_gemm // 2 if paired_acc else n_gemm
-            if aux.dtype == torch.float4_e2m1fn_x2:
-                out_n //= 2  # fp4 values are stored packed, two per byte
+            out_n = store.storage_n(n_gemm, aux.dtype)
             _require_shape(out_name, aux, _tile_shape(batch, m, out_n, varlen_m))
-            if paired_acc:
-                if aux.element_size() != 2 and aux.dtype not in (
-                    torch.float8_e4m3fn,
-                    torch.float8_e5m2,
-                    torch.float4_e2m1fn_x2,
-                ):
-                    raise TypeError("acc_pair auxiliary output must be 16-bit (or fp8/fp4)")
-                if aux.stride(-1) != 1 or (D is not None and D.stride(-1) != 1):
-                    raise ValueError("acc_pair auxiliary output and D must be N-major")
+            store.validate_output(aux, D, tile_N, device_capacity[0])
         active_outputs = tuple(active_outputs)
         # Swap-at-trace relabels pinned vec pins into KERNEL coordinates: a
         # caller colvec is the swapped kernel's rowvec (and vice versa), so the
@@ -1183,9 +1166,7 @@ class EpiMod(GemmMod):
         # Sink partials are per-CTA-tile along the reduce dim: under SM100/110
         # 2-CTA MMA (even cluster_M) each CTA of the pair owns half the M tile,
         # so M-tile-unit buffers count in cta_tile_M, not tile_M.
-        cta_tile_M = cta_tile_shape_m(
-            tile_M, cluster_M, get_device_capacity(A.device)[0], blockscaled
-        )
+        cta_tile_M = cta_tile_shape_m(tile_M, cluster_M, device_capacity[0], blockscaled)
         active_sinks = []
         for sink_name in self.sinks:
             if epi_args.get(sink_name) is None:
@@ -1254,11 +1235,8 @@ class EpiMod(GemmMod):
                 epi_values[op.name] = epi_args[op.name]
         kind_sig = tuple(kind_sig)
 
-        device_capacity = get_device_capacity(A.device)
         if is_dynamic_persistent and device_capacity[0] == 9 and tile_count_semaphore is None:
             raise ValueError("SM90 dynamic persistent scheduling requires tile_count_semaphore")
-        if paired_acc and active_outputs and device_capacity[0] == 9 and tile_N % 32:
-            raise ValueError("SM90 acc_pair auxiliary output requires tile_N divisible by 32")
         sf_dtype = sf_vec_size = None
         a_mma_dtype = b_mma_dtype = None
         if blockscaled:
@@ -1453,11 +1431,10 @@ class EpiMod(GemmMod):
             else:
                 d_n = n // 2 if dt == torch.float4_e2m1fn_x2 else n
                 out["D"] = torch.empty((*lead, d_n), dtype=dt, device=A.device)
-        n_store = n // 2 if self.mode == "acc_pair" else n
         eff_outputs = self.outputs if active_outputs is None else active_outputs
         for name in eff_outputs:
             if out.get(name) is None:
-                aux_n = n_store // 2 if dt == torch.float4_e2m1fn_x2 else n_store
+                aux_n = self.output_ops[name].storage_n(n, dt)
                 out[name] = torch.empty((*lead, aux_n), dtype=dt, device=A.device)
         return out
 
@@ -1492,7 +1469,7 @@ class EpiMod(GemmMod):
                     epi_args[sname] = torch.empty(
                         shapes[sname], device=A_syn.device, dtype=torch.float32
                     )
-        res = tuned_mod_gemm(
+        cfg = tuned_mod_gemm(
             self,
             A_syn,
             B_syn,
@@ -1502,8 +1479,9 @@ class EpiMod(GemmMod):
             b_kn=b_kn,
             dynamic_scheduler=dynamic_scheduler,
             concat_layout=concat_layout,
+            resolve_only=True,
         )
-        return res.config, 1
+        return cfg, 1
 
     def _build_launch_plan(
         self,
@@ -2530,11 +2508,11 @@ def gemm_epilogue(
     ``epi_args`` shaped (l, m, n_tiles) for col / (l, m_tiles, n) for row.
 
     ``mode='acc_pair'`` is expressed in the fn body with ``unpack``/``pack``
-    (see :class:`Pair`): gated is ``gate, up = unpack(acc)`` with a
-    half-of-GEMM-N aux buffer
-    (per-pair aux is 16-bit n-major; interleave gate/up along N in B exactly
-    as with the hand-written kernels; row/tile/c operands arrive paired, col
-    operands as one scalar since they broadcast along N). Use
+    (see :class:`Pair`). For SwiGLU, interleave gate/up along N in B and
+    use ``gate, up = unpack(acc)``. Each aux output takes one scalar per
+    invocation (half N) unless declared ``TileStore(name, paired=True)``,
+    which takes a Pair (full N, like D). Row/tile/c operands arrive paired,
+    col operands as one scalar since they broadcast along N. Use
     ``mode='packed_cd_b16x2'`` for dgated:
     ``x, y = unpack(c)`` + ``"D": pack(dx, dy)`` with C/D passed as their
     natural 16-bit n-major tensors at twice GEMM-N.

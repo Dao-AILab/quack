@@ -19,9 +19,9 @@ class Pair(NamedTuple):
     Pairing is declared with ``mode=`` — the fn body calls ``unpack``/``pack``
     where it uses the lanes:
 
-    * aux output buffer at half of GEMM-N — the accumulator pairs over
-      adjacent N columns (gated): ``gate, up = unpack(acc)``; aux values are
-      per-pair, and returning ``"D": pack(g, u)`` writes both lanes back.
+    * ``acc_pair`` — the accumulator pairs over adjacent N columns:
+      ``gate, up = unpack(acc)``. D and ``TileStore(..., paired=True)``
+      write both lanes back; other aux outputs take one scalar per pair.
     * 16-bit C at twice GEMM-N — C and D pack two lanes per 32-bit element
       (dgated): ``x, y = unpack(c)``, return ``"D": pack(dx, dy)``; pass C/D
       as their natural 16-bit tensors.

@@ -31,7 +31,7 @@ from quack.gemm_config import (
     get_all_configs,
 )
 
-from quack.autotuner import autotune, AutotuneConfig
+from quack.autotuner import autotune, AutotuneConfig, TuningUnavailable
 from quack.compile_utils import tensor_align_elems
 from quack.cute_dsl_utils import get_device_capacity
 from quack.epilogue.ops import RowVecLoad, Scalar
@@ -39,6 +39,7 @@ from quack.epilogue.quantize_out import BlockScaleFactorStore
 from quack.gemm import gemm as gemm_dispatch
 from quack.gemm_runtime.autotune import (
     config_valid,
+    dedup_scheduler_configs,
     expand_split_k_configs,
     has_packed_fp4_out,
     select_valid_config,
@@ -440,6 +441,7 @@ def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
             allow_tma_gather=True,
         )
     ]
+    configs = dedup_scheduler_configs(configs, kwargs.get("dynamic_scheduler", False))
     if (
         "split_k" in kwargs
         and kwargs["split_k"] is None
@@ -455,6 +457,7 @@ def prune_invalid_gemm_configs(configs, named_args: dict, **kwargs):
 
 @autotune(
     configs=[AutotuneConfig(config=c) for c in get_all_configs()],
+    fallback=AutotuneConfig(config=None),
     key=[
         "dynamic_scheduler",
         "split_k",
@@ -1020,10 +1023,7 @@ class _DefaultGemmMod(GemmMod):
         split_k_mode=SplitKMode.SERIAL,
         **_unused,
     ):
-        cfg, sk, _, _ = gemm_tuned(
-            A_syn,
-            B_syn,
-            D_syn,
+        kwargs = dict(
             C=C_syn,
             bias=epi_args.get("bias"),
             alpha=epi_args.get("alpha", 1.0),
@@ -1036,7 +1036,12 @@ class _DefaultGemmMod(GemmMod):
             split_k=split_k,
             split_k_mode=split_k_mode,
         )
-        return cfg, sk
+        cfg = gemm_tuned.resolve((A_syn, B_syn, D_syn), kwargs).kwargs["config"]
+        if cfg is None:
+            # Eager execution accepts config=None, but a bucket needs a concrete
+            # tile. Let the synthetic caller select and cache its default.
+            raise TuningUnavailable("using plain GEMM heuristic")
+        return cfg, cfg.split_k if split_k is None else split_k
 
     def _default_launch_config(self, A, B, C, operands, varlen_m: bool, cap: int):
         """The config of a call that gives none (``tuned=False``), from concrete shapes."""

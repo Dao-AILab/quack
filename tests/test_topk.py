@@ -158,6 +158,25 @@ def test_topk(M, N, k, input_dtype, values_dtype, softmax, use_compile):
 #     torch.testing.assert_close(out_neg, out_ref_neg, atol=1e-6, rtol=1e-6)
 
 
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("fill", [-1e10, "min"])
+@pytest.mark.parametrize("N", [128, 4096])
+def test_topk_softmax_fully_masked_row(input_dtype, fill, N):
+    """A row where every logit is the mask fill: the top-k softmax is uniform
+    (1/k), not NaN. Subtracting the max before scaling by log2_e keeps the
+    rounded fill * log2_e out of exp2."""
+    fill = torch.finfo(input_dtype).min if fill == "min" else fill
+    k = 8
+    x = torch.randn(2, N, device="cuda").to(input_dtype)
+    x[0] = fill
+    values, _ = topk_fwd(x, k, softmax=True)
+    torch.testing.assert_close(
+        values[0].float(), torch.full((k,), 1.0 / k, device="cuda"), atol=1e-3, rtol=0
+    )
+    ref = torch.softmax(torch.topk(x[1].float(), k).values, dim=-1)
+    torch.testing.assert_close(values[1].float(), ref, atol=1e-2, rtol=1e-2)
+
+
 def test_topk_fwd_empty():
     """topk_fwd must handle zero-batch inputs without launching a kernel."""
     N, k = 4096, 8

@@ -92,6 +92,10 @@ class Softmax(ReductionBase, KernelSpec):
         num_threads = 128 if N <= 16384 else 256
         cluster_n = cls._compute_cluster_n(arch_major, dtype_width, N)
         cluster_n = min(cluster_n, max(1, (N // vecsize) // tpr))
+        return cls._smem_bytes(num_threads, cluster_n, online_softmax)
+
+    @staticmethod
+    def _smem_bytes(num_threads: int, cluster_n: int, online_softmax: bool) -> int:
         stage = 1 if online_softmax else 2
         red_bytes = 8 if online_softmax else 4
         smem = (num_threads // 32) * cluster_n * stage * red_bytes
@@ -123,18 +127,33 @@ class Softmax(ReductionBase, KernelSpec):
             cluster=[1, self.cluster_n, 1] if const_expr(self.cluster_n > 1) else None,
             stream=stream,
         )
-        # Without cp.async acting as a scheduling barrier, SM90 ptxas lets register
-        # count drift from 80 to 96/128 on clustered 256-thread 16-bit kernels,
-        # dropping occupancy from 3 to 2 CTAs/SM (-6% at N=256K). Hinting 3 CTAs/SM
-        # holds it at 80 regs with zero spills.
+        # A 16-bit tile of at most 64 elements per thread fits in 80 registers, i.e.
+        # 768 threads/SM (3 CTAs of 256 or 6 of 128). Left alone, ptxas can land just
+        # above 80, which is allocated as 88 and costs a CTA/SM: on SM100 at 256 threads
+        # (82 regs, ~22% slower at N >= 32K) and on SM90 at 128 threads (83-85 since the
+        # subtract-before-scale exp2 of #258, up to ~10% slower at 1024 x 8192). So ask
+        # for 768 threads/SM at 256 threads (on SM90/SM120 it also helps small M by 1-3%)
+        # and on SM90 at 128 threads. Elsewhere at 128 threads it does not pay: SM100
+        # stays at or below 80 and the hint costs 1-2%; SM120 lands at 81-82 but the
+        # sixth CTA is 2-4% slower. fp32 tiles hold twice the data registers, and capping
+        # them at 80 is up to ~4% slower on SM90.
         if const_expr(
-            num_threads == 256
-            and self.dtype.width == 16
-            and tiler_mn[1] <= 16384
-            and self.cluster_n > 1
+            self.dtype.width == 16
             and self.online_softmax
+            and tiler_mn[0] * tiler_mn[1] <= 64 * num_threads
+            and (
+                num_threads == 256 or cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum().major == 9
+            )
         ):
-            launch_kwargs["min_blocks_per_mp"] = 3
+            occupancy = 768 // num_threads
+            launch_kwargs["min_blocks_per_mp"] = occupancy
+            # Match CuTe's automatic carveout without querying a live GPU in async
+            # compile workers. CUDA reserves 1 KiB per CTA; capacity excludes one.
+            smem_per_cta = self._smem_bytes(num_threads, self.cluster_n, self.online_softmax) + 1024
+            smem_per_sm = cutlass.memory.get_smem_capacity_in_bytes() + 1024
+            launch_kwargs["preferred_smem_carveout"] = math.ceil(
+                100 * occupancy * smem_per_cta / smem_per_sm
+            )
         self.kernel(mX, mO, tiler_mn, tiled_copy, threads_per_row).launch(**launch_kwargs)
 
     @cute.kernel

@@ -23,7 +23,7 @@ import sys
 import time
 import traceback
 import warnings
-from collections import Counter, defaultdict
+from collections import defaultdict
 from contextlib import nullcontext
 
 import pytest
@@ -37,7 +37,7 @@ from quack.cache.async_compile import (
     deactivate,
     drain_fallbacks,
     get_active_pool,
-    suppress_pool,
+    Replay,
 )
 
 
@@ -303,7 +303,7 @@ def _defer_compile_pending_call(item, exc: CompilePending) -> None:
                        |
                        +-------> test frame -> GPU tensors
     so without clearing, the memory would wait for cyclic GC."""
-    item._quack_pending_sha = exc.sha
+    item._quack_pending_job = exc.job
     traceback.clear_frames(exc.__traceback__)
     exc.__traceback__ = None
 
@@ -315,7 +315,7 @@ def pytest_runtest_setup(item):
     except CompilePending as exc:
         # Stays a setup failure, so pytest skips the body (its fixtures are
         # half built). The attempt's reports are discarded anyway.
-        item._quack_pending_sha = exc.sha
+        item._quack_pending_job = exc.job
         raise
 
 
@@ -348,14 +348,6 @@ def pytest_runtest_call(item):
 # .remove()), so it keeps the worker fed; a retried test's reports reach it
 # later. Tests still deferred when the loop ends are retried after it,
 # waiting on the pool (an xdist worker's channel is still open then).
-
-# A test needing K distinct cold kernels defers K times (keys are discovered
-# serially: each attempt stops at the first missing kernel). Attempts are
-# cheap — an item is only re-run once its awaited sha resolves — so the cap
-# just needs to exceed the realistic kernels-per-test count; past it, the
-# final attempt compiles in-process (pool suppressed) so a wedged pool can't
-# defer a test forever.
-_MAX_ATTEMPTS = 20
 
 
 def _warnings_of(item):
@@ -431,25 +423,14 @@ def _stopped(session) -> bool:
 class _DeferAndRetry:
     """The --async-compile test runner, in a single process or an xdist worker."""
 
-    #: How long a deferred test may wait on a kernel that stays "pending"
-    #: before it is retried with the pool suppressed (in-process compile): a
-    #: wedged worker, or a foreign flock holder that never produces the .o,
-    #: must not hold the session forever. Counted from the deferral, and only
-    #: while the kernel polls "pending": a retry may come long after its
-    #: kernel is ready, and that says nothing about the pool. Class attribute
-    #: so the regression tests can shrink it.
-    _WEDGE_TIMEOUT_S = 600.0
-
     def __init__(self, pool, config):
         self.pool = pool
         self.config = config
-        self.deferred = []  # (item, awaited sha, wedge deadline)
-        self.attempts = Counter()  # item -> attempts run
-        self.fallbacks = defaultdict(list)  # item -> kernels the pool did not compile, so far
-        self.awaited = defaultdict(list)  # item -> shas its attempts deferred on
+        self.deferred = []
+        self.replays = defaultdict(Replay)
+        self.fallbacks = defaultdict(list)
         self.defer_count = 0
-        self.retrying = False  # in a retry's hook call, from _retry_ready
-        self.wedged = False  # ... of a test whose kernel stayed pending too long
+        self.retrying = False
         self.predicted_next = None  # see _teardown_if_mispredicted
         self.last_run = None
 
@@ -468,29 +449,24 @@ class _DeferAndRetry:
     # (pytest only registers attributes named pytest_*, whatever specname says)
     @pytest.hookimpl(tryfirst=True, specname="pytest_runtest_protocol")
     def pytest_quack_attempt(self, item, nextitem):
-        """One attempt of ``item``: log its reports, or defer it again.
-
-        Wedged or past _MAX_ATTEMPTS, it runs with the pool suppressed: its
-        kernels compile in-process, and it can't defer.
-        """
+        """One attempt of item: log its reports, or defer it again."""
         if _stopped(item.session):
             return True  # e.g. -x, and a retry just before this test failed
-        self.attempts[item] += 1
-        force_sync = self.wedged or self.attempts[item] > _MAX_ATTEMPTS
+        replay = self.replays[item]
         self.predicted_next, self.last_run = nextitem, item
-        item._quack_pending_sha = None
+        item._quack_pending_job = None
         dynamo_before = _dynamo_frame_state()
         sections_before = len(item._report_sections)
-        with suppress_pool() if force_sync else nullcontext():
+        with replay.attempt(session=True):
             reports = runtestprotocol(item, nextitem=nextitem, log=False)
-        pending_sha = item._quack_pending_sha
+        pending = item._quack_pending_job
         # Kept across deferred attempts (their reports are dropped) and
         # attached to the reports that are logged: user_properties travel
         # with a report, so they reach the xdist controller too.
         self.fallbacks[item] += [list(f) for f in drain_fallbacks()]
-        if pending_sha:
-            self.awaited[item].append(pending_sha)
-            self.deferred.append((item, pending_sha, time.monotonic() + self._WEDGE_TIMEOUT_S))
+        if pending is not None:
+            replay.defer(pending)
+            self.deferred.append(item)
             self.defer_count += 1
             # The attempt's teardown did run: an error there is a real bug
             # (leaked fixture state) that the retry may not reproduce.
@@ -504,15 +480,9 @@ class _DeferAndRetry:
             _reset_dynamo_if_traced(dynamo_before)
             return True
         fallbacks = self.fallbacks.pop(item)
-        awaited = self.awaited.pop(item, [])
+        del self.replays[item]
         if all(report.passed for report in reports):
-            # Kernels this test waited for that failed in the pool and that it
-            # then passed without asking for again: built by nobody. (A retry
-            # that fails or skips says nothing about the kernel.)
-            for sha in awaited:
-                orphan = self.pool.orphaned(sha)
-                if orphan is not None:
-                    fallbacks.append([sha, orphan[0], "never_built", orphan[1], 0.0])
+            fallbacks.extend(list(f) for f in replay.orphaned())
         if fallbacks:
             reports[-1].user_properties.append((_FALLBACK_PROP, fallbacks))
         self._log(item, reports)
@@ -530,21 +500,19 @@ class _DeferAndRetry:
         return result
 
     def _retry_ready(self, nextitem) -> bool:
-        """Retry the deferred tests whose kernel is no longer pending, or has
-        been pending past the wedge deadline. Returns whether any ran."""
+        """Retry tests whose job has resolved, including local fallbacks."""
         waiting, self.deferred = self.deferred, []
         ran = False
-        for item, sha, deadline in waiting:
-            pending = self.pool.poll(sha)[0] == "pending"
-            if (pending and time.monotonic() <= deadline) or _stopped(item.session):
-                self.deferred.append((item, sha, deadline))
+        for item in waiting:
+            if _stopped(item.session) or not self.replays[item].ready(self.pool):
+                self.deferred.append(item)
                 continue
             self._teardown_if_mispredicted(item)
-            self.retrying, self.wedged = True, pending
+            self.retrying = True
             try:
                 item.config.hook.pytest_runtest_protocol(item=item, nextitem=nextitem)
             finally:
-                self.retrying = self.wedged = False
+                self.retrying = False
             ran = True
         return ran
 
@@ -653,7 +621,8 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
             keys, tests = groups.setdefault(
                 (qualname, _fallback_cause(reason, detail)), ({}, set())
             )
-            keys[sha] = seconds
+            # Without a disk key we have no grounds for deduplicating calls.
+            keys[sha or object()] = seconds
             tests.add(nodeid)
     n_keys = sum(len(keys) for keys, _ in groups.values())
     total = sum(sum(keys.values()) for keys, _ in groups.values())

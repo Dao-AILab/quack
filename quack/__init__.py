@@ -1,4 +1,5 @@
 __version__ = "0.6.5"
+__quack_mixed_constexpr_if__ = True
 
 import importlib
 import sys

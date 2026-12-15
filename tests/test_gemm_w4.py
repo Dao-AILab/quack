@@ -651,6 +651,7 @@ def test_occupancy2_pool_object_matches_in_process(through_pool, tmp_path_factor
     (cutlass-dsl 4.9): the DSL derives the automatic smem carveout only when the
     CUDA device matches the target arch, so pool workers silently dropped the
     kernel's preferred-carveout attribute and every numerical test still passed."""
+    from functools import wraps
     from pathlib import Path
 
     import quack.cache as cache_state
@@ -660,6 +661,8 @@ def test_occupancy2_pool_object_matches_in_process(through_pool, tmp_path_factor
     compile_fn = host._compile_gemm_epi
     keys = []
 
+    # Record the arguments without hiding the compiler's importable binding.
+    @wraps(compile_fn)
     def recording_compile(*args, **kwargs):
         keys.append((args, kwargs))
         return compile_fn(*args, **kwargs)

@@ -182,9 +182,8 @@ class TopK(KernelSpec):
             # Get max from thread 0 (topk_vals[0] is the max since sorted descending)
             max_val = cute.arch.shuffle_sync(topk_vals[0], offset=0, mask_and_clamp=mask_and_clamp)
             log2_e = math.log2(math.e)
-            exp_x = cute.math.exp2(
-                topk_vals_split.load() * log2_e - (max_val * log2_e), fastmath=True
-            )
+            # Subtract before scaling (see online_softmax_reduce).
+            exp_x = cute.math.exp2((topk_vals_split.load() - max_val) * log2_e, fastmath=True)
             denom = cute.arch.warp_reduction_sum(
                 exp_x.reduce(cute.ReductionOp.ADD, init_val=0.0, reduction_profile=0),
                 threads_in_group=threads_per_row,

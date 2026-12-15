@@ -39,7 +39,6 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.cute.nvgpu.warp import mma as _warp_mma
 from cutlass import Arch, Int32, Float32, Boolean, const_expr
-from cutlass.experimental import primitives as prims
 from cutlass.memory import SmemPartition
 
 import cutlass.utils.blackwell_helpers as blackwell_helpers
@@ -809,6 +808,7 @@ class GemmSm120(GemmSm90):
 
         varlen_m = const_expr(varlen_params.cu_seqlens_m is not None)
         varlen_k = const_expr(varlen_params.cu_seqlens_k is not None)
+        sched_reads_gmem = const_expr(TileSchedulerCls.work_decode_reads_gmem(tile_sched_params))
         if const_expr(self.gather_A):
             assert varlen_m or varlen_k
         has_D = const_expr(mD_mnl is not None)
@@ -943,7 +943,7 @@ class GemmSm120(GemmSm90):
                 # (inherited from GemmSm90) sets the PDL attribute whenever
                 # use_pdl=True, so the kernel must gate its first gmem reads.
                 if const_expr(self.use_pdl):
-                    prims.griddepcontrol(prims.GridDepAction.WAIT)
+                    cute.arch.griddepcontrol_wait()
                 # Multicast geometry for the load TMA copies (mirrors
                 # GemmSm90): the atoms carry the multicast op + box split, and
                 # each copy site partitions over its operand's CTA layout with
@@ -1321,12 +1321,21 @@ class GemmSm120(GemmSm90):
             epi_producer_state = pipeline.make_pipeline_state(
                 pipeline.PipelineUserType.Producer, self.epi_c_stage
             )
-            # PDL: the varlen initial-work scan reads cu_seqlens from gmem
-            # the predecessor may still be writing; decoding (and caching) a
-            # stale partition desyncs the math warps from the load warp.
-            # Varlen only: dense decode reads no gmem.
-            if const_expr(self.use_pdl and (varlen_m or varlen_k)):
-                prims.griddepcontrol(prims.GridDepAction.WAIT)
+            # PDL: math/MMA warps rely on transitive ordering from AB-load via
+            # ab_pipeline.consumer_wait() inside self.mma(). Wait directly when
+            # gmem is read before that barrier (scheduler work decode or varlen
+            # len_k); for dense split_k==1, guard K=0 once per CTA using the
+            # kernel-arg len_k (no gmem read, no stall on K>0). Device-pointer
+            # epilogue scalars are gated locally inside epi_resolve_params().
+            math_needs_pdl_wait = const_expr(
+                self.use_pdl and (sched_reads_gmem or varlen_manager.len_k_reads_gmem)
+            )
+            if const_expr(math_needs_pdl_wait):
+                cute.arch.griddepcontrol_wait()
+            elif const_expr(self.use_pdl and self.split_k == 1):
+                if varlen_manager.len_k(Int32(0)) == 0:
+                    cute.arch.griddepcontrol_wait()
+            epi_params = self.epi_resolve_params(epilogue_params)
             tile_scheduler = TileSchedulerCls()
             work_tile = tile_scheduler.initial_work_tile_info()
 
@@ -1432,6 +1441,11 @@ class GemmSm120(GemmSm90):
                     # Cue for next WG's MMA to start
                     self.pingpong_barrier_arrive(1 - warp_group_idx, stage="mma")
                 iket.range_pop()
+                if const_expr(self.use_pdl and self.split_k > 1 and not math_needs_pdl_wait):
+                    if k_tile_cnt == 0:
+                        # Empty split-K tile skips ab_pipeline.consumer_wait;
+                        # wait on PDL before the epilogue touches gmem.
+                        cute.arch.griddepcontrol_wait()
 
                 # ============================================================
                 # EPILOGUE — reuse SM90's epilogue flow
@@ -1469,7 +1483,7 @@ class GemmSm120(GemmSm90):
                     copy_C = copy_utils.tma_producer_copy_fn(copy_C_fn, epi_pipeline)
                 if const_expr(has_epi_load):
                     tile_load_copy_fns = self.epi_tile_load_g2s_copy_fns(
-                        epilogue_params,
+                        epi_params,
                         epi_smem_tensors,
                         tile_coord_mnkl,
                         varlen_manager,
@@ -1491,7 +1505,7 @@ class GemmSm120(GemmSm90):
                 else:
                     tiled_copy_s2r, tSR_sC, tRS_rC, tSR_rC = None, None, None, None
 
-                self.epi_visit_acc(epilogue_params, acc, tiled_mma, tile_coord_mnkl, tidx)
+                self.epi_visit_acc(epi_params, acc, tiled_mma, tile_coord_mnkl, tidx)
 
                 # Split-K (serial/parallel): non-finalizing splits commit raw f32 partials
                 # to the tile's workspace and skip the epilogue; the last split waits for
@@ -1499,7 +1513,7 @@ class GemmSm120(GemmSm90):
                 # accumulator (CUTLASS-3.x stream-K fixup semantics).
                 epi_fn = partial(
                     self.epilogue,
-                    epilogue_params,
+                    epi_params,
                     epi_smem_tensors,
                     epi_pipeline,
                     epi_store_pipeline,
@@ -1525,7 +1539,7 @@ class GemmSm120(GemmSm90):
                     is_tma_warp=is_tma_warp,
                 )
                 epi_read_state, epi_producer_state = self.epilogue_split_k(
-                    epilogue_params,
+                    epi_params,
                     epi_fn,
                     load_acc_subtile,
                     tRS_rD,
@@ -1591,7 +1605,7 @@ class GemmSm120(GemmSm90):
 
             # PDL: hint next kernel to launch (matches gemm_sm90 consumer)
             if const_expr(self.use_pdl):
-                prims.griddepcontrol(prims.GridDepAction.LAUNCH_DEPENDENTS)
+                cute.arch.griddepcontrol_launch_dependents()
 
             # Wait for D store complete
             if const_expr(not self.pingpong):
@@ -1717,22 +1731,21 @@ class GemmSm120(GemmSm90):
 
         num_k_blocks = cute.size(tCrA, mode=[2])
         kt = Int32(k_tile_start)  # global k-tile index of the tile being consumed
-        peek_ab_full_status = Boolean(True)
-        if 0 < k_tile_cnt:
-            peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_read_state)
-        ab_pipeline.consumer_wait(ab_read_state, peek_ab_full_status)
-
-        # Load first k-block
+        # Load first k-block only when k_tile_cnt > 0 (avoids unacquired SMEM
+        # reads / copy_block calls on empty K=0 or empty split-K tiles).
         stage = ab_read_state.index
         tCsB_p = tCsB_copy_view[None, None, None, stage]
-        copy_block(stage, 0, kt)
-        load_sB(tCsB_p[None, None, 0], tCrB_copy_view[None, None, 0])
-        if const_expr(self.a_fp4_in_mixed):
-            _fp4_shift_block(tCrA, 0)
-        if const_expr(self.b_fp4_in_mixed):
-            _fp4_shift_block(tCrB, 0)
-        if const_expr(copy_sf_block is not None):
-            copy_sf_block(stage, 0)
+        if 0 < k_tile_cnt:
+            peek_ab_full_status = ab_pipeline.consumer_try_wait(ab_read_state)
+            ab_pipeline.consumer_wait(ab_read_state, peek_ab_full_status)
+            copy_block(stage, 0, kt)
+            load_sB(tCsB_p[None, None, 0], tCrB_copy_view[None, None, 0])
+            if const_expr(self.a_fp4_in_mixed):
+                _fp4_shift_block(tCrA, 0)
+            if const_expr(self.b_fp4_in_mixed):
+                _fp4_shift_block(tCrB, 0)
+            if const_expr(copy_sf_block is not None):
+                copy_sf_block(stage, 0)
 
         for k_tile in cutlass.range(k_tile_cnt - 1, unroll=1):
             for k in cutlass.range_constexpr(num_k_blocks):

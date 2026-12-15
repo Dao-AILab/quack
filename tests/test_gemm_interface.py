@@ -20,9 +20,10 @@ import torch
 import torch.nn.functional as F
 
 from quack.activation import silu as dsl_silu
+from quack.activation import swiglu
 from quack.cute_dsl_utils import get_device_capacity
 from quack.epilogue import ColVec, RowVec, Scalar, Tile, gemm_epilogue
-from quack.epilogue.frontend import epilogue_from_class
+from quack.epilogue.frontend import epilogue_from_class, unpack
 from quack.epilogue.head_rmsnorm import HeadRstd
 from quack.epilogue.library import linear_d_mod, lse_target_epi
 from quack.epilogue.ops import (
@@ -978,6 +979,12 @@ def _colsum(acc):
     return {"D": acc, "colsum": acc}
 
 
+@gemm_epilogue(outputs=("postact", TileStore("preact", paired=True)), mode="acc_pair")
+def _swiglu_preact(acc):
+    gate, up = unpack(acc)
+    return {"postact": swiglu(gate, up), "preact": acc}
+
+
 def _iface_inputs(m=512, n=768, k=256, dtype=torch.bfloat16):
     A = torch.randn(m, k, device="cuda", dtype=dtype) / 8
     B = torch.randn(k, n, device="cuda", dtype=dtype) / 8
@@ -994,6 +1001,18 @@ def test_epi_out_buffers_and_store_d(dtype):
     assert "D" not in res and res["doubled"] is dbl
     ref = 2 * ((A.float() @ B.float()) + bias)
     torch.testing.assert_close(dbl, ref, atol=4e-2, rtol=2e-2)
+
+
+def test_epi_full_width_output():
+    torch.manual_seed(0)
+    A, B = _iface_inputs()
+    res = _swiglu_preact(A, B, config=_IFACE_CFG, store_d=False)
+    ref_preact = A.float() @ B.float()
+    ref_gate, ref_up = ref_preact[:, 0::2], ref_preact[:, 1::2]
+    ref_postact = F.silu(ref_gate) * ref_up
+    assert set(res) == {"postact", "preact"}
+    torch.testing.assert_close(res["postact"].float(), ref_postact, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["preact"].float(), ref_preact, atol=2e-2, rtol=2e-2)
 
 
 def test_epi_scaled_colvec_and_rowvec_reduces():

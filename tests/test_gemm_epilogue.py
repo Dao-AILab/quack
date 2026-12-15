@@ -11,15 +11,18 @@ import functools
 
 import pytest
 from quack.epilogue.ops import (
+    ColVecLoad,
     ColVecReduce,
+    ColVecReduceExclude,
     OnlineLSEReduce,
     RowVecReduce,
     Scalar,
     ScalarReduce,
     TileLoad,
+    TileStore,
 )
 from quack.epilogue.frontend import gemm_epilogue, pack, unpack
-from quack.gemm_config import cta_tile_shape_m
+from quack.gemm_config import GemmConfig, cta_tile_shape_m
 import math
 import torch
 import cutlass
@@ -47,7 +50,7 @@ from quack.epilogue.rotary import (
     rotary_cos_sin_load,
     xpos_posfreq_epi,
 )
-from quack.activation import dswiglu_oai_tanh
+from quack.activation import dswiglu_oai_tanh, swiglu
 from quack.epilogue.library import (
     amax_epi,
     dgelu_dbias_mod,
@@ -1315,6 +1318,42 @@ def test_epi_mod_gated_operands_and_d(cluster_M):
     _rel_check(D, x, "D writeback")
 
 
+@pytest.mark.parametrize("cluster_M", [1, pytest.param(2, marks=_needs_multicast)])
+def test_epi_mod_gated_full_width_output(cluster_M):
+    """A paired store keeps both lanes; a plain TileStore takes one scalar per pair."""
+
+    # Reverse the eager test's output order to catch stores grouped by width.
+    @gemm_epilogue(
+        outputs=(TileStore("preact", paired=True), TileStore("postact")), mode="acc_pair"
+    )
+    def swiglu_preact_mod(acc):
+        gate, up = unpack(acc)
+        return {"D": acc * 2.0, "postact": swiglu(gate, up), "preact": acc}
+
+    torch.manual_seed(6)
+    l, m, n, k = 2, 512, 2048, 736
+    A = torch.randn(l, m, k, dtype=torch.bfloat16, device="cuda") / math.sqrt(k) * 4
+    B = torch.randn(l, n, k, dtype=torch.bfloat16, device="cuda") / math.sqrt(k) * 4
+    D = A.new_empty((l, m, n))
+    postact = A.new_empty((l, m, n // 2))
+    # Only the half-width postact requires N-major storage.
+    preact = A.new_empty((l, n, m)).mT
+    tile = dict(tile_M=128, tile_N=256, cluster_M=cluster_M, cluster_N=1)
+    swiglu_preact_mod.gemm(A, B, D, epi_args=dict(postact=postact, preact=preact), **tile)
+
+    x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
+    gate, up = x[..., 0::2], x[..., 1::2]
+    ref = torch.nn.functional.silu(gate) * up
+    # D is 2 * acc, so a preact store that reused D's registers would not match
+    assert torch.equal(D, preact * 2)
+    _rel_check(preact, x, "preact")
+    _rel_check(postact, ref, "postact")
+
+    postact2 = torch.empty_like(postact)
+    swiglu_mod.gemm(A, B, None, epi_args=dict(postact=postact2), **tile)
+    assert torch.equal(postact, postact2)
+
+
 def _dswiglu_torch_ref(x, y, dout):
     xg = x.detach().requires_grad_()
     yg = y.detach().requires_grad_()
@@ -1694,6 +1733,50 @@ _rawmax_col_nooob_mod = gemm_epilogue(
 _rawmax_row_nooob_mod = gemm_epilogue(
     reduces={"stat": RowVecReduce("stat", combine="max", check_oob=False)}
 )(_cache_config_epi_fn)
+
+
+_omit = ColVecLoad("omit")
+
+
+@gemm_epilogue(
+    reduces={
+        "lo": ColVecReduceExclude("lo", idx_op=_omit, combine="min"),
+        "hi": ColVecReduceExclude("hi", idx_op=_omit, combine="max"),
+        "ss": ColVecReduceExclude("ss", idx_op=_omit, scaled=True),
+    },
+    extra_ops=(_omit,),
+)
+def _exclude_epi(acc):
+    return {"D": acc, "lo": acc, "hi": acc, "ss": (acc, acc)}
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_epi_mod_colvec_exclude(dtype):
+    # Exact negative integer logits: both extrema can change, and zero is not
+    # a valid replacement for the excluded column in either min or max.
+    m, n, k = 128, 240, 64
+    a = torch.ones(m, k, device="cuda", dtype=torch.bfloat16) / k
+    b = -torch.arange(1, n + 1, device="cuda", dtype=a.dtype)[:, None].expand(n, k).contiguous()
+    idx = torch.arange(m, device="cuda", dtype=dtype)
+    idx[:6] = torch.tensor([0, 127, 128, n - 1, n, -1], device=a.device, dtype=dtype)
+    if dtype == torch.int64:
+        idx[6] = 2**32 + 127  # low 32 bits alone would exclude the first tile's min
+    d = torch.empty(m, n, device=a.device, dtype=a.dtype)
+    out = {name: torch.empty(m, 2, device=a.device) for name in ("lo", "hi", "ss")}
+    _exclude_epi.gemm(
+        a, b, d, epi_args=dict(omit=idx, **out), tile_M=128, tile_N=128, cluster_M=1, cluster_N=1
+    )
+    ref = a.float() @ b.float().T
+    torch.testing.assert_close(d.float(), ref, atol=0, rtol=0)
+    masked = idx[:, None] == torch.arange(n, device=a.device)[None, :]
+    for name, identity, reduce in [
+        ("lo", math.inf, torch.amin),
+        ("hi", -math.inf, torch.amax),
+        ("ss", 0.0, torch.sum),
+    ]:
+        vals = (ref.square() if name == "ss" else ref).masked_fill(masked, identity)
+        expected = torch.stack([reduce(t, dim=1) for t in vals.split(128, dim=1)], dim=1)
+        torch.testing.assert_close(out[name], expected, atol=0, rtol=0)
 
 
 def test_epi_mod_max_reduce_ragged_oob():
@@ -2532,7 +2615,8 @@ def test_epi_mod_scaled_exp_prepass_stats_out():
     _rel_check(D.unflatten(-1, (-1, tile_N)), e_ref, "D")
 
 
-def test_epi_mod_scaled_exp_target():
+@pytest.mark.parametrize("n", [512, 456])
+def test_epi_mod_scaled_exp_target(n):
     """scaled_exp_target_epi: the two-phase stable-exp epilogue composed with
     the target-logit ColVecSelect — the raw f32 accumulator at each row's
     target column (the linear-CE glue's exact Zy, no per-row dot recompute)
@@ -2542,11 +2626,14 @@ def test_epi_mod_scaled_exp_target():
     _skip_unless_acc_prepass()
     device = "cuda"
     torch.random.manual_seed(42)
-    m, n, k, tile_N = 256, 512, 96, 128
+    m, k, tile_N = 256, 96, 128
     A = torch.randn((m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
     B = torch.randn((n, k), device=device, dtype=torch.bfloat16)
+    if n % tile_N:
+        # A zero-filled OOB logit must neither win the max nor enter the sum.
+        A[:, 0], B[:, 0] = 1, -128
     D = torch.empty((m, n), device=device, dtype=torch.bfloat16)
-    n_tiles = n // tile_N
+    n_tiles = -(-n // tile_N)
     sum_exp = torch.empty((m, n_tiles), device=device, dtype=torch.float32)
     max_log2_out = torch.empty_like(sum_exp)
     target = torch.randint(0, n, (m,), device=device, dtype=torch.int64)
@@ -2573,12 +2660,13 @@ def test_epi_mod_scaled_exp_target():
     )
 
     x = torch.einsum("mk,nk->mn", A.float(), B.float())
-    xt = x.unflatten(-1, (-1, tile_N))
+    xt = torch.nn.functional.pad(x, (0, n_tiles * tile_N - n), value=-math.inf)
+    xt = xt.unflatten(-1, (-1, tile_N))
     max_log2_ref = torch.round(xt.amax(-1) * LOG2E)
     e_ref = torch.exp2(xt * LOG2E - max_log2_ref[..., None])
     assert torch.equal(max_log2_out, max_log2_ref)
     _rel_check(sum_exp, e_ref.sum(-1), "sum_exp", tol=2e-3)
-    _rel_check(D.unflatten(-1, (-1, tile_N)), e_ref, "D")
+    _rel_check(D, e_ref.flatten(1)[:, :n], "D")
     zy_ref = x.gather(-1, target.clamp(min=0).unsqueeze(-1)).squeeze(-1)
     valid = target >= 0
     err = (target_logit[valid] - zy_ref[valid]).abs().max().item()
@@ -2586,9 +2674,9 @@ def test_epi_mod_scaled_exp_target():
     assert target_logit[4] == sentinel, "ignore row must stay untouched"
 
 
-@pytest.mark.parametrize("tma", [True, False])  # TMA-staged (default) vs gmem->rmem table
+@pytest.mark.parametrize("tma,save_preact", [(True, False), (True, True), (False, False)])
 @pytest.mark.parametrize("pingpong", [False, True])
-def test_epi_mod_qknorm_rope_prepass(pingpong, tma):
+def test_epi_mod_qknorm_rope_prepass(pingpong, tma, save_preact):
     _skip_unless_acc_prepass()
     if pingpong and _quack_capability() not in (9, 12):
         pytest.skip("pingpong is an SM90/SM120 schedule")
@@ -2608,11 +2696,15 @@ def test_epi_mod_qknorm_rope_prepass(pingpong, tma):
     table = torch.stack([ang.cos(), ang.sin()], dim=-1).reshape(m, head_dim).contiguous()
 
     mod = qk_rope_epi if tma else qk_rope_ldg_epi
+    epi_args = dict(cs=table, qk=w, w=w.repeat(heads))
+    if save_preact:
+        # A paired output can save both lanes at accumulator precision.
+        epi_args["preact"] = torch.empty_like(D, dtype=torch.float32)
     mod.gemm(
         A,
         B,
         D,
-        epi_args=dict(cs=table, qk=w, w=w.repeat(heads)),
+        epi_args=epi_args,
         tile_M=128,
         tile_N=128,
         cluster_M=1,
@@ -2621,6 +2713,8 @@ def test_epi_mod_qknorm_rope_prepass(pingpong, tma):
     )
 
     x = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
+    if save_preact:
+        torch.testing.assert_close(epi_args["preact"], x, atol=1e-5, rtol=1e-5)
     y = _qknorm_ref(x, w, 1e-6)
     yp = y.unflatten(-1, (heads, head_dim // 2, 2))
     c = ang.cos()[None, :, None, :]
@@ -3229,17 +3323,22 @@ _rowsum_mod = gemm_epilogue(reduces={"colsum": RowVecReduce("colsum", scaled=Tru
 
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize(
-    "m,tile_M,tile_N,pingpong",
+    "m,tile_M,tile_N,pingpong,cluster_M",
     [
-        (384, 128, 256, False),
-        (440, 128, 192, False),  # ragged last M tile: OOB rows are add-identity zeros
-        (384, 192, 128, True),
-        (384, 128, 128, True),
+        (384, 128, 256, False, 1),
+        (440, 128, 192, False, 1),  # ragged last M tile: OOB rows are add-identity zeros
+        (384, 192, 128, True, 1),
+        (384, 128, 128, True, 1),
+        # SM100 2-CTA MMA: each CTA of the pair owns half of tile_M, and that
+        # per-CTA tile is the unit the partial rows count in.
+        pytest.param(440, 128, 256, False, 2, marks=_needs_multicast),
     ],
 )
-def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong):
+def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong, cluster_M):
     """First RowVecReduce consumer: per-column partials (l, m_tiles, n) of a
-    scaled (acc, y) fold — the dgamma building block."""
+    scaled (acc, y) fold — the dgamma building block. Every partial row is
+    checked against its own per-CTA M tile, and the buffer starts NaN, so a
+    row the kernel never writes fails instead of reading stale memory."""
     if tile_M == 192 and _quack_capability() in (10, 11):
         pytest.skip("tile_M=192 has no SM100/SM110 tcgen05 MMA M-mode (64/128 only)")
     device = "cuda"
@@ -3250,8 +3349,9 @@ def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong):
     B = torch.randn(shape3(l, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
     y = torch.randn(shape3(l, m, n), device=device, dtype=torch.bfloat16)
     D = torch.empty(shape3(l, m, n), device=device, dtype=torch.bfloat16)
-    m_tiles = (m + tile_M - 1) // tile_M
-    colsum = torch.empty(shape3(l, m_tiles, n), device=device, dtype=torch.float32)
+    cta_tile_M = cta_tile_shape_m(tile_M, cluster_M, _quack_capability())
+    m_tiles = (m + cta_tile_M - 1) // cta_tile_M
+    colsum = torch.full(shape3(l, m_tiles, n), float("nan"), device=device)
 
     _rowsum_mod.gemm(
         A,
@@ -3260,7 +3360,7 @@ def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong):
         epi_args=dict(y=y, colsum=colsum),
         tile_M=tile_M,
         tile_N=tile_N,
-        cluster_M=1,
+        cluster_M=cluster_M,
         cluster_N=1,
         pingpong=pingpong,
     )
@@ -3268,12 +3368,93 @@ def test_epi_mod_rowvec_reduce(batched, m, tile_M, tile_N, pingpong):
     eq = "lmk,lnk->lmn" if batched else "mk,nk->mn"
     x = torch.einsum(eq, A.float(), B.float())
     prod = x * y.float()
-    pad = m_tiles * tile_M - m
+    pad = m_tiles * cta_tile_M - m
     if pad:
         prod = torch.nn.functional.pad(prod, (0, 0, 0, pad))
-    ref = prod.unflatten(-2, (m_tiles, tile_M)).sum(-2)
+    ref = prod.unflatten(-2, (m_tiles, cta_tile_M)).sum(-2)
     _rel_check(D, x, "D")
     _rel_check(colsum, ref, "colsum", tol=1e-3)
+
+
+def _colsum_epi_fn(acc):
+    return {"D": acc, "colsum": acc}
+
+
+_colsum_mod = gemm_epilogue(reduces={"colsum": RowVecReduce("colsum")})(_colsum_epi_fn)
+
+
+@_needs_multicast
+@pytest.mark.parametrize("route", ["eager", "compile", "compile_out"])
+def test_epi_mod_sink_alloc_ignores_config_device_capacity(route):
+    """Sink partials the frontend allocates are counted in per-CTA M tiles,
+    and those depend on the device. ``GemmConfig.device_capacity`` only says
+    which arch a config was tuned for: it defaults to 9 and a caller's config
+    is used as-is. Sizing from it on SM100 with cluster_M=2 allocated half the
+    rows the kernel writes, and the call failed before launch with
+    ``ValueError: colsum must have shape (8, 768), got (4, 768)``.
+
+    The tag here is set to an arch whose per-CTA tile differs from the
+    device's, so a site that reads it fails on SM90 and SM100 alike. Routes:
+    eager (``EpiMod._alloc_sinks``), torch.compile with graph-owned partials
+    (``_alloc_outs_from_meta``), and torch.compile with ``out=``, where
+    ``compile_call`` allocates the partials itself."""
+    cap = _quack_capability()
+    tile_M, cluster_M = 128, 2
+    tag = 9 if cap in (10, 11) else 10
+    assert cta_tile_shape_m(tile_M, cluster_M, tag) != cta_tile_shape_m(tile_M, cluster_M, cap)
+    cfg = GemmConfig(
+        tile_m=tile_M,
+        tile_n=256,
+        pingpong=False,
+        is_dynamic_persistent=False,
+        cluster_m=cluster_M,
+        device_capacity=tag,
+    )
+    torch.manual_seed(0)
+    m, n, k = 391, 768, 256  # M ragged against both candidate per-CTA tiles
+    A = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / 8
+    B = torch.randn(k, n, device="cuda", dtype=torch.bfloat16) / 8
+    if route == "eager":
+        colsum = _colsum_mod(A, B, config=cfg)["colsum"]
+    elif route == "compile":
+        fn = lambda a, b: _colsum_mod(a, b, config=cfg)["colsum"]  # noqa: E731
+        colsum = torch.compile(fn, fullgraph=True)(A, B)
+    else:
+        fn = lambda a, b, d: _colsum_mod(a, b, config=cfg, out={"D": d})["colsum"]  # noqa: E731
+        D = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+        colsum = torch.compile(fn, fullgraph=True)(A, B, D)
+    ref = (A.float() @ B.float()).sum(0)
+    torch.testing.assert_close(colsum, ref, rtol=1e-3, atol=1e-1)
+
+
+class _ButterflyRowVecReduce(RowVecReduce):
+    # Current layouts all admit swap shuffles. The override travels with the
+    # op to compile workers, and the subclass gives it a distinct cache key.
+    def _swap_shuffle_stride(self, lane_layout_MN):
+        assert cute.size(lane_layout_MN, mode=[0]) > 1, "need multiple M lanes for butterfly"
+        return None
+
+
+@pytest.mark.parametrize("combine", ["add", "max"])
+def test_epi_mod_rowvec_reduce_butterfly_fallback(combine):
+    @gemm_epilogue(reduces={"bfly": _ButterflyRowVecReduce("bfly", combine=combine)})
+    def bfly_mod(acc):
+        return {"D": acc, "bfly": acc}
+
+    cfg = GemmConfig(
+        tile_m=128, tile_n=256, pingpong=False, is_dynamic_persistent=False, cluster_m=_CLUSTER_M
+    )
+    cta = cta_tile_shape_m(cfg.tile_m, cfg.cluster_m, _quack_capability())
+    torch.manual_seed(0)
+    m, n, k = 4 * cta + 13, 704, 256
+    A = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / 8
+    B = torch.randn(k, n, device="cuda", dtype=torch.bfloat16) / 8
+    ref = A.float() @ B.float()
+    out = bfly_mod(A, B, config=cfg)["bfly"]
+    if combine == "add":
+        torch.testing.assert_close(out, ref.sum(0), rtol=1e-3, atol=1e-1)
+    else:
+        torch.testing.assert_close(out, ref.amax(0), rtol=1e-3, atol=1e-2)
 
 
 @pytest.mark.parametrize("last", [False, True])

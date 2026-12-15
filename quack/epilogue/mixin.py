@@ -33,7 +33,7 @@ Subclasses still define EpilogueArguments and epi_to_underlying_arguments
 manually.
 """
 
-from dataclasses import make_dataclass, MISSING
+from dataclasses import make_dataclass, MISSING, replace
 
 import cutlass.cute as cute
 from cutlass import Int32, const_expr
@@ -243,6 +243,22 @@ class ComposableEpiMixin:
         )
 
     # --- Device-side: kernel execution (delegates to ops) ---
+
+    def epi_resolve_params(self, params):
+        """Resolve scalar pointers once before the persistent tile loop."""
+        scalar_ptrs = tuple(
+            op
+            for op in self._epi_ops
+            if isinstance(op, Scalar) and isinstance(getattr(params, op.name), cute.Pointer)
+        )
+        if not scalar_ptrs:
+            return params
+        if const_expr(self.use_pdl):
+            # PDL: epi_resolve_params runs before ab_pipeline/acc_pipeline wait;
+            # wait for any predecessor kernel updating device scalars on this stream.
+            cute.arch.griddepcontrol_wait()
+        values = {op.name: op.resolve(getattr(params, op.name)) for op in scalar_ptrs}
+        return replace(params, **values)
 
     @cute.jit
     def epi_begin(

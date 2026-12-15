@@ -82,8 +82,14 @@ def test_rmsnorm_forward_backward(M, N, input_dtype, weight_dtype, eps, use_comp
     torch.cuda.empty_cache()
     device = "cuda"
     atol = TOLERANCES[input_dtype]
+    # The reference is fp32 rounded to the dtype, so kernel and reference may differ by one
+    # ulp; rtol=1e-3 is below one bf16 ulp (2^-8..2^-7) and would rest on atol alone.
+    rtol = max(1e-3, torch.finfo(input_dtype).eps)
     torch.random.manual_seed(0)
-    x = torch.randn(M, N, device=device, dtype=input_dtype, requires_grad=True)
+    # Per-row scales make rstd row-dependent and far from 1, so bwd bugs in how rstd enters
+    # dx/dw (wrong row, missing factor) are not hidden by rstd ~= 1 on randn rows.
+    x = torch.randn(M, N, device=device).mul_(torch.empty(M, 1, device=device).uniform_(1, 4))
+    x = x.to(input_dtype).requires_grad_()
     if weight_dtype is not None:
         weight = torch.randn(N, device=device, dtype=weight_dtype, requires_grad=True)
     else:
@@ -100,7 +106,10 @@ def test_rmsnorm_forward_backward(M, N, input_dtype, weight_dtype, eps, use_comp
     out = function(x, weight, eps=eps)
     out_ref = ref_function(x_ref, weight_ref, eps=eps)
     if not skip_bwd:
+        # +-0.5 x the output per row makes the correction mean(x_hat * w * dout) O(1); with
+        # independent randn it is O(1/sqrt(N)), below bf16 atol for large N.
         grad_out = torch.randn_like(out)
+        grad_out.addcmul_(0.5 * torch.randn_like(out[..., :1]).sign(), out_ref.detach())
         torch.cuda.synchronize()
         out.backward(grad_out)
         out_ref.backward(grad_out)
@@ -116,7 +125,7 @@ def test_rmsnorm_forward_backward(M, N, input_dtype, weight_dtype, eps, use_comp
 
     def assert_close(actual, expected, atol):
         for actual_c, expected_c in zip(actual.chunk(n_chunks), expected.chunk(n_chunks)):
-            torch.testing.assert_close(actual_c, expected_c, atol=atol, rtol=1e-3)
+            torch.testing.assert_close(actual_c, expected_c, atol=atol, rtol=rtol)
 
     assert_close(out, out_ref, atol)
     if skip_bwd:
@@ -145,8 +154,12 @@ def test_rmsnorm_weight_offset(M, N, input_dtype, weight_dtype, use_compile):
     """Gemma-style RMSNorm: out = x_hat * (1 + w) with zero-init weight, fwd + bwd."""
     device = "cuda"
     atol = TOLERANCES[input_dtype]
+    rtol = max(1e-3, torch.finfo(input_dtype).eps)  # >= one ulp, see test_rmsnorm_forward_backward
     torch.random.manual_seed(0)
-    x = torch.randn(M, N, device=device, dtype=input_dtype, requires_grad=True)
+    # Row-dependent rstd and a grad correlated with the output, as in
+    # test_rmsnorm_forward_backward, so rstd and correction-term bugs are O(1).
+    x = torch.randn(M, N, device=device) * torch.empty(M, 1, device=device).uniform_(1, 4)
+    x = x.to(input_dtype).requires_grad_()
     # Zero-init plus noise: the regime weight_offset=1.0 exists for. A plain
     # w-multiply bug would show up as out ≈ 0 instead of out ≈ x_hat.
     weight = (0.1 * torch.randn(N, device=device, dtype=weight_dtype)).requires_grad_()
@@ -157,11 +170,12 @@ def test_rmsnorm_weight_offset(M, N, input_dtype, weight_dtype, use_compile):
     out = function(x, weight, weight_offset=1.0)
     out_ref = rmsnorm_ref(x_ref, weight_ref, weight_offset=1.0)
     grad_out = torch.randn_like(out)
+    grad_out.addcmul_(0.5 * torch.randn_like(out[..., :1]).sign(), out_ref.detach())
     out.backward(grad_out)
     out_ref.backward(grad_out)
 
-    torch.testing.assert_close(out, out_ref, atol=atol, rtol=1e-3)
-    torch.testing.assert_close(x.grad, x_ref.grad, atol=atol, rtol=1e-3)
+    torch.testing.assert_close(out, out_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(x.grad, x_ref.grad, atol=atol, rtol=rtol)
     # dw is unaffected by the offset (d out/d w is x_hat either way); same
     # summation-order tolerances as test_rmsnorm_forward_backward.
     if weight_dtype == torch.float32:
@@ -613,10 +627,12 @@ def test_amp_bf16_training():
     dy = torch.randn(M, N, device=device, dtype=torch.bfloat16, requires_grad=True)
     x = torch.randn(M, N, device=device, dtype=torch.float32, requires_grad=True)
     weight = torch.randn(N, device=device, dtype=torch.float32, requires_grad=True)
-    rstd = torch.randn(M, device=device, dtype=torch.float32, requires_grad=True)
+    rstd = torch.rsqrt(x.detach().square().mean(dim=-1) + eps)
     dx, dw, _, _ = rmsnorm_bwd(x, weight, dy, rstd)
-    assert dx is not None
-    assert dw is not None
+    # fp32 x with a bf16 grad: the kernel math and dx/dw outputs are fp32.
+    dx_ref, dw_ref = rmsnorm_bwd_ref(x.detach(), weight.detach(), dy.detach().float(), rstd)
+    torch.testing.assert_close(dx, dx_ref, atol=1e-4, rtol=1e-3)
+    torch.testing.assert_close(dw, dw_ref, atol=5e-6 * (M**0.5), rtol=1e-3)
 
 
 @pytest.mark.parametrize("use_compile", [False, True])
@@ -1110,29 +1126,35 @@ def test_rmsnorm_fwd_config_narrow_rows_tpr():
             assert tpr(2304, width, arch_major, True) == 128
 
 
-def test_rmsnorm_fwd_tuned_requires_config():
-    """rmsnorm_fwd_tuned.fn (bypassing autotune) must raise without a config."""
+def test_rmsnorm_tuned_analytical_fallback(monkeypatch, tmp_path):
+    """When a private set won't fit, both wrappers must use the analytical path."""
+    import quack.autotuner as at
+
     _device_capacity_or_skip()
-    device = "cuda"
-    x = torch.zeros(4, 256, device=device, dtype=torch.bfloat16)
-    weight = torch.ones(256, device=device, dtype=torch.bfloat16)
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(at, "_gpu_warmup", lambda: None)
+
+    def oom(*args, **kwargs):
+        raise torch.OutOfMemoryError("private inputs")
+
+    monkeypatch.setattr(at, "clone_l2_rotate_inputs", oom)
+    for tuner in (rmsnorm_fwd_tuned, rmsnorm_bwd_tuned):
+        monkeypatch.setattr(tuner, "cache", {})
+    x = torch.randn(4, 256, device="cuda", dtype=torch.float32)
+    weight = torch.randn_like(x[0])
     out = torch.empty_like(x)
-    with pytest.raises(RuntimeError, match="requires a config"):
-        rmsnorm_fwd_tuned.fn(x, weight, out)
-
-
-def test_rmsnorm_bwd_tuned_requires_config():
-    """rmsnorm_bwd_tuned.fn (bypassing autotune) must raise without a config."""
-    _device_capacity_or_skip()
-    device = "cuda"
-    M, N = 4, 256
-    x = torch.zeros(M, N, device=device, dtype=torch.bfloat16)
-    weight = torch.ones(N, device=device, dtype=torch.bfloat16)
-    dout = torch.zeros_like(x)
-    rstd = torch.ones(M, device=device, dtype=torch.float32)
+    rstd = torch.empty(4, device="cuda")
+    rmsnorm_fwd_tuned(x, weight, out, rstd=rstd)
+    torch.testing.assert_close(out, rmsnorm_ref(x, weight))
+    torch.testing.assert_close(rstd, torch.rsqrt(x.square().mean(-1) + 1e-6))
+    dout = torch.randn_like(x)
     dx = torch.empty_like(x)
-    with pytest.raises(RuntimeError, match="requires a config"):
-        rmsnorm_bwd_tuned.fn(x, weight, dout, rstd, dx)
+    rmsnorm_bwd_tuned(x, weight, dout, rstd, dx, sm_count=4)
+    dx_ref, _ = rmsnorm_bwd_ref(x, weight, dout, rstd)
+    torch.testing.assert_close(dx, dx_ref)
+    for tuner in (rmsnorm_fwd_tuned, rmsnorm_bwd_tuned):
+        assert list(tuner.cache.values()) == [tuner.fallback]
+    assert not list(tmp_path.rglob("*.autotune.json"))
 
 
 def test_rmsnorm_bwd_config_sm120_smem_budget():
@@ -1640,11 +1662,17 @@ def test_rmsnorm_layernorm_bwd_smem_boundary_shapes(M, N, dtype):
 
     device = "cuda"
     atol = TOLERANCES[dtype]
+    rtol = max(1e-3, torch.finfo(dtype).eps)  # >= one ulp, see test_rmsnorm_forward_backward
     torch.random.manual_seed(0)
 
     x = torch.randn(M, N, device=device, dtype=dtype, requires_grad=True)
     w = torch.randn(N, device=device, dtype=torch.float32, requires_grad=True)
-    dout = torch.randn(M, N, device=device, dtype=dtype)
+    # +-0.5 x w * (1 + x_hat) per row makes both correction terms, mean(x_hat * w * dout)
+    # and LayerNorm's mean(w * dout), O(1) instead of O(1/sqrt(N)) (hidden under bf16 atol).
+    x_hat = x.detach().float() * torch.rsqrt(x.detach().float().square().mean(-1, keepdim=True))
+    coef = 0.5 * torch.randn(M, 1, device=device).sign()
+    dout = (torch.randn(M, N, device=device) + coef * w.detach() * (1 + x_hat)).to(dtype)
+    del x_hat
 
     # RMSNorm fwd + bwd
     x_ref = x.detach().clone().requires_grad_()
@@ -1653,8 +1681,8 @@ def test_rmsnorm_layernorm_bwd_smem_boundary_shapes(M, N, dtype):
     out_ref = rmsnorm_ref(x_ref, w_ref, eps=1e-6)
     out.backward(dout)
     out_ref.backward(dout)
-    torch.testing.assert_close(out, out_ref, atol=atol, rtol=1e-3)
-    torch.testing.assert_close(x.grad, x_ref.grad, atol=atol, rtol=1e-3)
+    torch.testing.assert_close(out, out_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(x.grad, x_ref.grad, atol=atol, rtol=rtol)
     torch.testing.assert_close(w.grad, w_ref.grad, atol=5e-6 * (M**0.5), rtol=1e-3)
 
     # LayerNorm fwd + bwd (with bias -> num_acc=2)

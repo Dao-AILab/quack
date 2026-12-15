@@ -75,7 +75,6 @@ class GemmDefaultEpiMixin(ComposableEpiMixin):
         # D quantize codecs (at most one active): the driver's store loop runs
         # the active codec on the final D fragment right before DStore's
         # convert (see gemm_base.epilogue / ComposableEpiMixin._epi_store_quant).
-        # Each op's to_params pairs the flat sfd_norm_const arg into its param.
         BlockScaleFactorStore("mSFD"),
         Scalar("sfd_norm_const", neutral=1.0),
         BlockScaleFactorStore("mSFDCol", direction="col"),
@@ -134,10 +133,7 @@ class GemmDefaultEpiMixin(ComposableEpiMixin):
         # Use .get(): inactive ops are filtered out of epi_loop_tensors.
         # Under split-K this runs exactly once per output tile, on the finalizing
         # entity, with the fully reduced accumulator in tRS_rD — no per-split gating.
-        # alpha / beta come from epi_loop_tensors, i.e. the values Scalar.begin loaded once per
-        # tile, not from the params pointers: a device-pointer scalar re-read here is a global
-        # load per subtile (the compiler keeps them), each an L2 round trip in front of the
-        # subtile's math.
+        # Device alpha / beta have already been resolved before the tile loop.
         apply_linear_epilogue(
             tRS_rD,
             tRS_rC,

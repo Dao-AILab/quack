@@ -13,9 +13,8 @@ Persistent ``.o`` cache:
   supporting types.
 
 Async compilation (see :mod:`quack.cache.async_compile`):
-* :class:`CompilePending` — raised by ``jit_cache`` on a cold miss while a
-  compile pool is active; the caller defers and retries once the ``.o``
-  lands.
+* :class:`CompilePending` — signals an outstanding build to a replayable
+  caller. Other callers using the pool wait without unwinding.
 * :func:`pool_scope` — activate a compile pool for a scoped block (used by
   the autotuner's bench loop).
 
@@ -39,7 +38,7 @@ CACHE_ENABLED: bool = os.getenv("QUACK_CACHE_ENABLED", "1") == "1"
 CACHE_DIR: Optional[str] = os.getenv("QUACK_CACHE_DIR", None)
 
 #: Downstream projects can append directories here to include their sources
-#: in the cache fingerprint. Must be set before the first jit_cache call.
+#: in the cache fingerprint. Register before the first JIT disk lookup.
 EXTRA_SOURCE_DIRS: List[Path] = []
 
 
@@ -47,14 +46,8 @@ EXTRA_SOURCE_DIRS: List[Path] = []
 # Public API surface. Imported AFTER the flags are defined.
 # ---------------------------------------------------------------------------
 
-from quack.cache.jit import (  # noqa: E402
-    EXPORT_FUNC_NAME,
-    LOCK_TIMEOUT,
-    CacheInfo,
-    FileLock,
-    get_cache_path,
-    jit_cache,
-)
+from quack.cache.disk import FileLock, get_cache_path  # noqa: E402
+from quack.cache.jit import EXPORT_FUNC_NAME, LOCK_TIMEOUT, CacheInfo, jit_cache  # noqa: E402
 from quack.cache.async_compile import (  # noqa: E402
     CompilePending,
     pool_scope,

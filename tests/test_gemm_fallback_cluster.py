@@ -440,21 +440,42 @@ def test_gemm_dense_k0_clears_accumulator():
 
 
 @cute.kernel
-def _pdl_producer(cu: cute.Tensor, delay_iters: Int32):
-    # Launch dependents early, sleep, THEN write the real partition.
+def _pdl_producer(dst: cute.Tensor, value, delay_iters: Int32):
+    # Launch dependents early, sleep, THEN write the input they need.
     cute.arch.griddepcontrol_launch_dependents()
     for _ in cutlass.range(delay_iters):
         cute.arch.inline_ptx("nanosleep.u32 {$r0};", read_only_args=[Int32(10000)])
     if cute.arch.thread_idx()[0] == 0 and cute.arch.block_idx()[0] == 0:
-        cu[1] = Int32(200)
+        dst[0] = value
         cute.arch.fence_acq_rel_gpu()
 
 
 @cute.jit
-def _launch_pdl_producer(cu: cute.Tensor, delay_iters: Int32, stream):
-    _pdl_producer(cu, delay_iters).launch(
-        grid=(8, 1, 1), block=(128, 1, 1), stream=stream, use_pdl=True
+def _launch_pdl_producer(dst: cute.Tensor, value, delay_iters: Int32, stream):
+    _pdl_producer(dst, value, delay_iters).launch(
+        grid=(8, 1, 1), block=(128, 1, 1), cluster=(1, 1, 1), stream=stream, use_pdl=True
     )
+
+
+@requires_sm100
+def test_dense_pdl_predecessor_writes_alpha():
+    """Dense epilogue warps read alpha before waiting for the first accumulator."""
+    import cuda.bindings.driver as cuda
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        A = torch.ones((128, 1024), device="cuda", dtype=DTYPE).to(torch.float8_e4m3fn)
+        B = torch.ones((4096, 1024), device="cuda", dtype=DTYPE).to(torch.float8_e4m3fn)
+        D = torch.empty((128, 4096), device="cuda", dtype=DTYPE)
+        ref = (2 * (A.float() @ B.float().T)).to(DTYPE)
+        alpha = torch.ones(1, device="cuda", dtype=torch.float32)
+        args = (from_dlpack(alpha), Float32(2), Int32(500), stream)
+        produce = cute.compile(_launch_pdl_producer, *args)
+        for _ in range(3):  # First call warms GEMM; subsequent launches can overlap.
+            alpha.fill_(1)
+            produce(*args)
+            quack_gemm(A, B, D, None, None, 128, 128, 1, 1, alpha=alpha)
+            torch.testing.assert_close(D, ref, atol=0, rtol=0)
 
 
 @requires_sm100
@@ -476,7 +497,7 @@ def test_varlen_m_pdl_predecessor_writes_cu_seqlens():
     for _ in range(3):
         cu = torch.tensor([0, 384, 384], dtype=torch.int32, device="cuda")  # stale
         D = torch.full((m, n), float("nan"), dtype=DTYPE, device="cuda")
-        _launch_pdl_producer(from_dlpack(cu), Int32(500), stream)
+        _launch_pdl_producer(from_dlpack(cu[1:]), Int32(200), Int32(500), stream)
         quack_gemm(
             A,
             B,

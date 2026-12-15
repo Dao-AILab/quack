@@ -7,6 +7,21 @@ import torch.nn.functional as F
 from quack.cross_entropy import cross_entropy_fwd, cross_entropy_bwd, cross_entropy
 
 
+def _assert_dx_row_sums(dx, dx_ref, dloss, target, weight, ignore_index=-100):
+    """Ignored rows of dx are 0 and every row sums to dloss * w[t] * (sum(softmax) - 1) = 0.
+    The non-target terms are ~1/N, below atol at large N, so the elementwise check misses them
+    dropped or leaked; the row sums don't. Tolerance: rounding dx to its dtype (subnormal floor
+    included, for fp16) plus 1e-5 relative for the kernels' fast exp / log."""
+    valid = target != ignore_index
+    assert (dx[~valid] == 0).all(), "dx must be 0 on ignored rows"
+    w_t = weight[target.clamp(min=0)] if weight is not None else 1.0
+    scale = torch.where(valid, dloss.abs() * w_t, 0.0)
+    fi = torch.finfo(dx.dtype)
+    tol = (2 * fi.eps + 1e-5) * scale + 2 * fi.eps * fi.tiny * dx.shape[1] + 1e-6
+    err = (dx.float().sum(-1) - dx_ref.float().sum(-1)).abs()
+    assert (err <= tol).all(), f"dx row sums off by {err.max().item():.3g}"
+
+
 # Grid-reduction rationale: N values cover one unaligned-small (192, 668), one
 # aligned-small (1024), one unaligned-medium (1128), interior multi-stage (4096,
 # 32768), and the SMEM-edge / realistic-vocab band (128256 = Llama 3 vocab, 262144).
@@ -75,6 +90,7 @@ def test_cross_entropy(M, N, input_dtype, has_weight, use_compile):
     assert not torch.isnan(loss).any()
     assert not torch.isinf(loss).any()
     torch.testing.assert_close(dx, dx_ref.to(input_dtype), atol=atol, rtol=rtol)
+    _assert_dx_row_sums(dx, dx_ref, dloss, target, weight)
     # --- Assertions: with ignore_index ---
     assert dx_ig.shape == x.shape
     assert (loss_ig[ignore_mask] == 0).all(), "Loss should be 0 for ignored indices"
@@ -83,6 +99,7 @@ def test_cross_entropy(M, N, input_dtype, has_weight, use_compile):
             loss_ig[~ignore_mask], loss_ref_ig[~ignore_mask], atol=atol, rtol=rtol
         )
     torch.testing.assert_close(dx_ig, dx_ref_ig.to(input_dtype), atol=atol, rtol=rtol)
+    _assert_dx_row_sums(dx_ig, dx_ref_ig, dloss_ig, target_ig, weight)
 
 
 @pytest.mark.parametrize("input_dtype", [torch.bfloat16])
@@ -150,6 +167,49 @@ def test_cross_entropy_extreme_values(input_dtype, use_compile):
     loss_onehot = function(x_onehot, target)
     # Should be close to 0 since target class has highest probability
     assert (loss_onehot < 1.0).all()
+
+
+@pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("fill", [-torch.inf, -1e10, "min"])
+@pytest.mark.parametrize("case", ["target", "padding"])
+def test_cross_entropy_fully_masked_row(input_dtype, fill, case):
+    """Row 0 is all mask fill, row 1 a normal row. A finite fill (-1e10, finfo.min)
+    must give torch's loss (log N with a target, 0 as ignore_index padding) and
+    fused dx, on both forward paths; the backward must stay finite (exactly 0 for
+    padding). An -inf fill gives an -inf LSE and no NaN dx (torch's dx is NaN)."""
+    fill = torch.finfo(input_dtype).min if fill == "min" else fill
+    finite = fill != -torch.inf
+    N = 8  # dx is 1/8 per element on the masked row, far above the tolerance
+    x = torch.randn(2, N, device="cuda").to(input_dtype)
+    x[0] = fill
+    tgt = torch.tensor([-100 if case == "padding" else 3, 5], device="cuda")
+    dx_ref = torch.softmax(x.double(), dim=-1)
+    dx_ref[torch.arange(2, device="cuda"), tgt.clamp_min(0)] -= 1
+    if case == "padding":
+        dx_ref[0] = 0
+    loss_ref = F.cross_entropy(x.float(), tgt, reduction="none")
+    lse_ref = torch.logsumexp(x.float(), dim=-1)
+    for return_dx in (True, False):  # two-pass and online-softmax forward
+        loss, lse, *dx = cross_entropy_fwd(x, tgt, return_lse=True, return_dx=return_dx)
+        torch.testing.assert_close(loss, loss_ref, equal_nan=not finite)
+        torch.testing.assert_close(lse, lse_ref)
+        if return_dx:
+            assert not dx[0].isnan().any()
+            if finite or case == "padding":
+                torch.testing.assert_close(dx[0].double(), dx_ref, atol=1e-2, rtol=1e-2)
+    if not finite:
+        return
+    for reduction in ("none", "mean"):
+        torch.testing.assert_close(
+            cross_entropy(x, tgt, reduction=reduction),
+            F.cross_entropy(x.float(), tgt, reduction=reduction),
+        )
+    # The backward rebuilds probs from lse, which has lost log N next to the fill:
+    # only finiteness on a masked row with a target, exact zeros for padding.
+    dx = cross_entropy_bwd(x, tgt, torch.ones(2, device="cuda"), lse)
+    assert torch.isfinite(dx).all()
+    rows = slice(None) if case == "padding" else slice(1, 2)
+    torch.testing.assert_close(dx[rows].double(), dx_ref[rows], atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.parametrize("use_compile", [False, True])
@@ -344,6 +404,7 @@ def test_cross_entropy_fwd_with_grad(M, N, input_dtype, has_weight, inplace_back
     torch.testing.assert_close(loss, loss_ref, atol=atol, rtol=rtol)
     torch.testing.assert_close(lse, lse_ref, atol=atol, rtol=rtol)
     torch.testing.assert_close(dx, dx_ref.to(input_dtype), atol=atol, rtol=rtol)
+    _assert_dx_row_sums(dx, dx_ref, dloss, target_ref, weight)
     # Check that losses are zero for ignored indices
     assert (loss_ig[ignore_mask] == 0).all(), "Loss should be 0 for ignored indices"
     # Check accuracy for non-ignored indices
@@ -352,6 +413,7 @@ def test_cross_entropy_fwd_with_grad(M, N, input_dtype, has_weight, inplace_back
             loss_ig[~ignore_mask], loss_ref_ig[~ignore_mask], atol=atol, rtol=rtol
         )
     torch.testing.assert_close(dx_ig, dx_ref_ig.to(input_dtype), atol=atol, rtol=rtol)
+    _assert_dx_row_sums(dx_ig, dx_ref_ig, dloss, target, weight)
 
 
 def test_cross_entropy_fwd_empty():
@@ -535,6 +597,25 @@ def test_cross_entropy_weighted_lse_partial(use_compile):
     torch.testing.assert_close(dx, dx_ref.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
 
 
+def test_cross_entropy_class_and_token_weights():
+    from quack.cross_entropy import cross_entropy_fwd_out
+
+    torch.manual_seed(42)
+    x = torch.randn(5, 128, device="cuda", requires_grad=True)
+    target = torch.tensor([7, 7, -100, 23, 0], device=x.device)
+    weight = torch.rand(x.size(1), device=x.device)
+    # Repeated labels have different token weights; ignored rows must not read NaN.
+    loss_weight = torch.tensor([0.25, 2.0, float("nan"), 0.0, 1.0], device=x.device)
+    loss_ref = F.cross_entropy(x, target, weight=weight, reduction="none")
+    loss_ref = loss_ref * loss_weight.masked_fill(target == -100, 0)
+    (dx_ref,) = torch.autograd.grad(loss_ref.sum(), x)
+
+    loss, dx = torch.empty_like(loss_weight), torch.empty_like(x)
+    cross_entropy_fwd_out(x.detach(), target, None, loss, None, dx, weight, loss_weight=loss_weight)
+    torch.testing.assert_close(loss, loss_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(dx, dx_ref, atol=1e-6, rtol=1e-5)
+
+
 def test_cross_entropy_weight_length_validation():
     # Reject mismatched weight lengths on host instead of indexing OOB in kernel.
     device = "cuda"
@@ -562,18 +643,6 @@ def test_cross_entropy_weight_length_validation():
             torch.zeros(4, device=device, dtype=torch.float32),
             weight=torch.ones(3, device=device, dtype=torch.float32),
         )
-
-
-def test_cross_entropy_neginf_lse():
-    # Non-online path (return_dx=True) with all -inf row must produce -inf LSE, not NaN.
-    device = "cuda"
-    x_neginf = torch.full((2, 8), float("-inf"), device=device, dtype=torch.float32)
-    t_neginf = torch.zeros(2, device=device, dtype=torch.int64)
-    _, lse_neginf, dx_neginf = cross_entropy_fwd(
-        x_neginf, t_neginf, return_lse=True, return_dx=True
-    )
-    assert torch.isneginf(lse_neginf).all() and not torch.isnan(lse_neginf).any()
-    assert not torch.isnan(dx_neginf).any()
 
 
 @pytest.mark.parametrize("N", [131076, 150000])
@@ -632,6 +701,7 @@ def test_cross_entropy_inplace_no_gmem_target_logit_load():
             fake_tensor(Float32, (batch_sym,)),
             None,
             fake_tensor(Float32, (batch_sym, N), div),
+            None,
             None,
             Int32(0),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),

@@ -231,6 +231,8 @@ def through_pool(tmp_path, monkeypatch):
     monkeypatch.setattr(cache_state, "CACHE_ENABLED", True)
 
     def run(call, cold=(), timeout=180):
+        from unittest.mock import patch
+
         saved = [(fn, dict(fn.cache)) for fn in cold]
         for fn, _ in saved:
             fn.cache.clear()
@@ -244,17 +246,33 @@ def through_pool(tmp_path, monkeypatch):
                     # them, which on a cold, loaded run outlasts any fixed
                     # budget.
                     done, stalled_since = pool.stats()["done"], time.monotonic()
-                    while True:
-                        try:
-                            result = call()
-                            break
-                        except async_compile.CompilePending:
-                            if (now_done := pool.stats()["done"]) != done:
-                                done, stalled_since = now_done, time.monotonic()
+                    poll = pool.poll
+
+                    def check_progress(job):
+                        nonlocal done, stalled_since
+                        if (now_done := pool.stats()["done"]) != done:
+                            done, stalled_since = now_done, time.monotonic()
+                        job.deadline = max(job.deadline, stalled_since + timeout)
+                        state, detail = poll(job)
+                        if state == "pending":
                             assert time.monotonic() - stalled_since < timeout, (
                                 f"the pool finished no compile in {timeout} s"
                             )
-                            time.sleep(0.2)
+                        return state, detail
+
+                    # The blocking and deferring paths (including helper threads)
+                    # share poll(), not the exception handler below.
+                    with patch.object(pool, "poll", check_progress):
+                        replay = async_compile.Replay()
+                        while True:
+                            try:
+                                with replay.attempt():
+                                    result = call()
+                                break
+                            except async_compile.CompilePending as exc:
+                                replay.defer(exc.job)
+                            while not replay.ready(pool):
+                                time.sleep(0.2)
                 failed = [
                     str(w.message) for w in caught if "async compile failed" in str(w.message)
                 ]
@@ -310,13 +328,13 @@ def pytest_runtest_call(item):
       compile pending in pool: _compile_rmsnorm_bwd [...]``), and
     * the defer machinery in ``quack.testing.pytest_plugin`` (whose own
       ``pytest_runtest_call`` wrapper had already run, or was skipped by the
-      teardown abort) never saw it, so ``item._quack_pending_sha`` stayed
+      teardown abort) never saw it, so ``item._quack_pending_job`` stayed
       unset and the test was reported from this half-run attempt instead of
       being deferred and retried once its ``.o`` landed.
 
     Hence the shape below: ``CompilePending`` is handed to the defer
     machinery exactly the way the plugin's ``pytest_runtest_call`` does
-    (``_quack_pending_sha`` + force-pass; the defer loop discards this
+    (``_quack_pending_job`` + force-pass; the defer loop discards this
     attempt's reports and re-runs the test later), and any other retry
     exception — including a second OOM — becomes the recorded outcome via
     ``force_exception`` so it is reported as an ordinary failure.

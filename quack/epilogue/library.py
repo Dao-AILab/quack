@@ -220,7 +220,6 @@ def _make_gated_quant_mod(activation):
         outputs=(
             TileStore(
                 "postact",
-                gated=True,
                 quant=BlockScaleFactorStore("postact_sf", output="postact"),
             ),
         ),
@@ -486,6 +485,7 @@ def qknorm_epi(acc, qk, w):
 
 
 @gemm_epilogue(
+    outputs=(TileStore("preact", paired=True, optional=True),),
     ops={
         "cs": rotary_cos_sin_load("cs"),
         "qk": HeadRstd("qk", eps=1e-6),
@@ -496,13 +496,13 @@ def qknorm_epi(acc, qk, w):
     mode="acc_pair",
 )
 def qk_rope_epi(acc, cs, qk, w):
-    """The full epirope composition: per-head RMSNorm (prepass stats x weight
-    rowvec) then rotary, in five lines of fn math. TMA table (see
+    """Per-head RMSNorm then rotary. Optionally save the raw Q/K projection
+    as ``preact`` for backward, before weighting and rotation. TMA table (see
     rotary_cos_sin_load): at the winning clustered-pingpong configs the LDG
     table's register cost is what tips this composition into spills."""
     x1, x2 = unpack(acc * qk * w)
     c, s = unpack(cs)
-    return {"D": pack(x1 * c - x2 * s, x1 * s + x2 * c)}
+    return {"D": pack(x1 * c - x2 * s, x1 * s + x2 * c), "preact": acc}
 
 
 @gemm_epilogue(

@@ -93,7 +93,10 @@ def test_layernorm_forward_backward(M, N, input_dtype, eps, has_bias):
     bwd_atol, bwd_rtol = TOLERANCES_BWD[input_dtype]
 
     torch.random.manual_seed(0)
-    x = torch.randn(M, N, device=device, dtype=input_dtype)
+    # Per-row scale and shift: rstd and mean differ per row and are far from 1 and 0, so bwd
+    # bugs in how they enter dx/dw (wrong row, uncentered x_hat) are not hidden.
+    row = lambda lo, hi: torch.empty(M, 1, device=device).uniform_(lo, hi)
+    x = (torch.randn(M, N, device=device) * row(1, 4) + row(-2, 2)).to(input_dtype)
     weight = torch.randn(N, device=device, dtype=torch.float32)
 
     # fp32 ground truth: same (dtype-rounded) inputs, all math in fp32.
@@ -104,7 +107,12 @@ def test_layernorm_forward_backward(M, N, input_dtype, eps, has_bias):
 
     out, rstd, mean = layernorm_fwd(x, weight, eps=eps, return_rstd=True, return_mean=True)
     if not skip_bwd:
-        dout = torch.randn_like(x)
+        # +-0.5 x (out + w) = +-0.5 x w * (1 + x_hat) per row makes both correction terms,
+        # mean(x_hat * w * dout) and mean(w * dout), O(1); with independent randn they are
+        # O(1/sqrt(N)) and dropping one passes the bf16/fp16 tolerances for large N.
+        sign = torch.randn(M, 1, device=device).sign()
+        dout = torch.randn(M, N, device=device) + 0.5 * sign * (out_ref.detach() + weight)
+        dout = dout.to(input_dtype)
         dx, dw, db = layernorm_bwd(x, weight, dout, rstd, mean, has_bias=has_bias)
         out_ref.backward(dout.float())
 

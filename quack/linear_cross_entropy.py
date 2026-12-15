@@ -10,12 +10,14 @@ from torch.amp import custom_fwd, custom_bwd
 
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 from quack.cross_entropy import cross_entropy, cross_entropy_fwd_out
 from quack.cute_dsl_utils import get_device_capacity
-from quack.epilogue.scaled_exp import scaled_exp_target_epi
+from quack.epilogue.scaled_exp import LOG2E, scaled_exp_nontarget_epi, scaled_exp_nontarget_full_epi
 from quack.epilogue.library import identity_epi, lse_target_epi
 from quack.epilogue.frontend import gemm_epilogue
+from quack.epilogue.ops import ColVecLoad
 from quack.gemm_interface import gemm, gemm_add, gemm_add_inplace
 from quack.linear import linear_fwd_convert_type
 from quack.operand_transform import a_transform
@@ -49,6 +51,24 @@ def linear_cross_entropy_func_ref(
     return F.cross_entropy(y, target, ignore_index=ignore_index, reduction=reduction)
 
 
+def _prepare_loss_weight(
+    loss_weight: Optional[Tensor], target: Tensor, device: torch.device
+) -> Optional[Tensor]:
+    if loss_weight is None:
+        return None
+    if loss_weight.shape != target.shape:
+        raise ValueError("loss_weight must have the same shape as target")
+    if loss_weight.device != device or loss_weight.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
+        raise ValueError("loss_weight must be an fp16/bf16/fp32 tensor on the input device")
+    if loss_weight.requires_grad:
+        raise ValueError("loss_weight must not require gradients")
+    return loss_weight.reshape(-1)
+
+
 def chunked_linear_cross_entropy_fwd(
     x: Tensor,  # (B*L, d) where B is batch, L is seqlen
     weight: Tensor,  # (V, d) where V is vocab size
@@ -58,6 +78,7 @@ def chunked_linear_cross_entropy_fwd(
     tuned: bool = True,
     need_dx: bool = True,
     need_dw: bool = True,
+    loss_weight: Optional[Tensor] = None,
 ) -> tuple[Tensor, Optional[Tensor], Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
     """
     Chunked forward pass for linear cross entropy.
@@ -111,6 +132,9 @@ def chunked_linear_cross_entropy_fwd(
             dx=dlogits_chunk,
             weight=None,
             ignore_index=ignore_index,
+            loss_weight=loss_weight[i * chunk_size : i * chunk_size + chunk_len]
+            if loss_weight is not None
+            else None,
         )
         if need_dx:
             # Compute dx for this chunk: dlogits @ weight
@@ -144,6 +168,7 @@ class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
         reduction: Literal["mean", "sum"] = "mean",
         chunk_size: int = 4096,
         tuned: bool = True,
+        loss_weight: Optional[Tensor] = None,
     ):
         """
         Forward pass computes loss and stores dx and dw for backward.
@@ -163,6 +188,7 @@ class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
             tuned=tuned,
             need_dx=need_dx,
             need_dw=need_dw,
+            loss_weight=loss_weight,
         )
         loss_sum = loss.sum()
         loss_scale = None if reduction == "sum" else 1.0 / (target != ignore_index).sum().float()
@@ -219,7 +245,7 @@ class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
                     out_dtype=ctx.weight_dtype,
                     tuned=tuned,
                 )
-        return dx, dw, None, None, None, None, None
+        return dx, dw, None, None, None, None, None, None
 
 
 # ── scaled-exp fused backward ─────────────────────────────────────
@@ -228,9 +254,9 @@ class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
 # replaces the row kernel's dlogits materialization with per-(row, n-tile)
 # pow2 offsets carried OUTSIDE the E matrix:
 #
-#   gemm1  scaled_exp_target_epi: E = bf16(2^(z*log2e - k)) with
+#   gemm1  scaled_exp_nontarget_epi: E = bf16(2^(z*log2e - k)) with
 #          k = rne(rowtilemax*log2e) per (row, tile_n1 n-tile), plus the
-#          sum_exp partials, the k offsets themselves, and the exact fp32
+#          non-target sum_exp partials, the k offsets themselves, and the exact fp32
 #          target logit Zy (ColVecSelect) — logits never stored.
 #   glue   (Triton): loss, the in-place target fix of E, ONE
 #          (V/64, M) strip u = 2^(k - k_r), v = 2^{k_r} e^{-L} (per row),
@@ -258,14 +284,35 @@ def _lce_dw_scale(x, u):
     return x * u
 
 
-@gemm_epilogue()
+@gemm_epilogue(ops={"v": ColVecLoad("v")})
 def _lce_vscale_epi(acc, v):
     """Per-row fp32 v = grad_scale * 2^{k_r} e^{-L}, fused into the dx store."""
     return {"D": acc * v}
 
 
-LN2 = math.log(2.0)
-_LN2 = tl.constexpr(LN2)
+_LN2 = tl.constexpr(math.log(2.0))
+_LOG2E = tl.constexpr(LOG2E)
+
+
+@triton.jit
+def _lce_fix_target(E_row, k_row, y, valid, V, k_r, other_sum, TILE_N: tl.constexpr):
+    tile = y // TILE_N
+    ky = tl.load(k_row + tile, mask=valid, other=0.0)
+    # All warps must read the old ky before any warp overwrites it below.
+    tl.debug_barrier()
+    # E_y = -other_sum / u_y can overflow even though p_y - 1 is bounded.
+    # If 1/u_y > 2^100, fold u_y into this tile's other entries and set
+    # k_y = k_r. The strip then uses u_y = 1: u*E is unchanged off target
+    # and the target correction is simply -other_sum.
+    if valid & (k_r - ky > 100.0):
+        offs = tl.arange(0, triton.next_power_of_2(TILE_N))
+        cols = tile * TILE_N + offs
+        other = (offs < TILE_N) & (cols < V) & (cols != y)
+        frag = tl.load(E_row + cols, mask=other, other=0.0).to(tl.float32)
+        tl.store(E_row + cols, frag * tl.exp2(ky - k_r), mask=other)
+        tl.store(k_row + tile, k_r)
+        ky = k_r
+    tl.store(E_row + y, -other_sum * tl.exp2(k_r - ky), mask=valid)
 
 
 @triton.jit
@@ -281,52 +328,63 @@ def _lce_glue_row(
     v_ptr,
     xs_ptr,
     scale_ptr,
-    M,
+    loss_weight_ptr,
     T,
     D,
     V,
     stride_xm,
+    stride_loss_weight,
     ignore_index,
     TILE_N1: tl.constexpr,
     HAS_SCALE: tl.constexpr,
+    HAS_LOSS_WEIGHT: tl.constexpr,
     WRITE_XS: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    i = tl.program_id(0)
+    i = tl.program_id(0).to(tl.int64)  # i * V can exceed 2^31 (e.g. 16K rows x 128K vocab)
     offs_t = tl.arange(0, BLOCK_T)
     mt = offs_t < T
     se = tl.load(sum_exp_ptr + i * T + offs_t, mask=mt, other=0.0)
-    k = tl.load(max_log2_ptr + i * T + offs_t, mask=mt, other=0.0)
-    k_r = tl.max(tl.where(mt, k, float("-inf")), 0)  # k can be negative (true max)
-    L = k_r * _LN2 + tl.log(tl.sum(se * tl.exp2(k - k_r), 0))
+    # Padding must also have zero scale: if k_r is very negative, a padded
+    # k=0 would contribute 0 * exp2(-k_r) = 0 * inf to the sum below.
+    k = tl.load(max_log2_ptr + i * T + offs_t, mask=mt, other=float("-inf"))
+    k_r = tl.max(k, 0)
+    other_sum = tl.sum(se * tl.exp2(k - k_r), 0)
     y = tl.load(target_ptr + i)
     ignored = y == ignore_index
     # An out-of-range non-ignored label skips the E[i, y] target fix (which would
     # land outside row i) and gets NaN loss and NaN v (poisoning dx[i] and dw),
     # matching CrossEntropy / CrossEntropyBackward.
     valid = (y >= 0) & (y < V) & ~ignored
+    row_weight = 1.0
+    if HAS_LOSS_WEIGHT:
+        ptr = loss_weight_ptr + i * stride_loss_weight
+        row_weight = tl.load(ptr, mask=valid, other=0.0).to(tl.float32)
     # exact target logit emitted by the gemm1 epilogue (ColVecSelect): the
     # same fp32 accumulator value E was computed from. Not written for ignored
     # or out-of-range rows; never read when not valid.
     Zy = tl.load(zy_ptr + i, mask=valid, other=0.0)
-    tl.store(loss_ptr + i, tl.where(valid, L - Zy, tl.where(ignored, 0.0, float("nan"))))
+    # Keep the non-target mass separate: both L - Zy and p_y - 1 can round to
+    # zero for confident predictions. For tiny p_y use L - Zy to avoid overflow.
+    target_exp = tl.exp2(Zy * _LOG2E - k_r)
+    denom = other_sum + target_exp
+    L = k_r * _LN2 + tl.log(denom)
+    ce = tl.where(target_exp >= other_sum, libdevice.log1p(other_sum / target_exp), L - Zy)
+    tl.store(loss_ptr + i, tl.where(valid, row_weight * ce, tl.where(ignored, 0.0, float("nan"))))
     tl.store(kr_ptr + i, k_r)
-    # target fix: E[i, y] = (p_y - 1) / s, cancellation in fp32
-    ky = tl.load(max_log2_ptr + i * T + y // TILE_N1, mask=valid, other=0.0)
-    fix = (tl.exp(Zy - L) - 1.0) * tl.exp(L - ky * _LN2)
-    tl.store(E_ptr + i * V + y, fix.to(tl.bfloat16), mask=valid)
-    v = tl.where(valid, tl.exp(k_r * _LN2 - L), tl.where(ignored, 0.0, float("nan")))
+    _lce_fix_target(E_ptr + i * V, max_log2_ptr + i * T, y, valid, V, k_r, other_sum, TILE_N1)
+    # Use the shifted sum directly instead of undoing the log and row shift in L.
+    v = tl.where(valid, row_weight / denom, tl.where(ignored, 0.0, float("nan")))
     if HAS_SCALE:
         v = v * tl.load(scale_ptr)
     tl.store(v_ptr + i, v)
     if WRITE_XS:
-        vb = v.to(tl.bfloat16).to(tl.float32)  # xs sees the bf16-rounded v
         offs_d = tl.arange(0, BLOCK_D)
         for d0 in range(0, D, BLOCK_D):
             md = d0 + offs_d < D
             xv = tl.load(x_ptr + i * stride_xm + d0 + offs_d, mask=md, other=0.0).to(tl.float32)
-            tl.store(xs_ptr + i * D + d0 + offs_d, (xv * vb).to(tl.bfloat16), mask=md)
+            tl.store(xs_ptr + i * D + d0 + offs_d, (xv * v).to(tl.bfloat16), mask=md)
 
 
 @triton.jit
@@ -336,6 +394,7 @@ def _lce_glue_strip(
     strip_ptr,
     M,
     T,
+    num_strips,
     REP: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_T: tl.constexpr,
@@ -355,9 +414,12 @@ def _lce_glue_strip(
     k_r = tl.load(kr_ptr + offs_m, mask=mm, other=0.0)
     u2 = tl.exp2(k - k_r[:, None]).to(tl.bfloat16)  # exact pow2
     u2t = tl.trans(u2)  # (BLOCK_T, BLOCK_M)
-    smask = mt[:, None] & mm[None, :]
+    # A partial last N tile has fewer than REP valid 64-column strips.
     for r in tl.static_range(REP):
-        tl.store(strip_ptr + (offs_t[:, None] * REP + r) * M + offs_m[None, :], u2t, mask=smask)
+        rows = offs_t[:, None] * REP + r
+        tl.store(
+            strip_ptr + rows * M + offs_m[None, :], u2t, mask=(rows < num_strips) & mm[None, :]
+        )
 
 
 def lce_glue(
@@ -374,23 +436,30 @@ def lce_glue(
     tile_n1,
     ignore_index=-100,
     grad_scale=None,
+    loss_weight=None,
 ):
     """Fused Triton glue between gemm1 and the two strip-transform grad GEMMs.
     Per chunk of M rows it turns the epilogue's raw emissions — the k offsets
-    (max_log2_out, integer-valued in log2 units), the sum_exp partials, and
+    (max_log2_out, integer-valued in log2 units), the non-target sum_exp partials, and
     the exact fp32 target logits Zy (ColVecSelect) — into everything the grad
     GEMMs consume:
 
-      loss[i] = L_i - Zy_i                       (0 for ignored rows)
-      E[i, y_i] = (e^{Zy-L} - 1) * e^{L - k_y ln2}   (the target fix, in place)
+      a_i = exp(Zy_i) / 2^k_r
+      b_i = sum_{j != y_i} exp(z_ij) / 2^k_r
+      loss[i] = w_i * log1p(b_i / a_i)                (0 for ignored rows)
+      E[i, y_i] = -b_i * 2^(k_r - k_y)               (the target fix, in place)
       strip[v64, i] = 2^(k[i, v64 // REP] - k_r[i])  (exact pow2)
-      v[i] = grad_scale * 2^{k_r} * e^{-L}       (0 for ignored rows)
-      xs = bf16(v) * x                           (the dw GEMM's B operand)
+      v[i] = w_i * grad_scale / (a_i + b_i)           (0 for ignored rows)
+      xs = bf16(v * x)                               (the dw GEMM's B operand)
+
+    w_i is loss_weight[i] when supplied, otherwise 1. It is independent
+    of grad_scale; ignored rows never load a loss weight.
 
     Exactness: k and Zy are READ from the epilogue, not re-derived — there is
     no rounding convention to match, and the target-fix term uses the same
     accumulation E came from. exp2 of the integer-valued (k - k_r) is an
-    exact power of two. The glue never touches W.
+    exact power of two. For very small target-tile scales the glue rebases
+    that tile of E and its max_log2 entry in place. It never touches W.
 
     ignore_index: rows with target == ignore_index get loss = 0 and v = 0 —
     the zero v kills the dx row through the colvec epilogue and the row's dw
@@ -401,7 +470,8 @@ def lce_glue(
     scalar TENSOR, e.g. 1/num_valid for mean reduction) is folded into v so
     dx and dw come out pre-scaled; the per-row loss is NOT scaled.
 
-    All row-indexed tensors cover the same M rows (one chunk); strip is a
+    The strided loss_weight vector need not cover trailing padded rows. The other
+    row-indexed tensors cover the same M rows (one chunk); strip is a
     contiguous (V // 64, M) bf16 tensor (REP = tile_n1 // 64 repeats per
     n-tile — one strip serves both grad GEMMs); strip / xs may be None when
     the corresponding grad GEMM is skipped."""
@@ -421,14 +491,16 @@ def lce_glue(
         v_row,
         xs if xs is not None else v_row,
         grad_scale if grad_scale is not None else v_row,
-        M,
+        loss_weight if loss_weight is not None else v_row,
         T,
         D,
         V,
         x.stride(0),
+        loss_weight.stride(0) if loss_weight is not None else 0,
         ignore_index,
         TILE_N1=tile_n1,
         HAS_SCALE=grad_scale is not None,
+        HAS_LOSS_WEIGHT=loss_weight is not None,
         WRITE_XS=xs is not None,
         BLOCK_T=triton.next_power_of_2(T),
         BLOCK_D=256,
@@ -442,6 +514,7 @@ def lce_glue(
             strip,
             M,
             T,
+            V // 64,
             REP=tile_n1 // 64,
             BLOCK_M=BM,
             BLOCK_T=BT,
@@ -449,24 +522,11 @@ def lce_glue(
         )
 
 
-def _pick_tile_n1(V: int) -> Optional[int]:
-    # gemm1's tile_N is the k-offset granularity: it must divide V (the
-    # sum_exp/k partials are per full tile) and be a multiple of 64 (the
-    # strip is m64-resolved). 192 measured best at Llama vocab/d; 256 covers
-    # V % 192 != 0 (e.g. 32000), 128 the rest (e.g. 151936).
-    for tile_n1 in (192, 256, 128, 64):
-        if V % tile_n1 == 0:
-            return tile_n1
-    return None
-
-
 def scaled_exp_lce_supported(
     x: Tensor, weight: Tensor, chunk_size: Optional[int], reduction: str
 ) -> bool:
-    """Eligibility for the scaled-exp pipeline: SM90 hardware and SM90 dispatch
-    (the A-transform RS mainloop), bf16 compute, V % 128 (the dw strip GEMM's tile_M over the
-    vocab dim), a tile_n1 divisor of V, and 128-divisible chunks (the dx
-    strip GEMM's tile_M over rows; a ragged last chunk is padded)."""
+    """The strip transforms require SM90 or SM120, bf16 compute, and 128-divisible
+    vocab and chunk sizes for dW and dX. A short last chunk is padded."""
     if not (x.is_cuda and weight.is_cuda) or reduction not in ("mean", "sum"):
         return False
     if chunk_size is None or chunk_size % 128 != 0:
@@ -478,15 +538,11 @@ def scaled_exp_lce_supported(
     V, d = weight.shape
     if x.shape[-1] != d or x.stride(-1) != 1 or weight.stride(-1) != 1:
         return False
-    if V % 128 != 0 or d % 8 != 0 or _pick_tile_n1(V) is None:
+    if V % 128 != 0 or d % 8 != 0:
         return False
-    # The dispatch arch (QUACK_ARCH-aware) must be SM90 too: under QUACK_ARCH=120 on
-    # an H100 the GEMMs below would build SM120 kernels, which reject the clusters
-    # this pipeline uses (SM120 has no TMA multicast).
-    return (
-        torch.cuda.get_device_capability(x.device) == (9, 0)
-        and get_device_capacity(x.device)[0] == 9
-    )
+    # Don't opt into architecture-specific scheduling via QUACK_ARCH alone.
+    arch = torch.cuda.get_device_capability(x.device)
+    return arch in ((9, 0), (12, 0)) and get_device_capacity(x.device) == arch
 
 
 def scaled_exp_linear_cross_entropy_fwd(
@@ -500,6 +556,7 @@ def scaled_exp_linear_cross_entropy_fwd(
     need_dw: bool = True,
     grad_scale: Optional[Tensor] = None,  # fp32 scalar folded into dx/dw (e.g. 1/num_valid)
     tile_n1: Optional[int] = None,
+    loss_weight: Optional[Tensor] = None,
 ) -> tuple[Tensor, Optional[Tensor], Optional[Tensor]]:
     """Chunked scaled-exp forward. Returns (loss, dx, dw) over M_pad >= M rows
     (the last chunk is padded to a 128 multiple with ignored rows: their x is
@@ -508,11 +565,14 @@ def scaled_exp_linear_cross_entropy_fwd(
     M, d = x.shape
     V = weight.shape[0]
     device = x.device
+    sm120 = get_device_capacity(device)[0] == 12
+    cluster_size = 1 if sm120 else 2  # SM120 has no TMA multicast
     if tile_n1 is None:
-        tile_n1 = _pick_tile_n1(V)
-    assert tile_n1 is not None and V % tile_n1 == 0 and tile_n1 % 64 == 0
+        # 128x128 pingpong with CLC wins on RTX 5090; H100 prefers 128x192.
+        tile_n1 = 128 if sm120 else 192
+    assert tile_n1 > 0 and tile_n1 % 64 == 0  # one scale per 64 vocabulary columns
     assert V % 128 == 0 and chunk_size % 128 == 0 and M > 0
-    T = V // tile_n1
+    T = -(-V // tile_n1)
     rk = V // 64
     num_chunks = -(-M // chunk_size)
     r = M - (num_chunks - 1) * chunk_size  # last chunk rows, in (0, chunk_size]
@@ -547,6 +607,8 @@ def scaled_exp_linear_cross_entropy_fwd(
         target_last = torch.full((r_pad,), ignore_index, device=device, dtype=target.dtype)
         target_last[:r].copy_(target[M - r :])
 
+    # Specialize on the host: full tiles compile out both MaxLog2 tail masks.
+    epi = scaled_exp_nontarget_epi if V % tile_n1 else scaled_exp_nontarget_full_epi
     g1_pingpong = tile_n1 <= 208  # pingpong hides the two-phase epilogue
     tile_n2 = 192 if d % 192 == 0 else 256  # dx/dw strip GEMM tile_N over d
     for i in range(num_chunks):
@@ -558,11 +620,13 @@ def scaled_exp_linear_cross_entropy_fwd(
         else:
             x_c = x[start : start + n_rows]
             target_c = target[start : start + n_rows]
+        # No weight padding: the glue masks the load for ignored (including padded) rows.
+        loss_weight_c = loss_weight[start : start + n_rows] if loss_weight is not None else None
         mE = E[:n_rows]
         sum_exp_c, kk_c, zy_c, v_c = sum_exp[:n_rows], kk[:n_rows], zy[:n_rows], v_row[:n_rows]
         strip_c = strip_last if last else strip
         xs_c = xs[:n_rows] if need_dw else None
-        scaled_exp_target_epi.gemm(
+        epi.gemm(
             x_c,
             weight,
             mE,
@@ -575,9 +639,10 @@ def scaled_exp_linear_cross_entropy_fwd(
             ),
             tile_M=128,
             tile_N=tile_n1,
-            cluster_M=2,
+            cluster_M=cluster_size,
             cluster_N=1,
             pingpong=g1_pingpong,
+            is_dynamic_persistent=sm120,
         )
         lce_glue(
             kk_c,
@@ -593,6 +658,7 @@ def scaled_exp_linear_cross_entropy_fwd(
             tile_n1,
             ignore_index=ignore_index,
             grad_scale=grad_scale,
+            loss_weight=loss_weight_c,
         )
         if need_dx:
             bundle = transform_a_operand(_lce_dx_scale, mE, {"u": strip_c}, 128, 64)
@@ -605,7 +671,7 @@ def scaled_exp_linear_cross_entropy_fwd(
                 tile_M=128,
                 tile_N=tile_n2,
                 tile_K=64,
-                cluster_M=2,
+                cluster_M=cluster_size,
                 cluster_N=1,
             )
         if need_dw:
@@ -623,7 +689,7 @@ def scaled_exp_linear_cross_entropy_fwd(
                 tile_N=tile_n2,
                 tile_K=64,
                 cluster_M=1,
-                cluster_N=2,
+                cluster_N=cluster_size,
             )
     return loss, dx, dw
 
@@ -639,6 +705,7 @@ def _lce_scaled_exp_fwd_op(
     need_dw: bool,
     grad_scale: Optional[Tensor],
     tile_n1: Optional[int],
+    loss_weight: Optional[Tensor] = None,
 ) -> list[Tensor]:
     """The whole chunked scaled-exp forward as ONE custom op, so torch.compile
     records a single graph node instead of tracing the host chunk loop
@@ -657,13 +724,23 @@ def _lce_scaled_exp_fwd_op(
             need_dw=need_dw,
             grad_scale=grad_scale,
             tile_n1=tile_n1,
+            loss_weight=loss_weight,
         )
     return [loss] + ([dx] if need_dx else []) + ([dw] if need_dw else [])
 
 
 @_lce_scaled_exp_fwd_op.register_fake
 def _lce_scaled_exp_fwd_fake(
-    x, weight, target, chunk_size, ignore_index, need_dx, need_dw, grad_scale, tile_n1
+    x,
+    weight,
+    target,
+    chunk_size,
+    ignore_index,
+    need_dx,
+    need_dw,
+    grad_scale,
+    tile_n1,
+    loss_weight=None,
 ):
     # Mirrors scaled_exp_linear_cross_entropy_fwd's padding arithmetic exactly.
     M, d = x.shape
@@ -679,7 +756,13 @@ def _lce_scaled_exp_fwd_fake(
     return outs
 
 
-def _scaled_exp_lce_loss_only(x: Tensor, weight: Tensor, target: Tensor, ignore_index: int):
+def _scaled_exp_lce_loss_only(
+    x: Tensor,
+    weight: Tensor,
+    target: Tensor,
+    ignore_index: int,
+    loss_weight: Optional[Tensor] = None,
+):
     # D-less eval: the logits are never materialized — lse_target_epi emits
     # online-LSE partials (host-finalized) and the exact target logit only.
     # ColVecSelect leaves out-of-range rows uninitialized (sink buffer is empty),
@@ -687,6 +770,8 @@ def _scaled_exp_lce_loss_only(x: Tensor, weight: Tensor, target: Tensor, ignore_
     res = lse_target_epi(x, weight.mT, store_d=False, target=target, tuned=False)
     in_range = (target >= 0) & (target < weight.shape[0])
     loss = torch.where(in_range, res["lse"] - res["target_logit"], float("nan"))
+    if loss_weight is not None:
+        loss = loss * loss_weight
     return torch.where(target != ignore_index, loss, 0.0)
 
 
@@ -702,6 +787,7 @@ class ScaledExpLinearCrossEntropyFunction(torch.autograd.Function):
         reduction: Literal["mean", "sum"] = "mean",
         chunk_size: int = 4096,
         tile_n1: Optional[int] = None,
+        loss_weight: Optional[Tensor] = None,
     ):
         ctx.weight_dtype = weight.dtype
         # read before the autocast convert: the converted tensors are non-leaves
@@ -719,7 +805,16 @@ class ScaledExpLinearCrossEntropyFunction(torch.autograd.Function):
         if reduction == "mean":
             inv_count = (target != ignore_index).sum().float().reciprocal()
         outs = torch.ops.quack.lce_scaled_exp_fwd(
-            x, weight, target, chunk_size, ignore_index, need_dx, need_dw, inv_count, tile_n1
+            x,
+            weight,
+            target,
+            chunk_size,
+            ignore_index,
+            need_dx,
+            need_dw,
+            inv_count,
+            tile_n1,
+            loss_weight,
         )
         loss = outs[0]
         dx = outs[1] if need_dx else None
@@ -741,7 +836,7 @@ class ScaledExpLinearCrossEntropyFunction(torch.autograd.Function):
         if dw is not None:
             # single downcast from the fp32 accumulator
             dw = dw.mul_(dloss).to(ctx.weight_dtype)
-        return dx, dw, None, None, None, None, None
+        return dx, dw, None, None, None, None, None, None
 
 
 def scaled_exp_linear_cross_entropy(
@@ -752,22 +847,28 @@ def scaled_exp_linear_cross_entropy(
     ignore_index: int = -100,
     reduction: Literal["mean", "sum"] = "mean",
     tile_n1: Optional[int] = None,
+    loss_weight: Optional[Tensor] = None,
 ) -> Tensor:
     """Linear cross entropy through the scaled-exp fused-backward pipeline
     (see the section comment above). Same contract as
-    chunked_linear_cross_entropy; eligibility via scaled_exp_lce_supported."""
+    chunked_linear_cross_entropy; eligibility via scaled_exp_lce_supported.
+    loss_weight must match the target shape and must not require gradients. It multiplies
+    each entry's loss and gradient; mean divides by the nonignored count."""
+    loss_weight = _prepare_loss_weight(loss_weight, target, x.device)
     if reduction not in ["mean", "sum"]:
         raise ValueError(f"Invalid reduction: {reduction}")
     if not torch.is_grad_enabled() or not (x.requires_grad or weight.requires_grad):
         x, weight = linear_fwd_convert_type(x, weight)
         target = target.reshape(-1)
-        loss = _scaled_exp_lce_loss_only(x.reshape(-1, x.shape[-1]), weight, target, ignore_index)
+        loss = _scaled_exp_lce_loss_only(
+            x.reshape(-1, x.shape[-1]), weight, target, ignore_index, loss_weight
+        )
         loss_sum = loss.sum()
         if reduction == "sum":
             return loss_sum
         return loss_sum / (target != ignore_index).sum().float()
     return ScaledExpLinearCrossEntropyFunction.apply(
-        x, weight, target, ignore_index, reduction, chunk_size, tile_n1
+        x, weight, target, ignore_index, reduction, chunk_size, tile_n1, loss_weight
     )
 
 
@@ -780,6 +881,7 @@ def chunked_linear_cross_entropy(
     reduction: Literal["mean", "sum"] = "mean",
     tuned: bool = True,
     use_scaled_exp: Optional[bool] = None,
+    loss_weight: Optional[Tensor] = None,
 ) -> Tensor:
     """
     Chunked linear cross entropy with automatic differentiation support.
@@ -793,9 +895,12 @@ def chunked_linear_cross_entropy(
         reduction: Type of reduction to apply
         tuned: Whether to use tuned kernels
         use_scaled_exp: route through the scaled-exp fused-backward pipeline.
-            None (default) auto-selects it when eligible (SM90, bf16, V % 128
-            == 0, ...; see scaled_exp_lce_supported); True asserts
-            eligibility inside; False forces the base pipeline.
+            None (default) auto-selects it when eligible (SM90 or SM120, bf16,
+            V % 128 == 0, ...; see scaled_exp_lce_supported); True forces the
+            scaled-exp pipeline; False forces the base pipeline.
+        loss_weight: Optional fp16/bf16/fp32 tensor with the target shape.
+            Multiplies each entry's loss and gradient. Must not require gradients.
+            Mean divides by the nonignored count, not the sum of weights.
 
     Returns:
         Loss tensor with specified reduction
@@ -806,8 +911,15 @@ def chunked_linear_cross_entropy(
         use_scaled_exp = scaled_exp_lce_supported(x, weight, chunk_size, reduction)
     if use_scaled_exp:
         return scaled_exp_linear_cross_entropy(
-            x, weight, target, chunk_size, ignore_index, reduction
+            x,
+            weight,
+            target,
+            chunk_size,
+            ignore_index,
+            reduction,
+            loss_weight=loss_weight,
         )
+    loss_weight = _prepare_loss_weight(loss_weight, target, x.device)
     if not torch.is_grad_enabled() or not (x.requires_grad or weight.requires_grad):
         # eval / inference: loss only — no dx/dw GEMMs, no fp32 (V, d) accumulator
         x, weight = linear_fwd_convert_type(x, weight)
@@ -820,13 +932,14 @@ def chunked_linear_cross_entropy(
             tuned=tuned,
             need_dx=False,
             need_dw=False,
+            loss_weight=loss_weight,
         )
         loss_sum = loss.sum()
         if reduction == "sum":
             return loss_sum
         return loss_sum / (target != ignore_index).sum().float()
     loss = ChunkedLinearCrossEntropyFunction.apply(
-        x, weight, target, ignore_index, reduction, chunk_size, tuned
+        x, weight, target, ignore_index, reduction, chunk_size, tuned, loss_weight
     )
     return loss
 

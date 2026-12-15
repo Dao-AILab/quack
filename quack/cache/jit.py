@@ -8,10 +8,8 @@ re-generating IR + re-JIT'ing (~500 ms per kernel).
 Runtime config (``CACHE_ENABLED``, ``CACHE_DIR``, ``EXTRA_SOURCE_DIRS``)
 lives in :mod:`quack.cache` (the package init).
 
-When an async compile pool is active (see :mod:`quack.cache.async_compile`),
-a cold miss is shipped to a CPU worker and :class:`CompilePending` is raised
-instead of compiling in-process; the caller (pytest defer loop, autotune
-bench loop) retries once the ``.o`` lands.
+Only replayable callers (pytest and the autotuner) defer a miss. Other
+callers using a pool wait for the worker without unwinding the call.
 """
 
 from __future__ import annotations
@@ -21,21 +19,19 @@ import hashlib
 import os
 import pickle
 import sys
-import tempfile
+import sysconfig
+import threading
 import time
 import warnings
 from collections import namedtuple
-from getpass import getuser
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
-
-if sys.platform == "win32":
-    import quack.cache._filelock as fcntl
-else:
-    import fcntl
 
 import cutlass
 import cutlass.cute as cute
 import tvm_ffi
+
+from quack.cache.disk import FileLock, atomic_output, get_cache_path, key_digest
 
 # `quack.cache` (the package itself) holds the mutable runtime flags as a
 # single source of truth; reads happen via attribute access on `_state` so we
@@ -48,42 +44,165 @@ LOCK_TIMEOUT = 60
 CacheInfo = namedtuple("CacheInfo", ["hits", "misses", "maxsize", "currsize"])
 
 
-def get_cache_path() -> Path:
-    if _state.CACHE_DIR is not None:
-        cache_dir = Path(_state.CACHE_DIR)
-    else:
-        cache_dir = Path(tempfile.gettempdir()) / getuser() / "quack_cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    return cache_dir
-
-
 def _hash_source_dir(h, root: Path) -> None:
-    """Hash all Python sources under *root* into *h*."""
-    for src in sorted(root.rglob("*.py")):
-        if not src.is_file():
+    """Hash reachable Python sources, following directory links without revisiting cycles."""
+    if not root.is_dir():
+        raise FileNotFoundError(f"Missing compile source directory: {root}")
+
+    def onerror(exc):
+        raise exc  # An incomplete scan is not a usable persistent cache key.
+
+    h.update(b"\0root\0")
+    seen = {}
+    for path, dirs, files in os.walk(root, followlinks=True, onerror=onerror):
+        directory = Path(path)
+        stat = directory.stat()
+        ident = (stat.st_dev, stat.st_ino)
+        relative = os.fsencode(directory.relative_to(root).as_posix())
+        if ident in seen:
+            # Retargeting an alias between two already visited packages matters.
+            # Use logical paths, not machine-specific inode numbers, in the digest.
+            h.update(b"alias\0" + relative + b"\0" + seen[ident] + b"\0")
+            dirs.clear()
             continue
-        h.update(src.relative_to(root).as_posix().encode())
-        content = src.read_bytes()
-        h.update(len(content).to_bytes(8, "little"))
-        h.update(content)
+        seen[ident] = relative
+        dirs.sort()  # deterministic first visit, including when a link sorts first
+        for name in sorted(files):
+            src = directory / name
+            if name.endswith(".py") and src.is_file():
+                h.update(b"file\0" + os.fsencode(src.relative_to(root).as_posix()) + b"\0")
+                content = src.read_bytes()
+                h.update(len(content).to_bytes(8, "little"))
+                h.update(content)
 
 
-@functools.lru_cache(maxsize=1)
+@functools.cache
+def _root_snapshot():
+    registered = tuple(_state.EXTRA_SOURCE_DIRS)
+    return registered, tuple(Path(root).resolve() for root in registered)
+
+
+def _source_roots() -> tuple[Path, ...]:
+    # pytest starts the pool before collection imports downstream kernels.
+    # Freeze this list on the first disk lookup, not at executor construction.
+    registered, roots = _root_snapshot()
+    if registered != tuple(_state.EXTRA_SOURCE_DIRS):
+        raise RuntimeError("Register EXTRA_SOURCE_DIRS before the first JIT disk lookup")
+    return roots
+
+
+@functools.cache
+def _compile_target() -> str:
+    """The target used by both offline packing and the DSL, without binding a GPU."""
+    import torch
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    dsl = CuTeDSL._get_dsl()
+    dispatch = os.getenv("QUACK_ARCH")
+    # A GPU-less DSL otherwise defaults to sm_100a, even for QUACK_ARCH=90.
+    # Never infer the target from a dispatch override on a GPU proxy runner.
+    if dispatch and not os.getenv("CUTE_DSL_ARCH") and not torch.cuda.is_available():
+        cc = dispatch.strip().lower().removeprefix("sm").removeprefix("_")
+        if cc.isdigit() and int(cc) >= 90:
+            cc += "a"
+        dsl.envar.arch = f"sm_{cc}"
+    return dsl.get_arch_enum().name
+
+
+@functools.cache
+def _arch_env() -> tuple[str, str]:
+    """Dispatch is a property of the device (or proxy), not the ptxas target."""
+    import torch
+
+    _check_device()
+    target = _compile_target()
+    dispatch = os.getenv("QUACK_ARCH")
+    if not dispatch:
+        if not torch.cuda._is_in_bad_fork() and torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability()
+            dispatch = f"{major}{minor}"
+        else:
+            dispatch = target.removeprefix("sm_").rstrip("af")
+    return dispatch, target
+
+
 def _compute_source_fingerprint() -> str:
-    """Hash quack + extra source dirs plus runtime ABI stamps into a fingerprint."""
-    h = hashlib.sha256()
-    h.update(f"py{sys.version_info.major}.{sys.version_info.minor}".encode())
-    h.update(f"cutlass={cutlass.__version__}".encode())
-    h.update(f"tvm_ffi={tvm_ffi.__version__}".encode())
-    # Hash the entire `quack` package, not just `quack/cache/`. Resolving via
-    # the top-level package import keeps the fingerprint stable regardless of
-    # where inside the package this file lives.
-    import quack as _quack
+    return _fingerprint(_source_roots())
 
-    _hash_source_dir(h, Path(_quack.__file__).resolve().parent)
-    for extra_dir in _state.EXTRA_SOURCE_DIRS:
-        _hash_source_dir(h, Path(extra_dir).resolve())
+
+@functools.cache
+def _fingerprint(roots: tuple[Path, ...]) -> str:
+    """One immutable compilation environment, independent of the cache root."""
+    import quack
+    import torch
+
+    # Invalid roots mustn't trigger a full package scan on every miss.
+    for root in roots:
+        if not root.is_dir():
+            raise FileNotFoundError(f"Missing compile source directory: {root}")
+    abi = (
+        sys.implementation.cache_tag,
+        sysconfig.get_platform(),
+        cutlass.__version__,
+        tvm_ffi.__version__,
+        torch.version.cuda,
+        *_arch_env(),
+        os.getenv("CUTE_DSL_PTXAS_PATH"),
+        os.getenv("CUTE_DSL_PTXAS_OPTIONS"),
+    )
+    h = hashlib.sha256(repr(abi).encode())
+    _hash_source_dir(h, Path(quack.__file__).resolve().parent)
+    for root in roots:
+        _hash_source_dir(h, root)
     return h.hexdigest()
+
+
+# Only heterogeneous machines need a current-device lookup on the hot path.
+_device_guard = None
+_device_lock = threading.Lock()
+
+
+def _check_device(device=None):
+    """Check both the compiler's current device and any explicit operand device."""
+    global _device_guard
+    if _device_guard is not None:
+        if _device_guard:
+            _device_guard(device)
+        return
+    import torch
+
+    # Cross-compilation and forked children may not initialize CUDA. Leave
+    # the guard unbound if a real device has not been used yet.
+    if not torch.cuda.is_initialized() and (
+        os.getenv("CUDA_VISIBLE_DEVICES") == ""
+        or (os.getenv("QUACK_ARCH") and os.getenv("CUTE_DSL_ARCH"))
+        or torch.cuda._is_in_bad_fork()
+    ):
+        return
+
+    with _device_lock:
+        if _device_guard is None:
+            count = torch.cuda.device_count()
+            capacities = (
+                [torch.cuda.get_device_capability(i) for i in range(count)] if count > 1 else []
+            )
+            if len(set(capacities)) <= 1:
+                _device_guard = False
+            else:
+                capacity = capacities[torch.cuda.current_device()]
+
+                def check(operand):
+                    idx = operand.index if operand is not None else None
+                    if capacities[torch.cuda.current_device()] != capacity or (
+                        idx is not None and capacities[idx] != capacity
+                    ):
+                        raise RuntimeError("QuACK requires one GPU architecture per process")
+
+                check(device)  # A rejected first call must not bind the process.
+                _device_guard = check
+                return
+    if _device_guard:
+        _device_guard(device)
 
 
 @functools.lru_cache(maxsize=None)
@@ -117,43 +236,11 @@ def _disk_key(obj):
 
 
 def _key_to_hash(key: tuple) -> str:
-    return hashlib.sha256(pickle.dumps(_disk_key(key))).hexdigest()
-
-
-# ---------------------------------------------------------------------------
-# File locking
-# ---------------------------------------------------------------------------
-
-
-class FileLock:
-    """Advisory file lock using fcntl.flock with timeout."""
-
-    def __init__(self, lock_path: Path, exclusive: bool, timeout: float = 15):
-        self.lock_path = lock_path
-        self.exclusive = exclusive
-        self.timeout = timeout
-        self._fd: int = -1
-
-    def __enter__(self) -> "FileLock":
-        flags = os.O_WRONLY | os.O_CREAT if self.exclusive else os.O_RDONLY | os.O_CREAT
-        lock_type = fcntl.LOCK_EX if self.exclusive else fcntl.LOCK_SH
-        self._fd = os.open(str(self.lock_path), flags)
-        deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
-            try:
-                fcntl.flock(self._fd, lock_type | fcntl.LOCK_NB)
-                return self
-            except OSError:
-                time.sleep(0.1)
-        os.close(self._fd)
-        self._fd = -1
-        raise RuntimeError(f"Timed out waiting for lock: {self.lock_path}")
-
-    def __exit__(self, *exc) -> None:
-        if self._fd >= 0:
-            fcntl.flock(self._fd, fcntl.LOCK_UN)
-            os.close(self._fd)
-            self._fd = -1
+    identity = _disk_key(key)  # user key errors must propagate
+    try:
+        return key_digest(pickle.dumps(identity))
+    except (TypeError, AttributeError) as exc:
+        raise pickle.PicklingError(str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -175,269 +262,187 @@ class _KernelCache(dict):
             hook()
 
 
+def _load(path):
+    return cute.runtime.load_module(str(path), enable_tvm_ffi=True)[EXPORT_FUNC_NAME]
+
+
+def _read(path):
+    # POSIX rename leaves a reader's inode intact. On Windows an open file can
+    # prevent replacement, so coordinate with the writer.
+    lock = (
+        FileLock(path.with_suffix(".lock"), exclusive=False, timeout=LOCK_TIMEOUT)
+        if sys.platform == "win32"
+        else nullcontext()
+    )
+    with lock:
+        return _load(path)
+
+
+def _build(path, compile_fn, *, worker=False):
+    """Return (callable, built). Workers need the file, never a loaded callable."""
+    with ExitStack() as stack:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(
+                FileLock(path.with_suffix(".lock"), exclusive=True, timeout=LOCK_TIMEOUT)
+            )
+        except (OSError, RuntimeError) as exc:
+            if worker:
+                raise
+            warnings.warn(
+                f"quack cache: cannot lock {path}: {exc}; compiling locally", RuntimeWarning
+            )
+            return compile_fn(), True
+
+        if os.path.isfile(path):
+            if worker:
+                return None, False
+            try:
+                return _load(path), False
+            except Exception as exc:
+                # A reader's CUDA context may be at fault. Never unlink the old
+                # file: even a failed repair should leave other readers alone.
+                warnings.warn(f"quack cache: cannot load {path}: {exc}; rebuilding", RuntimeWarning)
+
+        kernel = compile_fn()
+        try:
+            with atomic_output(path) as tmp:
+                kernel.export_to_c(object_file_path=str(tmp), function_name=EXPORT_FUNC_NAME)
+        except Exception as exc:
+            if worker:
+                raise
+            warnings.warn(f"quack cache: export failed for {path}: {exc}", RuntimeWarning)
+        return kernel, True
+
+
+def _origin(module):
+    """Distinguish downstream modules with the same name in different source roots."""
+    filename = getattr(module, "__file__", None)
+    if not filename:
+        return None
+    path = Path(filename).resolve()
+    package = Path(__file__).resolve().parents[1]
+    return path.relative_to(package) if path.is_relative_to(package) else path
+
+
+def _compiler_binding(module, qualname):
+    """Resolve exactly the function supplied to jit_cache, including other decorators."""
+    obj = module
+    for part in qualname.split("."):
+        obj = getattr(obj, part)
+    # With cached = jit_cache(decorated), the module still binds decorated.
+    return getattr(obj, "__quack_compile__", obj)
+
+
+def _importable(fn):
+    module = sys.modules.get(fn.__module__)
+    if fn.__module__ in ("__main__", "__mp_main__") or not getattr(module, "__file__", None):
+        return False
+    try:
+        return _compiler_binding(module, fn.__qualname__) is fn
+    except AttributeError:
+        return False  # e.g. a factory-local closure
+
+
+def _memory_only(fn, args, kwargs, reason):
+    from quack.cache import async_compile as ac
+
+    start = time.monotonic()
+    kernel = fn(*args, **kwargs)
+    if ac._current_pool() is not None:
+        ac.record_fallback(None, fn.__qualname__, "unshippable", reason, time.monotonic() - start)
+    return kernel, True
+
+
+def _resolve(fn, args, kwargs):
+    """Memory miss: return (kernel, compiled_locally) or defer the caller."""
+    if not _state.CACHE_ENABLED:
+        return fn(*args, **kwargs), True
+
+    from quack.cache import async_compile as ac
+
+    # A name that cannot identify the compiler in a worker is no safer for
+    # a disk lookup, even when there is no pool. Keep per-wrapper memory hits.
+    if not _importable(fn):
+        reason = f"{fn.__module__}.{fn.__qualname__} is not importable"
+        return _memory_only(fn, args, kwargs, reason)
+    try:
+        origin = _origin(sys.modules[fn.__module__])
+        identity = (fn.__module__, origin, fn.__qualname__, args, tuple(sorted(kwargs.items())))
+        sha = _key_to_hash(identity)
+        directory = get_cache_path().resolve() / _compute_source_fingerprint()
+    except (pickle.PicklingError, OSError) as exc:
+        warnings.warn(f"quack cache: cannot prepare object cache: {exc}", RuntimeWarning)
+        return _memory_only(fn, args, kwargs, str(exc))
+    _mark_in_use(directory)
+    path = directory / f"{sha}.o"
+
+    fallback = None
+    present = os.path.isfile(path)
+    if not present:
+        fallback = ac.offload(path, fn, args, kwargs)
+    if present or (fallback is None and os.path.isfile(path)):
+        try:
+            kernel = _read(path)
+        except Exception as exc:
+            if ac._current_pool() is not None:
+                fallback = ("missing_object", f"could not load {path}: {exc}")
+        else:
+            return kernel, False
+
+    start = time.monotonic()
+    try:
+        kernel, built = _build(path, lambda: fn(*args, **kwargs))
+    except Exception as exc:
+        if fallback and fallback[0] == "worker_failed":
+            exc.add_note(f"quack cache: the async compile worker failed too: {fallback[1]}")
+        raise
+    if built and fallback:
+        ac.record_fallback(sha, fn.__qualname__, *fallback, time.monotonic() - start)
+        if fallback[0] == "worker_failed":
+            warnings.warn(
+                f"quack cache: async compile failed for {fn.__qualname__} "
+                f"[{sha[:12]}]: {fallback[1]}; compiled in-process instead",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+    return kernel, built
+
+
+_KW = object()
+
+
 def jit_cache(fn):
-    """Decorator that caches compiled CuTe DSL kernels in-memory and on disk.
+    """Cache a tensor-free compiler by its explicit specialization arguments.
 
-    The decorated function should return a compiled kernel (i.e. call cute.compile).
-    The disk cache key is (fn.__qualname__, *args, **sorted_kwargs), with any
-    argument that defines ``__quack_cache_key__()`` replaced by its result.
-
-    Concurrency model
-    -----------------
-    The disk side uses a per-key ``{sha}.lock`` file (advisory ``flock``):
-
-    * **Fast path (warm cache).** If the ``.o`` file already exists, we take a
-      shared lock just long enough to ``load_module`` it. Many readers can
-      proceed concurrently.
-    * **Slow path (cold cache).** The actual ``fn(*args, **kwargs)`` compile
-      runs *under* the exclusive lock. This serializes redundant compilations
-      of the same key across xdist workers / processes: if N processes race
-      on a cold key, only one calls ``cute.compile``; the rest wait for the
-      lock, see the ``.o`` appear, and load it. (Previously the compile ran
-      *between* the shared-lock check and the exclusive-lock export, so all
-      N processes wasted CPU compiling the same key in parallel — wall time
-      was unchanged but compile-CPU pressure scaled with concurrency, which
-      starved other compiles when many keys were cold at once.)
-
-    The lock is per-key, so distinct keys never contend with each other.
+    Disk and worker reuse require a stable module-level binding (including a
+    static method). Local factories, __main__ and unresolvable names use only
+    the wrapper's memory cache. We don't fingerprint captured values, mutable
+    globals, dynamic rebinding or arbitrary decorator state. Pass everything
+    that can change the code as an argument and keep it immutable. Register
+    downstream Python source trees in EXTRA_SOURCE_DIRS before the first disk
+    lookup. Directory links are followed, including targets outside the root.
     """
     cache = _KernelCache()
-    hits = 0
-    misses = 0
+    hits = misses = 0
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         nonlocal hits, misses
-        cache_key = args + tuple(sorted(kwargs.items())) if kwargs else args
-
-        # Snapshot once per call so a concurrent flip of ``_state.CACHE_ENABLED``
-        # mid-call can't desync the disk-path branch.
-        enabled = _state.CACHE_ENABLED
-
-        # 1. In-memory hit. Same process already compiled or loaded this key.
-        if cache_key in cache:
+        if _device_guard is not False:
+            _check_device()
+        key = args + (_KW, *sorted(kwargs.items())) if kwargs else args
+        if key in cache:
             hits += 1
-            return cache[cache_key]
+            return cache[key]
 
-        # 2. Cache disabled: pure in-process compile, no disk side effects.
-        if not enabled:
+        kernel, built = _resolve(fn, args, kwargs)
+        cache[key] = kernel
+        if built:
             misses += 1
-            compiled_fn = fn(*args, **kwargs)
-            cache[cache_key] = compiled_fn
-            return compiled_fn
-
-        sha = _key_to_hash((fn.__qualname__,) + cache_key)
-        cache_path = get_cache_path() / _compute_source_fingerprint()
-        cache_path.mkdir(parents=True, exist_ok=True)
-        _mark_in_use(cache_path)
-        o_path = cache_path / f"{sha}.o"
-        lock_path = cache_path / f"{sha}.lock"
-
-        def _load_cached() -> object:
-            """Load the .o into a callable; caller guarantees existence."""
-            m = cute.runtime.load_module(str(o_path), enable_tvm_ffi=True)
-            return m[EXPORT_FUNC_NAME]
-
-        def _quarantine_corrupt(exc: Exception) -> None:
-            """A cached .o that fails to load (truncated write from a killed
-            worker, missing __tvm_ffi_func, ...) is a cache miss, not an error:
-            delete it so this and future processes recompile instead of failing
-            forever (the CI cache persists across runs)."""
-            print(
-                f"quack cache: corrupt cached object for key {sha} "
-                f"({type(exc).__name__}: {exc}); deleting and recompiling"
-            )
-            try:
-                o_path.unlink()
-            except OSError:
-                pass
-
-        # 3. Fast path: optimistic existence check, then shared-lock load.
-        #    The unlocked ``.exists()`` is a no-cost short-circuit for warm
-        #    caches; the shared lock guards against reading a partial file
-        #    while a concurrent writer holds the exclusive lock.
-        if o_path.exists():
-            try:
-                with FileLock(lock_path, exclusive=False, timeout=LOCK_TIMEOUT):
-                    if o_path.exists():
-                        try:
-                            loaded = _load_cached()
-                        except Exception as e:
-                            # Corrupt entry: recover under the exclusive lock in
-                            # the slow path (shared lock can't safely delete).
-                            _quarantine_corrupt(e)
-                        else:
-                            cache[cache_key] = loaded
-                            hits += 1
-                            return loaded
-            except RuntimeError:
-                pass  # lock timeout; fall through to slow path
-
-        # 3b. Async-compile pool: on a cold miss with a pool
-        #     active, ship the key to a CPU subprocess and raise
-        #     CompilePending instead of compiling in-process. The test runner
-        #     defers the test and retries once the worker has exported the
-        #     .o. Pool failures fall through to the in-process compile below
-        #     so the real exception surfaces with a local traceback.
-        from quack.cache import async_compile as _async
-
-        # Set when a pool exists but this key is about to compile in-process:
-        # (reason, detail), recorded with the compile's wall time so the
-        # caller (pytest plugin) can show which kernels missed the pool.
-        fallback = None
-        bypass = _async.pool_bypass_reason()
-        if bypass is not None:
-            fallback = (bypass, "")
-        pool = _async.get_active_pool()
-        if pool is not None:
-            wait_mode = _async.should_wait_pool()
-            state, err = pool.poll(sha)
-            for _ in range(2):
-                if state == "new":
-                    # If another process (e.g. a different xdist worker's pool)
-                    # holds the exclusive per-key flock, it is compiling this key
-                    # right now: defer (or wait in wait_pool) instead of submitting a duplicate.
-                    if _async._flock_held_exclusively(str(lock_path)):
-                        pool.mark_external(sha, str(o_path), str(lock_path))
-                        if not wait_mode:
-                            raise _async.CompilePending(sha, fn.__qualname__)
-                        state, err = pool.wait(sha)
-                        # If the foreign holder released without publishing .o, poll()
-                        # returned "new" — loop once more to submit locally.
-                        if state == "new":
-                            continue
-                    elif pool.submit(sha, fn, args, kwargs, o_path):
-                        if not wait_mode:
-                            raise _async.CompilePending(sha, fn.__qualname__)
-                        state, err = pool.wait(sha)
-                    else:
-                        # unpicklable key / <locals> qualname: compile in-process
-                        fallback = ("unshippable", pool.refused.get(sha, ""))
-                elif state == "pending":
-                    if not wait_mode:
-                        raise _async.CompilePending(sha, fn.__qualname__)
-                    state, err = pool.wait(sha)
-                    if state == "new":
-                        continue
-                break
-            if state == "done":
-                try:
-                    with FileLock(lock_path, exclusive=False, timeout=LOCK_TIMEOUT):
-                        if o_path.exists():
-                            try:
-                                loaded = _load_cached()
-                            except Exception as e:
-                                _quarantine_corrupt(e)
-                            else:
-                                cache[cache_key] = loaded
-                                hits += 1
-                                return loaded
-                except RuntimeError:
-                    pass  # lock timeout; fall through to slow path
-                fallback = ("missing_object", f"worker reported success but {o_path} did not load")
-            elif state == "failed":
-                pool.noticed.add(sha)
-                fallback = ("worker_failed", str(err))
-            elif state == "new" and fallback is None:
-                fallback = (
-                    "missing_object",
-                    f"foreign compiler released {lock_path} without {o_path}",
-                )
-
-        def compile_in_process():
-            """``fn(*args, **kwargs)``, reporting a kernel the active pool should
-            have compiled. Only a compile that succeeds here is one the pool
-            missed: a key that fails here too (e.g. a config a test expects to
-            be rejected) just raises, carrying the worker's error as a note."""
-            t0 = time.monotonic()
-            try:
-                compiled_fn = fn(*args, **kwargs)
-            except Exception as e:
-                if fallback is not None and fallback[0] == "worker_failed":
-                    e.add_note(f"quack cache: the async compile worker failed too: {fallback[1]}")
-                raise
-            if fallback is not None:
-                _async.record_fallback(sha, fn.__qualname__, *fallback, time.monotonic() - t0)
-                if fallback[0] == "worker_failed":
-                    # warnings.warn, not print: this fires inside a test whose
-                    # stdout pytest captures and discards on pass, so a print
-                    # never reaches the user — the warning lands in pytest's
-                    # warnings summary instead.
-                    warnings.warn(
-                        f"quack cache: async compile failed for {fn.__qualname__} "
-                        f"[{sha[:12]}]: {fallback[1]}; compiled in-process instead",
-                        RuntimeWarning,
-                        stacklevel=3,
-                    )
-            return compiled_fn
-
-        # 4. Slow path: take EXCLUSIVE lock and compile under it. The recheck
-        #    inside the lock catches the race where another process compiled
-        #    while we were waiting; in that case we just load and return
-        #    without duplicating the compile.
-        try:
-            lock = FileLock(lock_path, exclusive=True, timeout=LOCK_TIMEOUT)
-            # Acquire outside the compile's try scope: only the acquisition
-            # raises the timeout RuntimeError. A blanket `try: with lock: fn()`
-            # also caught RuntimeErrors from the compile itself, mislabeling
-            # real compile failures as lock timeouts and re-running the failed
-            # compile a second time.
-            lock.__enter__()
-        except RuntimeError as e:
-            # Lock acquisition timed out (heavy contention or stuck holder).
-            # Fall back to in-process compile, no disk write. Better to do
-            # the work twice than to fail the test.
-            warnings.warn(
-                f"quack cache: lock timeout for key {sha}: {e}; "
-                f"falling back to in-process compile without disk cache",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            misses += 1
-            compiled_fn = compile_in_process()
-            cache[cache_key] = compiled_fn
-            return compiled_fn
-        try:
-            if o_path.exists():
-                try:
-                    loaded = _load_cached()
-                except Exception as e:
-                    _quarantine_corrupt(e)  # holds the exclusive lock: safe
-                else:
-                    cache[cache_key] = loaded
-                    hits += 1
-                    return loaded
-
-            misses += 1
-            compiled_fn = compile_in_process()
-            # Export to a private temp file, then atomically rename into
-            # place: a process killed mid-export (xdist worker OOM-kill,
-            # timeout) must never leave a truncated .o at the final path —
-            # the advisory flock dies with the process, and a persistent
-            # cache (CI keeps one in $HOME) would then fail every future
-            # run on this key with "Symbols not found: __tvm_ffi_func".
-            tmp_path = o_path.with_suffix(f".o.tmp.{os.getpid()}")
-            try:
-                compiled_fn.export_to_c(
-                    object_file_path=str(tmp_path),
-                    function_name=EXPORT_FUNC_NAME,
-                )
-                os.replace(tmp_path, o_path)
-            except Exception as e:
-                warnings.warn(
-                    f"quack cache: export failed for key {sha}: {e} "
-                    f"(this key will recompile every run)",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
-            cache[cache_key] = compiled_fn
-            return compiled_fn
-        finally:
-            lock.__exit__(None, None, None)
+        else:
+            hits += 1
+        return kernel
 
     def cache_clear():
         nonlocal hits, misses
@@ -449,6 +454,7 @@ def jit_cache(fn):
         return CacheInfo(hits=hits, misses=misses, maxsize=None, currsize=len(cache))
 
     wrapper.cache = cache
+    wrapper.__quack_compile__ = fn
     wrapper.cache_clear = cache_clear
     wrapper.cache_info = cache_info
     return wrapper

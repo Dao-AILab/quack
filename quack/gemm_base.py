@@ -465,7 +465,7 @@ class GemmBase:
             for i in cutlass.range_constexpr(len(store_ctxs)):
                 op, quant, _, _, _, _ = store_ctxs[i]
                 if const_expr(quant is not None):
-                    quant.quantize(self, epi_loop_tensors[quant.name], store_frags[i])
+                    quant.quantize(self, epi_loop_tensors, store_frags[i])
                 store_frags_out.append(
                     op.store_convert(
                         self,
@@ -939,6 +939,9 @@ class GemmBase:
         # no_release is the prepass flag (epi_needs_acc_prepass); the register
         # accumulator has nothing to release, so re-reads are always safe here.
         cute.autovec_copy(tRS_rAcc[None, None, None, epi_coord], tRS_rD)
+
+    def epi_resolve_params(self, params: EpilogueParams):
+        return params
 
     @cute.jit
     def epi_begin(
