@@ -63,7 +63,7 @@ class SplitKMode(IntEnum):
     The canonical public import path is ``from quack.gemm_interface import SplitKMode``
     (re-exported there next to the gemm entry points that take it). The definition has
     to live in this leaf module: the kernel layer (gemm_base / gemm_sm*) consumes it at
-    import time, and gemm_interface sits above quack.gemm in the import graph, so
+    import time, and gemm_interface imports the epilogue and kernel classes, so
     defining it there would be a circular import.
 
     IntEnum (like RoundingMode) so values cross the torch.library custom-op schema
@@ -82,6 +82,24 @@ class SplitKMode(IntEnum):
     # kernel (quack/split_k_reduce.py) sums them in a deterministic order and applies
     # the epilogue.
     SEPARATE = 2
+
+
+_SPLIT_K_MODES = tuple(SplitKMode)
+
+
+def split_k_request(split_k, mode, store_d, config=None):
+    """Resolve caller intent before selection. Only an unpinned None is automatic."""
+    if split_k is None and config is not None:
+        split_k = config.split_k
+    if split_k == 1:
+        return 1
+    if split_k is not None and split_k < 1:
+        raise ValueError("split_k must be >= 1")
+    if mode not in _SPLIT_K_MODES:
+        raise ValueError(f"invalid split_k_mode: {mode!r}")
+    if split_k is not None and not store_d:
+        raise ValueError("split_k requires the D output tensor")
+    return split_k
 
 
 @dataclass(frozen=True)
@@ -103,6 +121,14 @@ class GemmConfig:
     device_capacity: int = 9
     # whether to use TMA gather (vs normal cp.async) for gather_A on SM100
     use_tma_gather: bool = False
+    persistent: bool = True
+    use_pdl: bool = True
+
+    def dynamic(self, force=False):
+        """Non-persistent grids never use a work counter or CLC."""
+        if force and not self.persistent:
+            raise ValueError("dynamic_scheduler requires a persistent config")
+        return self.persistent and (force or self.is_dynamic_persistent)
 
 
 def is_2cta_sm100(tile_m: int, cluster_m: int, blockscaled: bool = False) -> bool:
@@ -177,6 +203,9 @@ def config_supports(
     # 1 on SM8x), plus SM120 GEMM's 1x1 constraint (no TMA multicast).
     max_cluster = 16 if cap in (9, 10) else (8 if cap == 11 else 1)
     if cm * cn > max_cluster:
+        return False
+    # GemmSm100 always constructs a persistent scheduler and needs a nonzero grid cap.
+    if not config.persistent and (config.pingpong or cap in (10, 11)):
         return False
     if cap in (10, 11) and config.tile_m == 256 and cm % 2 != 0:
         return False

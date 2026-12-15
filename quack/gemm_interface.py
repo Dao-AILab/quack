@@ -45,6 +45,10 @@ from quack.gemm_runtime.autotune import (
     select_valid_config,
     symmetric_config_valid,
 )
+from quack.gemm_runtime.geometry import (
+    output_shape as _gemm_out_shape,
+    storage_shape as _fp4_storage_shape,
+)
 from quack.gemm_runtime.host import BoundedPlanCache, run_gemm_epi_plan
 from quack.gemm_runtime.identity import GemmMod
 from quack.gemm_runtime.torch_op import (
@@ -60,10 +64,6 @@ from quack.rounding import RoundingMode
 
 def _broadcast_bias(bias: Tensor, out_ndim: int) -> Tensor:
     return bias if (bias.ndim == 1 or out_ndim == 2) else bias.unsqueeze(-2)
-
-
-def _fp4_storage_shape(shape: tuple, dtype: torch.dtype) -> tuple:
-    return (*shape[:-1], shape[-1] // 2) if dtype == torch.float4_e2m1fn_x2 else shape
 
 
 def _store_logical_into(out: Tensor, val: Tensor) -> None:
@@ -925,22 +925,6 @@ def _gemm_dact_call(
         **operands,
     )
     return res.get("mColVecReduce")
-
-
-def _gemm_out_shape(
-    A: Tensor,
-    B: Tensor,
-    cu_seqlens_m: Optional[Tensor] = None,
-    cu_seqlens_k: Optional[Tensor] = None,
-    A_idx: Optional[Tensor] = None,
-) -> tuple:
-    if cu_seqlens_m is not None:
-        return ((A_idx.shape[0] if A_idx is not None else A.shape[0]), B.shape[-1])
-    if cu_seqlens_k is not None:
-        return (cu_seqlens_k.shape[0] - 1, A.shape[0], B.shape[-1])
-    if A.ndim == 2:
-        return (A.shape[0], B.shape[-1])
-    return (A.shape[0], A.shape[-2], B.shape[-1])
 
 
 class _DefaultGemmMod(GemmMod):
@@ -2152,7 +2136,7 @@ def _(
     tuned=True,
 ):
     dt = out_dtype if out_dtype is not None else A.dtype
-    return A.new_empty(_fp4_storage_shape((*A.shape[:-1], B.shape[-1]), dt), dtype=dt)
+    return A.new_empty(_fp4_storage_shape(_gemm_out_shape(A, B), dt), dtype=dt)
 
 
 @torch.library.custom_op("quack::gemm", mutates_args=(), device_types="cuda")
@@ -2193,7 +2177,7 @@ def _(
     tuned=True,
 ):
     dt = out_dtype if out_dtype is not None else A.dtype
-    return A.new_empty(_fp4_storage_shape((*A.shape[:-1], B.shape[-1]), dt), dtype=dt)
+    return A.new_empty(_fp4_storage_shape(_gemm_out_shape(A, B), dt), dtype=dt)
 
 
 def gemm_add_inplace(
