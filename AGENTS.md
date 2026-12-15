@@ -50,16 +50,17 @@ Key rules:
 **Reduction kernels** (`rmsnorm.py`, `softmax.py`, `cross_entropy.py`) inherit from `ReductionBase` in `reduction_base.py`. They share a pattern: configure cluster size, get tiled copies, allocate reduction buffers with mbarriers, then launch a `@cute.kernel`.
 
 **GEMM** has a multi-layer design (see `docs/gemm_interface_design.md`):
-- `gemm.py` — low-level explicit-tile GEMM dispatch backed by `gemm_runtime/host.py`
-- `gemm_interface.py` — unified public PyTorch interface across SM versions
+- `gemm.py` — legacy explicit-tile adapter (warn for two releases), kernel classes and AllGather arguments
+- `gemm_interface.py` — import `gemm` here. Plain GEMM projects D from `epilogue.library.linear`;
+  use `config=GemmConfig(...)` to pin a tile or `mod.plan(...).run(...)` for prepared launches.
 - `gemm_sm90.py` / `gemm_sm100.py` — SM-specific implementations
 - `quack/epilogue/` — fused epilogues: `ops.py` (EpiOp vocabulary) → `mixin.py`
   (ComposableEpiMixin) → `frontend.py`/`visit.py` (`@gemm_epilogue` fn authoring +
   minted kernel classes) → `library.py` + domain modules (rotary, scaled_exp, ...).
-  Hand-written mixins (`gemm_default_epi.py`, `gemm_drmsnorm_bwd.py`) are the escape hatch.
+  Hand-written mixins (`gemm_symmetric.py`, `gemm_drmsnorm_bwd.py`) are the escape hatch.
 - `quack/gemm_runtime/` — generic host plumbing shared by every epilogue/transform:
   `identity.py` (semantic digests, the `GemmMod` base, the digest registry — a leaf) →
-  `host.py` (plan/compile/launch) → `torch_op.py` (the single `quack::gemm_epi` custom op)
+  `host.py` (plan/compile/launch) → `torch_op.py` (native, functional and mutating GEMM ops)
   + `autotune.py`. A mod (epilogue or transform) is keyed by its digest and reaches
   async-compile workers by value; see `AI/epilogue_transform_reorg.md`.
 - `quack/operand_transform/` — A-operand transforms (dequant, dropout, value fns):
