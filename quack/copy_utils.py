@@ -1,5 +1,6 @@
 # Copyright (c) 2025-2026, QuACK team.
 
+import math
 from typing import Any, Optional, Type, Tuple, Callable, Sequence
 
 import cutlass
@@ -7,7 +8,7 @@ import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils
 
 from cutlass import Arch, Int32, Uint32, Boolean, const_expr
-from cutlass.cute.nvgpu import cpasync, tcgen05, warp
+from cutlass.cute.nvgpu import LoadCacheMode, StoreCacheMode, cpasync, tcgen05, warp
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.tensor_utils import LayoutEnum
 import cutlass.pipeline
@@ -301,11 +302,42 @@ def load_t2r(
 
 @dsl_user_op
 def get_copy_atom(
-    dtype: Type[cutlass.Numeric], num_copy_elems: int, is_async: bool = False, *, loc=None, ip=None
+    dtype: Type[cutlass.Numeric],
+    num_copy_elems: int,
+    is_async: bool = False,
+    *,
+    max_copy_bits: int = 128,
+    cache_mode: LoadCacheMode | StoreCacheMode | None = None,
+    loc=None,
+    ip=None,
 ) -> cute.CopyAtom:
-    num_copy_bits = const_expr(min(128, num_copy_elems * dtype.width))
-    copy_op = cpasync.CopyG2SOp() if is_async else cute.nvgpu.CopyUniversalOp()
-    return cute.make_copy_atom(copy_op, dtype, num_bits_per_copy=num_copy_bits)
+    """Use the widest atom that divides the per-thread vector.
+
+    Opt into 256 bits only for 32-byte-aligned global loads/stores on SM100+
+    (including SM120). Earlier targets and cp.async top out at 128 bits.
+    LoadCacheMode selects global -> register, StoreCacheMode register -> global.
+    Leave cache_mode unset for universal copies and cp.async.
+    """
+    if max_copy_bits < dtype.width or max_copy_bits & (max_copy_bits - 1):
+        raise ValueError("max_copy_bits must be a power of two at least as wide as dtype")
+    if max_copy_bits > 128:
+        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+        max_copy_bits = 128 if is_async or arch.major < 10 else 256
+    num_copy_bits = math.gcd(max_copy_bits, num_copy_elems * dtype.width)
+    if is_async and num_copy_bits < 32:
+        raise ValueError("cp.async requires a 32-, 64-, or 128-bit copy")
+    if cache_mode is None:
+        op = cpasync.CopyG2SOp() if is_async else cute.nvgpu.CopyUniversalOp()
+        attrs = {}
+    elif is_async:
+        raise ValueError("cache_mode is only supported for synchronous global loads and stores")
+    elif isinstance(cache_mode, LoadCacheMode):
+        op, attrs = cute.nvgpu.CopyG2ROp(), {"load_cache_mode": cache_mode}
+    elif isinstance(cache_mode, StoreCacheMode):
+        op, attrs = cute.nvgpu.CopyR2GOp(), {"store_cache_mode": cache_mode}
+    else:
+        raise TypeError("cache_mode must be a LoadCacheMode or StoreCacheMode")
+    return cute.make_copy_atom(op, dtype, num_bits_per_copy=num_copy_bits, loc=loc, ip=ip, **attrs)
 
 
 @dsl_user_op
@@ -315,21 +347,41 @@ def copy(
     *,
     pred: Optional[cute.Tensor] = None,
     is_async: bool = False,
+    max_copy_bits: int = 128,
+    cache_mode: LoadCacheMode | StoreCacheMode | None = None,
     loc=None,
     ip=None,
     **kwargs,
 ) -> None:
-    num_copy_elems = src.shape[0][0]
-    copy_atom = get_copy_atom(src.element_type, num_copy_elems, is_async)
+    # A tiled partition starts with (atom, rest_v); a flat vector has just the extent.
+    vec = src.shape[0]
+    num_copy_elems = vec[0] if isinstance(vec, tuple) else vec
+    if max_copy_bits > 128 and cutlass.AddressSpace.smem in (src.memspace, dst.memspace):
+        max_copy_bits = 128
+    copy_atom = get_copy_atom(
+        src.element_type,
+        num_copy_elems,
+        is_async,
+        max_copy_bits=max_copy_bits,
+        cache_mode=cache_mode,
+        loc=loc,
+        ip=ip,
+    )
     cute.copy(copy_atom, src, dst, pred=pred, loc=loc, ip=ip, **kwargs)
 
 
 def tiled_copy_1d(
-    dtype: Type[cutlass.Numeric], num_threads: int, num_copy_elems: int = 1, is_async: bool = False
+    dtype: Type[cutlass.Numeric],
+    num_threads: int,
+    num_copy_elems: int = 1,
+    is_async: bool = False,
+    *,
+    max_copy_bits: int = 128,
+    cache_mode: LoadCacheMode | StoreCacheMode | None = None,
 ) -> cute.TiledCopy:
-    num_copy_bits = num_copy_elems * dtype.width
-    copy_op = cpasync.CopyG2SOp() if is_async else cute.nvgpu.CopyUniversalOp()
-    copy_atom = cute.make_copy_atom(copy_op, dtype, num_bits_per_copy=num_copy_bits)
+    copy_atom = get_copy_atom(
+        dtype, num_copy_elems, is_async, max_copy_bits=max_copy_bits, cache_mode=cache_mode
+    )
     thr_layout = cute.make_layout(num_threads)
     val_layout = cute.make_layout(num_copy_elems)
     return cute.make_tiled_copy_tv(copy_atom, thr_layout, val_layout)
@@ -342,6 +394,8 @@ def vectorized_thread_partition(
     num_copy_elems: int = 1,
     *,
     is_source: bool,
+    max_copy_bits: int = 128,
+    cache_mode: LoadCacheMode | StoreCacheMode | None = None,
 ) -> Tuple[cute.ThrCopy, cute.Tensor]:
     """Partition a flat tensor into adjacent per-thread vectors.
 
@@ -349,7 +403,13 @@ def vectorized_thread_partition(
     ``[t * num_copy_elems, (t + 1) * num_copy_elems)``. Returns the thread
     copy together with its source or destination partition of ``tensor``.
     """
-    thr_copy = tiled_copy_1d(tensor.element_type, num_threads, num_copy_elems).get_slice(tidx)
+    thr_copy = tiled_copy_1d(
+        tensor.element_type,
+        num_threads,
+        num_copy_elems,
+        max_copy_bits=max_copy_bits,
+        cache_mode=cache_mode,
+    ).get_slice(tidx)
     partition = (
         thr_copy.partition_S(tensor) if const_expr(is_source) else thr_copy.partition_D(tensor)
     )
@@ -362,10 +422,13 @@ def tiled_copy_2d(
     num_threads: int,
     num_copy_elems: int = 1,
     is_async: bool = False,
+    *,
+    max_copy_bits: int = 128,
+    cache_mode: LoadCacheMode | StoreCacheMode | None = None,
 ) -> cute.TiledCopy:
-    num_copy_bits = num_copy_elems * dtype.width
-    copy_op = cpasync.CopyG2SOp() if is_async else cute.nvgpu.CopyUniversalOp()
-    copy_atom = cute.make_copy_atom(copy_op, dtype, num_bits_per_copy=num_copy_bits)
+    copy_atom = get_copy_atom(
+        dtype, num_copy_elems, is_async, max_copy_bits=max_copy_bits, cache_mode=cache_mode
+    )
     assert num_threads % threads_per_row == 0
     thr_layout = cute.make_ordered_layout(
         (num_threads // threads_per_row, threads_per_row),
