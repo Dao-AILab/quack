@@ -626,19 +626,19 @@ def _make_frag_launch(dst_dtype):
     elems_per_i32 = 32 // dst_dtype.width
 
     @cute.kernel
-    def _frag_kernel(mX: cute.Tensor, mOut: cute.Tensor, seed: Int32):
+    def _frag_kernel(mX: cute.Tensor, mOut: cute.Tensor, seed: Int32, offset_base: Int32):
         tidx, _, _ = cute.arch.thread_idx()
         frag = cute.make_rmem_tensor(cute.make_layout(N_PER_THREAD), Float32)
         for j in cutlass.range_constexpr(N_PER_THREAD):
             frag[j] = mX[tidx * N_PER_THREAD + j]
-        out = convert_f32_frag_sr(frag, dst_dtype, seed, tidx)
+        out = convert_f32_frag_sr(frag, dst_dtype, seed, offset_base + tidx)
         out_i32 = cute.recast_tensor(out, Int32)
         for j in cutlass.range_constexpr(N_PER_THREAD // elems_per_i32):
             mOut[tidx * (N_PER_THREAD // elems_per_i32) + j] = out_i32[j]
 
     @cute.jit
-    def _frag_launch(mX: cute.Tensor, mOut: cute.Tensor, seed: Int32):
-        _frag_kernel(mX, mOut, seed).launch(grid=(1, 1, 1), block=(N_THREADS, 1, 1))
+    def _frag_launch(mX: cute.Tensor, mOut: cute.Tensor, seed: Int32, offset_base: Int32):
+        _frag_kernel(mX, mOut, seed, offset_base).launch(grid=(1, 1, 1), block=(N_THREADS, 1, 1))
 
     return _frag_launch
 
@@ -667,11 +667,13 @@ FRAG_DTYPES = [cutlass.BFloat16, cutlass.Float16, cutlass.Float4E2M1FN] + (
 FRAG_PATHS = ["hw", "sw"] if HAS_HW_CVT else ["sw"]
 
 
+# Thread IDs, the first offset that aliased batch 1, and the last valid block.
+@pytest.mark.parametrize("offset_base", [0, 1 << 16, (1 << 28) - N_THREADS])
 @pytest.mark.parametrize("path", FRAG_PATHS)
 @pytest.mark.parametrize("dst_dtype", FRAG_DTYPES)
 @pytest.mark.parametrize("seed", [0, 12345])
 @pytest.mark.filterwarnings("error:(?s).*TYPE_INT_LITERAL_OUT_OF_RANGE")
-def test_frag_sr_philox_wiring(path, dst_dtype, seed, monkeypatch):
+def test_frag_sr_philox_wiring(path, dst_dtype, seed, offset_base, monkeypatch):
     """convert_f32_frag_sr end-to-end on BOTH hw and sw dispatch paths:
     verifies actual converter dispatch (via trace-time spy + poisoned opposite
     path), Philox counter layout, bit-exact hw/sw parity, and packed vector
@@ -698,6 +700,7 @@ def test_frag_sr_philox_wiring(path, dst_dtype, seed, monkeypatch):
     x = (torch.rand(n_vals, generator=gen, device="cuda") * 16 - 8).float()
     elems_per_i32 = 32 // dst_dtype.width
     out = torch.empty(n_vals // elems_per_i32, dtype=torch.int32, device="cuda")
+    args = (from_dlpack(x), from_dlpack(out), Int32(seed), Int32(offset_base))
     key = f"frag_{path}_{dst_dtype.__name__}"
     if key not in _fn_cache:
         orig_want = getattr(rounding_mod, want_attr)
@@ -712,55 +715,32 @@ def test_frag_sr_philox_wiring(path, dst_dtype, seed, monkeypatch):
 
         monkeypatch.setattr(rounding_mod, want_attr, spy)
         monkeypatch.setattr(rounding_mod, forbid_attr, forbid)
-        _fn_cache[key] = cute.compile(
-            _make_frag_launch(dst_dtype), from_dlpack(x), from_dlpack(out), Int32(seed)
-        )
+        _fn_cache[key] = cute.compile(_make_frag_launch(dst_dtype), *args)
         assert calls[0] > 0, f"path={path!r} did not dispatch to {want_attr}"
-    _fn_cache[key](from_dlpack(x), from_dlpack(out), Int32(seed))
+    _fn_cache[key](*args)
     torch.cuda.synchronize()
     got = out.cpu().numpy().view(np.uint32)
 
-    x_np = x.cpu().numpy().reshape(N_THREADS, N_PER_THREAD)
-    ref_words = np.zeros((N_THREADS, N_PER_THREAD // elems_per_i32), dtype=np.uint32)
+    # Model the counter independently of the kernel constants, once per Philox batch.
+    batch_size = 8 if dst_dtype.width == 16 else 16
+    words = np.array(
+        [
+            philox4_py((batch << 28) | (offset_base + t), seed)
+            for t in range(N_THREADS)
+            for batch in range(N_PER_THREAD // batch_size)
+        ],
+        dtype=np.uint32,
+    ).reshape(-1)
     if dst_dtype.width == 16:
         ref_fn = ref_bf16_rs if dst_dtype is cutlass.BFloat16 else ref_f16_rs
-        for t in range(N_THREADS):
-            for p in range(N_PER_THREAD // 2):
-                word = np.uint32(philox4_py(((p // 4) << 16) | t, seed & 0xFFFFFFFF)[p % 4])
-                c0 = ref_fn(x_np[t, 2 * p : 2 * p + 1], np.array([word & 0xFFFF], dtype=np.uint32))[
-                    0
-                ]
-                c1 = ref_fn(
-                    x_np[t, 2 * p + 1 : 2 * p + 2], np.array([word >> 16], dtype=np.uint32)
-                )[0]
-                ref_words[t, p] = np.uint32(c0) | (np.uint32(c1) << 16)
+        r16s = [words & 0xFFFF, words >> 16]
     elif dst_dtype.width == 8:
         ref_fn = ref_e4m3_rs if dst_dtype is cutlass.Float8E4M3FN else ref_e5m2_rs
-        for t in range(N_THREADS):
-            for q in range(N_PER_THREAD // 4):
-                word = np.array(
-                    [philox4_py(((q // 4) << 16) | t, seed & 0xFFFFFFFF)[q % 4]], dtype=np.uint32
-                )
-                r16s = f8_quad_r16(word)
-                w = np.uint32(0)
-                for j in range(4):
-                    c = ref_fn(x_np[t, 4 * q + j : 4 * q + j + 1], r16s[j])[0]
-                    w |= np.uint32(c) << (8 * j)
-                ref_words[t, q] = w
+        r16s = f8_quad_r16(words)
     else:
-        for t in range(N_THREADS):
-            nib = np.zeros(N_PER_THREAD, dtype=np.uint32)
-            for q in range(N_PER_THREAD // 4):
-                word = np.array(
-                    [philox4_py(((q // 4) << 16) | t, seed & 0xFFFFFFFF)[q % 4]], dtype=np.uint32
-                )
-                r16s = e2m1_quad_r16(word)
-                for j in range(4):
-                    nib[4 * q + j] = ref_e2m1_rs(x_np[t, 4 * q + j : 4 * q + j + 1], r16s[j])[0]
-            for g in range(N_PER_THREAD // 8):
-                w = np.uint32(0)
-                for j in range(8):
-                    w |= nib[8 * g + j] << (4 * j)
-                ref_words[t, g] = w
-
-    np.testing.assert_array_equal(got, ref_words.reshape(-1))
+        ref_fn = ref_e2m1_rs
+        r16s = e2m1_quad_r16(words)
+    codes = ref_fn(x.cpu().numpy(), np.stack(r16s, axis=1).reshape(-1))
+    if dst_dtype.width == 4:
+        codes = codes[0::2] | (codes[1::2] << 4)
+    np.testing.assert_array_equal(got, codes.view(np.uint32))

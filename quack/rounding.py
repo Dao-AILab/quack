@@ -16,7 +16,7 @@ through f16, see cvt_f32x4_e2m1x4_rs_sw); on sm_100+ targets without hw .rs
 for the direct cvt.rn.satfinite.e2m1x2.f32 closer, bit-identically
 (cvt_f32x4_e2m1x4_rs_direct). Both paths consume the same
 Philox-generated random bits, so for identical f32 inputs and Philox
-(seed, tid) / lane order, stochastic rounding output is bitwise identical
+(seed, offset) / lane order, stochastic rounding output is bitwise identical
 across architectures on all five supported dtypes (bf16, f16, e4m3, e5m2,
 e2m1 — probed on both sm_100a B200 and sm_103a GB300, which emit identical
 SASS and produce bit-identical results; whole-GEMM outputs can still differ
@@ -27,6 +27,9 @@ the odd value consuming the pair bit-reversed (see cvt_f32x4_f8x4_rs and
 cvt_f32x4_e2m1x4_rs) — and the software emulations match that exact 16-rbit
 mapping via a single brev.b32 per quad (unbiased to 2^-16 ulp, matching hw
 bitwise across all architectures).
+
+All ``convert_f32_*_sr`` functions reserve the high four counter bits for
+the Philox batch index. Callers must supply an offset in [0, 2**28).
 """
 
 from enum import IntEnum
@@ -113,6 +116,11 @@ PHILOX_ROUND_A = 0xD2511F53
 PHILOX_ROUND_B = 0xCD9E8D57
 PHILOX_KEY_A = 0x9E3779B9
 PHILOX_KEY_B = 0xBB67AE85
+
+# The low bits of the u32 counter select a stream; the high bits count
+# four-word Philox batches within one conversion.
+SR_OFFSET_BITS = 28
+SR_MAX_BATCHES = 1 << (32 - SR_OFFSET_BITS)
 
 
 @dsl_user_op
@@ -1119,7 +1127,7 @@ def _use_hw_cvt() -> bool:
 def convert_f32_to_f8_sr(
     src_vec,
     seed: Int32,
-    tid: Int32,
+    offset: Int32,
     f8_kind: str,
     *,
     loc=None,
@@ -1138,14 +1146,14 @@ def convert_f32_to_f8_sr(
     def cvt_quad(v0, v1, v2, v3, rand, *, loc=None, ip=None):
         return cvt_fn(v0, v1, v2, v3, rand, f8_kind, loc=loc, ip=ip)
 
-    return _convert_f32_sr_impl(src_vec, seed, tid, cvt_quad, dst_numeric, 4, loc, ip)
+    return _convert_f32_sr_impl(src_vec, seed, offset, cvt_quad, dst_numeric, 4, loc, ip)
 
 
 @dsl_user_op
 def convert_f32_to_e2m1_sr(
     src_vec,
     seed: Int32,
-    tid: Int32,
+    offset: Int32,
     *,
     loc=None,
     ip=None,
@@ -1165,14 +1173,14 @@ def convert_f32_to_e2m1_sr(
         cvt_fn = cvt_f32x4_e2m1x4_rs_direct
     else:
         cvt_fn = cvt_f32x4_e2m1x4_rs_sw
-    return _convert_f32_sr_impl(src_vec, seed, tid, cvt_fn, cutlass.Float4E2M1FN, 4, loc, ip)
+    return _convert_f32_sr_impl(src_vec, seed, offset, cvt_fn, cutlass.Float4E2M1FN, 4, loc, ip)
 
 
 @dsl_user_op
 def convert_f32_to_bf16_sr(
     src_vec,
     seed: Int32,
-    tid: Int32,
+    offset: Int32,
     *,
     loc=None,
     ip=None,
@@ -1184,14 +1192,14 @@ def convert_f32_to_bf16_sr(
     or a bit-exact software emulation on any other sm_80+ target.
     """
     cvt_fn = cvt_f32x2_bf16x2_rs if _use_hw_cvt() else cvt_f32x2_bf16x2_rs_sw
-    return _convert_f32_sr_impl(src_vec, seed, tid, cvt_fn, cutlass.BFloat16, 2, loc, ip)
+    return _convert_f32_sr_impl(src_vec, seed, offset, cvt_fn, cutlass.BFloat16, 2, loc, ip)
 
 
 @dsl_user_op
 def convert_f32_to_f16_sr(
     src_vec,
     seed: Int32,
-    tid: Int32,
+    offset: Int32,
     *,
     loc=None,
     ip=None,
@@ -1203,7 +1211,7 @@ def convert_f32_to_f16_sr(
     the same Philox words.
     """
     cvt_fn = cvt_f32x2_f16x2_rs if _use_hw_cvt() else cvt_f32x2_f16x2_rs_sw
-    return _convert_f32_sr_impl(src_vec, seed, tid, cvt_fn, cutlass.Float16, 2, loc, ip)
+    return _convert_f32_sr_impl(src_vec, seed, offset, cvt_fn, cutlass.Float16, 2, loc, ip)
 
 
 # Storage dtypes the epilogue SR convert supports. bf16/f16/e2m1 run
@@ -1218,34 +1226,36 @@ SR_STORE_DTYPES = (
 )
 
 
-def convert_f32_frag_sr(frag: cute.Tensor, dtype, seed: Int32, tid: Int32) -> cute.Tensor:
+def convert_f32_frag_sr(frag: cute.Tensor, dtype, seed: Int32, offset: Int32) -> cute.Tensor:
     """Convert an f32 rmem fragment to ``dtype`` with stochastic rounding.
 
     Same-layout sibling of ``frag.to(dtype)`` for every dtype in
-    SR_STORE_DTYPES; dtype is a trace-time constant. Callers derive ``seed``
-    per (tile, subtile) via epilogue_sr_seed so rand streams never repeat
-    across the output.
+    SR_STORE_DTYPES; dtype is a trace-time constant. ``offset`` selects a
+    stream within ``seed`` and must be in [0, 2**28) to avoid overlapping
+    the batch index. Pass a thread index with a per-tile/subtile seed, or
+    a linearized (tile, thread) index with a shared seed. One call converts
+    at most 128 16-bit or 256 8/4-bit elements.
     """
     from cutlass.cute.tensor import TensorSSA
 
     assert dtype in SR_STORE_DTYPES, f"no stochastic-rounding converter for {dtype}"
     src_vec = frag.load()
     if dtype is cutlass.BFloat16:
-        raw_vec = convert_f32_to_bf16_sr(src_vec, seed, tid)
+        raw_vec = convert_f32_to_bf16_sr(src_vec, seed, offset)
     elif dtype is cutlass.Float16:
-        raw_vec = convert_f32_to_f16_sr(src_vec, seed, tid)
+        raw_vec = convert_f32_to_f16_sr(src_vec, seed, offset)
     elif dtype is cutlass.Float8E4M3FN:
-        raw_vec = convert_f32_to_f8_sr(src_vec, seed, tid, "e4m3")
+        raw_vec = convert_f32_to_f8_sr(src_vec, seed, offset, "e4m3")
     elif dtype is cutlass.Float8E5M2:
-        raw_vec = convert_f32_to_f8_sr(src_vec, seed, tid, "e5m2")
+        raw_vec = convert_f32_to_f8_sr(src_vec, seed, offset, "e5m2")
     else:
-        raw_vec = convert_f32_to_e2m1_sr(src_vec, seed, tid)
+        raw_vec = convert_f32_to_e2m1_sr(src_vec, seed, offset)
     out = cute.make_rmem_tensor_like(frag, dtype)
     out.store(TensorSSA(raw_vec, src_vec.shape, dtype))
     return out
 
 
-def _convert_f32_sr_impl(src_vec, seed, tid, cvt_fn, dst_numeric, group_size, loc, ip):
+def _convert_f32_sr_impl(src_vec, seed, offset, cvt_fn, dst_numeric, group_size, loc, ip):
     """Shared Philox + grouped-convert loop for pair (16-bit) and quad (8/4-bit) SR.
 
     Each group consumes one 32-bit Philox word (so one 4-word Philox batch
@@ -1260,6 +1270,11 @@ def _convert_f32_sr_impl(src_vec, seed, tid, cvt_fn, dst_numeric, group_size, lo
         f"got {num_elems}"
     )
     num_groups = num_elems // group_size
+    max_elems = SR_MAX_BATCHES * 4 * group_size
+    assert num_elems <= max_elems, (
+        f"stochastic rounding to {dst_numeric} supports at most {max_elems} elements "
+        f"per call, got {num_elems}"
+    )
 
     dst_vec_type = ir.VectorType.get([num_elems], dst_numeric.mlir_type, loc=loc)
     word_numeric = Int32 if dst_numeric.width * group_size == 32 else cutlass.Uint16
@@ -1282,8 +1297,8 @@ def _convert_f32_sr_impl(src_vec, seed, tid, cvt_fn, dst_numeric, group_size, lo
         batch_idx = grp_idx // 4
         intra_idx = grp_idx % 4
         if intra_idx == 0:
-            counter = cutlass.Uint32(batch_idx << 16) | cutlass.Uint32(tid)
-            rand_batch = philox(counter, cutlass.Uint32(seed))
+            counter = Uint32(batch_idx << SR_OFFSET_BITS) | Uint32(offset)
+            rand_batch = philox(counter, Uint32(seed))
         packed = cvt_fn(*vals, rand_batch[intra_idx], loc=loc, ip=ip)
         word_vec = vector.insert(
             word_numeric(packed).ir_value(loc=loc, ip=ip),
