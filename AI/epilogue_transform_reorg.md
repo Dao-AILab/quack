@@ -68,7 +68,7 @@ What must stay true:
         autotune.py      tuned_mod_gemm
 
 `gemm_tvm_ffi_utils.py` stays at top level: it serves the whole GEMM family,
-including `quack/gemm.py`. `gemm_w4.py` is thin sugar over `EpiMod.gemm`.
+including `quack/gemm.py`. `gemm_w4.py` calls the `linear` and `scaled_mm` epilogue mods.
 
 ## Identity and transport
 

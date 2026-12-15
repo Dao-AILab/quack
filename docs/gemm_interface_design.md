@@ -1,421 +1,542 @@
-# QuACK GEMM Interface Design
+# QuACK GEMM interface design
 
-This document explains the architecture of QuACK's host-to-kernel GEMM interface from first principles: what constraints shape the system, *why* each boundary, protocol, lowering, and caching rule is designed the way it is, and where the current asymmetries and escape hatches live across SM80–SM120.
+Consider `y = (a @ b + bias).square()`. With separate kernels, the GPU writes the
+matrix product to global memory, then reads it back to apply the remaining operations.
+A **fused epilogue** works directly on the accumulator. It avoids that round trip and
+can keep the intermediate in fp32 until the final store. This also means the result
+can differ from squaring a product already rounded to bf16.
 
-### Terminology
+Fusion creates a design problem: every combination of math, operand layout and GPU
+schedule needs efficient code, but maintaining a kernel for every combination is
+impractical. QuACK makes three decisions at different times:
 
-- **Caller vs. kernel orientation**: Public PyTorch APIs take `A: ([L,] M, K)`, `B: ([L,] K, N)`, `C/D: ([L,] M, N)`. The CuTe-DSL GEMM kernel contracts along `K` with `mA: (M, K, L)` and `mB: (N, K, L)`. Relabeling `B` from `(K, N)` to `(N, K)` at trace time is controlled by `b_kn=True`.
-- **Compute capability (`cap`)**: Major SM number—`8` (Ampere SM80/86), `9` (Hopper SM90), `10` (Blackwell datacenter SM100/103), `11` (Thor SM110, sharing the SM100 kernel/config family), `12` (Blackwell GeForce SM120).
-- **`GemmMod`**: Any traceable GEMM specialization with a content digest—either an epilogue (`EpiMod`, `_DefaultGemmMod`, `_SymmetricGemmMod`) or an A-operand transform (`ATransformMod`, `DecodeFormat`, `DropoutAMod`).
-- **Port / Sink / `_mint` / Plan**: An `EpiOp` joins an `@gemm_epilogue` function through a `fn_port` (input `"row"`, `"col"`, `"tile"`, `"scalar"`, `"value"`, `"apply"`, or reduction output `"sink"`). `_mint` synthesizes a `ComposableEpiMixin` subclass specialized to the active ports; `build_gemm_epi_plan` compiles/resolves it into a reusable `GemmEpiPlan`.
+- **At authoring time**, an epilogue defines the math and the values it consumes.
+  The same function can run on different tile shapes and GPU architectures.
+- **At planning time**, the runtime chooses a schedule and specializes the kernel for
+  the active inputs and outputs. A kernel that doesn't need a bias shouldn't reserve
+  resources to load one or branch on its presence.
+- **At launch time**, the caller supplies live tensors and scalar values. Reusing the
+  plan avoids repeating the search and compilation when only the data changes.
 
----
+Plain GEMM is the simplest instance of this design. [`gemm`](../quack/gemm_interface.py)
+calls [`linear`](../quack/epilogue/library.py) and returns its `"D"` result. With no
+optional inputs the epilogue just returns the accumulator. This lets plain and fused
+calls share layout rules, tuning and replay without paying for unused epilogue work.
 
-## 1. The Core Problem & Design Forces
+[Calling GEMM](#calling-gemm) · [Preparing a plan](#prepared-replay) ·
+[Writing an epilogue](#writing-an-epilogue) · [Choosing a configuration](#choosing-a-configuration) ·
+[Extending the runtime](#where-to-extend-the-implementation)
 
-A PyTorch-facing GEMM interface over CuTe-DSL sits at the intersection of four competing pressures:
+## Calling GEMM
 
-1. **Compile-time specialization vs. combinatorial feature explosion.** Peak Tensor Core utilization requires compile-time specialization over dtypes, memory majorness, tile/cluster geometry, epilogue math, and operand transforms so inner loops carry zero runtime branches and stay register-tight. Meanwhile, the feature matrix spans dense 2D/3D, `varlen_m`/`varlen_k`, `gather_A`, blockscaled `MXFP8`/`MXFP6`/`MXFP4`/`NVFP4` inputs and quantized outputs (`SFD`/`SFDCol`), weight-only W4/W4A8 formats, A-operand value transforms, fused activations/reductions/prepasses, symmetric triangular schedules, three split-K modes, `concat_layout`, stochastic rounding, and AllGather+GEMM. Duplicating host dispatch, autotuning, or `torch.library.custom_op` definitions per feature turns maintenance into $O(\text{variants})$ drift.
-2. **Microsecond host-launch budget.** Small/decode GEMMs execute in 10–30 µs on H100/B300, and the raw Python→TVM-FFI call floor on a pinned x86 CPU is ~3.5–4.7 µs. Every unnecessary PyTorch view (`.mT`, `.unsqueeze(0)`, `.permute()`), dict merge, or uncached metadata parse costs 1–150 µs of host overhead and dominates short launches.
-3. **Incompatible execution worlds: Eager vs. `torch.compile` + GPU-less async compile.** Eager calls want fast metadata caches and immediate launches. `torch.compile` demands custom ops with exact mutation annotations, hardware-free fake output allocation, symbolic-shape stability, and TorchInductor-visible post-GEMM ops. At the same time, `--async-compile` and autotune sweeps trace kernels inside separate CPU-only forkserver workers with no GPU context, requiring deterministic, cross-process kernel identity and transport.
-4. **Extensibility without abstraction cliffs.** Adding a new epilogue or quantized format should touch one file, yet the framework must not force hand-tuned kernels—especially those whose tile scheduler is part of correctness—into an ill-fitting per-element abstraction.
-
----
-
-## 2. Layered Architecture & Convergence Point
-
-All GEMM families converge on one generic host runtime spine—`build_gemm_epi_plan → _compile_gemm_epi → GemmEpiPlan → run_gemm_epi_plan` in [`quack/gemm_runtime/host.py`](../quack/gemm_runtime/host.py)—while keeping distinct entry points above it for ergonomic PyTorch calls, `torch.compile`, and explicit-tile / prepared replay:
-
-```mermaid
-flowchart TD
-    PUB["High-Level PyTorch API<br/>gemm_interface.py (gemm, gemm_add, gemm_act, gemm_dact, gemm_rms, gemm_norm_act, gemm_symmetric)<br/>EpiMod.__call__"]
-
-    MOD["GemmMod Layer<br/>EpiMod &nbsp;|&nbsp; _DefaultGemmMod &nbsp;|&nbsp; _SymmetricGemmMod"]
-
-    BRANCH{"torch.compiler.is_compiling()?"}
-
-    TC["torch.compile Bridge (gemm_runtime/torch_op.py)<br/>compile_call -> [if sinks or (m_bins & tuned): resolve_bucketed_config]<br/>-> quack::gemm_epi_n (plain calls: quack.dispatch) | quack::gemm_epi / quack::gemm_epi_f -> traced host_finalize / rsqrt"]
-
-    EAGER["Eager Resolution & Outer Cache<br/>BoundedPlanCache (_call_cache) -> warm replay<br/>Cold miss -> config_valid / heuristic / Autotuner (gemm_runtime/autotune.py, gemm_tuned)"]
-
-    LOW["Explicit-Tile & Prepared Surfaces (below compiler bridge)<br/>quack.gemm.gemm &nbsp;|&nbsp; quack.gemm_symmetric.gemm_symmetric<br/>quack.gemm_w4 (gemm_w4a16, gemm_w4a8) &nbsp;|&nbsp; EpiMod.gemm &nbsp;|&nbsp; EpiPlan.run &nbsp;|&nbsp; StaticEpi"]
-
-    HOST["Single Generic Host Spine (gemm_runtime/host.py)<br/>build_gemm_epi_plan -> @jit_cache _compile_gemm_epi -> GemmEpiPlan -> run_gemm_epi_plan"]
-
-    KERN["CuTe-DSL Kernel Layer<br/>GemmBase / GemmSm80 / GemmSm90 / GemmSm100 / GemmSm120<br/>ComposableEpiMixin + EpiOp + TransformA + TileScheduler"]
-
-    PUB --> MOD
-    MOD --> BRANCH
-    BRANCH -- "Yes" --> TC
-    BRANCH -- "No" --> EAGER
-    TC -- "Runtime custom_op impl" --> EAGER
-    EAGER --> LOW
-    LOW --> HOST
-    HOST --> KERN
-```
-
-### Why One Runtime Spine + Graded Escape Hatches
-
-Two rules decide where logic lives:
-
-1. **A feature is one object.** Device hooks, host schema, mutation flags, tile constraints, and cache identity live on the class implementing the feature (`EpiOp`, `ARG_KINDS`, `TransformModBase` / `DecodeFormat`). The generic runtime composes objects by calling protocol methods rather than switching on variant names.
-2. **Graded escape hatches instead of one mandatory frontend.** Most epilogues use `@gemm_epilogue` (`EpiMod`), which mints `ComposableEpiMixin` subclasses automatically. Hand-written mixins remain first-class because **scheduling and register budgets are sometimes correctness or peak-perf requirements**:
-   - **`GemmSymmetricMixin`** ([`quack/gemm_symmetric.py`](../quack/gemm_symmetric.py)): exploits mathematical output symmetry via `TriangularTileScheduler`, mirroring off-diagonal tiles to $D^T$ while `_symmetric_offdiag_pred` suppresses the second write on diagonal tiles—a scheduler-coupled contract outside per-element epilogue math.
-   - **`GemmDefaultEpiMixin`** ([`quack/gemm_default_epi.py`](../quack/gemm_default_epi.py)): owns the broadest feature set (plain/linear, `varlen_k`, `batch_idx_permute`, quantized `SFD`/`SFDCol`, `SplitKMode.SEPARATE`, `AllGatherArguments`) with zero minting overhead and serves as the hand-tuned register/SASS baseline.
-   - **`AllGatherArguments`** ([`quack/gemm.py`](../quack/gemm.py)): gates each tile's first TMA load on per-shard/chunk arrival flags (`validate_ag_geometry` enforces that clusters never straddle two arrival chunks—a scheduling invariant required for correctness).
-
-These hand-written kernels still reuse the exact same host spine (`gemm_runtime/host.py`), and `_DefaultGemmMod` / `_SymmetricGemmMod` wrap them in the `GemmMod` host protocol so they share `quack::gemm_epi[_f]`, `compile_call`, and `BoundedPlanCache`. `epilogue_from_class(GemmCls)` returns a `StaticEpi`—not a `GemmMod` (no digest, `__call__`, plan cache, or `torch.compile` bridge)—providing a minimal zero-decision `plan()`/`run()` wrapper for custom hand-written kernel classes.
-
-**Why two linear-GEMM paths coexist today:** Plain `gemm()` routes through `_DefaultGemmMod` (`GemmDefaultEpiMixin` + `gemm_tuned`), whereas `gemm(A, PackedWeight)` / `gemm(TransformedOperand, B)` routes through `linear_d_mod` (`EpiMod` + `tuned_mod_gemm`). Both reach the same host spine, but `GemmDefaultEpiMixin` supports features `EpiMod` does not yet carry (`varlen_k`, `batch_idx_permute`, `SplitKMode.SEPARATE`, `SFD`/`SFDCol` on `D`, and `AllGatherArguments`), while `EpiMod` supports `transform_a` and arbitrary fused epilogues.
-
-### Module Map & Why Import Direction Is Strictly One-Way
-
-| Layer | Modules | Responsibility |
-|---|---|---|
-| **Public API** | [`quack/gemm_interface.py`](../quack/gemm_interface.py), [`quack/gemm_w4.py`](../quack/gemm_w4.py) | PyTorch entry points, container unpacking, empty-dim / `K=0` fast paths, `_DefaultGemmMod` / `_SymmetricGemmMod`, functional FX façades (`quack::gemm`, `quack::gemm_add`), PyTorch references. |
-| **Low-level dispatch** | [`quack/gemm.py`](../quack/gemm.py), [`quack/gemm_symmetric.py`](../quack/gemm_symmetric.py) | Explicit-tile launchers (`gemm`, `gemm_symmetric`), `AllGatherArguments`, backed directly by `gemm_runtime/host.py` (`build_gemm_epi_plan` / `run_gemm_epi_plan`). |
-| **Epilogue stack** | [`quack/epilogue/ops.py`](../quack/epilogue/ops.py), [`mixin.py`](../quack/epilogue/mixin.py), [`visit.py`](../quack/epilogue/visit.py), [`frontend.py`](../quack/epilogue/frontend.py), [`math.py`](../quack/epilogue/math.py), [`library.py`](../quack/epilogue/library.py), domain modules (`rotary.py`, `scaled_exp.py`, `head_rmsnorm.py`, `quantize_out.py`) | `EpiOp` vocabulary, `ComposableEpiMixin`, `@gemm_epilogue` / `EpiMod` / `EpiPlan` / `StaticEpi`, traced visit loop, library mods. |
-| **A-operand transforms** | [`quack/operand_transform/mod.py`](../quack/operand_transform/mod.py), [`transform.py`](../quack/operand_transform/transform.py), [`kinds.py`](../quack/operand_transform/kinds.py), [`frontend.py`](../quack/operand_transform/frontend.py), [`host.py`](../quack/operand_transform/host.py), [`formats/`](../quack/operand_transform/formats/) | `TransformModBase` protocol, `@a_transform`, `DecodeFormat` / `W4_FORMATS`, `PackedWeight`, `TransformedOperand`, kernel-side `TransformA` / `TransformAW4`, W4 config heuristics. |
-| **Generic host runtime** | [`quack/gemm_runtime/identity.py`](../quack/gemm_runtime/identity.py), [`host.py`](../quack/gemm_runtime/host.py), [`autotune.py`](../quack/gemm_runtime/autotune.py), [`torch_op.py`](../quack/gemm_runtime/torch_op.py) | `GemmMod` base & fail-closed fingerprinting, `_compile_gemm_epi` / `GemmEpiPlan` / `run_gemm_epi_plan`, `config_valid` / `select_valid_config` / `tuned_mod_gemm`, `quack::gemm_epi[_f]` & `compile_call`. |
-| **Config & FFI utilities** | [`quack/gemm_config.py`](../quack/gemm_config.py), [`quack/gemm_tvm_ffi_utils.py`](../quack/gemm_tvm_ffi_utils.py), [`quack/autotuner.py`](../quack/autotuner.py), [`quack/split_k_reduce.py`](../quack/split_k_reduce.py) | `GemmConfig`, `SplitKMode`, `cta_tile_shape_m`, `blockscaled_config_ok`, `config_supports`, `bucket_dim`, fake-tensor / scheduler / varlen builders, L2-cold `Autotuner`, staged split-K reducer. |
-
-**Why these import invariants are enforced:**
-- [`quack/gemm_config.py`](../quack/gemm_config.py) and [`quack/gemm_runtime/identity.py`](../quack/gemm_runtime/identity.py) are **leaf modules** (no top-level `quack` imports) because kernel classes need `SplitKMode` at import time and cache/worker processes need `GemmMod` without loading `torch._dynamo` or touching CUDA.
-- [`quack/operand_transform/transform.py`](../quack/operand_transform/transform.py) does not import `formats/`: `GemmSm90` imports `transform.py` directly, so keeping `formats/` above it prevents kernel imports from pulling in `qtip.py` and the format registry.
-- [`quack/__init__.py`](../quack/__init__.py) uses PEP-562 lazy `__getattr__` so importing `quack` alone (e.g., from `quack.cache` or xdist controllers) avoids paying ~1 s for `torch._dynamo` and the autotuner; `quack/epilogue/__init__.py` and `quack/operand_transform/__init__.py` use lazy `__getattr__` to break import cycles between kernel classes and frontends.
-- Nothing in `epilogue/`, `operand_transform/`, or `gemm_runtime/` imports `gemm_interface.py` or `gemm_w4.py`.
-
----
-
-## 3. Public API, Operand Containers, and Call Surfaces
-
-### 3.1 Surface × Feature Support Matrix
-
-Rather than claiming every surface supports every feature identically, the table below records the exact calling conventions and capabilities across the stack:
-
-| Surface | `B` orientation | `torch.compile` | `varlen_m` / `varlen_k` | `split_k` modes | Quantized `SFD` / `SFDCol` | `swap_ab` lowering | Operand containers |
-|---|---|---|---|---|---|---|---|
-| `gemm_interface.gemm` / `gemm_add` | `(K, N)` | `quack::gemm_epi[_f]` (+ FX `quack::gemm[_add]`) | Both (`gather_A`, `batch_idx_permute`) | `SERIAL`, `PARALLEL`, `SEPARATE` | `gemm` only (row/col + `out_transposed`) | Trace-time (dense SM90+ `split_k=1`); host `.mT` fallback otherwise | `BlockScaledOperand`; `PackedWeight`/`TransformedOperand` in `gemm` only |
-| Fused wrappers (`gemm_act`, `gemm_dact`, `gemm_rms`, `gemm_norm_act`) | `(K, N)` | `quack::gemm_epi[_f]` | `varlen_m` (`gemm_act`, `gemm_dact`) / No | `1` only | No | Trace-time (`EpiMod`, element sink-less) | `BlockScaledOperand` |
-| `gemm_interface.gemm_symmetric` | `(K, M)` | `quack::gemm_epi[_f]` | No | `1` only | No | Rejected | `BlockScaledOperand` (matching A/B formats) |
-| `quack.gemm_w4.{gemm_w4a16, gemm_w4a8}` | Repacked blob or `PackedWeight` | Eager explicit-tile | No | `SERIAL` / `PARALLEL` | No | N/A (slot-flipped W4) | `PackedWeight` |
-| `EpiMod.__call__` | `(K, N)` | `quack::gemm_epi[_f]` | `varlen_m` (`gather_A`) / No | `SERIAL`, `PARALLEL` (`None` = auto `config.split_k`) | Via `TileStore(..., quant=...)` | Trace-time (element sink-less) | `BlockScaledOperand`, `PackedWeight`, `TransformedOperand` |
-| `EpiMod.plan` / `EpiPlan.run` | `(K, N)` | Eager prepared replay | `varlen_m` (`gather_A`) / No | `SERIAL`, `PARALLEL` (`None` = auto `config.split_k`) | Via `TileStore(..., quant=...)` | Trace-time (element sink-less) | `BlockScaledOperand`, `PackedWeight`, `TransformedOperand` |
-| `EpiMod.gemm` | `(N, K)` default; `(K, N)` with `b_kn=True` | Eager explicit-tile | `varlen_m` (`gather_A`) / No | `SERIAL`, `PARALLEL` | Via `TileStore(..., quant=...)` | Trace-time (requires `b_kn=True`) | Raw tensors (+ `transform_a=`, `SFA=`/`SFB=`) |
-| `quack.gemm.gemm` / `quack.gemm_symmetric.gemm_symmetric` | `(N, K)` default; `(K, N)` with `b_kn=True` | Eager explicit-tile | Both (`gemm`) / No (`symmetric`) | All 3 (`gemm`) / `1` (`symmetric`) | `gemm` only (`SFD`, `SFDCol`) | Caller-swapped | Raw tensors (+ `AllGatherArguments` on `gemm`) |
-| `StaticEpi` (`epilogue_from_class`) | `(N, K)` default; `(K, N)` with `b_kn=True` | No (prepared replay only) | `varlen_m` (`gather_A`) / No | `1` | Op-defined | Caller-swapped | Raw tensors |
-
-Key behaviors on the public wrappers:
-- **Caller orientation at the PyTorch boundary**: Public wrappers and `EpiMod.__call__`/`.plan()` take PyTorch-oriented `B: ([L,] K, N)` because callers think in `A @ B`; low-level explicit-tile surfaces (`quack.gemm.gemm`, `EpiMod.gemm`, `StaticEpi.plan`) keep `b_kn=False` (`(N, K)`) as their historical default and opt into trace-time `B` relabeling via `b_kn=True`.
-- **In-place TMA reduce-add (`add_to_output`)**: When `gemm_add` sees `C is out` with a Python `float` `beta == 1.0`, non-`varlen_m`, and matching `"C"`/`"out"` membership in `concat_layout`, it automatically engages TMA reduce-add (`cp.reduce.async.bulk`) on SM90+—eliminating the explicit epilogue `C` load (SM80 falls back to `use_d_as_c`, reading `D` through the `C` path).
-- **Empty dimensions and `K == 0`**: Zero-element outputs short-circuit without a kernel launch. For `K == 0` with non-empty output, `gemm`, `gemm_add`, `gemm_symmetric`, and the fused wrappers (`gemm_act`, `gemm_dact`, `gemm_rms`, `gemm_norm_act`) evaluate the epilogue directly over `C` / `bias` / `PreAct` in fp32 without launching a kernel, while quantized-output `gemm` asserts `K != 0`.
-
-### 3.2 Why Self-Contained Operand Containers (`A` / `B`) Instead of Parallel Kwargs
-
-Non-plain operands carry metadata that **cannot be inferred from a raw tensor's dtype and shape**:
-- All four MXFP6 descriptors (`MXFP6_E2M3` / `MXFP6_E3M2` storing one 6-bit code per `uint8` for host compatibility, and `MXFP6_E2M3_PACKED` / `MXFP6_E3M2_PACKED` storing a 4-codes-per-3-bytes little-endian bitstream of width `3*K/4` for SM100 TMA `16U6` unpack) use `torch.uint8` storage with different logical `K` extents and MMA types.
-- Blockscaled operands also carry a quantization axis (`quant_dim`) and (for NVFP4) a device `per_tensor_scale` tensor.
-- W4 repacked weights pair a `(N/64, K/tile_k, ...)` blob with an optional scale-factor strip, a `DecodeFormat`, and an unpadded logical `n_out`.
-
-Threading parallel kwargs (`SFA=`, `SFB=`, `bs_format_a=`, `transform_a=`, `transform_sf=`, `transform_operands=`) through every public signature duplicates validation and makes illegal combinations (wrong transpose axis, mismatched format, stray `transform_sf`) easy to pass. Bundling metadata into `A`/`B` catches invalid pairings at one unwrap boundary:
-
-| Container | Position | Contents | Key invariants |
-|---|---|---|---|
-| `BlockScaledOperand` | `A`, `B`, `out` | `(qdata, scale, format, per_tensor_scale, quant_dim, orig_dtype)` | Canonical 128×4 blocked SFs `(..., rm, rk, 32, 4, 4)` with inner strides `(16, 4, 1)`. Enforces `A.quant_dim == -1` and `B.quant_dim == -2`. NVFP4 `per_tensor_scale` folds into `alpha` out-of-place without host sync. Passing `out_dtype=BlockScaledFormat \| str` to `gemm()` returns a `BlockScaledOperand` (`out_quant_dim=-1` rowwise `SFD`, `-2` colwise `SFDCol`; `out_transposed=True` with `out_quant_dim=-2` rewrites to `gemm(B.mT, A.mT, out_quant_dim=-1)` to reuse the fp4-capable rowwise SFD path). |
-| `PackedWeight` | `B` | `(blob, sf, format, n_out)` | Built via `PackedWeight.from_quantized(...)`. Carries the `DecodeFormat` and unpadded `n_out`; when `n_out < n_full`, `EpiMod.__call__` pads row/tile operands and slices unprovided outputs back to `n_out`. |
-| `TransformedOperand` | `A` | `(data, mod, **operands)` | Bundles a dense `(M, K)` activation with its value-transform `TransformModBase` and runtime operand tensors. |
-
-### 3.3 Why `EpiMod` Exposes Three Call Surfaces
-
-No single surface can be both ergonomic for dynamic PyTorch workloads and hit the ~4.75 µs floor required for decode loops and CUDA graphs:
-
-1. **`mod(A, B, C=None, ...)` (`__call__`)**: Ergonomic default. Unpacks containers, resolves active optional outputs/sinks, allocates missing buffers, routes to `compile_call` under `torch.compile`, or hits `_call_cache` on warm eager calls before launching and finalizing sinks.
-2. **`mod.plan(A, B, C=None, *, out, ...) -> EpiPlan` + `plan.run(...)`**: Prepared replay for decode loops and CUDA-graph capture. `plan()` resolves/compiles without launching and pre-allocates default reduce scratch. `plan.run()` skips plan-cache lookup, output allocation, and general shape validation (relying on the caller's contract that tensor metadata matches `plan()`). Per-launch work that *cannot* be hoisted still runs: packed-transform `resolve_operands`/`bundle`, TMA-unpack 32B pointer alignment checks, `varlen_m` `compute_cu_tiles_m`, NVFP4 dual `per_tensor_scale` multiplication if both scales are present, and `B.mT` on SM80. Pass `scratch=` to `run()` for concurrent streams.
-3. **`mod.gemm(A, B, D, C=None, *, epi_args, tile_M=..., ...)`**: Explicit-tile launcher for autotune sweeps (`mod.gemm_tuned`), benchmarks, and kernel tests.
-
----
-
-## 4. Epilogue & Operand-Transform Composition
-
-### 4.1 Why Plain Python Functions + `EpiOp` Ports (Instead of an Epilogue IR / EVT Tree)
-
-Graph/expression IRs (like CUTLASS EVT) force users to learn a second DSL and encode operation ordering (`rope(acc) * alpha` vs. `rope(acc * alpha)`) via node topology, while duplicating compiler passes (CSE, DCE, constant folding) that MLIR and `ptxas` already perform after CuTe-DSL tracing—often obscuring packed `F2` (`f32x2`) intrinsics and register layouts.
-
-QuACK splits epilogues cleanly at two boundaries:
-
-- **The Python function is the composition site** ([`quack/epilogue/frontend.py`](../quack/epilogue/frontend.py), [`visit.py`](../quack/epilogue/visit.py)): `fn(acc, **operands) -> {"D": ..., <outputs/sinks>...}` executes per accumulator element (or pair) at trace time. Ordering is explicit Python; values are `Float32` on SM80/90/120 and `F2` packed pairs on SM100.
-- **`EpiOp` is the extension site** ([`quack/epilogue/ops.py`](../quack/epilogue/ops.py)): device resource lifecycle (smem structs, TMA prefetch pipelines, fragment retiling, coupled online-LSE accumulators, quantized SF stores) *cannot* be written per-element. Each `EpiOp` owns its device hooks (`smem_bytes`, `begin`, `begin_loop`, `end_loop_stage`, `end_loop_finish`, `end`), host schema (`host_arg_key`, `is_absent_key`, `host_fake_arg`, `host_call_arg`, `host_validate`, `tile_n_valid`), mutation flag (`is_mutated`), cache identity (`config_key`/`cache_key`), and optional `fn_port`. The base `EpiOp` has `fn_port = None` (hand-written mixins only); subclasses opt into `@gemm_epilogue` by setting `fn_port` to `"row"`, `"col"`, `"tile"`, `"scalar"`, `"value"` (e.g., `RotaryCosSinLoadHost`), `"apply"`, or `"sink"` (e.g., `VecReduce`, `OnlineLSEReduce`).
-
-**Why pairing is a loop mode, why sinks flush per fragment with one shared barrier, and why prepasses duplicate math:**
-- **Three loop modes (`mode=`)**:
-  - `"element"`: 1:1 elementwise accumulator values.
-  - `"acc_pair"` (or `paired=("acc",)`): gated activations and RoPE couple adjacent-N lanes (`unpack(acc)` / `pack(a, b)`). Each invocation produces a scalar per auxiliary output by default (half N, e.g. SwiGLU), or a `Pair` for `TileStore(..., paired=True)` (full N, e.g. raw Q/K before norm and RoPE). Like D, paired outputs use `flat_divide` views formed outside the loop so the SM100 vectorizer sees unit-stride indexing.
-  - `"packed_cd_b16x2"`: backward gated activations (`dgated`) read/write 16-bit `C`/`D` at twice GEMM-N (n-major) or twice GEMM-M (m-major), packed two lanes per `f32` (`unpack(c)` / `pack(dx, dy)`).
-- **Separate `prepass=` hook**: `prepass=fn2, prepass_outs=(...)` runs a first pass over the raw accumulator (requiring a re-readable accumulator—SM90 registers or SM100 TMEM with `no_release`) to compute tile-wide statistics (such as `HeadRstd`) before stores begin. Any pre-statistic transform is explicitly duplicated in `fn2` rather than cached in extra registers across the entire tile, keeping register pressure bounded.
-- **Fragment-level sink flushes + one shared barrier**: on SM100's packed path, accumulating into a zero-stride broadcast register slice element-by-element double-counts aliased lanes; sinks therefore collect a dense fragment and flush once per subtile via `fn_sink_flush`. At the end of each subtile, `epi_end_loop` calls every sink's `end_loop_stage` (intra-warp reduce + disjoint smem staging), issues **one** shared epilogue barrier covering all staged sinks, and then calls `end_loop_finish` (merge + gmem write)—so multi-sink epilogues pay one barrier per flush, not one per sink.
-- **Ragged tail semantics**: out-of-bounds accumulator lanes on ragged tiles are zero-filled—the identity for `add` and `max_abs`, but *not* for `max` or `LSE`. `max`/`LSE` sinks therefore mask OOB lanes to `-inf` per element by default; `check_oob=False` compiles the mask out and requires the host to enforce tile divisibility on the reduced dimension.
-
-### 4.2 Why Default-Value Port Markers + `_mint` Compile-Out
-
-An epilogue with optional inputs (`alpha`, `c`, `mRowVecBroadcast`, `mColVecBroadcast`) and optional outputs/sinks fails under three naive designs:
-- **Shape inference alone** is ambiguous when `M == N` (cannot distinguish a `(L, M)` colvec from a `(L, N)` rowvec).
-- **Type-annotation markers** break under `from __future__ import annotations` (PEP 563 stringifies annotations, failing inside closures/factories).
-- **`exec()`-generated function factories behind `@lru_cache`** explode to $2^k$ generated functions, lack stable module-global locators across processes, and cause TorchDynamo graph breaks when unwrapping `@lru_cache`.
-
-Instead, optional ports are declared with **`EpiOp` instances in parameter defaults** (`RowVec()`, `ColVec()`, `Tile()`, `Scalar(neutral=1.0)`) and `optional=True` on `TileStore`/`VecReduce`. Illustrative example (in [`quack/epilogue/library.py`](../quack/epilogue/library.py), `linear_act_mod` builds closures inside `_make_linear_act_mod` where `mAuxOut` is required, while `optional=True` is used on optional aux/sink mods):
+For dense inputs, `a` is `(M, K)`, `b` is `(K, N)`, and the result is `(M, N)`.
+Batched calls add a leading batch dimension `L` to both inputs, even for `L=1`.
+For ragged M, B must likewise have one matrix per sequence. To share a matrix, pass
+`b.unsqueeze(0).expand(L, -1, -1)` explicitly. Only A and B are positional on `gemm`,
+decorated epilogues, `plan` and `run`. A residual and a destination often have identical
+metadata. Requiring `c=` and `out=` prevents a positional mistake from silently reading
+an uninitialized output as a residual.
 
 ```python
-@gemm_epilogue(outputs=(TileStore("mAuxOut", optional=True),))
-def example_linear_act(
-    acc,
-    alpha=Scalar(neutral=1.0),
-    c=Tile(),
-    bias=RowVec(),
-    col=ColVec(),
-):
-    x = acc * alpha if alpha is not None else acc
-    if c is not None:
-        x = x + c
-    if bias is not None:
-        x = x + bias
-    if col is not None:
-        x = x + col
-    return {"D": x, "mAuxOut": silu(x)}
+import torch
+
+from quack.epilogue.library import linear
+from quack.gemm_interface import gemm
+
+a = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
+b = torch.randn(384, 512, device="cuda", dtype=a.dtype).mT
+c = torch.randn(256, 384, device=a.device, dtype=a.dtype)
+bias = a.new_ones((384,))
+d = torch.empty_like(c)
+
+y = gemm(a, b)
+gemm(a, b, c=c, out=d, alpha=0.5, beta=2.0, bias=bias)
+# Same math and destination, with a named result:
+results = linear(a, b, c=c, out={"D": d}, alpha=0.5, beta=2.0, bias=bias)
 ```
 
-Why this works cleanly:
-- **PEP-563 safe & unambiguous**: defaults live as real objects on `fn.__defaults__` (automatically fingerprinted by `function_semantic_key`) and pin port kinds even when `M == N`.
-- **Opt-in neutral folding**: `Scalar(neutral=1.0)` compiles out *only* for Python scalars equal to `neutral`—never for device pointers or symbolic scalars, and never assumed on arbitrary parameters (`1.0` is not neutral for `acc + alpha`).
-- **Zero-cost compile-out in `_mint`**: omitted inputs, neutral scalars, and inactive optional outputs/sinks drop out of `_epi_ops` and `EpilogueArguments`, while `_epi_mod_inactive_defaults` binds inactive params to `None` so `if c is not None:` folds completely at trace time. Unknown operand kwargs raise `TypeError` fail-fast.
-- **Collision-free class naming**: `_mint` keys on `(kind_sig, sm, paired_acc, packed_c, prepass_sig, rounding, arg_forms, add_to_output[, active_outputs, active_sinks])` and embeds `sha256(repr(key))[:10]` into the class name, verifying semantic-key equality on lookup.
-- **Pre-registered library mods**: [`quack/epilogue/library.py`](../quack/epilogue/library.py) pre-instantiates the cross-product of built-in mods (`linear_d_mod`, `linear_act_mod`, `norm_act_mod`, `dact_mod`, `dgated_mod`, `sq_reduce_mod`, `gated_quant_mod`, etc.) into module globals at import time and exposes plain dict-lookup functions. This trades a small one-time import cost for stable `_module_locator()` bindings across processes and zero `@lru_cache`/`exec()` execution inside `torch.compile`. (Custom helper factories like `make_act_mod` and `make_dgated_moe_mod` remain factories for user-supplied callables.)
+`gemm` computes `alpha * (a @ b) + beta * c + bias`. Both scales default to one.
+The residual `c` is an input; `out` is a destination. A non-neutral `beta` requires `c`.
+The bias runs along logical N, regardless of kernel orientation. For an additional bias
+along M, use `linear(..., col_bias=...)`.
 
-### 4.3 Why `GemmMod` Separates Identity from Cross-Process Transport
+- **In place:** `gemm(a, b, c=d, out=d)` adds to the existing contents of `d`.
+  With unit beta, round-to-nearest, compatible layouts and an fp16, bf16 or fp32 destination,
+  `gemm` can use a reduce-add store instead of loading C. This rounds the product to
+  the destination dtype before adding. If cancellation matters, use a separate
+  destination to keep the residual addition in fp32. A custom epilogue might use C
+  non-additively, so the runtime cannot infer this optimization from aliasing alone.
+  Other overlapping views are unsupported.
+- **Empty dimensions:** `gemm` checks the supplied output shape even when the result is empty.
+  If K is zero but the result is nonempty, it computes the residual and bias terms.
+  This host path does not support stochastic rounding and rejects it rather than silently
+  rounding to nearest.
+  Fused wrappers define their own zero-K semantics: an arbitrary epilogue need not map zero to zero.
+- **Return type:** `gemm` returns a tensor or a `BlockScaledOperand` for quantized output.
+  Decorated calls name their results so requesting an optional output doesn't change
+  the meaning of any other result. Pass `store_d=False` to avoid writing D when only
+  auxiliary results are needed.
 
-Both epilogues and A-operand transforms subclass `GemmMod` ([`quack/gemm_runtime/identity.py`](../quack/gemm_runtime/identity.py)), separating **what a mod is** from **how another process gets it**:
+`gemm_add` and `gemm_add_inplace` are convenience wrappers. Use `gemm_act`, `gemm_dact`,
+`gemm_rms` or `gemm_norm_act` for their specific activation, gradient or normalization
+contracts. These wrappers allocate their outputs but pass the original operands to the
+decorated epilogue. That keeps value transforms and block scaling in one place. A wrapper
+can still do work outside the kernel, such as finalizing a reduction.
 
-| Boundary | Requirement | Mechanism |
-|---|---|---|
-| **JIT cache (RAM & `.o` disk)** | Content identity | RAM compares mods via `__eq__`/`__hash__` (`semantic_digest`); disk keys call `mod.__quack_cache_key__()` → `("quack.GemmMod", self.semantic_digest)`. |
-| **Async-compile pool worker** | Executable mod in a CPU-only process | `cloudpickle` ships the mod **by value**, emptying `_PROCESS_LOCAL_CACHES` so compiled FFI handles and CUDA plans never cross IPC. Dynamically minted classes never cross: `(epi_mod, mint_key)` crosses and re-mints on the worker. |
-| **`torch.compile` FX graph** | String identifier (possibly loaded in a later process) | `mod.semantic_digest` + `mod._module_locator()` (`(module, attr)`), resolved via `MODS_BY_DIGEST` or `importlib` import (checking digest equality on import). |
+### Prepared replay
 
-**Why per-mod `semantic_digest` is needed alongside the package source fingerprint:** The disk cache hashes `*.py` files under `quack/` and `quack.cache.EXTRA_SOURCE_DIRS` once per process (plus Python major/minor, `cutlass.__version__`, and `tvm_ffi.__version__`), invalidating `.o` files on package source edits. The per-mod digest solves what a package hash cannot: distinguishing factory closures that share a qualname (`make_act_mod(relu)` vs `make_act_mod(relu_sq)`), catching edits to user-authored functions outside `quack/`, keying in-process caches, and naming mods across `torch.compile` graphs.
+**Prepared replay reduces CPU time per launch.** In a decode loop the GPU may finish
+a small GEMM before Python has submitted the next one. A faster kernel won't close
+that gap. Even with a warm cache and a preallocated output, an eager call must inspect
+shapes, strides, dtypes, aliases and optional operands to find the right plan. Pinning
+`config` removes the search for a tile, not this per-call lookup.
 
-**Key fingerprinting mechanics & author contract** (full rationale in [`quack/gemm_runtime/identity.py`](../quack/gemm_runtime/identity.py)):
-- **Fail-closed on unkeyable captures**: `semantic_value_key` accepts primitives, containers (`dict` keys by sorted `repr`), enums, modules/classes (by name), plain functions, bare CuTe DSL-wrapped helpers, plain bound methods with keyable receivers, builtins, partials, dataclasses, `torch.dtype`, and `__quack_semantic_key__()` implementers. Unrecognized captures, custom/non-DSL decorator wrappers (`@functools.wraps`, `ContextDecorator`, `@lru_cache`, `torch.no_grad`), wrapped bound methods (including bind-after-decoration), unsupported callable instances (e.g. `torch.nn.Module` instances), and malformed `__wrapped__` cycles raise `TypeError` at decoration time (`__quack_semantic_key__` opts in custom objects via `semantic_value_key`).
-- **Toolchain boundary & stable source extraction**: CuTe-DSL rewrites `@cute.jit` functions in place after tracing (dropping decorator lines from `inspect.getsource` and changing referenced globals), and `@cute.jit` / `@dsl_user_op` wrappers live in `cutlass` and hold unkeyable runtime state (e.g. locks, executors). `_definition_source` reads the decorated `def` span directly from the file. Bare CuTe DSL-wrapped helpers (every wrapper layer matching `_DSL_WRAPPER_PACKAGES` or canonical `nvidia_cutlass_dsl/dsl_packages/`, with no bound receiver and a real function/builtin leaf) hash only the unwrapped non-extern leaf's source/bytecode (extern leaves key by name); plain non-extern functions hash their source/bytecode, defaults, and directly referenced non-dunder globals/nonlocals via `inspect.getclosurevars`.
-- **Author contract**: `_identify` snapshots once at mod construction, and modules/classes key by name only (not their attributes). Pass varying values through the plain authored fn, do not mutate semantic inputs afterward, and register downstream `.py` dependencies in `quack.cache.EXTRA_SOURCE_DIRS` before first cache use. Note that while `cutlass` and `tvm_ffi` versions are stamped into the disk cache fingerprint, `torch`, `numpy`, and `cuda` are trusted by name as assumed-stable environment packages.
-- **Portable async-worker guidance for `@cute.jit` helpers**: `cloudpickle` ships importable module-level functions/classes by name (workers import them with `.py` files intact for `inspect.getsourcelines`), whereas nested functions and `__main__`/notebook definitions travel as source-less bytecode. For async-compile portability, define `@cute.jit`/`@dsl_user_op` helpers at module level in an importable module; plain Python `@gemm_epilogue` functions are exempt.
-- **Limits**: `_DefaultGemmMod` and `_SymmetricGemmMod` use fixed builtin keys (`("builtin", "GemmDefaultEpiMixin")` / `("builtin", "GemmSymmetricMixin")`), so their source changes are caught by the package source fingerprint rather than their digest; async-compile workers trust the received mod copy without recomputing its digest; plain callers bypassing a DSL wrapper via `helper.__wrapped__(x)` or dynamic reflection (`getattr`, `inspect.unwrap`) are unsupported.
-
-### 4.4 Why A Is the Transformed Operand—and Why One `k16` Block at a Time
-
-A-operand transforms ([`quack/operand_transform/`](../quack/operand_transform/)) exist specifically for **register-sourced GEMM mainloops**: SM90 RS WGMMA (`GemmSm90.mma_rs_interleaved`) and SM120 warp MMA (`GemmSm120.mma`, which always consumes A from registers).
-
-- **The hardware seam (`copy_block(stage_idx, b, k_tile)`)**: both mainloops produce the A fragment `((2, 2, 2), MMA_M, MMA_K)` one `k16` block at a time in registers before issuing MMA. A transform replaces only that fragment producer (dequantizing packed weights or applying an in-register value function), while the mainloop retains MMA issue, SM90 commit-group discipline, and pipeline waits.
-- **Why W4 reverses slots and transposes `D`**: because only the A operand is register-sourced in SM90 RS WGMMA / SM120 warp MMA, weight-only quantized GEMMs (`out[M, N] = act[M, K] @ W[N, K]^T`) must place the **packed weights in kernel slot A** (offline-repacked into WGMMA fragment order so register decode needs no cross-lane shuffles) and **activations in kernel slot B**, writing `D` transposed `(N, M)` (`cd_transposed=True`, which equals caller row-major `(M, N)`).
-- **Why K-dependent scales live in the mainloop while K-invariant scales live in the epilogue**: group/k-tile weight scales vary across `K` and must apply before MMA accumulation (`TransformAOperand` aux TMA strips / `ARG_KINDS`), whereas a per-token activation scale or per-channel fold scale is K-invariant and commutes out of the dot product into the epilogue (`_w4a8_token_scale`, `_w4a8_folded_scale`) at zero mainloop cost.
-- **Compile-count trade-off**: value transforms compile with symbolic `(M, N, K)`, whereas layout-owning W4 formats bake static weight `(n_full, k)` and raw `(blob, sf)` shapes/strides into `compile_dims` so the TMA box layout folds completely at trace time—trading one `.o` per weight matrix shape (small and finite for a model's linear layers) for zero per-call view overhead and optimal TMA descriptors.
-- **Protocol uniformity (`TransformModBase`)**: rather than branching on format names across host, autotune, and `torch.compile`, [`TransformModBase`](../quack/operand_transform/mod.py) hides value-vs-packed differences behind `owned_fmt`, `needs_operands`, `resolve_operands`, `bundle`/`fake_bundle`, `compile_dims`/`fake_operands`, `default_config`, `config_ok`, `padded_n`, and `plan_key`.
-
----
-
-## 5. Generic Host Runtime: Two-Tier Caching, Zero-View Lowering, and Host Invariants
-
-[`quack/gemm_runtime/host.py`](../quack/gemm_runtime/host.py) implements the single compile/plan/launch spine shared by every GEMM family.
-
-### 5.1 Why Two Plan-Cache Tiers Survive Unification
-
-A single high-level call signature (e.g., `gemm(A, B)` or `mod(A, B)`) can exercise dozens of explicit-tile configs during an autotune sweep. Keeping **two** cache layers separates configuration discovery from warm replay:
-
-1. **Inner compile + plan layer (`@jit_cache _compile_gemm_epi` + `build_gemm_epi_plan -> GemmEpiPlan`)**:
-   - `_compile_gemm_epi` keys on the full compile signature: kernel class or `(epi_mod, mint_key)`, `device_capacity`, dtypes, majors, `tile_shape_mn`, `cluster_shape_mnk`, `pingpong`, `persistent`, `is_dynamic_persistent`, `varlen_m`/`varlen_k`/`gather_A`/`batched`/`b_kn`/`swap_ab`/`use_tma_gather`/`has_batch_idx_permute`/`has_ag`, `epi_keys`, `concat_layout`, blockscaled params (`sf_dtype`, `sf_vec_size`, independent `sfa_batched`/`sfb_batched`, `a_mma_dtype`, `b_mma_dtype`), `post_init_attrs`, `packed_cd`, `split_k`/`split_k_mode`, `transform_a`/`transform_dims`, and `num_warps`. Compile args are normalized to one spelling (`RoundingMode(rounding_mode)`, `SplitKMode.SERIAL` when `split_k == 1`) because RAM compares with `==` while disk keys pickle (`IntEnum` vs `int` would otherwise duplicate `.o` files).
-   - `build_gemm_epi_plan` wraps the compiled TVM-FFI handle with launch constants (`max_active_clusters`, `scheduler_static`, `call_ops`, `arg_template`, `epi_static`, `cu_tiles_tile_m`, `staged_split_k`, `use_d_as_c`, `clone_aliased_c`), cached per explicit-tile key in `_gemm_plan_cache` / `_gemm_symmetric_plan_cache` / `EpiMod._plan_cache`.
-2. **Outer interface cache (`EpiMod._call_cache`, `_DefaultGemmMod._call_cache`, `_SymmetricGemmMod._call_cache`, `_w4a16_call_cache`)**:
-   - Captures the **winning** inner `GemmEpiPlan` plus allocation recipes, sink shapes, and launch flags directly under raw caller metadata (`tensor_key(t) = (t.dtype, t.shape, t.stride())`). Warm eager calls bypass autotuner lookup, validation, and inner plan lookup in **one** dict probe and jump straight to `run_gemm_epi_plan`.
-   - Because an outer hit bypasses validation, its key must subsume every metadata-derived decision (device, shapes, strides, dtypes, `C is D` aliasing, `packed_cd` offset parity, active ports, scalar modes, `config`, `tuned`, `rounding_mode`, transform digest). Conversely, invariants that **shape and stride cannot prove**—such as 16B/32B `data_ptr()` alignment (W4 blobs, mixed sub-byte TMA unpack) and live `cu_seqlens_m` tile counts—remain per-launch checks.
-   - `_call_cache` is intentionally bypassed for rare/dynamic paths whose per-call views vary (runtime-operand transforms, and on `_DefaultGemmMod`: `varlen_m`/`varlen_k`/`gather_A`/`batch_idx_permute`/`m_bins`).
-
-**Why `BoundedPlanCache` subclasses `dict` with lock-free reads and locked FIFO inserts:** Dynamic/varlen shapes can generate thousands of distinct `(shape, stride)` keys; an unbounded dict leaks RAM, while taking a Python `Lock` or maintaining LRU pointers on every warm hit adds microseconds to the hot path. Lock-free C-level `dict.get` on hits + lock-protected FIFO eviction on cold inserts bounds memory (32,768 entries) at zero warm-hit cost.
-
-### 5.2 Trace-Time Layout Lowering (and Exact Scope Conditions)
-
-Every PyTorch view (`.mT`, `.unsqueeze(0)`, `.permute()`) crosses the C++ dispatcher and allocates a `TensorImpl` (~1–2 µs each). Where layout algebra can express the relabel at `@cute.jit` trace time, the transformation becomes free at runtime:
-
-| Lowering | Trace-time / stride mechanism | Holds when | Fallback / remaining host cost |
-|---|---|---|---|
-| **Caller `B` `(K, N)` / `(L, K, N)` / `varlen_k` `(total_K, N)`** | `GemmBase.rotate_batch_last` (`select(mB, [1, 0])` or `[1, 0, 2]`) | `cap >= 9`, and (on plain `gemm`) either non-swapped or trace-time `swap_ab` | Host `B.mT` on SM80 or host-swapped plain `gemm` (`split_k > 1` / varlen). |
-| **Unbatched 2D dense operands** | `GemmBase.rotate_batch_last(..., append_batch_if_2d=True)` | `cap >= 9`, 2D dense, `not varlen`, `split_k == 1`, `batch_idx_permute is None` | Up to 4× `.unsqueeze(0)` (plus 5D→6D SFs) when `dense_2d` is false. |
-| **Shared rank-1 `(N,)` bias** | `VecLoad._get_gmem_vec` & `concat_to_interleave(..., dim=0)` on `cute.rank == 1` (sub-32-bit concat vectors load elementwise into flat interleaved smem via `CopyUniversalOp`) | Always (batched, 2D, and `varlen_m`; fp32 and 16-bit) | None (avoids `.unsqueeze(0)`, `L > 1` shape bugs, and host bias permutes). |
-| **Performance `swap_ab`** | `GemmBase` (`a_transposed`, `cd_transposed`) + row/col vec / SF flip | Dense SM90+ (and SM100/110 blockscaled, incl. mixed formats) `split_k=1` (both `EpiMod` element sink-less and plain `gemm`/`gemm_add`, incl. `concat_layout`) | Host `.mT` fallback on plain `gemm` when `split_k > 1` or SM80. |
-| **Symmetric mirror `mAuxOut = D^T`** | `GemmSymmetricMixin.rotate_batch_last` (`select(mD, [1, 0, 2])`) | `cap >= 9` | Host `D.mT` on SM80. On SM90+, also avoids a `torch.compile` read/write alias lie. |
-| **W4 `PackedWeight` `(blob, sf)` to 6D/5D TMA boxes** | `TransformAW4.make_a_tma` & `AuxKTileStrip.make_tma` (`recast_ptr` + `make_layout`); host uses metadata-only `_cell_contiguous_and_elems` | Always on W4 (eliminates 6 host views/permutes per call) | Per-call 16B `data_ptr()` check. |
-| **Split-K semaphore & workspace** | `alloc_split_k_kernel_buffers` allocates via `torch.empty_strided` in kernel stride order | Always for `SERIAL` / `PARALLEL` split-K (eliminates 2× `.permute()`) | Per-launch `zero_()` memsets (semaphore always; workspace in `PARALLEL`). |
-
-**Explicit host materializations that remain by necessity:**
-- `C.clone()` in `run_gemm_epi_plan` when `C.data_ptr() == D.data_ptr()` and `concat_layout` marks only one of `"C"` or `"out"` (preventing read-after-write corruption during layout conversion).
-- `SplitKMode.SEPARATE` 16B-padded f32 workspace allocation. When `C` and `D` have opposite majorness, the reduction uses scalar loads instead of copying `C`.
-- `F.pad` on row/tile operands and `out[..., :n_out]` slicing when `PackedWeight` has `n_out < n_full`.
-
-### 5.3 Deliberate Host Invariants
-
-- **Never cache tensor views**: a PyTorch view freezes its source `data_ptr()`, silently aliasing stale memory on replay.
-- **Per-call `EpilogueArguments` construction unless `epi_static`**: carries live pointers/scalars; only an all-absent epilogue with no in-kernel split-K buffers reuses a static tuple.
-- **Stream-safe scratch allocation**: split-K buffers and `cap <= 9` dynamic-scheduler semaphores are allocated per launch (riding PyTorch's stream-aware caching allocator) so concurrent CUDA streams never race on a shared turnstile semaphore or partials workspace. This trades per-launch `zero_()` memsets for stream-safety by construction.
-- **Why all three `SplitKMode`s exist**: `SERIAL` gives bitwise determinism with single-kernel epilogue fusion (at the cost of per-tile turnstile waits); `PARALLEL` minimizes latency via arrival-order accumulation (nondeterministic); `SEPARATE` gives determinism *without* turnstile stalls by writing `split_k ×` raw fp32 partials and reducing in [`quack/split_k_reduce.py`](../quack/split_k_reduce.py)—at the cost of `split_k ×` workspace memory, a second kernel launch, and a linear-only epilogue (3D non-swapped dense non-blockscaled GEMMs only; rejected by `EpiMod.gemm`).
-
----
-
-## 6. Configuration Legality, Heuristics, and Autotuning
-
-### 6.1 `cta_tile_shape_m` and `config_valid`
-
-On SM100 and SM110 (`cap in (10, 11)`), an even `cluster_m` enables 2-CTA MMA instructions that split `tile_m` across the CTA pair—for `tile_m in (128, 256)` in dense mode, but **only** `tile_m == 256` in blockscaled mode. [`is_2cta_sm100`](../quack/gemm_config.py) is the single source of truth shared directly by both `GemmSm100.use_2cta_instrs` and [`cta_tile_shape_m(tile_m, cluster_m, device_capacity, blockscaled)`](../quack/gemm_config.py). Every host tile-count computation—split-K workspace sizing, `varlen_m` `cu_tiles_m` prefix values (whose length is always `num_seqs + 1`, so a wrong `cta_tile_m` silently corrupts the prefix *values* and partial row offsets), symmetric cluster footprints, and M-fold reduce-sink slicing—uses `cta_tile_shape_m`.
-
-[`config_valid`](../quack/gemm_runtime/autotune.py) is the shared legality gate used across autotune pruning (`prune_invalid_gemm_configs`, `_prune_for_mod`), fallback selection (`select_valid_config`), `torch.compile` resolution, `gemm_tuned`, and explicit `config=` validation on `EpiMod.__call__` / `EpiMod.plan` (including SM90/SM120 arch checks for `transform_a`).
-
-Hardware constraints encoded in `config_valid`:
-- **Structural & arch (`config_supports` / `config_valid`)**: power-of-two `cluster_m`/`cluster_n`, `cluster_k == 1`, arch max cluster size (`16` on SM90/SM10x, `8` on SM110 Thor, `1` on SM8x/SM120—no TMA multicast on SM120), SM100/110 `tile_m == 256` requiring even `cluster_m` (2-CTA MMA), `varlen_m` forbidding `swap_ab` (ragged M cannot flip into N), packed-FP4 outputs (`float4_e2m1fn_x2`, packed along caller N) forbidding `swap_ab`, and `gather_A` requiring `cluster_n == 1`, no `swap_ab`, and on SM90 `tile_n != 208` and `not is_dynamic_persistent`. (`config_capacity` maps SM110 onto SM100.)
-- **TMA gather (`config_valid`)**: `use_tma_gather` requires `allow_tma_gather=True`, `gather_A=True`, and `cap in (10, 11)`.
-- **Blockscaled (`blockscaled_config_ok`)**: rejects `gather_A` and `swap_ab` on SM120 (on SM100/110 allows `swap_ab` without `varlen_m`/`varlen_k` or `SFD`, including mixed A/B formats and prepass-less element-mode sink-less `EpiMod`); requires `tile_k is None` (derived from the MMA instruction). `concat_layout` on blockscaled inputs `"A"`/`"B"` is rejected in `_resolve_concat_layout` (while `"out"`/`"C"`/`"bias"` remain allowed). SM100/110 requires `tile_m in (128, 256)` (`256` needs even `cluster_m`), `64 <= tile_n <= 256` with `tile_n % 64 == 0` (hardware SF TMEM is 64-N granular at UTCCP write and QMMA read), and `cluster_m, cluster_n <= 4` (SF multicast limit). SM120 requires `tile_m, tile_n in (128, 256)` and `1×1` cluster.
-- **Quantized output (`sfd_config_valid`)**: no `swap_ab`; SM100/110 requires `tile_n % 64 == 0` (whole 16/32-element SF vectors) and `cta_tile_shape_m(..., blockscaled) == 128` (matching the `(4, 1)` epilogue warp shape); SM120 requires `tile_m % 64 == 0` (and `tile_n % 32 == 0`, `tile_m % 192 != 0` for rowwise `SFD`, since 192 breaks 128-row SF striping).
-- **Symmetric (`symmetric_config_valid`)**: no `swap_ab`, `split_k == 1`, `cluster_k == 1`, and square cluster footprint `cta_tile_m * cluster_m == tile_n * cluster_n` so off-diagonal mirror tiles match 1:1.
-- **Transforms & epilogues**: `transform_a.config_ok(c)` (e.g., W4 requires `pingpong=False`, `cluster_m == 1` for its RS decode pipeline) + `n_full % c.tile_m == 0`; `EpiMod` `swap_ab` restricted to prepass-less element-mode sink-less with `b_kn=True` (dense SM90+ or SM100/110 non-varlen blockscaled); `acc_pair` requires `tile_n % 2 == 0` (and SM90 `tile_n % 32 == 0` with aux outputs for halved gated epilogue tile/STSM alignment); per-op `op.tile_n_valid(c.tile_n, val)` (e.g., `MaxLog2` requiring `tile_n == group_cols`); and `check_oob=False` sink divisibility + caller-sink buffer shape checks.
-
-### 6.2 Why `tuned=True` Is Default, Heuristic Fallbacks, and Autotuner Mechanics
-
-High-level GEMM APIs default to `tuned=True` because tile/cluster/swap choices swing throughput by 20–50% across shapes and architectures, and steady-state workloads amortize the first-call sweep (and persist winners to `$QUACK_AUTOTUNE_CACHE_DIR`). The trade-off is cold first-call latency per exact `(shape, stride, dtype)` key—which is why eager `m_bins` (on `_DefaultGemmMod`) and `tuned=False` heuristics exist for variable-`M` or latency-sensitive startup paths:
-- **Untuned / fallback heuristics**: pure dense plain GEMM first queries `nvmmh_config` (nvMatmulHeuristics) if installed; otherwise `select_valid_config` is the single shared selector. On SM100/110 at decode-size `0 < M <= 128` (static shapes or bucketed via `m_bins`), `select_valid_config` first proposes `small_m_swap_config` (fp8/bf16/fp16 dense and all SM100 blockscaled formats including mixed A/B, across plain GEMM, compiled C++/Python paths, and legal prepass-less element-mode sink-less `EpiMod`s) and validates it against `config_valid` with full call context (excluding varlen, gather, concat, SFD/packed-FP4 output, reduce sinks, prepass, `b_kn=False`, and `transform_a`; dynamic `SymInt` shapes without `m_bins` skip the preference rather than adding specialization guards). When inapplicable or rejected, `select_valid_config` falls back to `blockscaled_default_config(m, n, cap)`, W4's `pick_w4_cfg` / `pick_w4a8_cfg` (CTA-coverage rules on H100 and a wave-efficiency score with lazy GPU-blind SM-count fallback for SM120 prefill, preserving `split_k` in `TransformModBase.default_config`), or `default_config`, then scans `_config_space` unswapped (appending edge candidates such as SM90 `tile_n=64` for `check_oob=False` sinks and 64-row `pingpong=False` W4 tiles so narrow shapes do not prune empty).
-- **Split-K tuning (`expand_split_k_configs`)**: when `split_k=None` on occupancy-starved plain GEMMs, `prune_invalid_gemm_configs` expands surviving candidates with `split_k ∈ {2, 4, 8, 16}`.
-
-Four mechanics in [`quack/autotuner.py`](../quack/autotuner.py) and [`quack/gemm_runtime/autotune.py`](../quack/gemm_runtime/autotune.py) exist for concrete correctness and measurement reasons:
-
-1. **L2-cold rotated CUDA-graph sweeps (`clone_l2_rotate_inputs`)**: benchmarking one buffer in a loop measures L2-hit latency rather than DRAM-cold throughput and biases toward small tiles. Pre-allocating rotated clones once per shape and rotating inside a CUDA graph removes both host enqueue overhead and artificial L2 residency, while overlapping cold compiles with the async-compile pool (`CompilePending` rotation).
-2. **Flat operands in `tuned_mod_gemm`**: `Autotuner` keys on every top-level tensor, including those received through `**kwargs`. Flattening `epi_args` and `transform_operands` gives each tensor its own metadata in the key without generating a synthetic Python signature.
-3. **Worst-case sink allocation + per-config slicing (`sink_arg_shapes` / `_sink_slice`)**: reduce sinks are sized by `ceil(N / tile_n)` or `ceil(M / cta_tile_m)`. Allocating once at the sweep's minimum tile sizes and slicing per candidate config lets one buffer serve all configs.
-4. **Device capability and [private trial inputs](autotune_design.md)**:
-   - `self.cache` is probed *before* `prune_configs`, and disk caches may be shared across machines/GPUs. Stamping `get_device_capacity(arg.device)` once on the first CUDA tensor across `args`/`kwargs` prevents cross-arch collisions while keeping the hot key loop cheap.
-   - Trials run on copies that preserve values, views and aliases (`C is out`). If rotating sets don't fit, retry with one private set. If even that fails, fall back to the op's validated default without benchmarking on caller buffers. Neither degraded measurements nor heuristic fallbacks are persisted.
-
----
-
-## 7. `torch.compile` and TorchInductor Integration
-
-[`quack/gemm_runtime/torch_op.py`](../quack/gemm_runtime/torch_op.py) bridges every `GemmMod` (`EpiMod`, `_DefaultGemmMod`, `_SymmetricGemmMod`) into PyTorch's compiler stack.
-
-A **plain** call (element mode; no operand transform, blockscaled input, `varlen_k`, gather,
-split-K, in-place `C is D` or mutated operand) is recorded as `quack::gemm_epi_n`: the
-`quack::gemm_epi` schema plus a string of per-call dim policies. It is served by
-`quack.dispatch`, which picks the kernel from the call's key when the graph runs and launches
-it natively; see [`dispatch_design.md`](dispatch_design.md). The op pair below serves every
-other call.
-
-### 7.1 Why One Digest-Addressed Custom-Op Pair (and How Autograd Composes)
+If the caller already knows those properties are fixed, it can keep the plan itself.
+Prepare outside the loop, then call `run` with the current buffers inside it:
 
 ```python
-quack::gemm_epi(
-    str digest,
-    Tensor[] ins,
-    Tensor(a!)[] outs,
-    float[] float_scalars,
-    int[] int_scalars,
-    str meta,
-) -> ()
+from quack.gemm_config import GemmConfig
 
-quack::gemm_epi_f(
-    str digest,
-    Tensor[] ins,
-    float[] float_scalars,
-    int[] int_scalars,
-    str meta,
-) -> Tensor[]
+cfg = GemmConfig(tile_m=128, tile_n=128, cluster_m=1, cluster_n=1,
+                 pingpong=False, is_dynamic_persistent=False)
+plan = linear.plan(a, b, c=c, bias=bias, out={"D": d}, config=cfg)
+
+# Inside the loop, a and d can point to different storage on each iteration.
+plan.run(a, b, c=c, bias=bias, out={"D": d})
 ```
 
-- **Why digest + `meta` instead of per-mod custom ops or typed schemas?** User-defined `@gemm_epilogue` closures are open-ended and cannot register unbounded `torch.library.custom_op` schemas, and a fixed typed schema cannot represent arbitrary combinations of optional inputs, aux outputs, reduce sinks, and mutated extra ops. One digest-addressed op pair handles every built-in and user mod uniformly; [`gemm_interface.py`](../quack/gemm_interface.py) additionally keeps thin `quack::gemm` / `quack::gemm_add` functional FX façades for compiler passes that insert plain dense GEMM nodes directly.
-- **Why functional (`gemm_epi_f`) + mutating (`gemm_epi`)?** When no caller-owned writable tensors exist, `gemm_epi_f` gives AOTAutograd/Inductor clean SSA outputs with zero mutation bookkeeping (its fake kernel `_alloc_outs_from_meta` reads `cap` from `meta` so fake output allocation never touches CUDA hardware). When the caller supplies any pre-allocated output (`out=`), caller sink buffer, mutated extra op (`op.is_mutated`, e.g., `mSFD`, `mSFDCol`, `postact_sf`), or `C is D` alias, `compile_call` routes **every writable tensor** through `outs` on `gemm_epi` (`mutates_args={"outs"}`) and omits aliased `C` from `ins` (`c_aliases_d=True`) so functionalization and Inductor dependency analysis stay sound.
-- **Hot-path overhead fixes**: `_parse_meta(meta)` is `@functools.lru_cache(maxsize=512)` (eliminating repeated `ast.literal_eval` parsing); `gemm_epi_f` calls `_gemm_epi_impl` directly rather than re-dispatching through the boxed `gemm_epi` op; runtime float/int scalars ride `float_scalars`/`int_scalars` so varying scalar values do not churn `_parse_meta`'s LRU cache and 64-bit ints preserve full precision (note: ATen custom ops still unbox Python `SymFloat` to `double` at the C++ boundary, so callers needing zero Dynamo guard recompiles across varying Python floats pass a 1-element CUDA tensor).
-- **`float8_e8m0fnu` encoding**: viewed zero-copy as `uint8` on both `ins` and `outs` (`_encode_tensors`/`_decode_tensors`) for portable custom-op schema/fake handling.
-- **Autograd composition**: `quack::gemm_epi[_f]` and `quack::gemm[_add]` intentionally carry no autograd formulas—they are compiler-facing building blocks. Training composes through higher-level `torch.autograd.Function` wrappers (e.g., linear/MLP modules) or post-grad AOTAutograd graphs that are already differentiated.
+Prepare plans outside `torch.compile`. Inside a compiled function, call the mod directly:
+that call records a GEMM in the graph, whereas planning must never write the output.
+`plan` resolves and compiles without benchmarking or launching the GEMM. Omit `config`
+to use a heuristic. Supply every active tile output; omitting D here disables its store.
+`run` writes the supplied buffers. It does not allocate missing tile outputs, tune, or
+return the eager result dictionary.
 
-### 7.2 Conditional Trace-Time Config Resolution & `m_bins` Bucketing
+The plan holds the compiled function, the launch geometry and instructions for binding
+the active arguments. `run` and a warm eager hit use the same launch code. The saving
+comes from skipping the work **before** that launch, not from making the GPU do less
+work. Keep static layout changes in the CuTe trace and metadata decisions in the
+planner; adding even a zero-copy PyTorch view to replay costs CPU time on every call.
 
-`compile_call` resolves a `GemmConfig` at trace time **only** when `config is None` **and** either (a) reduce sinks are active (their partial-buffer shapes depend on `tile_m`/`tile_n` and must be known to build the FX graph) or (b) the caller explicitly passes `m_bins` with `tuned=True`. Ordinary sink-free calls without `m_bins` leave `meta["config"] = None` and resolve/autotune at runtime inside `_gemm_epi_impl` (so under `dynamic=True`, a sink-less GEMM without `m_bins` autotunes per exact runtime shape without graph recompiles).
+Use the ordinary eager call if layouts change frequently or the GPU already stays busy.
+In those cases the lookup buys automatic validation and plan selection, and reducing
+enqueue time may not improve end-to-end throughput.
 
-When trace-time resolution *does* run (`resolve_bucketed_config`):
-1. **Regime bucketing (`bucket_dim`)**: dynamic dimensions (`M` via configurable `m_bins`, defaulting to `DEFAULT_M_BINS = (32, 128, 512, 4096)` and overridable via `QUACK_M_BINS`, `set_default_m_bins`, or per-call `m_bins=`; plus `_NK_BINS` / `_L_BINS` under `torch.compile`; values above `bins[-1]` map to `2 * bins[-1]`) pass through guarded `if dim <= b: return b` checks. For `SymInt`s, TorchDynamo's `ShapeEnv` installs range guards (`b_{i-1} < M <= b_i`) and yields a concrete Python `int`, bounding shape-driven recompiles to one per bin.
-2. **Flat primitives into `@torch._dynamo.assume_constant_result`**: Dynamo rejects dataclasses, NamedTuples, and in-graph `TupleVariable`s on `@assume_constant_result`, so `resolve_bucketed_config` unpacks all key fields as positional `str`/`int`/`bool` arguments into `_resolve_config_flat(...)` (backed by `_COMPILE_TUNE_CACHE`).
-3. **Pure-value-only synthetic tuning on cold misses**: when a cold bucket has only plain floating-point value tensors, `@torch.compiler.disable _cold_resolve_config(...)` exits FakeTensor/Dynamo modes (`_disable_current_modes()`), isolates RNG state (`torch.random.fork_rng`), synthesizes aligned CUDA fixtures at the bucketed shape, runs `_autotune_synthetic` on CUDA, and caches `(GemmConfig, split_k)`. Calls with `cu_seqlens_*`, `A_idx`, `batch_idx_permute`, blockscaled SFs, `transform_a`, mutated extra ops, caller sinks, `check_oob=False` sinks, non-float tensor operands, `"value"`/`"apply"` ports—or stochastic rounding / `add_to_output` on fn mods—skip synthetic tuning and call `select_valid_config` (preventing OOB gathers on random indices or invalid synthetic layouts). For `check_oob=False` sinks, `compile_call` emits `torch._check(dim % tile == 0)`.
+**Replay is a caller contract, not a second validation pass.** Rebind the same shapes,
+strides, dtypes, devices, alignments, active ports and alias relationships. Keep each
+scalar in the same mode: compiled out, host immediate or device pointer. Changing a
+non-neutral host scale from 2 to 3 is fine; changing it to a device tensor needs a new plan.
 
-### 7.3 Why Reduction Finalizers Run as Traced PyTorch Ops
+A prepared plan owns default reduction scratch and any required dynamic scheduler counter
+for **one ordered stream**. Two streams sharing this state could overwrite each other's
+partials or claim each other's tiles. For concurrent launches provide disjoint `scratch` and
+`tile_count_semaphore` buffers as applicable. The latter is a zero-initialized int32
+counter, distinct from [split-K scratch](#split-k).
 
-CTAs write per-tile float32 partials into scratch buffers; only **internally allocated** (scratch) sink partials are finalized (caller-supplied sink buffers are written in place). Under `torch.compile`:
-- `compile_call` runs `op.host_finalize(buf)` (or `op.host_finalize_varlen(buf, cu_seqlens_m, cta_tile_m)` for `varlen_m` M-fold sinks) in plain PyTorch immediately after `quack::gemm_epi[_f]`.
-- `gemm_rms` runs `torch.rsqrt(partials.sum(dim=-1) * (1.0 / N) + eps)` under `torch.compiler.is_compiling()`, while eagerly calling the dedicated `rms_final_reduce` kernel.
+Plan-owned atomic reductions start from their identity on every replay. If you supply
+a sink buffer to `plan`, pass it again to `run`: the plan doesn't retain your tensor.
+Caller-owned atomic buffers accumulate into their existing contents, so initialize
+them yourself when starting a new reduction.
 
-Exposing finalization as standard ATen ops lets TorchInductor fuse the reduction with downstream elementwise/norm consumers (note that eager `rms_final_reduce` and compiled PyTorch `sum`+`rsqrt` use different reduction trees and therefore match within standard fp32 tolerance rather than bit-for-bit).
+### Compatibility
 
-### 7.4 Worked Trace: `gemm_rms` End-to-End
+For two releases, `from quack.gemm import gemm` also accepts the explicit-tile signature
+and emits `FutureWarning` for that form. For a kernel-order weight `b_nk`, replace
+`gemm(a, b_nk, d, c, None, 128, 128, 1, 1)` with
+`gemm(a, b_nk.mT, c=c, out=d, config=cfg)` using the static config above.
+If `b_kn=True`, keep B unchanged. For `swap_ab=True` pass logical A and B, not swapped
+kernel slots. The warning adapter covers the call, not raw replay of internal
+`GemmEpiPlan` objects. Use `linear.plan` when the caller needs a reusable plan.
 
-Following `out, rstd = gemm_rms(A, B, norm_weight=w)` with `A: (M, K)`, `B: (K, N)` illustrates how the layers interact:
+## From a call to a kernel
 
-1. **Public wrapper (`gemm_interface.py`)**: unpacks containers (`_unpack_operand`), allocates `out: (M, N)`, selects the pre-registered `sq_reduce_mod(has_aux=False)` (where `ColVecReduce("mColVecReduce", scaled=True)` has `host_finalize = None` so the wrapper owns finalization), and invokes `mod(A, B, None, out={"D": out}, mRowVecBroadcast=w)`.
-2. **Eager warm hit**: `EpiMod.__call__` hashes raw tensor metadata into `_call_cache` → retrieves `(GemmEpiPlan, recipes, sink_shapes, ...)`, allocates `partials: (M, ceil(N / tile_n))`, calls `run_gemm_epi_plan` (zero host views on SM90+, packing `EpilogueArguments` once), and returns `partials` to `gemm_rms`, which runs `rms_final_reduce(partials, scale=1.0 / N, eps=eps)`.
-3. **`torch.compile(dynamic=True)`**: `EpiMod.__call__` enters `compile_call`. Because `mColVecReduce` is an active sink, `resolve_bucketed_config` buckets symbolic `M` through `m_bins` (`ShapeEnv` range guard → concrete `m_b`) and resolves `cfg` via `_resolve_config_flat` (cold bucket synthesizes `(m_b, N, K)` CUDA fixtures once and autotunes). `compile_call` allocates `partials` of shape `(M, ceil(N / cfg.tile_n))`, emits `quack::gemm_epi` with `outs=[out, partials]` (both mutated), and returns `partials` to `gemm_rms`, which traces `torch.rsqrt(partials.sum(dim=-1) * (1.0 / N) + eps)` directly into the FX graph for TorchInductor fusion.
+The order matters. A caller can allocate D before choosing a tile, but a reduction
+needs one partial per tile. Conversely, whether the call requests that reduction can
+rule out a tile. The planner therefore separates **which outputs exist** from **how
+much temporary storage they need**.
 
----
+1. **Determine the logical result.** [Geometry](../quack/gemm_runtime/geometry.py)
+   derives the shape from the inputs, offsets and gather indices. It also computes
+   each store's physical extent. Eager allocation, validation, fake tensors and tuning
+   must agree on those extents.
+2. **Bind the epilogue.** The [frontend](../quack/epilogue/frontend.py) identifies active
+   inputs, outputs and reductions. These constrain which configurations are legal.
+3. **Choose a configuration.** The [selector and tuner](../quack/gemm_runtime/autotune.py)
+   use the same legality checks. Only now are the shapes of per-tile reduction buffers known.
+4. **Build and launch.** The frontend specializes a kernel class for the active ports.
+   [`build_gemm_epi_plan`](../quack/gemm_runtime/host.py) resolves the compiled kernel and
+   records how to bind it. `run_gemm_epi_plan` supplies live pointers, scalars and scheduler
+   state to the [TVM-FFI launcher](../quack/gemm_tvm_ffi_utils.py).
 
-## 8. Measured Host-Enqueue & Codegen Snapshot
+A warm eager call reuses the winning plan and allocation recipes. Prepared replay goes
+directly to argument binding. [Compiled graphs](#torchcompile) also use the planner, but
+must expose output allocation and mutation to PyTorch.
 
-Host-side enqueue latencies (pinned CPU, GPU-side backlog burner to measure CPU launch overhead rather than device compute time; measured on commit `c095714`, 2026-12-01, across H100 `SM90`, B300 `SM103`, and RTX 5090 `SM120`):
+### Logical versus physical dimensions
 
-| Path / Metric | H100 (`SM90`) | B300 (`SM103`) | RTX 5090 (`SM120`) |
-|---|---|---|---|
-| `EpiPlan.run()` (prepared replay) | **4.75 µs** | **6.19 µs** | **7.17 µs** |
-| `quack.gemm_symmetric.gemm_symmetric` (explicit-tile dispatch) | **7.26 µs** | **8.25 µs** | **10.91 µs** |
-| `quack.gemm.gemm` (explicit-tile dispatch) | **8.67 µs** | **9.61 µs** | **12.87 µs** |
-| `EpiMod.__call__(out=...)` (warm `_call_cache`) | **9.56 µs** | **10.65 µs** | **15.26 µs** |
-| `quack.gemm_w4.gemm_w4a16(PackedWeight, out=...)` (warm) | **9.81 µs** | *(SM90/SM120 only)* | **15.58 µs** |
-| `quack.gemm_interface.gemm(out=...)` (warm) | **10.75 µs** | **11.13 µs** | **14.14 µs** |
-| `_parse_meta` (`@lru_cache` under `torch.compile`) | **0.034 µs** | **0.038 µs** | — |
+| Call | Logical D | What determines its shape |
+|---|---|---|
+| Dense | `(..., M, N)` | A's leading dimensions and B's last dimension |
+| Ragged M, `cu_seqlens_m` | `(total_m, N)` | `A_idx.shape[0]` if gathering, otherwise `A.shape[0]` |
+| Ragged K, `cu_seqlens_k` | `(L, M, N)` | `L = len(cu_seqlens_k) - 1`; gathering K does not change M |
 
-On a warm `quack.gemm_interface.gemm(A, B, out=D)` call (dense 2D SM90+, non-swapped, `split_k=1`), host work breaks down to: container type check (`type(X) is Tensor`), `_DefaultGemmMod._call_cache.get(ck)` (1 C-level dict lookup over `tensor_key` tuples), `run_gemm_epi_plan` (reusing `scheduler_static` and `epi_static`, 0 host view dispatches, 0 scratch allocations; on commit `c095714` this went through the since-retired `run_gemm_plan` shim), and `launch_gemm` (TVM-FFI call, ~3.8–4.7 µs floor).
+For example, gathering 192 rows from a 256-row source produces 192 rows, even if the
+caller supplies a 256-row destination. The destination must be rejected, not used to infer M.
+Using only metadata also lets PyTorch infer the result with fake tensors. Reading an
+offset from the GPU to determine a shape would require a host synchronization and
+wouldn't work during fake execution.
 
-In SASS/register inspection on the same commit, `@gemm_epilogue` matched hand-written `GemmDefaultEpiMixin` in SASS instruction count, register pressure, and bitwise output on H100 (`SM90`) across pure, `+C`, and full linear epilogues, and matched Blackwell `FHADD` emission (`256` instructions) on B300 (`SM103`) for `acc + c`.
+The kernel uses batch-last coordinates and contracts `mA(M, K, L)` with `mB(N, K, L)`.
+Every architecture uses [`GemmBase.rotate_batch_last`](../quack/gemm_base.py) at
+trace time. It moves the batch dimension to the end, appends a size-one batch for
+unbatched dense inputs and relabels B from `(K, N)` to `(N, K)`. Ragged rank-two
+operands stay flat. Symmetric GEMM derives the mirrored store from D in the same step.
+This avoids per-launch PyTorch views: even a zero-copy view costs a dispatcher call
+and a new tensor object. SM80 follows this layout contract but its compute kernel
+is not implemented.
 
----
+The planner may also choose `swap_ab`, using `(AB)ᵀ = BᵀAᵀ` to fit a different tile
+shape. A bias indexed by the caller's N now varies along kernel M. Swapping only the
+matrix pointers would add the bias along the wrong axis, a mistake shape checks can't
+catch on square matrices. The planner swaps row and column loads, scale factors and
+layout annotations together. Output validation stays in caller coordinates; scratch
+follows kernel tiles.
 
-## 9. Future Work: Closing Remaining Asymmetries
+Storage can differ from either matrix shape. A gated activation produces one value per
+pair of N columns. FP4 packs two values per byte. A gated FP4 auxiliary output therefore
+stores `N / 4` bytes per row, but its scale factors must cover `N / 2` logical values.
+[`BlockScaleFactorStore`](../quack/epilogue/quantize_out.py) checks coverage against the
+store it serves, not the original accumulator width.
 
-The architecture already converges on one host runtime spine (`gemm_runtime/host.py`) and one `torch.compile` custom-op pair (`quack::gemm_epi[_f]`), but several upper-layer asymmetries remain where full unification was deferred. Closing them in order would simplify the stack further:
+### Operand containers
 
-1. **Converge the two linear-GEMM paths (`_DefaultGemmMod` / `GemmDefaultEpiMixin` vs. `linear_d_mod` / `EpiMod`).**
-   Today plain `gemm()`/`gemm_add()` runs `_DefaultGemmMod` + `gemm_tuned` + `GemmDefaultEpiMixin`, while `gemm(A, PackedWeight)` / `gemm(TransformedOperand, B)` branches to `linear_d_mod` (`EpiMod` + `tuned_mod_gemm`). Unifying them requires:
-   - Adding `varlen_k`, `batch_idx_permute`, `expand_split_k_configs` in `tuned_mod_gemm`, and `AllGatherArguments` to `EpiMod.__call__` / `EpiMod.gemm`.
-   - Routing quantized-output `SFD`/`SFDCol` on `D` cleanly through `EpiMod` (mirroring `TileStore(..., quant=BlockScaleFactorStore(...))` on aux outputs).
-   - Verifying register/SASS parity on SM100 for full linear epilogues (`acc * alpha + c * beta + bias`, where `@gemm_epilogue` currently uses ~178 regs vs. `GemmDefaultEpiMixin`'s 154 regs) before retiring `_DefaultGemmMod` or keeping `GemmDefaultEpiMixin` solely as a kernel-level escape hatch.
-2. **Move NVFP4 `per_tensor_scale` into `GemmBase` (`scale_a`, `scale_b`).**
-   Currently, NVFP4 per-tensor scales are multiplied on the host (`scale_a * scale_b`, launching a small extra PyTorch GPU kernel per call even inside `EpiPlan.run()`) and folded into `alpha`, which forces every NVFP4-compatible epilogue to declare an `alpha` parameter and blocks `gemm_dact` from supporting NVFP4. Passing `(scale_a, scale_b)` as optional scalar pointers into `GemmBase`'s accumulator load (multiplied once per tile in-kernel before `prepass` and `epi_visit_subtile`, and forwarded to `split_k_reduce` in `SEPARATE` mode) eliminates the extra kernel launch and makes NVFP4 work uniformly across all epilogues.
-3. **Finish generalizing `quack.gemm_w4` into the unified `transform_a` path.**
-   `gemm_w4a16` and `gemm_w4a8` are special cases of `transform_a` (layout-owning `DecodeFormat` transforms paired with simple scaling epilogues) that still carry their own entry points and `_w4a16_call_cache`. With `split_k` and string format names (`transform_a="int4"`) already wired into `EpiMod.__call__` and `torch.compile`, the remaining steps to generalize *all* `transform_a` kinds (packed formats, value `@a_transform`s with runtime operand strips, and dropout) are:
-   - Letting `EpiMod._call_cache` cache runtime-operand value transforms (`needs_operands=True`) too, rather than giving only W4 a warm cache fast path.
-   - Accepting `PackedWeight` and `TransformedOperand` across all public `gemm_interface` wrappers (`gemm_add`, `gemm_act`, `gemm_rms`, etc., not just plain `gemm()` and `EpiMod`) and supporting `C` / residual inputs with layout-owning transforms.
-   Once these land, `gemm_w4.py` shrinks to thin backwards-compatible sugar (or retires in favor of `PackedWeight` + `gemm` / `EpiMod`).
-4. **Generalize `rounding_mode` / `sr_seed` + output quantization into a per-output `StoreCodec`.**
-   Today `rounding_mode` is threaded as a kernel-global knob across 7+ host/device layers, `gemm_base.py` hardcodes `epi_loop_tensors.get("sr_seed")` right after `quant.quantize(...)`, and `epilogue/library.py` doubles `_LINEAR_D_MODS`, `_LINEAR_ACT_MODS`, and `_NORM_ACT_MODS` (`sr in (False, True)`) solely to attach `Scalar("sr_seed")`. Conceptually, stochastic rounding (`RS`), plain `RN`, and `BlockScaleFactorStore` all occupy the exact same output-encoding boundary—the output-side dual of `TransformA` / `DecodeFormat` on the input side (converting `f32` epilogue register fragments into stored bits, optionally consuming runtime params like `sr_seed`/`sfd_norm_const` and emitting side outputs like `SFD`/`SFDCol`/`amax`). Modeling them as composable per-output `StoreCodec` objects attached to `DStore` / `TileStore` would eliminate global `rounding_mode` plumbing, halve the `sr` cross-product in `library.py`, allow heterogeneous per-output rounding/quantization (and composed blockscaled + stochastic rounding), and give future output formats (delayed-scaling FP8 with fused `amax`, packed MXFP6 stores, Hadamard-rotated stores) a single extension seam.
-5. **Shape-symbolic outer `_call_cache` & eager `m_bins` on `EpiMod`.**
-   `_call_cache` currently keys on exact `tensor_key(A)` (including exact `M`), and `_DefaultGemmMod._call_cache` skips caching entirely on `varlen_m`/`varlen_k`/`gather_A`/`m_bins`; meanwhile `EpiMod.__call__` uses `m_bins` only under `torch.compile`. When `config` is explicit or selected via `m_bins`, keying the outer cache on `(dtype, ndim, majorness, alignment_class)` and computing output/sink shapes from live `(L, M, N)` would give O(1) warm cache hits across variable sequence lengths without autotune thrashing.
-6. **SM80 trace-time relabeling & unified RAM/disk JIT cache key.**
-   When `GemmSm80` is brought to parity, adopting `GemmBase.rotate_batch_last` (`b_kn`, `append_batch_if_2d`) removes the remaining `cap >= 9` host view fallbacks and `use_d_as_c`. Separately, deriving the in-memory and disk `jit_cache` keys from one canonical keyer would eliminate equal-in-RAM-but-pickles-differently (`IntEnum` vs. `int`) hazards structurally (pending a warm-path overhead measurement).
-7. **Unify `B` orientation on `EpiMod` (`__call__`/`plan` `(K, N)` vs. `.gemm` `(N, K)`).**
-   Today the public PyTorch layer (`gemm_interface.*`, `EpiMod.__call__`, `EpiMod.plan`) takes `B` as `(K, N)` / `(L, K, N)`, whereas the low-level explicit-tile layer (`quack.gemm.gemm`, `quack.gemm_symmetric.gemm_symmetric`, `EpiMod.gemm`, `tuned_mod_gemm`) defaults to CUTLASS/kernel `(N, K)` (`b_kn=False`). Putting both `__call__` (`(K, N)`) and `.gemm` (`(N, K)`) on the same `EpiMod` object is an easy footgun; once callers move explicit-tile launches onto `mod(A, B, out=..., config=...)` / `mod.plan(...)`, demoting `EpiMod.gemm` to an internal `_gemm` (or flipping it to `b_kn=True` once SM80 supports trace-time `b_kn`) removes the split convention on a single class.
+A tensor's dtype and strides cannot tell the runtime how to interpret a packed weight,
+which axis a scale covers, or which transform to apply. For example, two FP6 formats
+can both use `uint8` storage but assign different meanings to the same bits. Bundling
+the format and scales with the data also keeps them together when a weight is transposed.
 
----
+- [`BlockScaledOperand`](../quack/blockscaled/operand.py) holds quantized values, blocked
+  scales, a format, a quantization axis and an optional per-tensor scale. Both inputs must
+  be blockscaled together, with scales along K: `-1` for A and `-2` for B. For an `(N, K)`
+  quantized weight, pass `weight.mT`. The format pair selects the MMA kind. With no
+  `out` or `out_dtype`, `gemm` and `linear` return C's dtype if supplied, else bf16. NVFP4
+  per-tensor scales fold into `alpha`, not the residual or bias. In activation backward,
+  that product is the upstream gradient. Dequantize it before computing the derivative
+  or the scale gradient; the saved activation itself must not acquire those scales.
+- [`TransformedOperand`](../quack/operand_transform/host.py) binds A to a value transform
+  and its runtime operands, for example a dropout seed. The transform consumes register
+  fragments before MMA. Its operand views can depend on the chosen tile.
+- [`PackedWeight`](../quack/operand_transform/host.py) supplies B as a repacked blob, an
+  optional scale strip, a decode format and an optional logical `n_out`. The weight occupies
+  **kernel A** because that is the register-sourced slot where decoding runs. The caller
+  still passes `(activations, weight)`. The format owns this mapping; don't also set `swap_ab`.
+  The residual stays in caller coordinates: `gemm(a, weight, c=c, beta=0.5)` reads
+  C in the same orientation as D. The trace transposes both, not the caller.
 
-## 10. History
+Use `weight.k`, `weight.logical_n` and `weight.padded_n` rather than inferring matrix
+dimensions from the blob. Without `n_out`, logical N defaults to padded N. When they
+differ, eager and compiled calls can pad logical inputs (including C and bias) and slice
+newly allocated outputs back to `logical_n`. Caller-owned outputs, including `c=out`
+for in-place addition, must span `padded_n`. For prepared replay, supply
+padded C, row and tile inputs at plan time and on every run:
+replay binds pointers, it does not recreate a padded temporary. The activation, blob,
+scale strip, C and D must remain 16-byte aligned, even when rebinding a sliced tensor.
 
-The current architecture is the outcome of three consolidations over earlier generations of QuACK:
+Group scales that vary along K must be applied inside the mainloop. Per-token and
+per-channel scales are constant over the sum and can instead multiply the accumulator.
+This is why [W4A8](../quack/gemm_w4.py) uses the `scaled_mm` epilogue while W4A16 uses `linear`.
 
-- **2026-07 Layer Reorganization** (see [`AI/epilogue_transform_reorg.md`](../AI/epilogue_transform_reorg.md)): Split a monolithic `gemm_epilogue.py` and scattered host helpers into `quack/epilogue/`, `quack/operand_transform/`, and `quack/gemm_runtime/` with one-way imports, moving feature rules onto `EpiOp` (`fn_port`, `sink_alloc_shape`) and `TransformModBase`.
-- **2026-11 Identity & Transport Overhaul**: Replaced picklable reference wrappers (`GemmClassRef`, `TransformARef`), local registries, and side-channel cloudpickle payloads with `GemmMod`—digest-keyed caching, by-value `cloudpickle` transport to async-compile workers, and `DecodeFormat` instances acting directly as transform mods.
-- **2026-12 Unified GEMM Interface & Runtime**: Earlier code maintained two parallel host stacks—a legacy plain-GEMM stack (`_compile_gemm`, `_GemmPlan`, `_compile_gemm_symmetric`, `quack/gemm_iface.py` with `_GemmIfacePlan`, 12 bespoke `*_out` `torch.library.custom_op`s, and a separate `prune_invalid_gemm_configs`) alongside the generic `EpiMod` / `gemm_runtime` stack—plus 12 `_gen_epi_fn` `exec()` code-gen factories in `epilogue/library.py` and per-call host tensor views for `B`, W4 blobs, Symmetric `D.mT`, and split-K scratch. The unification retired `_compile_gemm`, `_compile_gemm_symmetric`, `gemm_iface.py`, all 12 bespoke `*_out` custom ops, and all `_gen_epi_fn` `exec()` sites; introduced default-value port markers with `_mint` compile-out, `PackedWeight` / `TransformedOperand` containers, trace-time layout lowerings, the shared `config_valid` filter, and `_DefaultGemmMod` / `_SymmetricGemmMod` adapters routing every GEMM family onto `quack/gemm_runtime/`.
+For quantized output, pass a format or its name as `out_dtype` to `gemm`. Quantization
+runs **after** the residual and bias additions, so the scale factors cover the final
+values. Scale vectors run along N by default, or along M with `out_quant_dim=-2`.
+The latter stores fp8 values in the original orientation; `out_transposed=True` instead
+computes a row-quantized transpose, which also allows FP4. To preserve the math, the
+planner transposes C and treats the N bias as a column vector of the transposed result.
+Scale buffers use contiguous `(32, 4, 4)` atoms. Ragged M needs padding between sequences;
+column scales need complete 128-row stripes.
+
+## Writing an epilogue
+
+The function specifies **the order of operations**. The ports specify **how values move**.
+For example, adding a bias before squaring and adding it afterward require the same
+loads and stores. An author can change that order with an ordinary Python expression
+without specifying a load schedule or building a separate expression tree.
+
+To store both the biased result and its square:
+
+```python
+from quack.epilogue import RowVec, gemm_epilogue
+
+@gemm_epilogue(outputs=("square",))
+def biased_square(acc, bias=RowVec()):
+    x = acc + bias if bias is not None else acc
+    return {"D": x, "square": x * x}
+
+r = biased_square(a, b, bias=bias)
+```
+
+The decorator produces an `EpiMod`. The [visitor](../quack/epilogue/visit.py) calls
+the function **at trace time**, not from Python once per GPU element. Both outputs use the
+accumulator value before conversion to their storage dtypes. In particular, `r["square"]`
+is not computed by reloading the rounded `r["D"]`.
+
+### Ports and specialization
+
+An [`EpiOp`](../quack/epilogue/ops.py) describes how a value enters or leaves the function.
+For example, `RowVec()` supplies a value indexed by N, `ColVec()` by M, and `Tile()` by
+both. Use explicit markers when a shape is ambiguous, especially when M equals N.
+The name `c` is reserved for the GEMM residual.
+
+A marker in a parameter default declares an optional input. Unlike a type annotation,
+the default is an object the decorator can inspect even with deferred annotations.
+One function can describe calls with and without bias; the author doesn't need a
+separate function for every subset of optional inputs.
+
+The cost is specialization: different active ports can require different compiled
+kernels. `EpiMod._mint` builds a class for the requested combination from the architecture
+implementation and [`ComposableEpiMixin`](../quack/epilogue/mixin.py). An absent bias
+becomes `None` at trace time, so neither the load nor the add appears in the kernel.
+Optional stores and reductions are activated by buffers or by `want_outputs` and
+`want_sinks`.
+
+For `alpha=Scalar(neutral=1.0)`, passing the Python value `1.0` eliminates the
+multiply. A GPU tensor containing `1.0` still needs a load and multiply: reading it
+to decide which kernel to launch would synchronize the host, and the same pointer
+could hold a different value on the next replay.
+
+Choose the loop mode to match the **mathematics**, not the instruction width:
+
+- `element` computes independent values. The SM100 visitor can process two independent
+  fp32 lanes as [`F2`](../quack/epilogue/math.py), so one packed instruction can do two
+  operations without reducing precision. Packing isn't always best: for a 16-bit
+  residual, `F16Lanes` preserves the original lanes so `acc + c` can lower to `FHADD`,
+  folding the conversion into the add. Scaling C by an fp32 beta needs promoted arithmetic.
+- `acc_pair` couples adjacent N columns, as in SwiGLU or RoPE. Use `unpack` and `pack`.
+  Auxiliary stores default to one value per pair; `TileStore(..., paired=True)` keeps both.
+- `packed_cd_b16x2` packs two 16-bit C/D values into each 32-bit slot, as in gated
+  activation backward. The contiguous axis of C and D carries the doubled extent.
+
+### Reductions and prepasses
+
+A thread block (CTA) usually sees only part of a row. It cannot compute the row's
+final sum by itself, but writing every element just to read it back for a reduction
+would give up much of the benefit of fusion. A **sink** lets the function return a
+contribution and the op combine it into a per-CTA partial.
+
+The op folds the fragment once to avoid counting aliased broadcast lanes twice.
+Padding needs care: a zero contribution leaves a sum unchanged but would win a maximum
+over an all-negative row. Signed maxima and log-sum-exp need bounds checks or a
+proven tile-divisibility constraint.
+
+The op can finalize internally allocated partials with `host_finalize` or, for ragged
+M, `host_finalize_varlen`. Supplying a sink buffer instead requests raw partials in
+that buffer, so a downstream operation can combine finalization with its own math.
+If the epilogue itself needs a local statistic *before* producing its outputs, use
+`prepass`. This trades a second read of the accumulator (SM90 registers or SM100 tensor
+memory) for avoiding a global intermediate. It doesn't synchronize independent CTAs.
+
+**Example: `gemm_rms(a, b, norm_weight=w)`.** The epilogue stores `x * w` where
+`x = a @ b`, and accumulates squares of **x**, not the weighted output. Each row has
+`ceil(N / tile_n)` partial sums. The wrapper returns the weighted output and
+`rsqrt(sum(partials) / N + eps)`. Eager execution uses
+[`rms_final_reduce`](../quack/rms_final_reduce.py); compiled execution exposes the sum
+and reciprocal square root to Inductor for fusion with consumers.
+
+## Choosing a configuration
+
+[`GemmConfig`](../quack/gemm_config.py) is an immutable description of tile sizes,
+cluster dimensions, scheduling, operand orientation and split factor. A larger tile
+can reuse more input data, but it also needs more accumulator storage and leaves
+fewer independent tiles to schedule. Which effect dominates depends on the shape
+and the GPU. Repeated shapes can amortize a search; one-off calls often cannot.
+
+| Request | Selection |
+|---|---|
+| `config=cfg` | Validate the requested config; do not benchmark. |
+| `tuned=False` or `plan` without a config | Choose a legal heuristic candidate. |
+| `tuned=True` (default) without a config | Reuse a cached decision or benchmark legal candidates. |
+
+[`config_valid`](../quack/gemm_runtime/autotune.py) combines hardware constraints with
+those of the active ports, transforms and layouts. Explicit, heuristic and tuned calls
+share this check so that a winning configuration can also be pinned and replayed.
+For example, nonpersistent grids require `pingpong=False` and are unavailable on
+SM100/110. A two-CTA MMA on SM100/110 splits the M tile across two blocks. With
+`M=512` and `tile_m=256`, a reduction over M needs four partials per column, not
+two: each block covers 128 rows. Use `cta_tile_shape_m` for partials, bounds checks
+and scratch offsets.
+
+The heuristic can consult nvMatmulHeuristics for plain dense GEMM. For small M on
+SM100/110, exchanging A and B can cover more of the machine. A candidate still has to
+pass the same checks: a gather on A, a reduction sink or a quantized output can rule
+out the swap. Packed formats supply their own tile preferences through
+[`TransformModBase.default_config`](../quack/operand_transform/mod.py).
+
+The [autotuner](autotune_design.md) measures on private inputs that preserve views and
+aliasing. Otherwise tuning `c=d, out=d` would accumulate once per trial. It rotates
+buffer sets to limit L2 reuse, falls back to one private set under memory pressure,
+and uses a heuristic if even that set cannot be allocated. For reductions, it can
+allocate enough scratch for the candidate set and slice it to each trial's tile shape.
+
+### Split-K
+
+When there are too few output tiles to occupy the GPU, several CTAs can work on
+different parts of K. An explicit integer overrides the config's factor; `split_k=1`
+forbids splitting. `split_k=None` honors a pinned config, including on ragged inputs.
+Only when neither is specified may the selector choose a split. The set of splits
+worth benchmarking can be smaller than the set a caller can request.
+The epilogue runs **once on the completed fp32 sum**, so a residual or bias is not
+added once per split.
+
+| `SplitKMode` | Who completes the sum | Trade-off |
+|---|---|---|
+| `SERIAL` | Final split, in split order | Deterministic; splits may wait for one another. |
+| `PARALLEL` | Last arrival, in arrival order | Avoids ordered waits; results can vary between runs. |
+| `SEPARATE` | A [reduction kernel](../quack/split_k_reduce.py) | Deterministic; needs a workspace slice per split and another launch. |
+
+In-kernel splits require D and exclude gather, AllGather and stochastic rounding.
+`gemm_act`, `gemm_norm_act`, `gemm_dact` and `gemm_rms` accept `SERIAL` and `PARALLEL`
+with an explicit split factor. For the forward activation wrappers, D is the saved
+preactivation: request `store_preact=True` or supply `preact_out` when splitting.
+`SEPARATE` is specific to the linear epilogue and excludes transforms, blockscaled
+inputs and ragged M. Its reducer must implement the epilogue itself, so it shares
+[`linear_value`](../quack/gemm_default_epi.py) with the generated linear visitor. It
+cannot run an arbitrary decorated function. Quantized D does not support splitting.
+
+```python
+split_plan = linear.plan(a, b, out={"D": d}, config=cfg, split_k=2)
+buffers = split_plan.alloc_split_k_buffers(d)
+split_plan.run(a, b, out={"D": d}, split_k_buffers=buffers)
+```
+
+For `SERIAL` and `PARALLEL`, omit `split_k_buffers` to allocate per launch.
+When reusing buffers, `SERIAL` resets the semaphore; `PARALLEL` also requires
+`buffers[1].zero_()` before reuse. Pass `cu_seqlens_m` to allocation as well as replay
+for ragged M. Use the plan's allocator: the kernel interprets extra workspace rows as
+a request for separate partial slices, not just unused capacity.
+
+## Plan reuse and compilation
+
+A single tuning search may compile many kernels, but a repeated call needs only the
+winner. A cache keyed by tile would still require the caller to choose a tile on
+every invocation. A cache keyed only by the public call couldn't distinguish the
+candidates being benchmarked. The runtime keeps these decisions separate:
+
+| Lookup | Reused result |
+|---|---|
+| `EpiMod._call_cache` | Winning plan, allocation recipes and sink shapes for an eager call. |
+| `EpiMod._plan_cache` | `GemmEpiPlan` for one specific configuration and operand layout. |
+| [`_compile_gemm_epi`](../quack/gemm_runtime/host.py) | Compiled kernel for a specialization, often shared across problem sizes. |
+
+A cache hit skips checks, so include every decision that depends on metadata in the key.
+Examples include active ports, scalar modes, C/D aliasing, strides, gather length and
+config **values**. Cache allocation recipes rather than sample tensors or views:
+a view would still point at the previous call's storage. Check pointer-dependent
+conditions such as packed-weight alignment when rebinding. Prepared calls and unpinned
+tuned calls with explicit `m_bins` bypass the eager result cache.
+
+### Program identity
+
+An epilogue or transform is a [`GemmMod`](../quack/gemm_runtime/identity.py). Its
+`semantic_digest` identifies the program, not a launch. Two closures with identical
+source but different captured constants can generate different kernels. The digest
+accounts for function definitions, defaults, captures and op configuration. Treat these
+as immutable after construction; pass changing values as runtime operands.
+
+The [JIT cache](compilation_design.md) needs a stable identity. An async compiler worker
+also needs executable code, so it receives the mod by value without process-local caches
+and builds its own kernel class. A compiled PyTorch graph instead carries a digest and,
+when available, a module locator. Define reusable mods at module scope so a fresh process
+can import them. Keep host wrappers above the runtime and kernel modules in the import
+graph so that workers can load a specialization without importing its callers.
+
+### `torch.compile`
+
+A user can define an arbitrary number of epilogues. Registering a PyTorch operator
+for each one would tie a saved graph to the set of Python functions registered in
+the tracing process. Instead the [compiler bridge](../quack/gemm_runtime/torch_op.py)
+uses a small set of operators with a common representation: a program digest, tensor
+slots, runtime scalars and static metadata.
+
+**Mutation must be visible to PyTorch.** When all results are new,
+`quack::gemm_epi_f` returns fresh tensors so Inductor can manage their lifetimes.
+When the caller supplies writable buffers, `quack::gemm_epi` declares those writes,
+including raw partials and scale-factor stores. Otherwise the compiler could move a
+read ahead of the GEMM that produces its value. Eligible elementwise calls use
+`quack::gemm_epi_n` for [native dispatch](dispatch_design.md), avoiding Python on
+the warm launch path.
+
+**The graph needs output shapes, not necessarily a tile choice.** For a dense product,
+D is `(M, N)` regardless of the tile, so dispatch can wait for runtime layouts. For
+`gemm_rms`, the graph must allocate `ceil(N / tile_n)` partials per row. The bridge
+therefore resolves an unpinned config during tracing when sinks are active.
+
+For dynamic M, `m_bins` lets similar sizes reuse a tuning decision instead of searching
+for every sequence length. On the non-native path explicit bins can pin a tuned decision
+during tracing. Buckets share a **choice of tile**, not output extents. The tuner can
+change a synthetic tensor's logical size, but must preserve its contiguous axis and
+align the physical pitch. It must also preserve the meaning of each operand. A rotary
+table spans a head, not a row of D; a square bucket can turn a row vector into an
+ambiguous input. When synthetic inputs cannot represent the call faithfully, the
+planner chooses a legal tile using the real operand metadata. Caller-provided reduction
+storage is sliced to that tile's actual partial count, just as in an ordinary trial.
+
+The GEMM custom ops do not define backward formulas. Training layers such as
+[`quack.linear`](../quack/linear.py) compose forward and backward GEMMs explicitly.
+
+## Where to extend the implementation
+
+| Requirement | Start here |
+|---|---|
+| New math over existing inputs or outputs | Define a decorated function; see [library examples](../quack/epilogue/library.py). |
+| New load, store or reduction | Implement an [`EpiOp`](../quack/epilogue/ops.py) with device resource hooks, host argument handling and a cache key. |
+| Change A before MMA | Use [`@a_transform`](../quack/operand_transform/frontend.py) for values or a [decode format](../quack/operand_transform/formats/) for packed storage. |
+| New layout or tile constraint | Define logical and physical shapes in [geometry](../quack/gemm_runtime/geometry.py) or the owning store. Put joint config constraints in [autotune](../quack/gemm_runtime/autotune.py). |
+| Different tile traversal or synchronization | Use a kernel mixin or scheduler. [Symmetric GEMM](../quack/gemm_symmetric.py) visits a triangle and mirrors off-diagonal tiles. |
+
+[AllGather GEMM](../quack/distributed/all_gather_gemm.py) illustrates the boundary:
+arrival flags gate a tile's first load, not its arithmetic. Supply live `ag_args` and
+an explicit config in eager execution or prepared replay. Each arrival chunk must
+contain whole scheduler clusters: a cluster that straddled two chunks could start
+after only one arrived. Tuning must not replay a live collective because the other
+ranks aren't participating in the tuner's trial sequence.
+
+For a new feature, test numerical results against an fp32 reference on the cold path,
+a warm call with different data, and prepared replay. Exercise compiled execution when
+supported. If a new choice changes generated code, compare instruction mix, registers
+and device time separately from Python enqueue cost.
+
+## Performance evidence
+
+These measurements illustrate specific trade-offs, not universal speedups.
+
+### Host time per launch
+
+Both rows below use preallocated outputs. The CPU was pinned and the GPU stream had
+a backlog so the measurement captured host enqueue time rather than waiting for GPU
+completion. These are measurements at `c095714`, not current performance guarantees.
+
+| Call | H100 | B300 | RTX 5090 |
+|---|---:|---:|---:|
+| Warm `EpiMod.__call__(out=...)` | 9.56 µs | 10.65 µs | 15.26 µs |
+| Prepared `EpiPlan.run(...)` | 4.75 µs | 6.19 µs | 7.17 µs |
+
+The difference is roughly 4–8 µs per submission, **even though the eager lookup hits**.
+That is the reason to expose a plan rather than relying exclusively on an internal cache.
+
+### Kernel and wrapper comparisons
+
+- **Packed arithmetic.** With bf16 inputs on B200, a static 128×256 tile and a 1×1
+  cluster, `acc + c` emitted 256 `FHADD` instructions in both the generated and
+  handwritten implementations. For `1.25 * acc + 0.5 * c + bias` the generated
+  visitor used 150 registers per thread versus 138, with 2,336 versus 2,344 SASS
+  instructions. The outputs matched bitwise. Across four tile shapes at
+  `(M, N) = (2048, 3072)` and `K = 512, 4096`, interleaved median device-time ratios
+  were 0.998–1.010. Register count alone did not predict a slowdown.
+- **Prepared replay.** For H100 W4A16 with prepacked `qtip2s` weights, preallocated
+  output, `M = 1` and `N = K = 1024`, a pinned CPU measured about 9 µs per prepared
+  launch versus 17.8 µs through the warm wrapper. A specialized wrapper measured
+  14.1 µs. When Python enqueue time dominates and metadata is stable, prefer replay.
+
+The codegen comparison used `5b17e32c`, `(M, N, K) = (384, 640, 512)` and fp32 bias.
+The W4 comparison uses the specialized wrapper from that commit as its baseline.
+The host timings measure submission, not GPU execution.

@@ -28,7 +28,7 @@ constraints anchor the rationale where noted.
 | # | Decision |
 |---|---|
 | D1 | **The container is a non-differentiable plain object** - a frozen dataclass, not a `torch.Tensor` subclass, so it structurally cannot enter autograd. Training on quantized operands is out of scope by design: a forward-quantized operand is scaled along the wrong axis for both backward GEMMs (dgrad contracts N, wgrad contracts M; scales block along K), and the square-weight case (K==N) fails *silently*. Any training story is hp master weights + per-GEMM requantization, layered above this container. |
-| D2 | **`shape`/`dtype` report the logical hp view** (unpacked shape, `orig_dtype`, default bf16) as honest computed properties. Storage truth lives in `qdata`/`scale`. The container is unpacked at the top of each public entry point (where `_unpack_operand` sits); **nothing below that line ever sees it** - custom ops, autotuner, `jit_cache`, TVM-FFI all see flat plain tensors. |
+| D2 | **`shape`/`dtype` report the logical hp view** (unpacked shape, `orig_dtype`, default bf16) as honest computed properties. Storage truth lives in `qdata`/`scale`. The frontend unpacks the container before custom ops, tuning, compilation and TVM-FFI. |
 | D3 | **Transpose = qdata stride-swap view; scale untouched.** The blocked `(rm, rk, 32, 4, 4)` scale atom is not view-transposable; scale is defined as "always blocked along K in either orientation". Preserves the load-bearing `weight.T` / `qw.mT` idiom. qdata<->scale shape coupling is validated at gemm dispatch time (`validate_blockscaled_sf`), NOT at construction - varlen padded scale buffers must stay constructible. |
 | D4 | **Format = frozen dataclass descriptor** (`BlockScaledFormat`), not an enum: storage dtype, elem bits, packing, scale dtype, sf_vec_size, k-alignment are *data per format*. New formats are data, not code. Registry + singletons; legacy string names (`"mxfp8"`) coerce. The original positional `elems_per_container` field remains in place for source/pickle compatibility; `storage_layout` versions layouts that it cannot express (packed fp6). |
 | D5 | **Format crosses the custom-op boundary explicitly** as a scalar `bs_format: str` op-schema arg. Formats are never derived from tensor dtypes (no `SF_DTYPE_TO_VEC_SIZE` table, no fp4 `A.dtype` logical-K special case, no `gemm_blockscaled_ref` sf-vec ternary); `_sf_decode` is format-driven - this kills the "uint8 scale view decoded as e8m0 => NVFP4 silently runs as vec-32 MXFP8" trap. There is NO dtype->format inference site anywhere (the tuple path's `_legacy_format_from_dtypes`, the last one, was deleted with tuple support - D10). |
@@ -178,33 +178,14 @@ element-class + recipe gates in `mma_kind_for_pair`) are already in place.
 
 ## 4. GEMM interface integration (`quack/gemm_interface.py`)
 
-- `_unpack_operand(X)` -> `_Operand(data, sf, fmt, pts, quant_dim)` NamedTuple; accepts
-  `BlockScaledOperand | Tensor`. A tuple/list raises `TypeError` pointing at
-  `BlockScaledOperand.from_parts` (tuple support and its
-  `_legacy_format_from_dtypes` dtype-inference site are gone - D10).
-- Blockscaled-capable entry points (`gemm`, `gemm_add`, `gemm_add_inplace`, `gemm_act`,
-  `gemm_gated`): pair-legality check via `mma_kind_for_pair` (D11); scale atoms were
-  already validated at construction (every blockscaled operand is a container), so the
-  unwrap site only applies `_sf_encode`; pts folding into alpha (D8).
-- Both operands must be blockscaled or neither: there is no mixed hp x quantized GEMM
-  kernel, so one-sided scale factors are rejected.
-- Custom ops `quack::gemm_out`, `gemm_add_out`, `gemm_add_inplace`, `gemm_act_out`,
-  `gemm_gated_out` carry `bs_format_a` / `bs_format_b` (`Optional[str]`; string args
-  need no fake-side changes; fakes stay no-ops - D11: A and B formats are
-  independent). Op bodies resolve both descriptors; `_sf_decode(SF, fmt)` is
-  format-driven per operand.
-- The `gemm_add` add-to-output path passes flat, already-unpacked parts instead of
-  rebuilding operand containers.
-- `gemm_blockscaled_ref`: accepts containers; `sf_vec = fmt.sf_vec_size`; applies
-  `pts_A * pts_B`.
-- Rejection guards (`TypeError`) at `gemm_dact`, `gemm_symmetric`, `gemm_rms`,
-  `gemm_norm_act`.
+See the [GEMM interface guide](../docs/gemm_interface_design.md#operand-containers).
+Plain and fused GEMMs pass the original containers to the epilogue mod. Its frontend
+checks both quantization axes and the format pair, and folds per-tensor scales into
+the accumulator scale. Symmetric GEMM also requires matching formats. The compiled
+ops carry flat tensors plus the two format names, not container objects.
 
-## 5. Kernel-path plumbing (`gemm.py`, `gemm_epilogue.py`, `gemm_tvm_ffi_utils.py`)
+## 5. Kernel-path plumbing (`gemm_runtime/host.py`, `gemm_tvm_ffi_utils.py`)
 
-- `quack.gemm.gemm` and `quack.gemm_act.gemm_act` take `bs_format_a`/`bs_format_b`,
-  **both required** when SFA is passed - the kernel-level API carries formats
-  explicitly, same as the custom ops.
 - `validate_blockscaled_sf(A, B, SFA, SFB, ..., fmt_a=, fmt_b=)`: per-operand vec
   size / scale dtype / qdata dtype from the descriptors; logical K via each format's
   `logical_k(storage_k)` mapping with an A<->B cross-check (no fp4 dtype special

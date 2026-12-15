@@ -18,16 +18,21 @@ Already packed checkpoints need no changes. If you saved byte-per-element operan
 use `operand.to_packed()` in 0.6.5 and re-save before upgrading. Renaming the format
 does not repack the data.
 
-### GEMM interface (work in progress)
+### GEMM interface
 
 - `quack.gemm_interface.gemm` now takes only `A` and `B` positionally. Replace
   `gemm(A, B, D)` with `gemm(A, B, out=D)`. Use `c=C` for a residual input:
   `gemm(A, B, c=C, out=D, beta=beta)` writes `A @ B + beta * C` to `D`.
+- Pass optional bias and scales by keyword in `gemm_add` and `gemm_add_inplace`.
+  Batched GEMM and ragged-M GEMM require an explicit batch axis on B, even for
+  one batch or sequence. Use `B.unsqueeze(0)` for a single matrix.
 - Plain GEMM and fused epilogues share configuration, tuning, and prepared launches.
   Pass `config=GemmConfig(...)` to pin a schedule, or prepare a reusable plan with
   `linear.plan(...)` and call `plan.run(...)` with new buffers of the same layout.
 - The old explicit-tile signature in `quack.gemm.gemm` emits a `FutureWarning`
   and will be removed after two releases. For weights stored as `(N, K)`, pass
   `B.mT` to the new interface, which expects `(K, N)`.
+- `gemm` accepts residuals with packed weights and quantized outputs. Fused activation,
+  backward and RMS wrappers support in-kernel split-K when the main output is stored.
 
 See the [GEMM interface guide](docs/gemm_interface_design.md) for examples.
