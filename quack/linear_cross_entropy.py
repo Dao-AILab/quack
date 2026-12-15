@@ -21,7 +21,8 @@ from quack.epilogue.ops import ColVecLoad
 from quack.gemm_interface import gemm, gemm_add, gemm_add_inplace
 from quack.linear import linear_fwd_convert_type
 from quack.operand_transform import a_transform
-from quack.operand_transform.host import transform_a_operand
+from quack.operand_transform.host import TransformedOperand
+from quack.gemm_config import GemmConfig
 
 
 def linear_cross_entropy_func(
@@ -611,6 +612,31 @@ def scaled_exp_linear_cross_entropy_fwd(
     epi = scaled_exp_nontarget_epi if V % tile_n1 else scaled_exp_nontarget_full_epi
     g1_pingpong = tile_n1 <= 208  # pingpong hides the two-phase epilogue
     tile_n2 = 192 if d % 192 == 0 else 256  # dx/dw strip GEMM tile_N over d
+    forward_cfg = GemmConfig(
+        tile_m=128,
+        tile_n=tile_n1,
+        cluster_m=cluster_size,
+        pingpong=g1_pingpong,
+        is_dynamic_persistent=sm120,
+    )
+    dx_cfg = GemmConfig(
+        tile_m=128,
+        tile_n=tile_n2,
+        tile_k=64,
+        cluster_m=cluster_size,
+        pingpong=False,
+        is_dynamic_persistent=False,
+    )
+    dw_cfg = GemmConfig(
+        tile_m=128,
+        tile_n=tile_n2,
+        tile_k=64,
+        cluster_m=1,
+        cluster_n=cluster_size,
+        pingpong=False,
+        is_dynamic_persistent=False,
+    )
+    weight_t = weight.mT
     for i in range(num_chunks):
         start = i * chunk_size
         last = i == num_chunks - 1
@@ -626,23 +652,16 @@ def scaled_exp_linear_cross_entropy_fwd(
         sum_exp_c, kk_c, zy_c, v_c = sum_exp[:n_rows], kk[:n_rows], zy[:n_rows], v_row[:n_rows]
         strip_c = strip_last if last else strip
         xs_c = xs[:n_rows] if need_dw else None
-        epi.gemm(
+        epi(
             x_c,
-            weight,
-            mE,
-            epi_args=dict(
-                max_log2=tile_n1,
-                sum_exp=sum_exp_c,
-                max_log2_out=kk_c,
-                target=target_c,
-                target_logit=zy_c,
-            ),
-            tile_M=128,
-            tile_N=tile_n1,
-            cluster_M=cluster_size,
-            cluster_N=1,
-            pingpong=g1_pingpong,
-            is_dynamic_persistent=sm120,
+            weight_t,
+            out={"D": mE},
+            config=forward_cfg,
+            max_log2=tile_n1,
+            sum_exp=sum_exp_c,
+            max_log2_out=kk_c,
+            target=target_c,
+            target_logit=zy_c,
         )
         lce_glue(
             kk_c,
@@ -661,35 +680,21 @@ def scaled_exp_linear_cross_entropy_fwd(
             loss_weight=loss_weight_c,
         )
         if need_dx:
-            bundle = transform_a_operand(_lce_dx_scale, mE, {"u": strip_c}, 128, 64)
-            _lce_vscale_epi.gemm(
-                bundle,
-                weight.mT,
-                dx[start : start + n_rows],
-                epi_args=dict(v=v_c.unsqueeze(0)),
-                transform_a=_lce_dx_scale,
-                tile_M=128,
-                tile_N=tile_n2,
-                tile_K=64,
-                cluster_M=cluster_size,
-                cluster_N=1,
+            _lce_vscale_epi(
+                TransformedOperand(mE, _lce_dx_scale, u=strip_c),
+                weight,
+                out={"D": dx[start : start + n_rows]},
+                config=dx_cfg,
+                v=v_c.unsqueeze(0),
             )
         if need_dw:
-            bundle = transform_a_operand(_lce_dw_scale, mE.t(), {"u": strip_c}, 128, 64)
-            # chunk 0 stores dw; later chunks accumulate through the TMA
-            # reduce-add D atom (no C load — half the accumulate traffic)
-            identity_epi.gemm(
-                bundle,
-                xs_c.mT,
-                dw,
-                epi_args={},
-                transform_a=_lce_dw_scale,
+            # First chunk stores dw; later chunks accumulate via TMA reduce-add.
+            identity_epi(
+                TransformedOperand(mE.t(), _lce_dw_scale, u=strip_c),
+                xs_c,
+                out={"D": dw},
+                config=dw_cfg,
                 add_to_output=i > 0,
-                tile_M=128,
-                tile_N=tile_n2,
-                tile_K=64,
-                cluster_M=1,
-                cluster_N=cluster_size,
             )
     return loss, dx, dw
 
@@ -709,7 +714,7 @@ def _lce_scaled_exp_fwd_op(
 ) -> list[Tensor]:
     """The whole chunked scaled-exp forward as ONE custom op, so torch.compile
     records a single graph node instead of tracing the host chunk loop
-    (mod.gemm plan machinery, jit-cache probes, Triton launches). Returns
+    (mod._gemm plan machinery, jit-cache probes, Triton launches). Returns
     [loss(M_pad,)] + [dx] if need_dx + [dw] if need_dw (see the fake)."""
     from quack.cache.async_compile import wait_pool
 
