@@ -192,7 +192,7 @@ def test_linear_stats_epi_optional_and_residual(has_c, want_sinks):
     B = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.1
     C = torch.randn(m, n, dtype=torch.bfloat16, device="cuda") * 0.2 if has_c else None
 
-    res = linear_stats_epi(A, B.mT, C=C, want_sinks=want_sinks, tuned=False)
+    res = linear_stats_epi(A, B.mT, c=C, want_sinks=want_sinks, tuned=False)
     ref = _ref_gemm(A, B) + (C.float() if has_c else 0.0)
     torch.testing.assert_close(res["D"].float(), ref, atol=2e-2, rtol=2e-2)
 
@@ -254,7 +254,7 @@ def test_dswiglu_stats_epi(m, n, k):
     B = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.1
     C = torch.randn(m, 2 * n, dtype=torch.bfloat16, device="cuda") * 0.5
 
-    res = dswiglu_stats_epi(A, B.mT, C=C, want_sinks=("sqsum", "amax"), tuned=False)
+    res = dswiglu_stats_epi(A, B.mT, c=C, want_sinks=("sqsum", "amax"), tuned=False)
 
     dout = _ref_gemm(A, B)
     x = C[:, 0::2].float().detach().requires_grad_(True)
@@ -474,7 +474,7 @@ def test_scalar_reduce_packed_max_no_oob():
     B = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.1
     C = torch.randn(m, 2 * n, dtype=torch.bfloat16, device="cuda") * 0.5
 
-    res = _scalar_packed_max_no_oob_epi(A, B.mT, C=C, tuned=False)
+    res = _scalar_packed_max_no_oob_epi(A, B.mT, c=C, tuned=False)
     acc_ref = _ref_gemm(A, B)
     d_ref = torch.stack([C[:, 0::2].float() + acc_ref, C[:, 1::2].float() - acc_ref], dim=-1)
     torch.testing.assert_close(res["p_max"], d_ref.amax(), atol=2e-2, rtol=1e-2)
@@ -707,6 +707,27 @@ def test_scalar_reduce_atomic_max(batched, negative_only):
         res_nan = _atomic_max_epi(A_nan, B.mT, tuned=False)
         assert torch.isnan(res_nan["amax"][0]).item()
         assert torch.isnan(res_nan["smax"][0]).item()
+
+
+def test_prepared_atomic_sink_ownership():
+    """Plan scratch starts fresh; explicit buffers accumulate across launches."""
+    a = torch.ones(128, 128, device="cuda", dtype=torch.bfloat16)
+    b = torch.ones_like(a)
+    out = {"D": torch.empty_like(a)}
+    plan = _atomic_max_epi.plan(a, b, out=out)
+    for x in (a, -a * 0.5):
+        plan.run(x, b, out=out)
+        ref = x.float() @ b.float()
+        torch.testing.assert_close(plan.scratch["amax"][0], ref.abs().amax())
+        torch.testing.assert_close(plan.scratch["smax"][0], ref.amax())
+
+    buf = torch.zeros(1, device=a.device)
+    plan = _atomic_max_epi.plan(a, b, out=out, amax=buf)
+    with pytest.raises(ValueError, match="amax"):
+        plan.run(a, b, out=out)
+    plan.run(a, b, out=out, amax=buf)
+    plan.run(-a * 0.5, b, out=out, amax=buf)
+    torch.testing.assert_close(buf[0], (a.float() @ b.float()).amax())
 
 
 def test_scalar_reduce_atomic_varlen_and_compile():

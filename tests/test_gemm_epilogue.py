@@ -62,7 +62,7 @@ from quack.epilogue.library import (
     dswiglu_norm_mod,
     dswiglu_oai_moe_mod,
     make_dgated_moe_mod,
-    linear_epi,
+    linear,
     lse_partial_epi,
     norm_gelu,
     norm_swiglu_mod,
@@ -710,43 +710,24 @@ def test_epi_mode_validates_shapes_without_inference():
     D = torch.empty((1, 8, 16), device="cuda", dtype=torch.bfloat16)
     half_aux = torch.empty((1, 8, 8), device="cuda", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="must have shape"):
-        relu_mod.gemm(
-            A,
-            B,
-            D,
-            epi_args=dict(postact=half_aux),
-            tile_M=8,
-            tile_N=8,
-            cluster_M=1,
-            cluster_N=1,
-        )
+        relu_mod(A, B.mT, out={"D": D, "postact": half_aux}, config=_tile(tile_m=8, tile_n=8))
 
     B_odd = torch.empty((1, 15, 8), device="cuda", dtype=torch.bfloat16)
     odd_aux = torch.empty((1, 8, 7), device="cuda", dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="even GEMM N"):
-        swiglu_mod.gemm(
-            A,
-            B_odd,
-            None,
-            epi_args=dict(postact=odd_aux),
-            tile_M=8,
-            tile_N=8,
-            cluster_M=1,
-            cluster_N=1,
+        swiglu_mod(
+            A, B_odd.mT, out={"postact": odd_aux}, config=_tile(tile_m=8, tile_n=8), store_d=False
         )
 
     semaphore = torch.zeros(1, device="cuda", dtype=torch.int32)
     with pytest.raises(ValueError, match="requires is_dynamic_persistent"):
-        relu_mod.gemm(
+        relu_mod._gemm(
             A,
-            B,
+            B.mT,
             D,
-            epi_args=dict(postact=torch.empty_like(D)),
-            tile_M=8,
-            tile_N=8,
-            cluster_M=1,
-            cluster_N=1,
+            config=_tile(tile_m=8, tile_n=8),
             tile_count_semaphore=semaphore,
+            epi_args={"postact": torch.empty_like(D)},
         )
 
 
@@ -808,7 +789,7 @@ def async_probe_epi(acc, alpha):
 
 
 def test_epi_mod_compile_key_has_one_spelling(monkeypatch):
-    """``rounding_mode`` reaches EpiMod.gemm as the enum from eager callers
+    """``rounding_mode`` reaches EpiMod._gemm as the enum from eager callers
     and as a plain int from the torch custom op: one kernel, so one disk key
     (the same check as test_gemm_compile_key_has_one_spelling, for the
     epilogue compile path)."""
@@ -831,17 +812,15 @@ def test_epi_mod_compile_key_has_one_spelling(monkeypatch):
     D = torch.empty(1, 256, 256, device="cuda", dtype=torch.bfloat16)
     for mode in (RoundingMode.RN, 0):
         monkeypatch.setattr(async_probe_epi, "_plan_cache", {})
+        monkeypatch.setattr(async_probe_epi, "_call_cache", {})
         with pytest.raises(_Seen):
-            async_probe_epi.gemm(
+            async_probe_epi(
                 A,
-                B,
-                D,
-                epi_args=dict(alpha=2.0),
-                tile_M=128,
-                tile_N=128,
-                cluster_M=1,
-                cluster_N=1,
+                B.mT,
+                out={"D": D},
+                config=_tile(tile_m=128, tile_n=128),
                 rounding_mode=mode,
+                alpha=2.0,
             )
     assert keys[0] == keys[1]
 
@@ -995,7 +974,7 @@ def test_epi_mod_add_to_output():
     C = torch.zeros((m, n), device=device, dtype=torch.float32)
     with pytest.raises(ValueError, match="no C operand"):
         _ident_ao(
-            A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=256), add_to_output=True, C=C
+            A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=256), add_to_output=True, c=C
         )
     # eager __call__ surface: accumulator must be caller-provided
     D2 = D0.clone()
@@ -1015,7 +994,7 @@ def test_epi_mod_scalar_and_c(alpha):
     C = torch.randn((l, m, n), device=device, dtype=torch.bfloat16)
     D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
 
-    scaled_residual(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=192), alpha=alpha, C=C)
+    scaled_residual(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=192), alpha=alpha, c=C)
 
     ref = alpha * torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + C.float()
     _rel_check(D, ref, "D")
@@ -1034,16 +1013,16 @@ def test_epi_mod_linear():
     bias_n = torch.randn((l, n), device=device, dtype=torch.float32)
     bias_m = torch.randn((l, m), device=device, dtype=torch.float32)
 
-    linear_epi.gemm(
+    linear(
         A,
-        B,
-        D,
-        C,
-        epi_args=dict(alpha=alpha, beta=beta, bias_n=bias_n, bias_m=bias_m),
-        tile_M=128,
-        tile_N=192,
-        cluster_M=1,
-        cluster_N=1,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=128, tile_n=192),
+        alpha=alpha,
+        beta=beta,
+        bias=bias_n,
+        col_bias=bias_m,
+        c=C,
     )
 
     ref = alpha * torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + beta * C.float()
@@ -1084,7 +1063,7 @@ def test_epi_mod_dact():
         W.mT,
         out={"D": dx, "postact": postact},
         config=_tile(tile_m=128, tile_n=256, cluster_m=_CLUSTER_M),
-        C=preact,
+        c=preact,
     )
 
     x = preact.float()
@@ -1102,7 +1081,7 @@ def test_epi_mod_dact():
         W.mT,
         out={"D": dx2, "mAuxOut": postact2},
         config=_tile(tile_m=128, tile_n=256, cluster_m=_CLUSTER_M),
-        C=preact,
+        c=preact,
     )
     _rel_check(dx, dx2.float(), "dx vs handwritten", tol=1e-3)
     _rel_check(postact, postact2.float(), "postact vs handwritten", tol=1e-3)
@@ -1133,7 +1112,7 @@ def test_epi_mod_dgelu_dbias(m):
         out={"D": dx, "postact": postact},
         config=_tile(tile_m=tile_M, tile_n=tile_N, cluster_m=cluster_M),
         dbias=dbias,
-        C=preact,
+        c=preact,
     )
 
     x = preact.float()
@@ -1334,7 +1313,7 @@ def test_epi_mod_dgated():
         W.mT,
         out={"D": out_mod, "postact": postact},
         config=_tile(tile_m=128, tile_n=256),
-        C=preact,
+        c=preact,
     )
 
     dout = torch.einsum("lmk,lnk->lmn", dout_in.float(), W.float())
@@ -1351,7 +1330,7 @@ def test_epi_mod_dgated():
         W.mT,
         out={"D": out_hand, "mAuxOut": postact_hand},
         config=_tile(tile_m=128, tile_n=256),
-        C=preact,
+        c=preact,
     )
     _rel_check(out_mod.float(), out_hand.float(), "D vs handwritten", tol=1e-3)
     _rel_check(postact, postact_hand.float(), "postact vs handwritten", tol=1e-3)
@@ -1380,7 +1359,7 @@ def test_epi_mod_dgated_norm_reduce(tile_N):
         config=_tile(tile_m=tile_M, tile_n=tile_N),
         rstd=rstd,
         dsum=dsum,
-        C=preact,
+        c=preact,
     )
 
     dout = torch.einsum("lmk,lnk->lmn", dout_in.float(), W.float())
@@ -1405,7 +1384,7 @@ def test_epi_mod_dgated_norm_reduce(tile_N):
         config=_tile(tile_m=tile_M, tile_n=tile_N),
         mColVecBroadcast=rstd,
         mColVecReduce=dsum_hand,
-        C=preact,
+        c=preact,
     )
     _rel_check(out_mod.float(), out_hand.float(), "D vs handwritten", tol=1e-3)
     _rel_check(postact, postact_hand.float(), "postact vs handwritten", tol=1e-3)
@@ -1483,7 +1462,7 @@ def test_epi_mod_dgated_moe(tile_N, activation):
         dscore=dscore,
         dbias_g=dbias_g,
         dbias_u=dbias_u,
-        C=preact,
+        c=preact,
     )
 
     dout = torch.einsum("lmk,lnk->lmn", dout_in.float(), W.float())
@@ -1526,7 +1505,7 @@ def test_epi_mod_dswiglu_dpreact():
         out={"D": out_mod, "postact": postact},
         config=_tile(tile_m=tile_M, tile_n=tile_N),
         dsum=dsum,
-        C=preact,
+        c=preact,
     )
 
     dout = torch.einsum("lmk,lnk->lmn", dout_in.float(), W.float())
@@ -1704,17 +1683,15 @@ def test_epi_mod_max_reduce_ragged_oob():
     A, B, D, x = make(m, n)
     n_tiles = (n + tile_N - 1) // tile_N
     s = torch.empty((l, m, n_tiles), device=device, dtype=torch.float32)
-    _cache_max_mod.gemm(
-        A, B, D, epi_args=dict(stat=s), tile_M=128, tile_N=tile_N, cluster_M=1, cluster_N=1
-    )
+    _cache_max_mod(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=tile_N), stat=s)
     xp = torch.nn.functional.pad(x, (0, n_tiles * tile_N - n), value=-math.inf)
     ref = xp.unflatten(-1, (n_tiles, tile_N)).amax(dim=-1)
     assert (ref < 0).all()  # the mask, not the data, keeps the ragged partial negative
     _rel_check(D, x, "D")
     _rel_check(s, ref, "colvec ragged max", tol=1e-3)
     with pytest.raises(ValueError, match="check_oob"):
-        _rawmax_col_nooob_mod.gemm(
-            A, B, D, epi_args=dict(stat=s), tile_M=128, tile_N=tile_N, cluster_M=1, cluster_N=1
+        _rawmax_col_nooob_mod._gemm(
+            A, B.mT, D, config=_tile(tile_m=128, tile_n=tile_N), epi_args={"stat": s}
         )
 
     # --- rowvec (reduce along M), ragged last M tile ---
@@ -1722,26 +1699,22 @@ def test_epi_mod_max_reduce_ragged_oob():
     A, B, D, x = make(m, n)
     m_tiles = (m + tile_M - 1) // tile_M
     s = torch.empty((l, m_tiles, n), device=device, dtype=torch.float32)
-    _rawmax_row_mod.gemm(
-        A, B, D, epi_args=dict(stat=s), tile_M=tile_M, tile_N=tile_N, cluster_M=1, cluster_N=1
-    )
+    _rawmax_row_mod(A, B.mT, out={"D": D}, config=_tile(tile_m=tile_M, tile_n=tile_N), stat=s)
     xp = torch.nn.functional.pad(x, (0, 0, 0, m_tiles * tile_M - m), value=-math.inf)
     ref = xp.unflatten(1, (m_tiles, tile_M)).amax(dim=2)
     assert (ref < 0).all()
     _rel_check(D, x, "D")
     _rel_check(s, ref, "rowvec ragged max", tol=1e-3)
     with pytest.raises(ValueError, match="check_oob"):
-        _rawmax_row_nooob_mod.gemm(
-            A, B, D, epi_args=dict(stat=s), tile_M=tile_M, tile_N=tile_N, cluster_M=1, cluster_N=1
+        _rawmax_row_nooob_mod._gemm(
+            A, B.mT, D, config=_tile(tile_m=tile_M, tile_n=tile_N), epi_args={"stat": s}
         )
 
     # check_oob=False on divisible shapes: mask compiled out, still exact
     m, n = 256, 1024
     A, B, D, x = make(m, n)
     s = torch.empty((l, m, n // tile_N), device=device, dtype=torch.float32)
-    _rawmax_col_nooob_mod.gemm(
-        A, B, D, epi_args=dict(stat=s), tile_M=128, tile_N=tile_N, cluster_M=1, cluster_N=1
-    )
+    _rawmax_col_nooob_mod(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=tile_N), stat=s)
     ref = x.unflatten(-1, (n // tile_N, tile_N)).amax(dim=-1)
     _rel_check(s, ref, "colvec max no-oob", tol=1e-3)
 
@@ -2023,15 +1996,8 @@ def test_epi_mod_online_lse_nocheck_rejects_ragged():
     D = torch.empty((l, m, n), device=device, dtype=torch.bfloat16)
     lse = torch.empty((l, m, (n + tile_N - 1) // tile_N), device=device, dtype=torch.float32)
     with pytest.raises(ValueError, match="check_oob=False"):
-        lse_nocheck_epi.gemm(
-            A,
-            B,
-            D,
-            epi_args=dict(scale=1.0, lse=lse),
-            tile_M=128,
-            tile_N=tile_N,
-            cluster_M=1,
-            cluster_N=1,
+        lse_nocheck_epi._gemm(
+            A, B.mT, D, config=_tile(tile_m=128, tile_n=tile_N), epi_args={"scale": 1.0, "lse": lse}
         )
 
 
@@ -2445,15 +2411,12 @@ def test_epi_mod_qknorm_rejects_partial_head_groups(n, tile_N, head_dim):
     weight = torch.empty(n, device=device, dtype=torch.float32)
 
     with pytest.raises(ValueError, match="stats group width .* must divide"):
-        qknorm_epi.gemm(
+        qknorm_epi._gemm(
             A,
-            B,
+            B.mT,
             D,
-            epi_args=dict(qk=descriptor, w=weight),
-            tile_M=128,
-            tile_N=tile_N,
-            cluster_M=1,
-            cluster_N=1,
+            config=_tile(tile_m=128, tile_n=tile_N),
+            epi_args={"qk": descriptor, "w": weight},
         )
 
 
@@ -2752,7 +2715,7 @@ def test_epi_mod_rms_block_pipeline():
         config=_tile(tile_m=128, tile_n=tile_N1),
         weight=w,
         sqsum=sqsum,
-        C=resid,
+        c=resid,
     )
     # host-side rstd finalize (stands in for rms_final_reduce)
     rstd = torch.rsqrt(sqsum.sum(-1) / n1 + eps)  # (l, m)
@@ -2897,7 +2860,7 @@ def test_epi_mod_varlen_rms_partial():
         cu_seqlens_m=cu,
         weight=w,
         sqsum=sqsum,
-        C=resid,
+        c=resid,
     )
 
     y = _varlen_ref_x(A, B, cu) + resid.float()
@@ -3321,7 +3284,7 @@ def test_epi_mod_rms_bwd_apply(last):
         Wt.mT,
         out={"D": D},
         config=_tile(tile_m=tile_M, tile_n=tile_N),
-        C=None if last else c,
+        c=None if last else c,
         **epi_args,
     )
 
@@ -3363,7 +3326,7 @@ def test_epi_mod_rms_bwd_entry():
         w=w,
         dots=dots,
         dw=dw,
-        C=c,
+        c=c,
     )
 
     da = torch.einsum("lmk,lnk->lmn", dqkv.float(), Wt.float())
@@ -3499,7 +3462,7 @@ def test_epi_mod_dgated_rstd_preact(tile_N, activation):
         config=_tile(tile_m=128, tile_n=tile_N),
         rstd=rstd,
         dsum=dsum,
-        C=preact,
+        c=preact,
     )
 
     ds = torch.einsum("lmk,lnk->lmn", ds_in.float(), W.float())
@@ -3629,7 +3592,7 @@ def test_epi_mod_ln_partial():
         weight=weight,
         hsum=hsum,
         sqsum=sqsum,
-        C=C,
+        c=C,
     )
     y = A.float() @ B.float().mT + bias[0] + C.float()
     _rel_check(resid, y, "resid_out")
@@ -3667,7 +3630,7 @@ def test_epi_mod_dact_ln_stats(activation, sinks):
     if sinks == "full":
         args["dwg"] = torch.empty((m // tile_M, n), device=device, dtype=torch.float32)
     dact_ln_stats_mod(activation, sinks)(
-        A, B.mT, out={"D": D}, config=_tile(tile_m=tile_M, tile_n=tile_N), C=z, **args
+        A, B.mT, out={"D": D}, config=_tile(tile_m=tile_M, tile_n=tile_N), c=z, **args
     )
     dp = A.float() @ B.float().mT
     zf = z.float().detach().requires_grad_()
@@ -3705,7 +3668,7 @@ def test_epi_mod_dact_dbias(activation):
     D = torch.empty((m, n), device=device, dtype=torch.bfloat16)
     dwb = torch.empty((m // tile_M, n), device=device, dtype=torch.float32)
     dact_dbias_mod(activation)(
-        A, B.mT, out={"D": D}, config=_tile(tile_m=tile_M, tile_n=tile_N), dwb=dwb, C=z
+        A, B.mT, out={"D": D}, config=_tile(tile_m=tile_M, tile_n=tile_N), dwb=dwb, c=z
     )
     dp = A.float() @ B.float().mT
     zf = z.float().detach().requires_grad_()
@@ -3739,7 +3702,7 @@ def test_epi_mod_ln_bwd_apply(sinks):
     if sinks == "full":
         args["dbias"] = torch.empty_like(dw)
     ln_bwd_apply_mod(sinks)(
-        A, B.mT, out={"D": D}, config=_tile(tile_m=tile_M, tile_n=tile_N), C=C, **args
+        A, B.mT, out={"D": D}, config=_tile(tile_m=tile_M, tile_n=tile_N), c=C, **args
     )
     da = A.float() @ B.float().mT
     dh = da * w[0] + C.float() + y.float() * cm[0][:, None] + ca[0][:, None]
@@ -3788,7 +3751,7 @@ def test_epi_mod_varlen_rowvec_sink():
         config=_tile(tile_m=tile_M, tile_n=tile_N),
         cu_seqlens_m=cu,
         dwb=dwb,
-        C=z,
+        c=z,
     )
     dwb_seq = op.host_finalize_varlen(dwb, cu, cta_m)
     assert dwb_seq.shape == (num_seqs, n)

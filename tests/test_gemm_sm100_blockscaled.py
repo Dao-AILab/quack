@@ -3,6 +3,8 @@ import torch
 
 import cutlass
 
+from quack.epilogue.library import linear
+from quack.gemm_config import GemmConfig
 from quack.blockscaled.utils import (
     blockscaled_gemm_reference,
     create_blockscaled_operand_quantized,
@@ -19,8 +21,7 @@ from quack.blockscaled.operand import (
     NVFP4,
 )
 from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
-from quack.gemm import gemm
-from quack.gemm_default_epi import GemmDefaultSm100
+from quack.gemm import GemmDefaultSm100
 from quack.sm100_utils import MmaKind
 from quack.blockscaled.quantize import to_blocked
 
@@ -38,18 +39,19 @@ requires_sm100 = pytest.mark.skipif(
 
 
 def _run_gemm(mA, mB, mD, mSFA, mSFB, fmt, mma_tiler_mn, cluster_shape_mn, *, use_clc=True):
-    """quack.gemm.gemm on batch-last (mn, k, l) operands with an explicit tile and cluster."""
-    gemm(
+    """linear on batch-last (mn, k, l) operands with an explicit tile and cluster."""
+    linear(
         mA.permute(2, 0, 1),
-        mB.permute(2, 0, 1),
-        mD.permute(2, 0, 1),
-        None,
-        None,
-        tile_M=mma_tiler_mn[0],
-        tile_N=mma_tiler_mn[1],
-        cluster_M=cluster_shape_mn[0],
-        cluster_N=cluster_shape_mn[1],
-        is_dynamic_persistent=use_clc,
+        mB.permute(2, 0, 1).mT,
+        out={"D": mD.permute(2, 0, 1)},
+        config=GemmConfig(
+            tile_m=mma_tiler_mn[0],
+            tile_n=mma_tiler_mn[1],
+            cluster_m=cluster_shape_mn[0],
+            cluster_n=cluster_shape_mn[1],
+            pingpong=False,
+            is_dynamic_persistent=use_clc,
+        ),
         SFA=mSFA,
         SFB=mSFB,
         bs_format_a=fmt,
@@ -758,17 +760,18 @@ def test_blockscaled_varlen_k_non128_tile_n_pitched_sfb(mma_tiler_mn, cluster_sh
     SFB_pitched = big_sfb[:, : SFB.shape[1], : SFB.shape[2]]
 
     out = torch.empty((len(seqlens_k), m, n), dtype=torch.bfloat16, device="cuda")
-    gemm(
+    linear(
         qa,
-        qb,
-        out,
-        None,
-        None,
-        tile_M=mma_tiler_mn[0],
-        tile_N=mma_tiler_mn[1],
-        cluster_M=cluster_shape_mn[0],
-        cluster_N=cluster_shape_mn[1],
-        is_dynamic_persistent=True,
+        qb.mT,
+        out={"D": out},
+        config=GemmConfig(
+            tile_m=mma_tiler_mn[0],
+            tile_n=mma_tiler_mn[1],
+            cluster_m=cluster_shape_mn[0],
+            cluster_n=cluster_shape_mn[1],
+            pingpong=False,
+            is_dynamic_persistent=True,
+        ),
         cu_seqlens_k=cu_seqlens_k,
         SFA=SFA,
         SFB=SFB_pitched,
@@ -867,17 +870,18 @@ def test_blockscaled_overlap_accum_sf_multi_tile(
     _, mD = create_blockscaled_operand_tensor(l, m, n, False, d_dtype, init="empty")
     sfa_ref, mSFA = create_blockscaled_scale_tensor(l, m, k, sf_vec_size, sf_dtype)
     sfb_ref, mSFB = create_blockscaled_scale_tensor(l, n, k, sf_vec_size, sf_dtype)
-    gemm(
+    linear(
         mA.permute(2, 0, 1),
-        mB.permute(2, 0, 1),
-        mD.permute(2, 0, 1),
-        None,
-        None,
-        tile_M=mma_tiler_mn[0],
-        tile_N=mma_tiler_mn[1],
-        cluster_M=cluster_shape_mn[0],
-        cluster_N=cluster_shape_mn[1],
-        is_dynamic_persistent=is_dynamic_persistent,
+        mB.permute(2, 0, 1).mT,
+        out={"D": mD.permute(2, 0, 1)},
+        config=GemmConfig(
+            tile_m=mma_tiler_mn[0],
+            tile_n=mma_tiler_mn[1],
+            cluster_m=cluster_shape_mn[0],
+            cluster_n=cluster_shape_mn[1],
+            pingpong=False,
+            is_dynamic_persistent=is_dynamic_persistent,
+        ),
         SFA=mSFA,
         SFB=mSFB,
         bs_format_a=fmt,
@@ -974,7 +978,6 @@ def test_make_tiled_mma_rejects_mxfp4_vec32_non_e8m0():
 def test_config_valid_blockscaled_swap_ab(monkeypatch):
     """Host-only legality gate for blockscaled swap_ab (also runs on H100 CI)."""
     from types import SimpleNamespace
-    from quack.gemm_config import GemmConfig
     from quack.gemm_runtime.autotune import config_valid
 
     cfg = GemmConfig(
@@ -1051,78 +1054,75 @@ def test_config_valid_blockscaled_swap_ab(monkeypatch):
         aux_mod,
         None,
         cands,
-        {"A": a, "B": b, "D": None, "mAuxOut": aux_bf16, "SFA": sf, "SFB": sf, "b_kn": True},
+        {"A": a, "B": b, "D": None, "mAuxOut": aux_bf16, "SFA": sf, "SFB": sf},
     )
     assert [c.kwargs["config"].swap_ab for c in kept_bs] == [False, True]
     kept_prepass = rt_autotune._prune_for_mod(
         head_rmsnorm_epi,
         None,
         cands,
-        {"A": a, "B": b, "D": aux_bf16, "qk": torch.empty((128,), device="meta"), "b_kn": True},
+        {"A": a, "B": b, "D": aux_bf16, "qk": torch.empty((128,), device="meta")},
     )
     assert [c.kwargs["config"].swap_ab for c in kept_prepass] == [False]
     kept = rt_autotune._prune_for_mod(
-        aux_mod, None, cands, {"A": a, "B": b, "D": None, "mAuxOut": aux_fp4, "b_kn": True}
+        aux_mod, None, cands, {"A": a, "B": b, "D": None, "mAuxOut": aux_fp4}
     )
     assert [c.kwargs["config"].swap_ab for c in kept] == [False]
-    # Low-level EpiMod.gemm rejects packed FP4 outputs and prepass mods under swap_ab=True,
-    # and EpiMod._validate_explicit_config ignores an unused packed D when store_d=False.
+    # Low-level EpiMod._gemm rejects packed FP4 outputs and prepass mods under swap_ab=True,
+    # and resolve_mod_config ignores an unused packed D when store_d=False.
     from quack.epilogue.library import linear_act_mod
 
     act_mod = linear_act_mod("silu", gated=False)
     with pytest.raises(ValueError, match="float4_e2m1fn_x2"):
-        act_mod.gemm(
+        act_mod._gemm(
             a,
             b,
             None,
-            None,
-            epi_args={"mAuxOut": aux_fp4},
-            tile_M=128,
-            tile_N=128,
-            cluster_M=1,
-            cluster_N=1,
-            b_kn=True,
-            swap_ab=True,
+            config=GemmConfig(
+                tile_m=128,
+                tile_n=128,
+                cluster_m=1,
+                pingpong=False,
+                is_dynamic_persistent=False,
+                swap_ab=True,
+            ),
             _launch=False,
+            epi_args={"mAuxOut": aux_fp4},
         )
     with pytest.raises(ValueError, match="prepass-less"):
-        head_rmsnorm_epi.gemm(
+        head_rmsnorm_epi._gemm(
             a,
             b,
             aux_bf16,
-            None,
-            epi_args={"qk": torch.empty((128,), device="meta")},
-            tile_M=128,
-            tile_N=128,
-            cluster_M=1,
-            cluster_N=1,
-            b_kn=True,
-            swap_ab=True,
+            config=GemmConfig(
+                tile_m=128,
+                tile_n=128,
+                cluster_m=1,
+                pingpong=False,
+                is_dynamic_persistent=False,
+                swap_ab=True,
+            ),
             _launch=False,
+            epi_args={"qk": torch.empty((128,), device="meta")},
         )
     # Ignored packed D with store_d=False must not block explicit swap_ab config validation.
     import quack.epilogue.frontend as epi_frontend
 
     monkeypatch.setattr(epi_frontend, "get_device_capacity", lambda _dev: (10, 0))
-    act_mod._validate_explicit_config(
-        cfg,
-        A=a,
-        transform_a=None,
-        n_full=128,
-        m=16,
-        n=128,
-        lead=(16,),
-        cu_seqlens_m=None,
-        A_idx=None,
-        SFA=sf,
-        b_kn=True,
-        sfd=False,
-        sfd_col=False,
-        outputs=(None, aux_bf16),
-        active_sinks=(),
-        caller_sinks={},
-        operands={},
-        caller="test",
+    assert (
+        rt_autotune.resolve_mod_config(
+            act_mod,
+            cfg,
+            a,
+            b,
+            None,
+            None,
+            {"mAuxOut": aux_bf16},
+            (),
+            transform_a=None,
+            SFA=sf,
+        )
+        == cfg
     )
 
 

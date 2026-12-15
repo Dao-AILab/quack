@@ -126,18 +126,20 @@ def _run_rank():
         ref = torch.nn.functional.silu(acc)
         baseline = torch.nn.functional.silu(acc.to(dtype).float())
         with runner.gather(a_shard) as (a_full, ag_args):
-            linear_act_mod(
-                "silu", gated=False, has_c=False, has_rowvec=False, has_colvec=False
-            ).gemm(
+            from quack.gemm_config import GemmConfig
+
+            linear_act_mod("silu")(
                 a_full,
-                b,
-                None,
-                None,
-                epi_args=dict(mAuxOut=postact),
-                tile_M=128,
-                tile_N=256,
-                cluster_M=_cluster_m(device),
-                cluster_N=1,
+                b.mT,
+                out={"mAuxOut": postact},
+                store_d=False,
+                config=GemmConfig(
+                    tile_m=128,
+                    tile_n=256,
+                    cluster_m=_cluster_m(device),
+                    pingpong=False,
+                    is_dynamic_persistent=False,
+                ),
                 ag_args=ag_args,
             )
         torch.cuda.synchronize(device)

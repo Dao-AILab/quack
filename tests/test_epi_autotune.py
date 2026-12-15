@@ -5,6 +5,7 @@ suite stays fast; the full-space sweep is exercised by the llama block harness.
 """
 
 import math
+from contextlib import nullcontext
 from dataclasses import replace
 
 import pytest
@@ -43,6 +44,10 @@ def small_space(monkeypatch, tmp_path):
     monkeypatch.setattr(epi_autotune, "_config_space", lambda mod, device, transform_a=None: cfgs)
     monkeypatch.setattr(epi_autotune, "_MOD_TUNERS", {})
     return cfgs
+
+
+def _expect_fallback(oom):
+    return pytest.warns(RuntimeWarning, match="autotuning fell back") if oom else nullcontext()
 
 
 @pytest.fixture(params=[False, True], ids=["private", "clone_oom"])
@@ -128,11 +133,12 @@ def test_tuned_mod_gemm_matches_explicit(small_space, clone_oom):
         # must not launch on its original outputs or worst-case sink buffer.
         for buf in (D, premult, sqsum):
             buf.fill_(42)
-        picked = tuned_mod_gemm(rms_fused, A, B, D, epi_args=args, resolve_only=True)
+        picked = tuned_mod_gemm(rms_fused, A, B.mT, D, epi_args=args, resolve_only=True)
         for buf in (D, premult, sqsum):
             torch.testing.assert_close(buf, torch.full_like(buf, 42))
 
-    res = tuned_mod_gemm(rms_fused, A, B, D, epi_args=args)
+    with _expect_fallback(clone_oom):
+        res = tuned_mod_gemm(rms_fused, A, B.mT, D, epi_args=args)
     (choice,) = next(iter(epi_autotune._MOD_TUNERS.values())).cache.values()
     assert choice.kwargs["config"] == res.config
     if not clone_oom:
@@ -144,17 +150,7 @@ def test_tuned_mod_gemm_matches_explicit(small_space, clone_oom):
     premult2 = torch.empty_like(premult)
     sqsum2 = torch.empty((l, m, n_tiles), device=device, dtype=torch.float32)
     c = res.config
-    rms_fused.gemm(
-        A,
-        B,
-        D2,
-        epi_args=dict(weight=weight, premult=premult2, sqsum=sqsum2),
-        tile_M=c.tile_m,
-        tile_N=c.tile_n,
-        cluster_M=c.cluster_m,
-        cluster_N=c.cluster_n,
-        pingpong=c.pingpong,
-    )
+    rms_fused(A, B.mT, out={"D": D2, "premult": premult2}, config=c, weight=weight, sqsum=sqsum2)
     assert torch.equal(D, D2)
     assert torch.equal(premult, premult2)
     assert torch.equal(res.sinks["sqsum"], sqsum2)
@@ -177,7 +173,9 @@ def test_tuned_mod_gemm_cache_hit(small_space, monkeypatch):
 
     def run():
         postact.fill_(float("nan"))
-        result = tuned_mod_gemm(rstd_swiglu_epi, A, B, D, epi_args=dict(rstd=rstd, postact=postact))
+        result = tuned_mod_gemm(
+            rstd_swiglu_epi, A, B.mT, D, epi_args=dict(rstd=rstd, postact=postact)
+        )
         h = (A.float() @ B.float().mT) * rstd.unsqueeze(-1)
         ref = F.silu(h[..., 0::2]) * h[..., 1::2]
         torch.testing.assert_close(postact.float(), ref, atol=2e-2, rtol=2e-2)
@@ -191,6 +189,94 @@ def test_tuned_mod_gemm_cache_hit(small_space, monkeypatch):
     assert run() == picked
 
 
+def test_bucketed_tile_operand_layout(monkeypatch):
+    import quack.gemm_runtime.torch_op as top
+    from quack.epilogue.library import residual_epi
+
+    a = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16) / 16
+    b = torch.randn(256, 384, device=a.device, dtype=a.dtype)
+    res = torch.randn(128, 384, device=a.device, dtype=a.dtype)
+    layouts = []
+
+    def choose(*args, epi_args, **kwargs):
+        tile = epi_args["res"]
+        assert tile.shape == (129, 384)
+        assert max(tile.stride()) * tile.element_size() % 16 == 0
+        layouts.append(tile.stride(-1) == 1)
+        return _cfg(128, 128), 1
+
+    monkeypatch.setattr(top, "_COMPILE_TUNE_CACHE", {})
+    monkeypatch.setattr(residual_epi, "_autotune_synthetic", choose)
+    ref = a.float() @ b.float() + res.float()
+    for r in (res, res.T.contiguous().T):
+        d = residual_epi(a, b, res=r, m_bins=(129,))["D"]
+        torch.testing.assert_close(d.float(), ref, atol=0.02, rtol=0.01)
+    assert layouts == [True, False]
+
+
+def test_bucketed_aux_layout(monkeypatch):
+    import quack.gemm_runtime.torch_op as top
+    from quack.gemm_interface import gemm_act
+
+    mod = linear_act_mod("relu")
+    layouts = []
+
+    def choose(*args, epi_args, **kwargs):
+        aux = epi_args["mAuxOut"]
+        layouts.append(aux.stride(-1) == 1)
+        assert max(aux.stride()) * aux.element_size() % 16 == 0
+        return _cfg(128, 128), 1
+
+    monkeypatch.setattr(top, "_COMPILE_TUNE_CACHE", {})
+    monkeypatch.setattr(mod, "_autotune_synthetic", choose)
+    a = torch.randn(65, 256, device="cuda", dtype=torch.bfloat16) / 16
+    b = a.new_empty(256, 256).normal_()
+    ref = (a.float() @ b.float()).relu()
+    for buf in (a.new_empty(65, 256), a.new_empty(256, 72).T[:65]):
+        _, y = gemm_act(a, b, activation="relu", postact_out=buf, m_bins=(65,))
+        torch.testing.assert_close(y.float(), ref, atol=0.02, rtol=0.01)
+    assert layouts == [True, False]
+
+
+def test_concat_odd_bucket():
+    from quack.gemm_interface import gemm_act
+
+    a = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16) / 16
+    b = a.new_empty(256, 384).normal_()
+    pre, post = gemm_act(a, b, activation="relu", concat_layout=("A",), m_bins=(129,))
+    interleaved = torch.stack(a.chunk(2), dim=1).flatten(0, 1)
+    ref = interleaved.float() @ b.float()
+    torch.testing.assert_close(pre.float(), ref, atol=0.02, rtol=0.01)
+    torch.testing.assert_close(post.float(), ref.relu(), atol=0.02, rtol=0.01)
+
+
+def test_bucket_preserves_operand_geometry():
+    from quack.epilogue.library import norm_gelu
+    from quack.epilogue.rotary import rope_table_epi
+
+    torch.manual_seed(12)
+    a = torch.randn(120, 512, device="cuda", dtype=torch.bfloat16) / 16
+    b = torch.randn(512, 704, device=a.device, dtype=a.dtype) / 16
+    opts = dict(m_bins=(128,), split_k=2, tuned=True)
+    # The bucket is square; the real call has unambiguous row/column vectors.
+    r, w = torch.rand(1, 120, device=a.device), torch.rand(1, 128, device=a.device)
+    y = norm_gelu(a, b[:, :128], rstd=r, weight=w, **opts)
+    x = (a.float() @ b[:, :128].float()) * r.T * w
+    torch.testing.assert_close(y["D"].float(), x, atol=1e-3, rtol=1e-2)
+    torch.testing.assert_close(
+        y["postact"].float(), F.gelu(x, approximate="tanh"), atol=1e-3, rtol=1e-2
+    )
+
+    # A rotary load has a tile port, but its physical width is 64, not 704.
+    table = torch.zeros(120, 64, device=a.device)
+    table[:, 1::2] = 1  # rotate every pair by 90 degrees
+    bias = torch.randn(1, 704, device=a.device)
+    d = rope_table_epi(a, b, cs=table, bias=bias, **opts)["D"]
+    x = a.float() @ b.float() + bias
+    ref = torch.stack((-x[:, 1::2], x[:, ::2]), -1).flatten(-2)
+    torch.testing.assert_close(d.float(), ref, atol=1e-3, rtol=1e-2)
+
+
 def test_prune_rules(small_space):
     """acc_pair mods on SM90 with half-width outputs only keep tile_N % 32 == 0; a
     too-small caller sink buffer prunes the finer-tile configs."""
@@ -198,8 +284,7 @@ def test_prune_rules(small_space):
         pytest.skip("prune-rule assertions are written for SM90")
     named = dict(
         A=torch.empty((384, 512), device="cuda", dtype=torch.bfloat16),
-        B=torch.empty((1024, 512), device="cuda", dtype=torch.bfloat16),
-        b_kn=False,
+        B=torch.empty((512, 1024), device="cuda", dtype=torch.bfloat16),
     )
     confs = [AutotuneConfig(config=c) for c in small_space + [_cfg(128, 208)]]
     surv = epi_autotune._prune_for_mod(rstd_swiglu_epi, None, confs, named)
@@ -216,8 +301,8 @@ def test_prune_rules(small_space):
 def test_mod_digest_in_disk_key(small_space):
     """The disk-cache directory hash includes the mod digest via key=; two
     mods with different fn bodies must not share tuning files."""
-    t1 = epi_autotune._get_tuner(rms_fused, ("weight",), False, torch.device("cuda"))
-    t2 = epi_autotune._get_tuner(rstd_swiglu_epi, ("rstd",), False, torch.device("cuda"))
+    t1 = epi_autotune._get_tuner(rms_fused, ("weight",), torch.device("cuda"))
+    t2 = epi_autotune._get_tuner(rstd_swiglu_epi, ("rstd",), torch.device("cuda"))
     assert rms_fused.semantic_digest != rstd_swiglu_epi.semantic_digest
     assert t1.fn.__name__ != t2.fn.__name__
     assert "mod_digest" in t1.keys
@@ -291,7 +376,7 @@ def test_tuned_value_transform(small_space):
     A = torch.randn((m, k), device=device, dtype=torch.bfloat16)
     B = torch.randn((n, k), device=device, dtype=torch.bfloat16)
     D = torch.empty((m, n), device=device, dtype=torch.bfloat16)
-    tuned_mod_gemm(_tuner_ident_epi, A, B, D, epi_args={}, transform_a=_tuner_halve_a)
+    tuned_mod_gemm(_tuner_ident_epi, A, B.mT, D, epi_args={}, transform_a=_tuner_halve_a)
     ref = (0.5 * A.float()) @ B.float().t()
     assert (D.float() - ref).abs().max().item() < 2e-2 * ref.abs().max().item()
     key = next(iter(epi_autotune._MOD_TUNERS))
@@ -317,9 +402,10 @@ def test_tuned_w4_transform(small_space, clone_oom):
     wd = fmt.dequant_reference(q, sf)
     act = torch.randn(m, k, device=device, dtype=torch.bfloat16)
     D = torch.empty(m, n, device=device, dtype=torch.bfloat16)
-    res = tuned_mod_gemm(
-        _tuner_ident_epi, act, blob, D, epi_args={}, b_kn=True, transform_a="int4", transform_sf=sfb
-    )
+    with _expect_fallback(clone_oom):
+        res = tuned_mod_gemm(
+            _tuner_ident_epi, act, blob, D, epi_args={}, transform_a="int4", transform_sf=sfb
+        )
     (choice,) = next(iter(epi_autotune._MOD_TUNERS.values())).cache.values()
     assert choice.kwargs["config"] == res.config
     assert res.config.split_k == res.plan.split_k == 1
@@ -345,20 +431,20 @@ def test_tuned_mod_tma_gather_space_and_prune():
     A_idx = torch.arange(256, device="cuda", dtype=torch.int32) % 128
 
     surv_no_gather = epi_autotune._prune_for_mod(
-        mod, None, confs, dict(A=A, B=B, b_kn=True, cu_seqlens_m=cu, A_idx=None)
+        mod, None, confs, dict(A=A, B=B, cu_seqlens_m=cu, A_idx=None)
     )
     assert surv_no_gather
     assert all(not c.kwargs["config"].use_tma_gather for c in surv_no_gather)
 
     surv_gather = epi_autotune._prune_for_mod(
-        mod, None, confs, dict(A=A, B=B, b_kn=True, cu_seqlens_m=cu, A_idx=A_idx)
+        mod, None, confs, dict(A=A, B=B, cu_seqlens_m=cu, A_idx=A_idx)
     )
     assert any(c.kwargs["config"].use_tma_gather for c in surv_gather)
     assert any(not c.kwargs["config"].use_tma_gather for c in surv_gather)
 
 
 def test_tuned_mod_forwards_use_tma_gather(monkeypatch, tmp_path):
-    """tuned_mod_gemm forwards use_tma_gather=True to mod.gemm and matches fp32 SwiGLU ref."""
+    """tuned_mod_gemm forwards use_tma_gather=True to mod._gemm and matches fp32 SwiGLU ref."""
     cap = _cap()
     if cap not in (10, 11):
         pytest.skip("TMA gather4 is SM100/SM110 only")
@@ -380,13 +466,13 @@ def test_tuned_mod_forwards_use_tma_gather(monkeypatch, tmp_path):
 
     mod = linear_act_mod("swiglu", gated=True)
     seen_tma_gather = []
-    orig_gemm = mod.gemm
+    orig_gemm = mod._gemm
 
     def _spy_gemm(*args, **kwargs):
-        seen_tma_gather.append(kwargs.get("use_tma_gather"))
+        seen_tma_gather.append(kwargs["config"].use_tma_gather)
         return orig_gemm(*args, **kwargs)
 
-    monkeypatch.setattr(mod, "gemm", _spy_gemm)
+    monkeypatch.setattr(mod, "_gemm", _spy_gemm)
 
     device = "cuda"
     torch.random.manual_seed(44)
@@ -405,7 +491,6 @@ def test_tuned_mod_forwards_use_tma_gather(monkeypatch, tmp_path):
         B,
         None,
         epi_args=dict(mAuxOut=postact),
-        b_kn=True,
         cu_seqlens_m=cu,
         A_idx=A_idx,
     )

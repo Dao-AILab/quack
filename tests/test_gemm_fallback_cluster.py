@@ -39,14 +39,15 @@ import cutlass.cute as cute
 from cutlass import BFloat16, Float32, Int32
 from cutlass.cute.runtime import from_dlpack
 
-import quack.gemm as gemm_module
+import quack.epilogue.frontend as epi_frontend
+from quack.gemm_config import GemmConfig
+from quack.epilogue.library import linear
 from quack.blockscaled.utils import (
     create_blockscaled_operand_quantized,
     create_blockscaled_operand_tensor,
     scale_view_for_kernel,
 )
 from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
-from quack.gemm import gemm as quack_gemm
 from quack.gemm_sm100 import GemmSm100
 from quack.tile_scheduler import (
     PersistenceMode,
@@ -86,18 +87,19 @@ FORCED_CONFIGS = CONFIGS + [
 
 
 def _run_gemm(A, B, D, tile_M, tile_N, cluster_M, cluster_N, **kwargs):
-    quack_gemm(
+    linear(
         A,
-        B,
-        D,
-        C=kwargs.pop("C", None),
-        tile_count_semaphore=None,
-        tile_M=tile_M,
-        tile_N=tile_N,
-        cluster_M=cluster_M,
-        cluster_N=cluster_N,
-        persistent=True,
-        is_dynamic_persistent=True,  # CLC scheduling: fallback support is on
+        B.mT,
+        out={"D": D},
+        config=GemmConfig(
+            tile_m=tile_M,
+            tile_n=tile_N,
+            cluster_m=cluster_M,
+            cluster_n=cluster_N,
+            pingpong=False,
+            is_dynamic_persistent=True,
+        ),
+        c=kwargs.pop("C", None),
         **kwargs,
     )
 
@@ -105,15 +107,16 @@ def _run_gemm(A, B, D, tile_M, tile_N, cluster_M, cluster_N, **kwargs):
 @pytest.fixture
 def force_fallback(monkeypatch):
     """Give forced compiles their own key (including in async workers)."""
-    monkeypatch.setattr(gemm_module, "_gemm_plan_cache", {})
-    build = gemm_module.build_gemm_epi_plan
+    monkeypatch.setattr(linear, "_plan_cache", {})
+    monkeypatch.setattr(linear, "_call_cache", {})
+    build = epi_frontend.build_gemm_epi_plan
 
     def build_forced(*args, post_init_attrs=(), **kwargs):
         return build(
             *args, post_init_attrs=(*post_init_attrs, ("_force_fallback_branch", True)), **kwargs
         )
 
-    monkeypatch.setattr(gemm_module, "build_gemm_epi_plan", build_forced)
+    monkeypatch.setattr(epi_frontend, "build_gemm_epi_plan", build_forced)
 
 
 def test_fallback_cluster_defaults():
@@ -388,7 +391,7 @@ def test_gemm_forced_fallback_blockscaled(
 @requires_sm100
 @pytest.mark.parametrize("dynamic,flip", [(True, False), (False, True)])
 def test_post_init_use_clc_persistence_flip(dynamic, flip):
-    """EpiMod.gemm with post_init_attrs flipping use_clc_persistence: the
+    """EpiMod._gemm with post_init_attrs flipping use_clc_persistence: the
     fallback launch, load atoms, sched stages and CLC throttle must all
     follow the flipped value (regression: fallback/throttle were frozen in
     GemmSm100.__init__, so dynamic=True + flip to False launched a static
@@ -404,18 +407,20 @@ def test_post_init_use_clc_persistence_flip(dynamic, flip):
     A = torch.randn(m, k, dtype=DTYPE, device="cuda") / math.sqrt(k)
     B = torch.randn(k, n, dtype=DTYPE, device="cuda") / math.sqrt(k)
     D = torch.empty(m, n, dtype=DTYPE, device="cuda")
-    ident.gemm(
+    ident._gemm(
         A,
         B,
         D,
-        epi_args={},
-        tile_M=128,
-        tile_N=256,
-        cluster_M=1,
-        cluster_N=2,
-        is_dynamic_persistent=dynamic,
-        b_kn=True,
+        config=GemmConfig(
+            tile_m=128,
+            tile_n=256,
+            cluster_m=1,
+            cluster_n=2,
+            pingpong=False,
+            is_dynamic_persistent=dynamic,
+        ),
         post_init_attrs=(("use_clc_persistence", flip),),
+        epi_args={},
     )
     ref = (A.float() @ B.float()).to(DTYPE)
     torch.testing.assert_close(D, ref, atol=ATOL, rtol=RTOL)
@@ -474,7 +479,15 @@ def test_dense_pdl_predecessor_writes_alpha():
         for _ in range(3):  # First call warms GEMM; subsequent launches can overlap.
             alpha.fill_(1)
             produce(*args)
-            quack_gemm(A, B, D, None, None, 128, 128, 1, 1, alpha=alpha)
+            linear(
+                A,
+                B.mT,
+                out={"D": D},
+                config=GemmConfig(
+                    tile_m=128, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+                ),
+                alpha=alpha,
+            )
             torch.testing.assert_close(D, ref, atol=0, rtol=0)
 
 
@@ -498,18 +511,13 @@ def test_varlen_m_pdl_predecessor_writes_cu_seqlens():
         cu = torch.tensor([0, 384, 384], dtype=torch.int32, device="cuda")  # stale
         D = torch.full((m, n), float("nan"), dtype=DTYPE, device="cuda")
         _launch_pdl_producer(from_dlpack(cu[1:]), Int32(200), Int32(500), stream)
-        quack_gemm(
+        linear(
             A,
-            B,
-            D,
-            C=None,
-            tile_count_semaphore=None,
-            tile_M=128,
-            tile_N=256,
-            cluster_M=1,
-            cluster_N=1,
-            persistent=True,
-            is_dynamic_persistent=True,
+            B.mT,
+            out={"D": D},
+            config=GemmConfig(
+                tile_m=128, tile_n=256, cluster_m=1, pingpong=False, is_dynamic_persistent=True
+            ),
             cu_seqlens_m=cu,
         )
         torch.testing.assert_close(D, ref, atol=ATOL, rtol=RTOL)

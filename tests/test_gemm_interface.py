@@ -25,7 +25,7 @@ from quack.cute_dsl_utils import get_device_capacity
 from quack.epilogue import ColVec, RowVec, Scalar, Tile, gemm_epilogue
 from quack.epilogue.frontend import epilogue_from_class, unpack
 from quack.epilogue.head_rmsnorm import HeadRstd
-from quack.epilogue.library import linear_d_mod, lse_target_epi
+from quack.epilogue.library import linear, lse_target_epi
 from quack.epilogue.ops import (
     ColVecLoad,
     ColVecReduce,
@@ -109,7 +109,7 @@ def test_default_marker_epilogue_compile_out(has_c, has_bias, has_col, alpha, wa
     res = _default_marker_epi(
         A,
         B,
-        C,
+        c=C,
         tuned=False,
         bias=bias,
         col=col,
@@ -201,7 +201,7 @@ def test_operand_containers_gemm_and_epimod(fmt_name, use_compile):
         w_al_deq = fmt.dequant_reference(q_al, sf_al)
         pw_al = PackedWeight.from_quantized(q_al, sf_al, format="int4")
         out_plan = torch.empty(M, N_al, device="cuda", dtype=torch.bfloat16)
-        mod_d = linear_d_mod()
+        mod_d = linear
         plan = mod_d.plan(act, pw_al, out={"D": out_plan})
         plan.run(act, pw_al, out={"D": out_plan})
         _assert_close_vs_fp32(
@@ -902,16 +902,13 @@ def test_epimod_asymmetric_5d_6d_sf():
     qw, sfb5 = blockscaled_quantize(w2, "mxfp8_e4m3")
     sfb6 = sfb5.unsqueeze(0)
     D_bs = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
-    linear_d_mod().gemm(
+    linear(
         qa,
-        qw,
-        D_bs,
-        None,
-        tile_M=128,
-        tile_N=128,
-        cluster_M=1,
-        cluster_N=1,
-        epi_args={},
+        qw.mT,
+        out={"D": D_bs},
+        config=GemmConfig(
+            tile_m=128, tile_n=128, cluster_m=1, pingpong=False, is_dynamic_persistent=False
+        ),
         SFA=sfa5,
         SFB=sfb6,
         bs_format_a="mxfp8_e4m3",
@@ -1231,15 +1228,17 @@ def test_colvec_select_sm100_2cta_tile_m128():
     for tile_n in (128, 192, 256):
         tl = torch.full((m,), sentinel, device="cuda", dtype=torch.float32)
         lse = torch.empty((m, (n + tile_n - 1) // tile_n), device="cuda", dtype=torch.float32)
-        lse_target_epi.gemm(
+        lse_target_epi(
             A,
-            weight,
-            None,
-            epi_args=dict(target=target, lse=lse, target_logit=tl),
-            tile_M=128,
-            tile_N=tile_n,
-            cluster_M=2,
-            cluster_N=1,
+            weight.mT,
+            out={},
+            config=GemmConfig(
+                tile_m=128, tile_n=tile_n, cluster_m=2, pingpong=False, is_dynamic_persistent=False
+            ),
+            store_d=False,
+            target=target,
+            lse=lse,
+            target_logit=tl,
         )
         torch.testing.assert_close(tl[valid], ref[valid], rtol=1e-3, atol=1e-2)
         assert (tl[~valid] == sentinel).all()
@@ -1252,15 +1251,16 @@ def test_colvec_select_sm100_2cta_tile_m128():
     ):
         tl = torch.full((m,), sentinel, device="cuda", dtype=torch.float32)
         lse = torch.empty((m, n // 256), device="cuda", dtype=torch.float32)
-        lse_target_epi.gemm(
+        lse_target_epi(
             A,
-            weight,
-            D,
-            epi_args=dict(target=target, lse=lse, target_logit=tl),
-            tile_M=128,
-            tile_N=256,
-            cluster_M=2,
-            cluster_N=1,
+            weight.mT,
+            out={"D": D},
+            config=GemmConfig(
+                tile_m=128, tile_n=256, cluster_m=2, pingpong=False, is_dynamic_persistent=False
+            ),
+            target=target,
+            lse=lse,
+            target_logit=tl,
         )
         torch.testing.assert_close(tl[valid], ref[valid], rtol=1e-3, atol=1e-2)
         assert (tl[~valid] == sentinel).all()
@@ -1272,16 +1272,16 @@ def test_colvec_select_sm100_2cta_tile_m128():
     )[:, 0]
     D_c = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
     tl_c = torch.full((m,), sentinel, device="cuda", dtype=torch.float32)
-    _select_with_c.gemm(
+    _select_with_c(
         A,
-        weight,
-        D_c,
-        C=C,
-        epi_args=dict(target=target, target_logit=tl_c),
-        tile_M=128,
-        tile_N=256,
-        cluster_M=2,
-        cluster_N=1,
+        weight.mT,
+        out={"D": D_c},
+        config=GemmConfig(
+            tile_m=128, tile_n=256, cluster_m=2, pingpong=False, is_dynamic_persistent=False
+        ),
+        target=target,
+        target_logit=tl_c,
+        c=C,
     )
     torch.testing.assert_close(tl_c[valid], ref_c[valid], rtol=1e-3, atol=1e-2)
     assert (tl_c[~valid] == sentinel).all()
@@ -1733,6 +1733,12 @@ def test_gemm_interface_edge_regressions():
     torch.testing.assert_close(
         caller_part.sum(dim=-1), ref_cs.square().sum(dim=-1), atol=5e-2, rtol=2e-2
     )
+
+    # The chosen tile uses only a prefix of worst-case caller storage.
+    scratch = torch.zeros(128, 32, device=dev)
+    got = _sq_reduce(A_cs, B_cs, sq=scratch, tuned=True, m_bins=(128,))["D"]
+    torch.testing.assert_close(got.float(), ref_cs, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(scratch.sum(-1), ref_cs.square().sum(-1), atol=5e-2, rtol=2e-2)
 
     # 6. Shape-derived SymBool operand under dynamic=True across truth-value flip
     @torch.compile(fullgraph=True, dynamic=True)
