@@ -355,7 +355,14 @@ def _compile_gemm_epi(
         mD = make_fake_tensor(
             d_dtype, (n_sym, n_full), leading_dim=1, divisibility=div_for_dtype(d_dtype)
         )
-        mC = None
+        # C and D cross in caller order and rotate together at trace time.
+        # Unlike the row-major destination, C may be contiguous along either axis.
+        mC = make_fake_tensor(
+            c_dtype,
+            (n_sym, n_full),
+            leading_dim=int(c_major == "n"),
+            divisibility=div_for_dtype(c_dtype) if c_dtype is not None else 1,
+        )
         m, n, k, l = n_full, n_sym, k_static, 1
     else:
         mA, mB, mD, mC, m, n, k, l = make_fake_gemm_tensors(

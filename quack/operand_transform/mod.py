@@ -11,8 +11,13 @@ from quack.gemm_runtime.identity import GemmMod
 __all__ = ["ResolvedOperands", "TransformModBase"]
 
 
+def w4_padded_n(blob) -> int:
+    """A repacked blob's first dimension counts 64-row weight blocks."""
+    return blob.shape[0] * 64
+
+
 class ResolvedOperands(NamedTuple):
-    """EpiMod.gemm's slot resolution — ONE statement of the transform call
+    """EpiMod._gemm's slot resolution — ONE statement of the transform call
     contract: what crosses in the kernel's mA/mB slots at launch, the plain
     activations tensor for metadata/validation, the runtime-operand view
     (its metadata is a plan-key slot), the resolved tile_K, and the padded
@@ -29,7 +34,7 @@ class ResolvedOperands(NamedTuple):
 
 class TransformModBase(GemmMod):
     """Shared ``transform_a=`` handle protocol. The generic layers
-    (gemm_runtime.host, EpiMod.gemm/__call__/plan, gemm_runtime.torch_op)
+    (gemm_runtime.host, EpiMod._gemm/__call__/plan, gemm_runtime.torch_op)
     never enumerate
     transform flavours: they normalize any handle to a mod
     (:func:`quack.operand_transform.host.as_transform_mod`) and call these
@@ -105,7 +110,9 @@ class TransformModBase(GemmMod):
 
         m_val = A.shape[-2] if m_act is None else m_act
         cap = get_device_capacity(A.device)[0]
-        if fmt.promote:
+        # Both W4A8 variants prefer 64-row tiles at decode. Folded W4A8
+        # has no promote accumulator and uses W4A16 coverage for prefill.
+        if fmt.promote or (fmt.mma_dtype.width == 8 and m_val <= 128):
             tm, tn, sk = pick_w4a8_cfg(m_val, self.padded_n(B))
         else:
             # W4 runs atom_n == 1 on every arch (SM120's (4,1,1)/(8,1,1)
@@ -131,11 +138,7 @@ class TransformModBase(GemmMod):
     def padded_n(self, B):
         """Padded weight N when B is this transform's repacked blob; None
         when B is a plain operand."""
-        if self.owned_fmt is None:
-            return None
-        from quack.operand_transform.host import w4_padded_n
-
-        return w4_padded_n(B)
+        return None if self.owned_fmt is None else w4_padded_n(B)
 
     def resolve_operands(self, A, B, transform_sf, tile_m, tile_k) -> ResolvedOperands:
         fmt = self.owned_fmt
@@ -156,13 +159,9 @@ class TransformModBase(GemmMod):
             # mismatch fails at trace against the kind's fake).
             return ResolvedOperands(A, B, A.blob, arg_sf=A.sf, tile_k=tile_k)
         # Layout-owning: caller A = activations, caller B = the repacked blob.
-        from quack.operand_transform.host import w4_operand_views
+        from quack.operand_transform.host import check_w4_matrix, w4_operand_views
 
-        div_a = 16 // A.element_size()
-        if A.ndim != 2 or A.stride(-1) != 1 or (A.shape[0] > 1 and A.stride(0) % div_a != 0):
-            raise ValueError(
-                "layout-owning transform_a: activations are (m, k), k-major with 16B-aligned row stride"
-            )
+        check_w4_matrix("A", A)
         if tile_k is not None and tile_k != fmt.tile_k:
             raise ValueError(f"format {fmt.name!r} requires tile_K={fmt.tile_k}")
         if B.shape[1] * fmt.tile_k != A.shape[-1]:
@@ -207,7 +206,7 @@ class TransformModBase(GemmMod):
         from quack.cute_dsl_utils import torch2cute_dtype_map
 
         blob, sf = bundle.blob, bundle.sf
-        n_full = blob.shape[0] * 64
+        n_full = w4_padded_n(blob)
         k = blob.shape[1] * fmt.tile_k
         blob_spec = (torch2cute_dtype_map[blob.dtype], tuple(blob.shape), tuple(blob.stride()))
         sf_spec = (

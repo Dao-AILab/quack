@@ -24,6 +24,7 @@ import cutlass.cute as cute
 
 from quack.operand_transform.formats import DecodeFormat, decode_format
 from quack.operand_transform.kinds import ARG_KINDS
+from quack.operand_transform.mod import w4_padded_n
 from quack.operand_transform.transform import TransformAOperand
 
 __all__ = [
@@ -63,20 +64,32 @@ class PackedWeight(NamedTuple):
     def mod(self):
         return as_transform_mod(self.format)
 
+    @property
+    def padded_n(self):
+        return w4_padded_n(self.blob)
+
+    @property
+    def logical_n(self):
+        n = self.padded_n
+        if self.n_out is None:
+            return n
+        if not 0 <= self.n_out <= n:
+            raise ValueError(f"PackedWeight n_out={self.n_out} must be in [0, {n}]")
+        return self.n_out
+
+    @property
+    def k(self):
+        return self.blob.shape[1] * self.mod.tile_k
+
     @classmethod
     def from_quantized(cls, q: Tensor, sf=None, format="qtip2s", n_out: Optional[int] = None):
         fmt = decode_format(format)
         resolved_n = fmt.logical_n(q) if n_out is None else int(n_out)
         blob, sf_blob = fmt.prepare(q, sf)
-        n_full = w4_padded_n(blob)
-        if not (0 < resolved_n <= n_full):
-            raise ValueError(f"PackedWeight n_out ({resolved_n}) must be in (0, {n_full}]")
-        return cls(
-            blob=blob,
-            sf=sf_blob,
-            format=fmt,
-            n_out=resolved_n,
-        )
+        weight = cls(blob, sf_blob, fmt, resolved_n)
+        if weight.logical_n == 0:
+            raise ValueError("PackedWeight.from_quantized requires positive n_out")
+        return weight
 
 
 class TransformedOperand:
@@ -89,12 +102,6 @@ class TransformedOperand:
         self.data = data
         self.mod = as_transform_mod(mod)
         self.operands = operands
-
-
-def w4_padded_n(blob) -> int:
-    """Padded weight N from a repacked blob (its dim0 counts m64 row blocks)
-    — THE single statement of the blob-rows rule."""
-    return blob.shape[0] * 64
 
 
 # ---- measured W4 config rules (consumed by the mods' default_config and ----
@@ -308,6 +315,25 @@ def transform_a_fake_operand(mod, mA_fake, a_dtype, tile_m: int, tile_k: int) ->
 # ---- W4 blob / strip geometry ----------------------------------------------
 
 
+def check_w4_alignment(name, t):
+    """Base alignment is a property of the live pointers, not the cached strides."""
+    if t is not None and t.data_ptr() % 16:
+        raise ValueError(f"PackedWeight: {name} data_ptr must be 16-byte aligned for TMA")
+
+
+def check_w4_matrix(name, t, *, allow_col_major=False):
+    """The dense sides of packed GEMM use 16-byte TMA lines. Only C can be transposed."""
+    if t is None:
+        return
+    check_w4_alignment(name, t)
+    outer = 1 if allow_col_major and t.ndim == 2 and t.stride(1) != 1 else 0
+    if t.ndim != 2 or t.stride(1 - outer) != 1:
+        layout = "row- or column-major" if allow_col_major else "row-major"
+        raise ValueError(f"PackedWeight: {name} must be a {layout} matrix")
+    if t.shape[outer] > 1 and t.stride(outer) * t.element_size() % 16:
+        raise ValueError(f"PackedWeight: {name} outer stride must be 16-byte aligned for TMA")
+
+
 def _cell_contiguous_and_elems(t) -> tuple[bool, int]:
     """Check contiguity and count elements of ``t[0, 0]`` from shape/stride
     metadata alone (zero PyTorch slice/view dispatches on the warm path)."""
@@ -342,8 +368,6 @@ def w4_operand_views(fmt: DecodeFormat, blob, sf) -> TransformAOperand:
             f"format {fmt.name!r} expects {cell_bytes} B per (m64, k-tile) cell, "
             f"got {blob_elems * blob.element_size()} B"
         )
-    if blob.data_ptr() % 16 != 0:
-        raise ValueError("repacked blob data_ptr must be 16-byte aligned for TMA")
     if sf is not None:
         if sf.ndim < 3 or sf.shape[:2] != blob.shape[:2]:
             raise ValueError(
@@ -358,8 +382,8 @@ def w4_operand_views(fmt: DecodeFormat, blob, sf) -> TransformAOperand:
                 f"format {fmt.name!r} expects {fmt.sf_bytes} SF bytes per cell, "
                 f"got {sf_elems * sf.element_size()} B"
             )
-        if sf.data_ptr() % 16 != 0:
-            raise ValueError("repacked SF strip data_ptr must be 16-byte aligned for TMA")
+    check_w4_alignment("blob", blob)
+    check_w4_alignment("sf", sf)
     return TransformAOperand(blob, sf)
 
 
