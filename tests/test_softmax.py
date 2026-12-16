@@ -29,8 +29,9 @@ TOLERANCES = {
 def test_softmax(M, N, input_dtype, use_compile):
     """Test Softmax forward and backward passes against reference implementation."""
     # The bwd stages the y and dy rows in SMEM, split over at most max_cluster_size
-    # CTAs (the fwd loads directly into registers and only allocates the reduction
-    # buffer in SMEM). Skip bwd when 2 * row_smem_per_cta exceeds opt-in SMEM: e.g.
+    # CTAs (the fwd normally loads directly into registers and only allocates the
+    # reduction buffer in SMEM; the 4096-wide Hopper forward stages the input row).
+    # Skip bwd when 2 * row_smem_per_cta exceeds opt-in SMEM: e.g.
     # fp32 N > 64K and fp16/bf16 N > 128K on SM12x (99 KB, cluster <= 8), and fp32
     # N > 128K on SM110 (227 KB, cluster <= 8).
     props = torch.cuda.get_device_properties()
@@ -271,3 +272,11 @@ def test_softmax_singleton_and_noncontiguous_outputs():
     bad_out = torch.empty(4, M, device=device, dtype=torch.float32).t()
     with pytest.raises(ValueError, match="contiguous"):
         _softmax_fwd(torch.randn(M, 4, device=device, dtype=torch.float32), bad_out)
+
+
+def test_softmax_4096_restores_smem_staging():
+    """The 4096-wide 16-bit Hopper tile stages its input row through SMEM again."""
+    from quack.softmax import Softmax
+
+    assert Softmax.smem_bytes(16, 4096, 8, 9) == 16416
+    assert Softmax.smem_bytes(16, 1024, 8, 9) == 32

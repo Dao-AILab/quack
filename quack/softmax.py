@@ -92,13 +92,37 @@ class Softmax(ReductionBase, KernelSpec):
         num_threads = 128 if N <= 16384 else 256
         cluster_n = cls._compute_cluster_n(arch_major, dtype_width, N)
         cluster_n = min(cluster_n, max(1, (N // vecsize) // tpr))
-        return cls._smem_bytes(num_threads, cluster_n, online_softmax)
+        staging_bytes = cls._staging_smem_bytes(dtype_width, N, vecsize, arch_major, online_softmax)
+        return cls._smem_bytes(num_threads, cluster_n, online_softmax, staging_bytes)
+
+    @classmethod
+    def _use_smem_staging(
+        cls, dtype_width: int, N: int, arch_major: int, online_softmax: bool
+    ) -> bool:
+        return arch_major == 9 and dtype_width == 16 and N == 4096 and online_softmax
+
+    @classmethod
+    def _staging_smem_bytes(
+        cls, dtype_width: int, N: int, vecsize: int, arch_major: int, online_softmax: bool
+    ) -> int:
+        if not cls._use_smem_staging(dtype_width, N, arch_major, online_softmax):
+            return 0
+        tpr = cls._threads_per_row_for(N)
+        num_threads = 128 if N <= 16384 else 256
+        cluster_n = cls._compute_cluster_n(arch_major, dtype_width, N)
+        cluster_n = min(cluster_n, max(1, (N // vecsize) // tpr))
+        num_blocks_n = (N // vecsize + tpr * cluster_n - 1) // (tpr * cluster_n)
+        tiler_m = num_threads // tpr
+        tiler_n = vecsize * num_blocks_n * tpr
+        return tiler_m * tiler_n * (dtype_width // 8)
 
     @staticmethod
-    def _smem_bytes(num_threads: int, cluster_n: int, online_softmax: bool) -> int:
+    def _smem_bytes(
+        num_threads: int, cluster_n: int, online_softmax: bool, staging_bytes: int = 0
+    ) -> int:
         stage = 1 if online_softmax else 2
         red_bytes = 8 if online_softmax else 4
-        smem = (num_threads // 32) * cluster_n * stage * red_bytes
+        smem = _align_up(staging_bytes, 8) + (num_threads // 32) * cluster_n * stage * red_bytes
         if cluster_n > 1:
             smem = _align_up(smem, 8) + 8 * stage
         return smem
@@ -112,6 +136,7 @@ class Softmax(ReductionBase, KernelSpec):
     ):
         assert mX.element_type == self.dtype
         self._set_cluster_n()
+        arch_major = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum().major
         largest_dtype_width = const_expr(max(t.element_type.width for t in [mX, mO]))
         vecsize = const_expr(
             self._vecsize
@@ -120,6 +145,12 @@ class Softmax(ReductionBase, KernelSpec):
         )
         self._cap_cluster_n(vecsize)
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
+        use_staging = const_expr(
+            self._use_smem_staging(self.dtype.width, self.N, arch_major, self.online_softmax)
+        )
+        staging_bytes = self._staging_smem_bytes(
+            self.dtype.width, self.N, vecsize, arch_major, self.online_softmax
+        )
         num_threads = tiled_copy.size
         launch_kwargs = dict(
             grid=[cute.ceil_div(mX.shape[0], tiler_mn[0]), self.cluster_n, 1],
@@ -139,22 +170,26 @@ class Softmax(ReductionBase, KernelSpec):
         # them at 80 is up to ~4% slower on SM90.
         if const_expr(
             self.dtype.width == 16
+            and not use_staging
             and self.online_softmax
             and tiler_mn[0] * tiler_mn[1] <= 64 * num_threads
-            and (
-                num_threads == 256 or cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum().major == 9
-            )
+            and (num_threads == 256 or arch_major == 9)
         ):
             occupancy = 768 // num_threads
             launch_kwargs["min_blocks_per_mp"] = occupancy
             # Match CuTe's automatic carveout without querying a live GPU in async
             # compile workers. CUDA reserves 1 KiB per CTA; capacity excludes one.
-            smem_per_cta = self._smem_bytes(num_threads, self.cluster_n, self.online_softmax) + 1024
+            smem_per_cta = (
+                self._smem_bytes(num_threads, self.cluster_n, self.online_softmax, staging_bytes)
+                + 1024
+            )
             smem_per_sm = cutlass.memory.get_smem_capacity_in_bytes() + 1024
             launch_kwargs["preferred_smem_carveout"] = math.ceil(
                 100 * occupancy * smem_per_cta / smem_per_sm
             )
-        self.kernel(mX, mO, tiler_mn, tiled_copy, threads_per_row).launch(**launch_kwargs)
+        self.kernel(mX, mO, tiler_mn, tiled_copy, threads_per_row, vecsize, use_staging).launch(
+            **launch_kwargs
+        )
 
     @cute.kernel
     def kernel(
@@ -164,6 +199,8 @@ class Softmax(ReductionBase, KernelSpec):
         tiler_mn: cute.Shape,
         tiled_copy: cute.TiledCopy,
         threads_per_row: cutlass.Constexpr[int],
+        vecsize: cutlass.Constexpr[int],
+        use_staging: cutlass.Constexpr[bool],
     ):
         tv_layout = tiled_copy.layout_tv_tiled
 
@@ -177,11 +214,17 @@ class Softmax(ReductionBase, KernelSpec):
         gX, gO, cX = [cute.local_tile(mT, tiler_mn, (bidx, cluster_y)) for mT in (mX, mO, idX)]
 
         smem = cutlass.memory.SmemAllocator()
+        if const_expr(use_staging):
+            sX = smem.allocate_tensor(
+                mX.element_type, cute.make_ordered_layout(tiler_mn, order=(1, 0)), byte_alignment=16
+            )
         reduction_buffer, mbar_ptr = self._allocate_reduction_buffer_and_mbar(smem, tv_layout)
 
         thr_copy_X = tiled_copy.get_slice(tidx)
 
         tXgX = thr_copy_X.partition_S(gX)
+        if const_expr(use_staging):
+            tXsX = thr_copy_X.partition_D(sX)
         tXgO = thr_copy_X.partition_D(gO)
         tXcX = thr_copy_X.partition_S(cX)[(0, None), None, None]
         tXrX, tXrO = [cute.make_rmem_tensor_like(thr) for thr in (tXgX, tXgO)]
@@ -198,11 +241,23 @@ class Softmax(ReductionBase, KernelSpec):
         num_warps = cute.size(tiled_copy) // cute.arch.WARP_SIZE
         self._initialize_cluster(tidx, mbar_ptr, num_warps)
 
+        use_async = const_expr(use_staging and vecsize * mX.element_type.width >= 32)
         if tXcX[0][0] < shape[0]:
-            copy(tXgX, tXrX)
+            if const_expr(use_staging):
+                copy(tXgX, tXsX, is_async=use_async)
+            else:
+                copy(tXgX, tXrX)
+        if const_expr(use_async):
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
         # Fill OOB values with -inf
         if const_expr(not is_even_N):
-            utils.fill_oob(tXrX, tXpX, -tXrX.element_type.inf)
+            if const_expr(use_staging):
+                utils.fill_oob(tXsX, tXpX, -tXsX.element_type.inf)
+            else:
+                utils.fill_oob(tXrX, tXpX, -tXrX.element_type.inf)
+        if const_expr(use_staging):
+            cute.autovec_copy(tXsX, tXrX)
         x = tXrX.load().to(cute.Float32)
         if const_expr(not self.online_softmax):
             max_x = row_reduce(
