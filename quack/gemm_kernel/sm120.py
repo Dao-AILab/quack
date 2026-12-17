@@ -25,7 +25,7 @@
 #   128 (pick_w4_cfg's sm120 branch has the measured numbers).
 # - PTX 9.2 direct fp4/fp8->bf16x2 cvts decode 2.0x/1.6x faster than the
 #   sm90 prmt-LUT/f16-route sequences (2.45x with the fused ue8m0 scale) —
-#   see quack/blockscaled/nvfp4_utils.py `_arch_has_bf16_narrow_cvt`.
+#   see quack/blockscaled/convert.py `arch_has_bf16_narrow_cvt`.
 
 import math
 from dataclasses import dataclass
@@ -46,7 +46,7 @@ from cutlass.utils import blockscaled_layout
 
 from quack.varlen_utils import VarlenManager
 from quack import copy_utils
-from quack.gemm_sm90 import GemmSm90, NamedBarrierGemm
+from quack.gemm_kernel.sm90 import GemmSm90, NamedBarrierGemm
 from quack.gemm_config import SplitKMode
 from quack.tile_scheduler import ag_wait_m_tile
 from quack import sm80_utils

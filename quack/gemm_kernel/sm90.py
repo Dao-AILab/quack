@@ -24,7 +24,7 @@ from cutlass.tensor_utils import LayoutEnum
 from quack import layout_utils
 from quack import pipeline_checks
 from quack.cute_dsl_utils import per_cta_smem_capacity
-from quack.gemm_base import GemmTmaBase, NamedBarrierGemm, reinterpret_packed_fp6
+from quack.gemm_kernel.base import GemmTmaBase, NamedBarrierGemm, reinterpret_packed_fp6
 from quack.gemm_config import SplitKMode
 from quack.operand_transform.transform import TransformAOperand
 from quack.tile_scheduler import TileSchedulerOptions, ag_wait_m_tile

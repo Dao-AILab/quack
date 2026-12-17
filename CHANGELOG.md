@@ -48,5 +48,8 @@ MXFP4 and MXFP6 now default to `scaling_mode="rceil"`, like MXFP8. Pass
   `B.mT` to the new interface, which expects `(K, N)`.
 - `gemm` accepts residuals with packed weights and quantized outputs. Fused activation,
   backward and RMS wrappers support in-kernel split-K when the main output is stored.
+- Kernel classes moved from `quack.gemm_sm*` to `quack.gemm_kernel.sm*`. For example,
+  import `GemmSm100` from `quack.gemm_kernel.sm100`. The `GemmDefaultSm*` classes
+  are still available from `quack.gemm`.
 
 See the [GEMM interface guide](docs/gemm_interface_design.md) for examples.

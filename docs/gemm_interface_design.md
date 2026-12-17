@@ -200,7 +200,7 @@ wouldn't work during fake execution.
 
 The kernel's matrix multiply-accumulate (MMA) instructions consume tiles of A and B.
 The kernel uses batch-last coordinates, `mA(M, K, L)` and `mB(N, K, L)`.
-Every architecture uses [`GemmBase.rotate_batch_last`](../quack/gemm_base.py) at
+Every architecture uses [`GemmBase.rotate_batch_last`](../quack/gemm_kernel/base.py) at
 trace time. It moves the batch dimension to the end, appends a size-one batch for
 unbatched dense inputs and relabels B from `(K, N)` to `(N, K)`. Ragged rank-two
 operands stay flat. Symmetric GEMM derives the mirrored store from D in the same step.

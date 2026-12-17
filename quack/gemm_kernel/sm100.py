@@ -43,7 +43,7 @@ from quack.tile_scheduler import (
 )
 from quack.varlen_utils import VarlenArguments, VarlenManager
 from quack.cute_dsl_utils import per_cta_smem_capacity
-from quack.gemm_base import GemmTmaBase, NamedBarrierGemm
+from quack.gemm_kernel.base import GemmTmaBase, NamedBarrierGemm
 from quack.gemm_config import SplitKMode, is_2cta_sm100
 from quack import layout_utils
 from quack import pipeline_checks
@@ -124,7 +124,7 @@ Constraints:
 
 
 # canonical home moved to gemm_base (shared with the SM120 blockscaled path)
-from quack.gemm_base import reinterpret_packed_fp6 as _reinterpret_packed_fp6  # noqa: E402
+from quack.gemm_kernel.base import reinterpret_packed_fp6 as _reinterpret_packed_fp6  # noqa: E402
 
 
 _UNSET = object()

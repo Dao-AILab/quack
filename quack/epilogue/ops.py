@@ -931,7 +931,7 @@ class TileStore(EpiOp):
     register-to-smem tiled copy, dtype conversion with per-op rounding, the
     gated halved-tile machinery (epi tile, STSM register permute, SM120 copy
     override, SM120 epi-tile override), the store predicate, and the
-    smem-to-gmem TMA copy. The driver (gemm_base.epilogue) only sequences the
+    smem-to-gmem TMA copy. The driver (GemmBase.epilogue) only sequences the
     hooks: ``store_setup`` once per CTA tile, ``store_convert`` once per
     subtile; each op derives everything from its own tensor, so multiple
     TileStores with mixed dtypes compose.
@@ -952,7 +952,7 @@ class TileStore(EpiOp):
             output, declared where the output is declared. Declaration sugar:
             the EpiMod frontend lifts it into the op set (extra_ops), and the
             driver runs it on the final fragment right before store_convert
-            (see gemm_base.epilogue and ComposableEpiMixin._epi_store_quant).
+            (see GemmBase.epilogue and ComposableEpiMixin._epi_store_quant).
     """
 
     is_mutated = True
@@ -1195,7 +1195,7 @@ class TileStore(EpiOp):
         tile_n = math.gcd(atom_layout_mnk[1] * 8 * 4, cute.size(cta_tile_shape_mnk, mode=[1]))
         return (tile_m, tile_n)
 
-    # --- Device-side store path (driven by gemm_base.epilogue) ---
+    # --- Device-side store path (driven by GemmBase.epilogue) ---
 
     def _make_copy_atom_r2s(self, gemm, params, tiled_copy_t2r, dtype_override=None):
         """Build the register-to-shared copy atom for this output."""
@@ -1285,7 +1285,7 @@ class TileStore(EpiOp):
         """Per-CTA-tile setup. Returns the tail of the driver's store context
         ``(tiled_copy_r2s, tRS_sAux, copy_fn, store_pred)`` where store_pred
         is None (always store) or a per-tile Boolean (the mixin prepends the
-        op itself and its quantize codec — see gemm_base.epilogue)."""
+        op itself and its quantize codec — see GemmBase.epilogue)."""
         tiled_copy_aux_r2s = self._make_tiled_copy_r2s(gemm, params, tiled_copy_r2s, tiled_copy_t2r)
         tRS_sAux = tiled_copy_aux_r2s.get_slice(tidx).partition_D(smem_tensor)
         batch_idx = tile_coord_mnkl[3]
@@ -1346,7 +1346,7 @@ class DStore(EpiOp):
     layout, and the ``sD`` struct field feed tile/stage sizing, split-K's
     workspace re-pointing, and ``add_to_output`` — so unlike TileStore this op
     has no host hooks and does not live in ``_epi_ops``. The driver
-    (gemm_base.epilogue) assembles its store context directly from the
+    (GemmBase.epilogue) assembles its store context directly from the
     kernel-built pieces (tiled_copy_r2s, tRS_sD, copy_D); this op owns the
     convert (kernel-global rounding, D's stochastic-rounding seed) and the
     register-to-smem copy (including SM90's fp32 pair-XOR STS.32 path), so

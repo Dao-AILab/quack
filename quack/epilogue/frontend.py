@@ -260,10 +260,10 @@ from quack.gemm_config import (
     default_config,
 )
 from quack.gemm_tvm_ffi_utils import tensor_key
-from quack.gemm_sm80 import GemmSm80
-from quack.gemm_sm90 import GemmSm90
-from quack.gemm_sm100 import GemmSm100
-from quack.gemm_sm120 import GemmSm120
+from quack.gemm_kernel.sm80 import GemmSm80
+from quack.gemm_kernel.sm90 import GemmSm90
+from quack.gemm_kernel.sm100 import GemmSm100
+from quack.gemm_kernel.sm120 import GemmSm120
 from quack.operand_transform.host import (
     PackedWeight,
     TransformedOperand,

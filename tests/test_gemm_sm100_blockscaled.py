@@ -926,7 +926,7 @@ def test_sm100_dtype_gate():
     (packed fp6 crosses the FFI boundary as raw bytes and is TMA-unpacked
     in-kernel) and mixed fp4/fp8 pairs are accepted with packed-fp4 storage;
     byte-container (one code per uint8) sub-byte storage has no kernel path."""
-    from quack.gemm_sm100 import GemmSm100
+    from quack.gemm_kernel.sm100 import GemmSm100
 
     ok = GemmSm100.is_valid_dtypes_and_scale_factor_vec_size
     e8m0, e4m3, bf16 = cutlass.Float8E8M0FNU, cutlass.Float8E4M3FN, cutlass.BFloat16
@@ -1175,7 +1175,7 @@ def test_config_valid_blockscaled_swap_ab(monkeypatch):
 def test_small_m_swap_selection(m, n, l, blockscaled, expected):
     """Host-only decode-M swap selector check (also runs on H100 CI)."""
     from quack.gemm_config import blockscaled_config_ok, small_m_swap_config
-    from quack.gemm_sm100 import GemmSm100
+    from quack.gemm_kernel.sm100 import GemmSm100
 
     c = small_m_swap_config(m, n, 148, 10, blockscaled=blockscaled, l=l)
     if expected is None:

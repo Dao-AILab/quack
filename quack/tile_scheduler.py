@@ -696,7 +696,7 @@ class TileScheduler:
             # consumption). Fixes tried and REJECTED by measurement:
             # cross-shard serpentine parity continuation (no effect),
             # max_swizzle_size retuning (8 already optimal), B evict_last TMA
-            # cache hints (-3.5%, see gemm_sm100 load-warp note), and TMA
+            # cache hints (-3.5%, see GemmSm100 load-warp note), and TMA
             # prefetch of B was ruled out by NCU PM-sampling: the
             # long-scoreboard stall timeline is FLAT through the mainloop with
             # no bursts at shard/panel transitions (829 samples @0.7us), i.e.
@@ -931,7 +931,7 @@ class TileScheduler:
            and the drain stops at the first failed cancel instead of
            overspraying an empty pool.
         3. PRIVATE MAILBOX. Responses land in a dedicated slot + mbarrier
-           right after the response ring (sched_smem_size in gemm_sm100), so
+           right after the response ring (sched_smem_size in GemmSm100), so
            live ring slots and their barriers are never touched.
 
         WHY SERIAL, NOT A WAITED BURST (B300, 2026-07-09). BF16 benchmarks
@@ -974,7 +974,7 @@ class TileScheduler:
             params = self.params
             grid_total = Int32(Uint32(cute.arch.grid_dim()[0]) // params.cluster_shape_mnk[0])
             # Budget is in PREFERRED-cluster work-id units. Only preferred-shaped
-            # clusters drain: gemm_sm100 compiles this call out of the fallback
+            # clusters drain: GemmSm100 compiles this call out of the fallback
             # branch, because a fallback grid with several rows breaks the
             # monotonicity argument below (ids regress at row crossings) and a
             # drain there could cancel REAL pending clusters. Fallback retirees

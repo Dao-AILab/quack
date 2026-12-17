@@ -53,7 +53,7 @@ Key rules:
 - `gemm.py` — legacy explicit-tile adapter (warn for two releases), kernel classes and AllGather arguments
 - `gemm_interface.py` — import `gemm` here. Plain GEMM projects D from `epilogue.library.linear`;
   use `config=GemmConfig(...)` to pin a tile or `mod.plan(...).run(...)` for prepared launches.
-- `gemm_sm90.py` / `gemm_sm100.py` — SM-specific implementations
+- `quack/gemm_kernel/` — kernel bases and SM-specific implementations
 - `quack/epilogue/` — fused epilogues: `ops.py` (EpiOp vocabulary) → `mixin.py`
   (ComposableEpiMixin) → `frontend.py`/`visit.py` (`@gemm_epilogue` fn authoring +
   minted kernel classes) → `library.py` + domain modules (rotary, scaled_exp, ...).

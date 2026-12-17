@@ -268,7 +268,7 @@ class RotaryCosSinTMALoad(TileLoad):
                 (tile_coord_mnkl[0], 0),
             )
             inner = copy_utils.tma_producer_copy_fn(copy_tile_fn, epi_pipeline)
-            # Callers pass either the hier (epi_m, epi_n) coord (gemm_base's
+            # Callers pass either the hier (epi_m, epi_n) coord (GemmBase's
             # inline path) or a linear subtile index (the SM100 dedicated
             # epi-load warp): decode linear via the same ordered layout the
             # store loop uses so pipeline stage order matches consumption.

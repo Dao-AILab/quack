@@ -48,7 +48,7 @@ from quack.blockscaled.utils import (
     scale_view_for_kernel,
 )
 from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
-from quack.gemm_sm100 import GemmSm100
+from quack.gemm_kernel.sm100 import GemmSm100
 from quack.tile_scheduler import (
     PersistenceMode,
     RasterOrderOption,

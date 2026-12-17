@@ -151,7 +151,7 @@ class ComposableEpiMixin:
 
         # cute.struct rejects empty annotations. When every active op contributes
         # no smem (e.g. only Scalar ops, or no active ops at all), return a
-        # zero-byte placeholder matching gemm_base's default epi struct.
+        # zero-byte placeholder matching GemmBase's default epi struct.
         if not fields:
             return cute.struct.MemRange[Int32, 0]
 
@@ -205,7 +205,7 @@ class ComposableEpiMixin:
         tidx,
     ):
         """One store context per active TileStore op: ``(op, quant) +
-        op.store_setup(...)`` — see gemm_base.epilogue for the full context
+        op.store_setup(...)`` — see GemmBase.epilogue for the full context
         shape. The driver's epilogue loop consumes them in op order, matching
         epi_visit_subtile's returned tuple."""
         return tuple(

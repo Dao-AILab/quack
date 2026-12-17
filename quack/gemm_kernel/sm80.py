@@ -14,7 +14,7 @@ from cutlass import const_expr
 from cutlass.cute.nvgpu import warp
 
 from quack.cute_dsl_utils import per_cta_smem_capacity
-from quack.gemm_base import GemmBase, NamedBarrierGemm
+from quack.gemm_kernel.base import GemmBase, NamedBarrierGemm
 from quack.tile_scheduler import TileSchedulerOptions
 from quack.varlen_utils import VarlenArguments
 

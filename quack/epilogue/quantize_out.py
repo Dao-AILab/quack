@@ -195,7 +195,7 @@ class BlockScaleFactorStore(EpiOp):
         the main output; a minted-mod output name (e.g. "postact") quantizes
         that aux output instead. Either way the driver's store loop calls
         :meth:`quantize` on the output's final fragment right before its
-        store op converts to the storage dtype (see gemm_base.epilogue).
+        store op converts to the storage dtype (see GemmBase.epilogue).
         For gated (acc_pair) aux outputs the SF slots live in ACCUMULATOR
         space — postact column j comes from acc columns {2j, 2j+1}, so one
         row SF vector of ``vec`` postact values spans ``2 * vec`` acc columns

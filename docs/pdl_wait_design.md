@@ -24,8 +24,8 @@ All GEMM kernels unify on `cute.arch.griddepcontrol_wait()` and `cute.arch.gridd
 
 ### Producer Warps (Direct Wait)
 Warps that issue global-memory loads or scheduler atomics without an upstream pipeline wait unconditionally at role entry:
-- **SM100 (`quack/gemm_sm100.py`):** `ab_load`, `scheduler` (when `is_persistent or gather_A`), `a_prefetch` (when `gather_A`), and `epi_load` (when `has_epi_load`; idle otherwise).
-- **SM90 (`quack/gemm_sm90.py`) & SM120 (`quack/gemm_sm120.py`):** `ab_load` (which also performs scheduler updates).
+- **SM100 (`quack/gemm_kernel/sm100.py`):** `ab_load`, `scheduler` (when `is_persistent or gather_A`), `a_prefetch` (when `gather_A`), and `epi_load` (when `has_epi_load`; idle otherwise).
+- **SM90 (`quack/gemm_kernel/sm90.py`) & SM120 (`quack/gemm_kernel/sm120.py`):** `ab_load` (which also performs scheduler updates).
 
 Pre-branch `cpasync.prefetch_descriptor` touches only constant-memory TMA descriptors and runs before `griddepcontrol_wait()` so descriptor prefetch overlaps with the predecessor kernel.
 
