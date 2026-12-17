@@ -48,7 +48,7 @@ class Softmax(ReductionBase, KernelSpec):
 
     @staticmethod
     def _threads_per_row_for(N: int) -> int:
-        for limit, threads in [(64, 8), (128, 16), (3072, 32), (6144, 64), (16384, 128)]:
+        for limit, threads in [(64, 8), (128, 16), (3072, 32), (4095, 64), (16384, 128)]:
             if N <= limit:
                 return threads
         return 256
