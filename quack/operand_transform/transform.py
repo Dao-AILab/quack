@@ -601,7 +601,7 @@ class TransformADropout(TransformA):
     @cute.jit
     def make_copy_block(self, tiled_mma, sA, tCrA, tidx, warp_group_idx, sAux=None, mAux=None):
         from cutlass import Int64, Uint32, Uint64
-        from quack.blockscaled.nvfp4_utils import prmt
+        from quack.blockscaled.convert import prmt
         from quack.operand_transform import rng
 
         gemm = self.gemm

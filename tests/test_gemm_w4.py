@@ -12,6 +12,7 @@ Viterbi encoder. test_qtip_quantize_roundtrip covers the encoder end to end.
 import pytest
 import torch
 
+from quack.blockscaled import convert as C
 from quack.blockscaled import nvfp4_utils as U
 from quack.operand_transform.formats import DecodeFormat, Qtip, Qtip2, W4_FORMATS
 from quack.operand_transform.formats import qtip as Q
@@ -690,14 +691,14 @@ _int8_ts = PackedInput(
 def _int8_ts_fn(xw, sfw, b, consts):
     from cutlass import Int32
 
-    ra, rb = U.decode_i8x4_to_bf16x4_dp4a(xw[2 * b])
-    rc, rd = U.decode_i8x4_to_bf16x4_dp4a(xw[2 * b + 1])
+    ra, rb = C.decode_i8x4_to_bf16x4_dp4a(xw[2 * b])
+    rc, rd = C.decode_i8x4_to_bf16x4_dp4a(xw[2 * b + 1])
     h = Int32(_bf16x2_bits(_I8_SCALE))
     return (
-        U.mul_bf16x2_bcast(ra, h, False),
-        U.mul_bf16x2_bcast(rb, h, True),
-        U.mul_bf16x2_bcast(rc, h, False),
-        U.mul_bf16x2_bcast(rd, h, True),
+        C.mul_bf16x2_bcast(ra, h, False),
+        C.mul_bf16x2_bcast(rb, h, True),
+        C.mul_bf16x2_bcast(rc, h, False),
+        C.mul_bf16x2_bcast(rd, h, True),
     )
 
 

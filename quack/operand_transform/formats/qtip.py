@@ -40,7 +40,7 @@ from cutlass.cutlass_dsl import dsl_user_op
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.typing import T
 
-from quack.blockscaled.nvfp4_utils import asm_i32, _s32, add_bf16x2, imad_lo, mov_b32_vreg, prmt
+from quack.blockscaled.convert import asm_i32, _s32, add_bf16x2, imad_lo, mov_b32_vreg, prmt
 
 __all__ = [
     "QTIP_MUL",

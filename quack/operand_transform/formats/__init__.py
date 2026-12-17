@@ -22,6 +22,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import const_expr
 
+from quack.blockscaled import convert as C
 from quack.blockscaled import nvfp4_utils as U
 from quack.gemm_runtime.identity import function_semantic_key, semantic_value_key
 from quack.operand_transform.formats import qtip as Q
@@ -33,10 +34,10 @@ def _mul4(r0, r1, r2, r3, h):
     """Scale 4 packed bf16x2 regs by the (row0, row1) scale pair ``h``:
     regs (r0, r2) hold fragment rows v1=0, (r1, r3) rows v1=1."""
     return (
-        U.mul_bf16x2_bcast(r0, h, False),
-        U.mul_bf16x2_bcast(r1, h, True),
-        U.mul_bf16x2_bcast(r2, h, False),
-        U.mul_bf16x2_bcast(r3, h, True),
+        C.mul_bf16x2_bcast(r0, h, False),
+        C.mul_bf16x2_bcast(r1, h, True),
+        C.mul_bf16x2_bcast(r2, h, False),
+        C.mul_bf16x2_bcast(r3, h, True),
     )
 
 
@@ -182,12 +183,12 @@ class Nvfp4(DecodeFormat):
     sf_words = 2
 
     def make_consts(self):
-        return U.make_decode_luts()
+        return C.make_decode_luts()
 
     @cute.jit
     def decode_k16(self, xw, sfw, b, consts):
-        r0, r1, r2, r3 = U.decode_e2m1x8_to_bf16x8(xw[b], consts)
-        h = U.sf_pair_to_bf16x2(sfw[b // 2], (b % 2) * 2)
+        r0, r1, r2, r3 = C.decode_e2m1x8_to_bf16x8(xw[b], consts)
+        h = C.sf_pair_to_bf16x2(sfw[b // 2], (b % 2) * 2)
         return _mul4(r0, r1, r2, r3, h)
 
     def quantize_reference(self, w):
@@ -217,11 +218,11 @@ class Int4(DecodeFormat):
         super().__init__()
 
     def make_consts(self):
-        return U.make_i4_decode_consts()
+        return C.make_i4_decode_consts()
 
     @cute.jit
     def decode_k16(self, xw, sfw, b, consts):
-        r0, r1, r2, r3 = U.decode_u4b8x8_to_bf16x8(xw[b], consts)
+        r0, r1, r2, r3 = C.decode_u4b8x8_to_bf16x8(xw[b], consts)
         if const_expr(self.group == 32):
             h = sfw[b // 2]  # word per 32-column group (b is a static int)
         else:
@@ -237,7 +238,7 @@ class Int4(DecodeFormat):
     def prepare(self, q, sf):
         q, sf = _pad_n128(q, sf)
         # blob word order tracks the decode branch: s2f6 hw-cvt on Blackwell
-        blob = U.repack_int4_weight(q, s2f6=U.use_s2f6_int_cvt())
+        blob = U.repack_int4_weight(q, s2f6=C.use_s2f6_int_cvt())
         return blob, U.repack_int4_sf(sf, q.shape[1] * 2, group=self.group)
 
 
@@ -260,17 +261,17 @@ class Int4Awq(DecodeFormat):
     sf_words = 2
 
     def make_consts(self):
-        return U.pin_b32_vreg(0x43004300)  # magic only; the bias rides the strip
+        return C.pin_b32_vreg(0x43004300)  # magic only; the bias rides the strip
 
     @cute.jit
     def decode_k16(self, xw, sfw, b, consts):
-        t0, t1, t2, t3 = U.decode_u4x8_to_magicx8(xw[b], consts)
+        t0, t1, t2, t3 = C.decode_u4x8_to_magicx8(xw[b], consts)
         sp, cp = sfw[0], sfw[1]
         return (
-            U.mul_bf16x2_bcast(U.add_bf16x2_bcast(t0, cp, False), sp, False),
-            U.mul_bf16x2_bcast(U.add_bf16x2_bcast(t1, cp, True), sp, True),
-            U.mul_bf16x2_bcast(U.add_bf16x2_bcast(t2, cp, False), sp, False),
-            U.mul_bf16x2_bcast(U.add_bf16x2_bcast(t3, cp, True), sp, True),
+            C.mul_bf16x2_bcast(C.add_bf16x2_bcast(t0, cp, False), sp, False),
+            C.mul_bf16x2_bcast(C.add_bf16x2_bcast(t1, cp, True), sp, True),
+            C.mul_bf16x2_bcast(C.add_bf16x2_bcast(t2, cp, False), sp, False),
+            C.mul_bf16x2_bcast(C.add_bf16x2_bcast(t3, cp, True), sp, True),
         )
 
     def quantize_reference(self, w):
@@ -309,19 +310,19 @@ class Int4Sm(DecodeFormat):
     promote = True
 
     def make_consts(self):
-        return U.make_e4m3_luts()
+        return C.make_e4m3_luts()
 
     @cute.jit
     def decode_k16(self, xw, sfw, b, consts):
-        r0, r1 = U.decode_i4smx8_to_e4m3x8(xw[2 * b], consts)
-        r2, r3 = U.decode_i4smx8_to_e4m3x8(xw[2 * b + 1], consts)
+        r0, r1 = C.decode_i4smx8_to_e4m3x8(xw[2 * b], consts)
+        r2, r3 = C.decode_i4smx8_to_e4m3x8(xw[2 * b + 1], consts)
         return r0, r1, r2, r3
 
     @cute.jit
     def promote_scale_pair(self, sfp):
         """Strip word = the (sf_r, sf_r8) bf16 pair -> two exact f32."""
-        sf0 = U.i32_as_f32(sfp << 16)
-        sf1 = U.i32_as_f32(sfp & cutlass.Int32(U._s32(0xFFFF0000)))
+        sf0 = C.i32_as_f32(sfp << 16)
+        sf1 = C.i32_as_f32(sfp & cutlass.Int32(C._s32(0xFFFF0000)))
         return sf0, sf1
 
     def quantize_reference(self, w):
@@ -358,15 +359,15 @@ class Int4SmFold(DecodeFormat):
 
     @cute.jit
     def build_tile_state(self, sfw, consts, ts):
-        sf0 = U.i32_as_f32(sfw[0] << 16)
-        sf1 = U.i32_as_f32(sfw[0] & cutlass.Int32(U._s32(0xFFFF0000)))
-        ts[0], ts[1] = U.build_i4sm_scaled_luts(sf0)
-        ts[2], ts[3] = U.build_i4sm_scaled_luts(sf1)
+        sf0 = C.i32_as_f32(sfw[0] << 16)
+        sf1 = C.i32_as_f32(sfw[0] & cutlass.Int32(C._s32(0xFFFF0000)))
+        ts[0], ts[1] = C.build_i4sm_scaled_luts(sf0)
+        ts[2], ts[3] = C.build_i4sm_scaled_luts(sf1)
 
     @cute.jit
     def decode_k16(self, xw, ts, b, consts):
-        r0, r1 = U.decode_i4smx8_scaled_e4m3x8(xw[2 * b], ts[0], ts[1], ts[2], ts[3])
-        r2, r3 = U.decode_i4smx8_scaled_e4m3x8(xw[2 * b + 1], ts[0], ts[1], ts[2], ts[3])
+        r0, r1 = C.decode_i4smx8_scaled_e4m3x8(xw[2 * b], ts[0], ts[1], ts[2], ts[3])
+        r2, r3 = C.decode_i4smx8_scaled_e4m3x8(xw[2 * b + 1], ts[0], ts[1], ts[2], ts[3])
         return r0, r1, r2, r3
 
     def quantize_reference(self, w):
@@ -414,16 +415,16 @@ class Int4B8(DecodeFormat):
 
     @cute.jit
     def decode_k16(self, xw, sfw, b, consts):
-        r0, r1 = U.decode_u4b8x8_to_e4m3x8_biased(xw[2 * b])
-        r2, r3 = U.decode_u4b8x8_to_e4m3x8_biased(xw[2 * b + 1])
+        r0, r1 = C.decode_u4b8x8_to_e4m3x8_biased(xw[2 * b])
+        r2, r3 = C.decode_u4b8x8_to_e4m3x8_biased(xw[2 * b + 1])
         return r0, r1, r2, r3
 
     @cute.jit
     def promote_scale_pair(self, sfp):
         """int4sm's exact bf16-pair unpack x 512 (exact pow2 in f32): the
         decode's 2^-9 cancels here, so acc accumulates sf * (q+8) @ b."""
-        sf0 = U.i32_as_f32(sfp << 16) * 512.0
-        sf1 = U.i32_as_f32(sfp & cutlass.Int32(U._s32(0xFFFF0000))) * 512.0
+        sf0 = C.i32_as_f32(sfp << 16) * 512.0
+        sf1 = C.i32_as_f32(sfp & cutlass.Int32(C._s32(0xFFFF0000))) * 512.0
         return sf0, sf1
 
     def quantize_reference(self, w):
@@ -444,16 +445,16 @@ class Mxfp4(DecodeFormat):
     sf_words = 1
 
     def make_consts(self):
-        return U.make_decode_luts()
+        return C.make_decode_luts()
 
     @cute.jit
     def decode_k16(self, xw, sfw, b, consts):
-        if const_expr(U._arch_has_bf16_narrow_cvt()):
+        if const_expr(C.arch_has_bf16_narrow_cvt()):
             # pow2 scale rides the converter's fused ue8m0 operand: decode +
             # scale + strip unpack in 5 SASS per 8 values
-            return U.decode_e2m1x8_mul_e8m0pair_cvt(xw[b], sfw[0], (b // 2) * 2)
-        r0, r1, r2, r3 = U.decode_e2m1x8_to_bf16x8(xw[b], consts)
-        h = U.sf_e8m0_pair_to_bf16x2(sfw[0], (b // 2) * 2)
+            return C.decode_e2m1x8_mul_e8m0pair_cvt(xw[b], sfw[0], (b // 2) * 2)
+        r0, r1, r2, r3 = C.decode_e2m1x8_to_bf16x8(xw[b], consts)
+        h = C.sf_e8m0_pair_to_bf16x2(sfw[0], (b // 2) * 2)
         return _mul4(r0, r1, r2, r3, h)
 
     def quantize_reference(self, w):
@@ -478,8 +479,8 @@ class Int8(DecodeFormat):
 
     @cute.jit
     def decode_k16(self, xw, sfw, b, consts):
-        ra, rb = U.decode_i8x4_to_bf16x4(xw[2 * b])
-        rc, rd = U.decode_i8x4_to_bf16x4(xw[2 * b + 1])
+        ra, rb = C.decode_i8x4_to_bf16x4(xw[2 * b])
+        rc, rd = C.decode_i8x4_to_bf16x4(xw[2 * b + 1])
         return ra, rb, rc, rd
 
     def quantize_reference(self, w):
@@ -498,8 +499,8 @@ class Fp8(DecodeFormat):
 
     @cute.jit
     def decode_k16(self, xw, sfw, b, consts):
-        ra, rb = U.decode_e4m3x4_to_bf16x4(xw[2 * b])
-        rc, rd = U.decode_e4m3x4_to_bf16x4(xw[2 * b + 1])
+        ra, rb = C.decode_e4m3x4_to_bf16x4(xw[2 * b])
+        rc, rd = C.decode_e4m3x4_to_bf16x4(xw[2 * b + 1])
         return ra, rb, rc, rd
 
     def quantize_reference(self, w):
@@ -518,9 +519,9 @@ class Mxfp8(DecodeFormat):
 
     @cute.jit
     def decode_k16(self, xw, sfw, b, consts):
-        ra, rb = U.decode_e4m3x4_to_bf16x4(xw[2 * b])
-        rc, rd = U.decode_e4m3x4_to_bf16x4(xw[2 * b + 1])
-        h = U.sf_e8m0_pair_to_bf16x2(sfw[0], (b // 2) * 2)
+        ra, rb = C.decode_e4m3x4_to_bf16x4(xw[2 * b])
+        rc, rd = C.decode_e4m3x4_to_bf16x4(xw[2 * b + 1])
+        h = C.sf_e8m0_pair_to_bf16x2(sfw[0], (b // 2) * 2)
         return _mul4(ra, rb, rc, rd, h)
 
     def quantize_reference(self, w):
