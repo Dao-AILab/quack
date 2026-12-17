@@ -1161,48 +1161,9 @@ class GemmSm90(GemmTmaBase):
             warp_group_idx = cute.arch.make_warp_uniform(tidx // self.num_threads_per_warp_group)
             if const_expr(self.pingpong):
                 tidx = tidx % self.num_threads_per_warp_group
-            warp_group_thread_layout = cute.make_layout(
-                self.mma_warp_groups if const_expr(not self.pingpong) else 1,
-                stride=self.num_threads_per_warp_group,
+            acc, mma_ctx = self._init_mma_state(
+                tiled_mma, sA, sB, sAuxA, mAuxA_mkl, None, None, tidx, warp_group_idx
             )
-            thr_mma = tiled_mma.get_slice(
-                warp_group_thread_layout(warp_group_idx if not self.pingpong else 0)
-            )
-
-            # Make fragments
-            acc, tCrA, tCrB = quack_sm90_utils.partition_fragment_ABC(
-                thr_mma, self.cta_tile_shape_mnk, sA, sB
-            )
-            transform_promote = const_expr(
-                self.transform_a is not None and self.transform_a.promote
-            )
-            acc_slow = None
-            if const_expr(self.fp8_slow_accum or transform_promote):
-                acc_slow = cute.make_rmem_tensor(acc.shape, self.acc_dtype)
-            promote_fn = None
-            if const_expr(not self.mma_is_rs):
-                mma_fn = partial(quack_sm90_utils.gemm_w_idx, tiled_mma, acc, tCrA, tCrB)
-            else:
-                # tCrA is the (unstaged, tile-wide) RS fragment; copy_block is
-                # the mainloop's produce seam — canonical ldmatrix s2r load, or
-                # a transform's own produce (e.g. blob LDS + dequant)
-                if const_expr(self.transform_a is not None):
-                    copy_block = self.transform_a.make_copy_block(
-                        tiled_mma,
-                        sA,
-                        tCrA,
-                        tidx,
-                        warp_group_idx,
-                        sAux=sAuxA,
-                        mAux=mAuxA_mkl if const_expr(self.transform_a.aux_raw) else None,
-                    )
-                    if const_expr(transform_promote):
-                        # slow-accum transform: WGMMAs write acc as the
-                        # per-k-tile wave; the transform folds it into
-                        # acc_slow at each tile's drain
-                        promote_fn = partial(self.transform_a.promote_acc, acc_slow, acc)
-                else:
-                    copy_block = self.canonical_a_load(tiled_mma, sA, tidx, tCrA)
 
             if const_expr(self.pingpong):
                 if warp_group_idx == 0:
@@ -1294,47 +1255,23 @@ class GemmSm90(GemmTmaBase):
                         # RNG coordinates); every copy_block until the next
                         # hook — incl. the slot-0 preloads — is this tile's
                         self.transform_a.on_work_tile(tile_coord_mnkl)
-                if const_expr(self.pingpong):
-                    self.pingpong_barrier_sync(warp_group_idx, stage="mma")
-                iket.range_push("mma")
-                if const_expr(not self.mma_is_rs):
-                    ab_read_state = self.mma(
-                        ab_pipeline,
-                        ab_read_state,
-                        mma_fn,
-                        acc,
-                        acc_slow,
-                        k_tile_cnt,
-                        warp_group_idx,
-                    )
-                else:
-                    ab_read_state = self.mma_rs_interleaved(
-                        ab_pipeline,
-                        ab_read_state,
-                        tiled_mma,
-                        acc,
-                        k_tile_cnt,
-                        warp_group_idx,
-                        copy_block,
-                        tCrA,
-                        tCrB,
-                        k_tile_start=k_tile_start_mma,
-                        promote_fn=promote_fn,
-                    )
-                    if const_expr(transform_promote):
-                        # the epilogue reads acc (mirrors fp8_slow_accum)
-                        if k_tile_cnt > 0:
-                            acc.store(acc_slow.load())
-                if const_expr(varlen_k or self.split_k > 1 or self._k_zero):
+                ab_read_state = self._mma_tile(
+                    ab_pipeline,
+                    ab_read_state,
+                    tiled_mma,
+                    acc,
+                    mma_ctx,
+                    k_tile_start_mma,
+                    k_tile_cnt,
+                    len_k,
+                    k_tile_total,
+                    warp_group_idx,
+                )
+                if const_expr(self.use_pdl and self.split_k > 1 and not math_needs_pdl_wait):
                     if k_tile_cnt == 0:
-                        if const_expr(
-                            self.use_pdl and self.split_k > 1 and not math_needs_pdl_wait
-                        ):
-                            # Empty split-K tile skips ab_pipeline.consumer_wait;
-                            # wait on PDL before the epilogue touches gmem.
-                            cute.arch.griddepcontrol_wait()
-                        acc.fill(0.0)
-                iket.range_pop()
+                        # Empty split-K tile skips ab_pipeline.consumer_wait;
+                        # wait on PDL before the epilogue touches gmem.
+                        cute.arch.griddepcontrol_wait()
 
                 # EPILOGUE
                 if const_expr(self.pingpong):
@@ -1497,6 +1434,105 @@ class GemmSm90(GemmTmaBase):
             if const_expr(not self.pingpong):
                 if is_tma_warp:
                     epi_store_pipeline.producer_tail()
+
+    def _init_mma_state(
+        self, tiled_mma, sA, sB, sAuxA, mAuxA_mkl, sSFA, sSFB, tidx, warp_group_idx
+    ):
+        warp_group_thread_layout = cute.make_layout(
+            self.mma_warp_groups if const_expr(not self.pingpong) else 1,
+            stride=self.num_threads_per_warp_group,
+        )
+        thr_mma = tiled_mma.get_slice(
+            warp_group_thread_layout(warp_group_idx if not self.pingpong else 0)
+        )
+
+        # Make fragments
+        acc, tCrA, tCrB = quack_sm90_utils.partition_fragment_ABC(
+            thr_mma, self.cta_tile_shape_mnk, sA, sB
+        )
+        transform_promote = const_expr(self.transform_a is not None and self.transform_a.promote)
+        acc_slow = None
+        if const_expr(self.fp8_slow_accum or transform_promote):
+            acc_slow = cute.make_rmem_tensor(acc.shape, self.acc_dtype)
+        mma_fn = copy_block = promote_fn = None
+        if const_expr(not self.mma_is_rs):
+            mma_fn = partial(quack_sm90_utils.gemm_w_idx, tiled_mma, acc, tCrA, tCrB)
+        else:
+            # tCrA is the (unstaged, tile-wide) RS fragment; copy_block is
+            # the mainloop's produce seam — canonical ldmatrix s2r load, or
+            # a transform's own produce (e.g. blob LDS + dequant)
+            if const_expr(self.transform_a is not None):
+                copy_block = self.transform_a.make_copy_block(
+                    tiled_mma,
+                    sA,
+                    tCrA,
+                    tidx,
+                    warp_group_idx,
+                    sAux=sAuxA,
+                    mAux=mAuxA_mkl if const_expr(self.transform_a.aux_raw) else None,
+                )
+                if const_expr(transform_promote):
+                    # slow-accum transform: WGMMAs write acc as the
+                    # per-k-tile wave; the transform folds it into
+                    # acc_slow at each tile's drain
+                    promote_fn = partial(self.transform_a.promote_acc, acc_slow, acc)
+            else:
+                copy_block = self.canonical_a_load(tiled_mma, sA, tidx, tCrA)
+        return acc, (tCrA, tCrB, acc_slow, mma_fn, copy_block, promote_fn)
+
+    @cute.jit
+    def _mma_tile(
+        self,
+        ab_pipeline,
+        ab_read_state,
+        tiled_mma: cute.TiledMma,
+        acc: cute.Tensor,
+        mma_ctx: tuple,
+        k_tile_start: Int32,
+        k_tile_cnt: Int32,
+        len_k: Int32,
+        k_tile_total: Int32,
+        warp_group_idx: Int32,
+    ):
+        from cutlass.cute.experimental import iket
+
+        tCrA, tCrB, acc_slow, mma_fn, copy_block, promote_fn = mma_ctx
+        if const_expr(self.pingpong):
+            self.pingpong_barrier_sync(warp_group_idx, stage="mma")
+        iket.range_push("mma")
+        if const_expr(not self.mma_is_rs):
+            ab_read_state = self.mma(
+                ab_pipeline,
+                ab_read_state,
+                mma_fn,
+                acc,
+                acc_slow,
+                k_tile_cnt,
+                warp_group_idx,
+            )
+        else:
+            ab_read_state = self.mma_rs_interleaved(
+                ab_pipeline,
+                ab_read_state,
+                tiled_mma,
+                acc,
+                k_tile_cnt,
+                warp_group_idx,
+                copy_block,
+                tCrA,
+                tCrB,
+                k_tile_start=k_tile_start,
+                promote_fn=promote_fn,
+            )
+            if const_expr(promote_fn is not None):
+                # the epilogue reads acc (mirrors fp8_slow_accum)
+                if k_tile_cnt > 0:
+                    acc.store(acc_slow.load())
+        if const_expr(self.varlen_k or self.split_k > 1 or self._k_zero):
+            if k_tile_cnt == 0:
+                acc.fill(0.0)
+        iket.range_pop()
+        return ab_read_state
 
     def canonical_a_load(self, tiled_mma, sA, tidx, tCrA):
         """The arch's canonical A-fragment produce (the seam transforms wrap

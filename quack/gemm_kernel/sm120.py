@@ -768,8 +768,225 @@ class GemmSm120(GemmSm90):
             atom=atom,
         )
 
-    # __call__, _setup_attributes, make_ab_pipeline, make_epi_store_pipeline,
-    # make_sched_pipeline, epilogue are all inherited from GemmSm90.
+    def _init_mma_state(
+        self, tiled_mma, sA, sB, sAuxA, mAuxA_mkl, sSFA, sSFB, tidx, warp_group_idx
+    ):
+        # ldmatrix copy atom for SMEM → RMEM (B side; A goes through the
+        # copy_block seam below)
+        if const_expr(self._use_nmajor_fp8_b()):
+            # n-major fp8 B (dense or blockscaled): transposing b8 ldmatrix
+            # with a hand-built TV layout (make_tiled_copy_B hits an np/h
+            # mode-order mismatch against m16n8k32's B layout — see
+            # _nmajor_b_tiled_copy)
+            smem_tiled_copy_B = self._nmajor_b_tiled_copy()
+        else:
+            if const_expr(self.use_mxf8f6f4_op and self.b_dtype.width < 8):
+                # sub-byte B of a kind::mxf8f6f4 pair: padded ALIGN smem +
+                # unpacking ldmatrix (see canonical_a_load; k-major only).
+                # (Same-dtype fp4 kinds keep packed smem and take the plain
+                # 16-bit ldmatrix below.)
+                atom_copy_ldmatrix_B = _subbyte_ldmatrix_atom(self.b_dtype)
+            else:
+                atom_copy_ldmatrix_B = cute.make_copy_atom(
+                    warp.LdMatrix8x8x16bOp(self.b_layout.is_n_major_b(), 4),
+                    self.b_dtype,
+                )
+            smem_tiled_copy_B = cute.make_tiled_copy_B(atom_copy_ldmatrix_B, tiled_mma)
+        thr_copy_ldmatrix_B = smem_tiled_copy_B.get_slice(tidx)
+        tCsB_copy_view = thr_copy_ldmatrix_B.partition_S(sB)
+
+        # Make fragments
+        thr_mma = tiled_mma.get_slice(tidx)
+        a_owned = self.transform_a is not None and self.transform_a.owns_a_layout
+        if const_expr(not a_owned):
+            acc, tCsA, tCsB, tCrA, tCrB = sm80_utils.partition_fragment_ABC(
+                thr_mma, self.cta_tile_shape_mnk, sA, sB
+            )
+        else:
+            # mA is a storage blob: the A fragment can't be partitioned
+            # from sA — build it from the tile shape (the transform's
+            # copy_block fills it in fragment order)
+            acc = cute.make_rmem_tensor(
+                thr_mma.partition_shape_C(self.cta_tile_shape_mnk[:2]), Float32
+            )
+            if const_expr(not self.use_mxf8_mma):
+                tCrA = thr_mma.make_fragment_A(
+                    thr_mma.partition_shape_A(cute.select(self.cta_tile_shape_mnk, [0, 2]))
+                )
+            else:
+                # the block-scaled atom's fragment verifier rejects
+                # shape-built fragments; partition a dummy k-major
+                # (tile_M, tile_K) view instead (only shapes are used —
+                # the pointer is never dereferenced) and fragment that.
+                cA_fake = cute.make_tensor(
+                    cute.recast_ptr(sB.iterator, dtype=self.mma_a_dtype),
+                    cute.make_ordered_layout(
+                        cute.select(self.cta_tile_shape_mnk, [0, 2]), order=(1, 0)
+                    ),
+                )
+                tCrA = thr_mma.make_fragment_A(thr_mma.partition_A(cA_fake))
+            tCsB = thr_mma.partition_B(sB)
+            tCrB = thr_mma.make_fragment_B(tCsB[None, None, None, 0])
+
+        # Block-scaled fp8 (MmaMXF8Op). Two flavors:
+        # - self.blockscaled: REAL scale factors — SF fragments partitioned
+        #   from the staged smem SF tensors and copied s2r per k-block
+        #   alongside A/B (universal copy; the SF TV layouts are fixed by
+        #   the block-scaled MMA atom, see mma_traits_sm120.hpp).
+        # - plain fp8 fast path: constant unit-scale fragments (see below).
+        tCrSFA, tCrSFB = None, None
+        copy_sf_block = None
+        if const_expr(self.blockscaled):
+            tCrSFA = blackwell_helpers.partition_fragment_SFA(sSFA[None, None, 0], thr_mma, tidx)
+            tCrSFB = blackwell_helpers.partition_fragment_SFB(sSFB[None, None, 0], thr_mma, tidx)
+            # Normalize to (V, MN, K) — same rest-mode walk as the
+            # unit-scale path below. K atoms = k-blocks per tile (one SF
+            # fragment slice per mma issue: inst K 32 for fp8/mixed, 64
+            # for the packed fp4 kinds).
+            k_atoms = self.cta_tile_shape_mnk[2] // self.mma_inst_mnk[2]
+            tCrSFA = _sf_group_vmk(tCrSFA, k_atoms)
+            tCrSFB = _sf_group_vmk(tCrSFB, k_atoms)
+            copy_sf_block = _make_sf_copy_block(
+                tiled_mma, self.sf_dtype, sSFA, sSFB, tCrSFA, tCrSFB, tidx
+            )
+        elif const_expr(self.use_mxf8_mma):
+            # Constant unit-scale fragments: the partition helpers only
+            # consume layout shapes, so a dummy tensor over any pointer
+            # serves; the fragments are filled with ue8m0 1.0 (0x7F) once
+            # and never reloaded — the block-scaled instruction is purely a
+            # 2x-rate fp8 mma here.
+            sfa_layout = blockscaled_layout.sm120_make_smem_layout_sfa(
+                tiled_mma, self.cta_tile_shape_mnk, 32, 1
+            )
+            # the SF blob is 128-N granular (SFB layouts assert it); with
+            # constant unit scales any N-slice is identical, so build a
+            # single 128-N SFB fragment and broadcast mode-1 to MMA_N below
+            # whenever tile_N != 128 (covering 64, 160, 192, 256, ...).
+            sfb_tile = (
+                self.cta_tile_shape_mnk[0],
+                128,
+                self.cta_tile_shape_mnk[2],
+            )
+            sfb_layout = blockscaled_layout.sm120_make_smem_layout_sfb(tiled_mma, sfb_tile, 32, 1)
+            sf_ptr = cute.recast_ptr(sB.iterator, dtype=cutlass.Float8E8M0FNU)
+            sSFA_like = cute.make_tensor(sf_ptr, sfa_layout)
+            sSFB_like = cute.make_tensor(sf_ptr, sfb_layout)
+            tCrSFA = blackwell_helpers.partition_fragment_SFA(
+                sSFA_like[None, None, 0], thr_mma, tidx
+            )
+            tCrSFB = blackwell_helpers.partition_fragment_SFB(
+                sSFB_like[None, None, 0], thr_mma, tidx
+            )
+
+            # Normalize to (V, MN, K): the raw fragments grow extra
+            # rest-M/N modes past 128 rows (e.g. tile_N=256 -> rank 4
+            # with a size-2 block mode BEFORE K) — grouping blindly from
+            # mode 2 folds that block mode into K and scrambles the
+            # per-k-block slices (read-out-of-fragment ue8m0 bytes decode
+            # to NaN scales). Walk K off the right by size instead.
+            tCrSFA = _sf_group_vmk(tCrSFA, self.cta_tile_shape_mnk[2] // 32)
+            tCrSFB = _sf_group_vmk(tCrSFB, self.cta_tile_shape_mnk[2] // 32)
+            cute.recast_tensor(tCrSFA, cutlass.Int8).fill(127)
+            cute.recast_tensor(tCrSFB, cutlass.Int8).fill(127)
+            if const_expr(cute.size(tCrSFB, mode=[1]) != cute.size(tCrB, mode=[1])):
+                # Every byte of tCrSFB is the same unit scale (0x7F), so a
+                # stride-0 broadcast over mode-1 matches any MMA_N (even
+                # non-divisors of 128 like tile_N=160 or 192).
+                tCrSFB = cute.composition(
+                    tCrSFB,
+                    (None, cute.make_layout(cute.size(tCrB, mode=[1]), stride=0), None),
+                )
+
+        # A produce seam: the canonical ldmatrix s2r load, or a
+        # transform's own produce (e.g. blob LDS + dequant) — same
+        # copy_block(stage_idx, b, k_tile) contract as GemmSm90's RS
+        # mainloop.
+        if const_expr(self.transform_a is not None):
+            copy_block = self.transform_a.make_copy_block(
+                tiled_mma,
+                sA,
+                tCrA,
+                tidx,
+                warp_group_idx,
+                sAux=sAuxA,
+                mAux=mAuxA_mkl if const_expr(self.transform_a.aux_raw) else None,
+            )
+        else:
+            copy_block = self.canonical_a_load(tiled_mma, sA, tidx, tCrA)
+        return acc, (
+            tCrA,
+            tCrB,
+            tCrSFA,
+            tCrSFB,
+            copy_block,
+            copy_sf_block,
+            smem_tiled_copy_B,
+            tCsB_copy_view,
+        )
+
+    @cute.jit
+    def _mma_tile(
+        self,
+        ab_pipeline,
+        ab_read_state,
+        tiled_mma: cute.TiledMma,
+        acc: cute.Tensor,
+        mma_ctx: tuple,
+        k_tile_start: Int32,
+        k_tile_cnt: Int32,
+        len_k: Int32,
+        k_tile_total: Int32,
+        warp_group_idx: Int32,
+    ):
+        from cutlass.cute.experimental import iket
+
+        (
+            tCrA,
+            tCrB,
+            tCrSFA,
+            tCrSFB,
+            copy_block,
+            copy_sf_block,
+            smem_tiled_copy_B,
+            tCsB_copy_view,
+        ) = mma_ctx
+        # Hide zero-fill and the ragged-K tail calculation behind the peer WG's MMA.
+        acc.fill(0.0)
+        sf_valid_insts_last_tile = None
+        if const_expr(self.blockscaled and self.varlen_k):
+            # MMA instructions covering valid K in the globally LAST
+            # k-tile (the mma loop skips the rest — arbitrary SF pad,
+            # see mma(); same scheme and name as GemmSm100.mma).
+            # Splits not covering the last k-tile see a full tile.
+            k_valid = len_k - (k_tile_total - 1) * self.cta_tile_shape_mnk[2]
+            sf_valid_insts_last_tile = cute.ceil_div(k_valid, self.mma_inst_mnk[2])
+            if const_expr(self.split_k > 1) and k_tile_start + k_tile_cnt != k_tile_total:
+                sf_valid_insts_last_tile = Int32(self.cta_tile_shape_mnk[2] // self.mma_inst_mnk[2])
+        if const_expr(self.pingpong):
+            self.pingpong_barrier_sync(warp_group_idx, stage="mma")
+        iket.range_push("mma")
+        ab_read_state = self.mma(
+            ab_pipeline,
+            ab_read_state,
+            tiled_mma,
+            acc,
+            k_tile_cnt,
+            copy_block,
+            smem_tiled_copy_B,
+            tCsB_copy_view,
+            tCrA,
+            tCrB,
+            k_tile_start=k_tile_start,
+            tCrSFA=tCrSFA,
+            tCrSFB=tCrSFB,
+            copy_sf_block=copy_sf_block,
+            sf_valid_insts_last_tile=sf_valid_insts_last_tile,
+        )
+        if const_expr(self.pingpong):
+            # Cue for next WG's MMA to start
+            self.pingpong_barrier_arrive(1 - warp_group_idx, stage="mma")
+        iket.range_pop()
+        return ab_read_state
 
     @cute.kernel
     def kernel(
@@ -1155,153 +1372,9 @@ class GemmSm120(GemmSm90):
             if const_expr(self.pingpong):
                 tidx = tidx % self.num_threads_per_warp_group
 
-            # ldmatrix copy atom for SMEM → RMEM (B side; A goes through the
-            # copy_block seam below)
-            if const_expr(self._use_nmajor_fp8_b()):
-                # n-major fp8 B (dense or blockscaled): transposing b8 ldmatrix
-                # with a hand-built TV layout (make_tiled_copy_B hits an np/h
-                # mode-order mismatch against m16n8k32's B layout — see
-                # _nmajor_b_tiled_copy)
-                smem_tiled_copy_B = self._nmajor_b_tiled_copy()
-            else:
-                if const_expr(self.use_mxf8f6f4_op and self.b_dtype.width < 8):
-                    # sub-byte B of a kind::mxf8f6f4 pair: padded ALIGN smem +
-                    # unpacking ldmatrix (see canonical_a_load; k-major only).
-                    # (Same-dtype fp4 kinds keep packed smem and take the plain
-                    # 16-bit ldmatrix below.)
-                    atom_copy_ldmatrix_B = _subbyte_ldmatrix_atom(self.b_dtype)
-                else:
-                    atom_copy_ldmatrix_B = cute.make_copy_atom(
-                        warp.LdMatrix8x8x16bOp(self.b_layout.is_n_major_b(), 4),
-                        self.b_dtype,
-                    )
-                smem_tiled_copy_B = cute.make_tiled_copy_B(atom_copy_ldmatrix_B, tiled_mma)
-            thr_copy_ldmatrix_B = smem_tiled_copy_B.get_slice(tidx)
-            tCsB_copy_view = thr_copy_ldmatrix_B.partition_S(sB)
-
-            # Make fragments
-            thr_mma = tiled_mma.get_slice(tidx)
-            if const_expr(not a_owned):
-                acc, tCsA, tCsB, tCrA, tCrB = sm80_utils.partition_fragment_ABC(
-                    thr_mma, self.cta_tile_shape_mnk, sA, sB
-                )
-            else:
-                # mA is a storage blob: the A fragment can't be partitioned
-                # from sA — build it from the tile shape (the transform's
-                # copy_block fills it in fragment order)
-                acc = cute.make_rmem_tensor(
-                    thr_mma.partition_shape_C(self.cta_tile_shape_mnk[:2]), Float32
-                )
-                if const_expr(not self.use_mxf8_mma):
-                    tCrA = thr_mma.make_fragment_A(
-                        thr_mma.partition_shape_A(cute.select(self.cta_tile_shape_mnk, [0, 2]))
-                    )
-                else:
-                    # the block-scaled atom's fragment verifier rejects
-                    # shape-built fragments; partition a dummy k-major
-                    # (tile_M, tile_K) view instead (only shapes are used —
-                    # the pointer is never dereferenced) and fragment that.
-                    cA_fake = cute.make_tensor(
-                        cute.recast_ptr(sB.iterator, dtype=self.mma_a_dtype),
-                        cute.make_ordered_layout(
-                            cute.select(self.cta_tile_shape_mnk, [0, 2]), order=(1, 0)
-                        ),
-                    )
-                    tCrA = thr_mma.make_fragment_A(thr_mma.partition_A(cA_fake))
-                tCsB = thr_mma.partition_B(sB)
-                tCrB = thr_mma.make_fragment_B(tCsB[None, None, None, 0])
-
-            # Block-scaled fp8 (MmaMXF8Op). Two flavors:
-            # - self.blockscaled: REAL scale factors — SF fragments partitioned
-            #   from the staged smem SF tensors and copied s2r per k-block
-            #   alongside A/B (universal copy; the SF TV layouts are fixed by
-            #   the block-scaled MMA atom, see mma_traits_sm120.hpp).
-            # - plain fp8 fast path: constant unit-scale fragments (see below).
-            tCrSFA, tCrSFB = None, None
-            copy_sf_block = None
-            if const_expr(self.blockscaled):
-                tCrSFA = blackwell_helpers.partition_fragment_SFA(
-                    sSFA[None, None, 0], thr_mma, tidx
-                )
-                tCrSFB = blackwell_helpers.partition_fragment_SFB(
-                    sSFB[None, None, 0], thr_mma, tidx
-                )
-                # Normalize to (V, MN, K) — same rest-mode walk as the
-                # unit-scale path below. K atoms = k-blocks per tile (one SF
-                # fragment slice per mma issue: inst K 32 for fp8/mixed, 64
-                # for the packed fp4 kinds).
-                k_atoms = self.cta_tile_shape_mnk[2] // self.mma_inst_mnk[2]
-                tCrSFA = _sf_group_vmk(tCrSFA, k_atoms)
-                tCrSFB = _sf_group_vmk(tCrSFB, k_atoms)
-                copy_sf_block = _make_sf_copy_block(
-                    tiled_mma, self.sf_dtype, sSFA, sSFB, tCrSFA, tCrSFB, tidx
-                )
-            elif const_expr(self.use_mxf8_mma):
-                # Constant unit-scale fragments: the partition helpers only
-                # consume layout shapes, so a dummy tensor over any pointer
-                # serves; the fragments are filled with ue8m0 1.0 (0x7F) once
-                # and never reloaded — the block-scaled instruction is purely a
-                # 2x-rate fp8 mma here.
-                sfa_layout = blockscaled_layout.sm120_make_smem_layout_sfa(
-                    tiled_mma, self.cta_tile_shape_mnk, 32, 1
-                )
-                # the SF blob is 128-N granular (SFB layouts assert it); with
-                # constant unit scales any N-slice is identical, so build a
-                # single 128-N SFB fragment and broadcast mode-1 to MMA_N below
-                # whenever tile_N != 128 (covering 64, 160, 192, 256, ...).
-                sfb_tile = (
-                    self.cta_tile_shape_mnk[0],
-                    128,
-                    self.cta_tile_shape_mnk[2],
-                )
-                sfb_layout = blockscaled_layout.sm120_make_smem_layout_sfb(
-                    tiled_mma, sfb_tile, 32, 1
-                )
-                sf_ptr = cute.recast_ptr(sB.iterator, dtype=cutlass.Float8E8M0FNU)
-                sSFA_like = cute.make_tensor(sf_ptr, sfa_layout)
-                sSFB_like = cute.make_tensor(sf_ptr, sfb_layout)
-                tCrSFA = blackwell_helpers.partition_fragment_SFA(
-                    sSFA_like[None, None, 0], thr_mma, tidx
-                )
-                tCrSFB = blackwell_helpers.partition_fragment_SFB(
-                    sSFB_like[None, None, 0], thr_mma, tidx
-                )
-
-                # Normalize to (V, MN, K): the raw fragments grow extra
-                # rest-M/N modes past 128 rows (e.g. tile_N=256 -> rank 4
-                # with a size-2 block mode BEFORE K) — grouping blindly from
-                # mode 2 folds that block mode into K and scrambles the
-                # per-k-block slices (read-out-of-fragment ue8m0 bytes decode
-                # to NaN scales). Walk K off the right by size instead.
-                tCrSFA = _sf_group_vmk(tCrSFA, self.cta_tile_shape_mnk[2] // 32)
-                tCrSFB = _sf_group_vmk(tCrSFB, self.cta_tile_shape_mnk[2] // 32)
-                cute.recast_tensor(tCrSFA, cutlass.Int8).fill(127)
-                cute.recast_tensor(tCrSFB, cutlass.Int8).fill(127)
-                if const_expr(cute.size(tCrSFB, mode=[1]) != cute.size(tCrB, mode=[1])):
-                    # Every byte of tCrSFB is the same unit scale (0x7F), so a
-                    # stride-0 broadcast over mode-1 matches any MMA_N (even
-                    # non-divisors of 128 like tile_N=160 or 192).
-                    tCrSFB = cute.composition(
-                        tCrSFB,
-                        (None, cute.make_layout(cute.size(tCrB, mode=[1]), stride=0), None),
-                    )
-
-            # A produce seam: the canonical ldmatrix s2r load, or a
-            # transform's own produce (e.g. blob LDS + dequant) — same
-            # copy_block(stage_idx, b, k_tile) contract as GemmSm90's RS
-            # mainloop.
-            if const_expr(self.transform_a is not None):
-                copy_block = self.transform_a.make_copy_block(
-                    tiled_mma,
-                    sA,
-                    tCrA,
-                    tidx,
-                    warp_group_idx,
-                    sAux=sAuxA,
-                    mAux=mAuxA_mkl if const_expr(self.transform_a.aux_raw) else None,
-                )
-            else:
-                copy_block = self.canonical_a_load(tiled_mma, sA, tidx, tCrA)
+            acc, mma_ctx = self._init_mma_state(
+                tiled_mma, sA, sB, sAuxA, mAuxA_mkl, sSFA, sSFB, tidx, warp_group_idx
+            )
 
             if const_expr(self.pingpong):
                 if warp_group_idx == 0:
@@ -1404,46 +1477,18 @@ class GemmSm120(GemmSm90):
                         # RNG coordinates); every copy_block until the next
                         # hook — incl. the slot-0 preloads — is this tile's
                         self.transform_a.on_work_tile(tile_coord_mnkl)
-                acc.fill(0.0)
-                sf_valid_insts_last_tile = None
-                if const_expr(self.blockscaled and varlen_k):
-                    # MMA instructions covering valid K in the globally LAST
-                    # k-tile (the mma loop skips the rest — arbitrary SF pad,
-                    # see mma(); same scheme and name as GemmSm100.mma).
-                    # Splits not covering the last k-tile see a full tile.
-                    k_valid = len_k - (k_tile_total - 1) * self.cta_tile_shape_mnk[2]
-                    sf_valid_insts_last_tile = cute.ceil_div(k_valid, self.mma_inst_mnk[2])
-                    if (
-                        const_expr(self.split_k > 1)
-                        and k_tile_start_mma + k_tile_cnt != k_tile_total
-                    ):
-                        sf_valid_insts_last_tile = Int32(
-                            self.cta_tile_shape_mnk[2] // self.mma_inst_mnk[2]
-                        )
-                if const_expr(self.pingpong):
-                    self.pingpong_barrier_sync(warp_group_idx, stage="mma")
-                iket.range_push("mma")
-                ab_read_state = self.mma(
+                ab_read_state = self._mma_tile(
                     ab_pipeline,
                     ab_read_state,
                     tiled_mma,
                     acc,
+                    mma_ctx,
+                    k_tile_start_mma,
                     k_tile_cnt,
-                    copy_block,
-                    smem_tiled_copy_B,
-                    tCsB_copy_view,
-                    tCrA,
-                    tCrB,
-                    k_tile_start=k_tile_start_mma,
-                    tCrSFA=tCrSFA,
-                    tCrSFB=tCrSFB,
-                    copy_sf_block=copy_sf_block,
-                    sf_valid_insts_last_tile=sf_valid_insts_last_tile,
+                    len_k,
+                    k_tile_total,
+                    warp_group_idx,
                 )
-                if const_expr(self.pingpong):
-                    # Cue for next WG's MMA to start
-                    self.pingpong_barrier_arrive(1 - warp_group_idx, stage="mma")
-                iket.range_pop()
                 if const_expr(self.use_pdl and self.split_k > 1 and not math_needs_pdl_wait):
                     if k_tile_cnt == 0:
                         # Empty split-K tile skips ab_pipeline.consumer_wait;
