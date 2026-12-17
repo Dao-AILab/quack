@@ -24,8 +24,8 @@ mma instruction tiles), vectors spanning warp neighbors combine their amaxes
 through a small smem exchange instead, mirroring the CUTLASS C++
 Sm120BlockScaleFactorRow/ColStore. SM100's col direction keeps its dedicated
 redux.sync path (lane == row). Aux-target (gated postact) quantization runs on
-both arches too; on SM120 it keeps the 16-column warp run (the halved postact
-store's dummy-MMA STSM contract encodes it) and quantizes via the exchange.
+both arches too, widening SM120's warp run to 32 when tile_n allows (making
+nvfp4 postact warp-local and cutting mxfp8/mxfp4 exchange to 2 N-warps).
 """
 
 import math

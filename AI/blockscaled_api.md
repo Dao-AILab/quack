@@ -296,10 +296,10 @@ tile_n is not a multiple of `32 * atom_n`, and always for the col direction
 (whose 32-row vectors span two 16-row warp M stripes), the epilogue uses a
 per-subtile smem amax exchange with one epilogue barrier instead (see
 BlockScaleFactorStore). Gated postact (swiglu FC1) quantization also runs on
-SM120: the halved postact store keeps the 16-column warp run (its dummy-MMA
-STSM retile contract encodes it; narrow dtypes apply the same register
-permute at fp32 granularity pre-convert — layout_utils.permute_gated_Cregs_f32)
-and the quantize rides the exchange.
+SM120: the halved postact store derives its post-shuffle layout directly from
+`tiled_copy_r2s` (`layout_utils.make_gated_r2s_tiled_copy`, widening to the
+32-column warp run when tile_n allows; `layout_utils.permute_gated_Cregs`
+shuffles post-convert for 8-/16-bit outputs and pre-convert in f32 for fp4).
 
 Measured on RTX 5090 (2026-08-05, benchmarks/benchmark_gemm.py --quant_out,
 tile 128,128 pingpong dynamic-persistent, boost clocks): the SFD epilogue is

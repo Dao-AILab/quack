@@ -49,7 +49,7 @@ class _EpiModMixinBase(ComposableEpiMixin):
             assert self.implicit_dtype.width == 16, "packed_cd lanes must be 16-bit"
             assert self.d_dtype.width == 32, "packed_cd D storage must be 32-bit (f32 view)"
             assert self.c_dtype.width == 32, "packed_cd C storage must be 32-bit (f32 view)"
-        # Aux-output constraints (gated 16-bit n-major, SM90 tile_N % 32) are
+        # Aux-output constraints (gated n-major, SM90 tile_N alignment) are
         # asserted by each TileStore op in to_params; the store path itself is
         # the generic ComposableEpiMixin/TileStore one.
         d = self._epi_ops_to_params_dict(args)

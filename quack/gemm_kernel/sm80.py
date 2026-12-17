@@ -129,7 +129,6 @@ class GemmSm80(GemmBase):
             atom_k * self.mma_inst_mnk[2],
         )
         self.tiled_mma = cute.make_tiled_mma(op, tC, permutation_mnk=permutation_mnk)
-        self.tiled_mma_gated_postact = self.tiled_mma
 
     @cute.jit
     def __call__(

@@ -378,9 +378,9 @@ class GemmSm120(GemmRegAccTmaBase):
                 f"SM120 CTA tile N must be divisible by {16 * self.atom_layout_mnk[1]}"
             )
         # Consecutive N columns each warp owns in the tiled-MMA permutation.
-        # 16 is the default (STSM / gated-epilogue layout). _setup_attributes
-        # widens it to 32 when a vec-32 row SFD is active so a whole SF vector
-        # sits inside one warp and the cross-warp amax exchange compiles away.
+        # 16 is the default. _setup_attributes widens it to 32 when a vec-32
+        # row SFD (or gated aux SFD) is active so as much of the SF vector as
+        # possible sits inside one warp.
         self.mma_n_warp_run = 16
         warps_per_tile = math.prod(self.atom_layout_mnk)
         assert warps_per_tile % 4 == 0
@@ -407,35 +407,26 @@ class GemmSm120(GemmRegAccTmaBase):
         # up to 64 acc columns): widen the per-warp N run to 32 so as much of
         # the vector as possible is warp-local (the quantize amax stays a
         # lane butterfly; wider vectors fold their warp_N neighbors through
-        # the sExch exchange). EXCEPT when the quantized target is a gated
-        # aux output: the halved postact store rides the dummy-MMA STSM
-        # retile contract (TileStore._make_tiled_copy_r2s), which encodes the
-        # 16-column run — under a widened run its warp N offsets misplace
-        # whole 8-column groups (verified empirically: a [0,2,1,3] block
-        # permutation of the stored postact). The run stays 16 there and the
-        # exchange covers the quantize instead. Decided BEFORE super() so
-        # _setup_tiled_mma sees it; _compute_tile_shape_or_override widens
-        # the epi tile N to cover both the 32 * atom_n permutation span and
-        # whole SF vectors. Every B path follows the permutation:
-        # make_tiled_copy_B / the SF fragment TV helpers derive from the
-        # tiled MMA (blockscaled verified bitwise vs the 16-run kernel), the
-        # hand-built n-major fp8 B ldmatrix is parametrized by the run (see
-        # _nmajor_b_tiled_copy), and the plain fp8 path's unit ue8m0
-        # fragments are permutation-insensitive constants. tile_n that the
-        # 32 * atom_n permutation period does not divide falls back to the
-        # sExch exchange, correct for any layout.
+        # the sExch exchange). Decided BEFORE super() so _setup_tiled_mma sees
+        # it; _compute_tile_shape_or_override widens the epi tile N to cover
+        # both the 32 * atom_n permutation span and whole SF vectors. Every B
+        # path follows the permutation: make_tiled_copy_B / the SF fragment TV
+        # helpers derive from the tiled MMA (blockscaled verified bitwise vs
+        # the 16-run kernel), the hand-built n-major fp8 B ldmatrix is
+        # parametrized by the run (see _nmajor_b_tiled_copy), the plain fp8
+        # path's unit ue8m0 fragments are permutation-insensitive constants,
+        # and the 1-shuffle gated store derives its TV/tiler layout directly
+        # from tiled_copy_r2s. tile_n that the 32 * atom_n permutation period
+        # does not divide falls back to the sExch exchange, correct for any
+        # layout.
         ops = getattr(type(self), "_epi_ops", ())
-        sfd_vec_acc, sfd_epi_n_min = active_row_sfd_reqs(ops, epilogue_args)
-        # Any active gated TileStore (whether quantized or dense) rides the
-        # dummy-MMA STSM contract encoding mma_n_warp_run == 16; keep run=16
-        # whenever a gated store is active, even if D itself has row SFD.
-        has_gated_store = any(
+        self._has_gated_store = any(
             op.is_tile_store() and op.gated and getattr(epilogue_args, op.name, None) is not None
             for op in ops
         )
+        sfd_vec_acc, sfd_epi_n_min = active_row_sfd_reqs(ops, epilogue_args)
         if (
             sfd_vec_acc > 16
-            and not has_gated_store
             and self.atom_layout_mnk[1] > 1
             and self.cta_tile_shape_mnk[1] % (32 * self.atom_layout_mnk[1]) == 0
         ):
@@ -625,9 +616,9 @@ class GemmSm120(GemmRegAccTmaBase):
             op = warp.MmaFP8Op(self.mma_a_dtype, self.acc_dtype, self.mma_inst_mnk)
         tC = cute.make_layout(self.atom_layout_mnk)
         atom_m, atom_n, atom_k = self.atom_layout_mnk
-        # Each warp owns mma_n_warp_run consecutive N columns: 16 by default
-        # (for STSM and for gated epilogue), 32 when a vec-32 row SFD wants
-        # whole SF vectors warp-local (see _setup_attributes).
+        # Each warp owns mma_n_warp_run consecutive N columns: 16 by default,
+        # 32 when a row SFD wider than 16 acc columns wants whole SF vectors
+        # warp-local (see _setup_attributes).
         permutation_n = cute.make_ordered_layout(
             (self.mma_inst_mnk[1], atom_n, self.mma_n_warp_run // self.mma_inst_mnk[1]),
             order=(0, 2, 1),
@@ -1151,7 +1142,18 @@ class GemmSm120(GemmRegAccTmaBase):
         """
         if epi_tile_override is not None:
             return epi_tile_override
-        n_perf = 64 if element_type is not None and element_type.width == 8 else 32
+        # Target a 64 B (SW64) TMA store box: 64 cols for 8-bit D or for a
+        # halved gated postact (which writes half the columns; skip when D is
+        # 32-bit so sD stays within the 101 KB SMEM budget for AB stages).
+        n_perf = (
+            64
+            if (element_type is not None and element_type.width == 8)
+            or (
+                getattr(self, "_has_gated_store", False)
+                and (element_type is None or element_type.width <= 16)
+            )
+            else 32
+        )
         # The epilogue tile must cover the tiled MMA's warp spans, or the r2s
         # partition wraps across warps (permuted/duplicated corruption): M is
         # atom_m * 16 rows (hit by the (8,1,1) W4 layout whose span is 128 >

@@ -24,7 +24,6 @@ import cutlass
 import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as blackwell_helpers
 from cutlass import Boolean, Float32, Int32, Int64, Uint32, Uint64, const_expr
-from cutlass.cute.nvgpu import warp
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm
 from cutlass.experimental import primitives as prims
@@ -916,8 +915,8 @@ class TileStore(EpiOp):
 
     Owns the whole device store path for its tensor: the arch-specific
     register-to-smem tiled copy, dtype conversion with per-op rounding, the
-    gated halved-tile machinery (epi tile, STSM register permute, SM120 copy
-    override, SM120 epi-tile override), the store predicate, and the
+    gated halved-tile machinery (epi tile, 1-shuffle register permute and
+    post-shuffle tiled copy), the store predicate, and the
     smem-to-gmem TMA copy. The driver (GemmBase.epilogue) only sequences the
     hooks: ``store_setup`` once per CTA tile, ``store_convert`` once per
     subtile; each op derives everything from its own tensor, so multiple
@@ -998,6 +997,12 @@ class TileStore(EpiOp):
             n = n // 2
         return n // 2 if dtype == torch.float4_e2m1fn_x2 else n
 
+    @staticmethod
+    def sm90_gated_min_tile_n(tensor) -> int:
+        if tensor.dtype == torch.float4_e2m1fn_x2:
+            return 64
+        return 32 if tensor.element_size() == 1 else 16
+
     def validate_output(self, aux, D, tile_N, device_major):
         # Only the half-N store uses the gated register permutation and copy layout.
         if not self.gated:
@@ -1010,8 +1015,12 @@ class TileStore(EpiOp):
             raise TypeError(f"half-width output {self.name!r} must be 16-bit (or fp8/fp4)")
         if aux.stride(-1) != 1 or (D is not None and D.stride(-1) != 1):
             raise ValueError(f"half-width output {self.name!r} and D must be N-major")
-        if device_major == 9 and tile_N % 32:
-            raise ValueError("SM90 half-width auxiliary output requires tile_N divisible by 32")
+        if device_major == 9:
+            min_tile_n = self.sm90_gated_min_tile_n(aux)
+            if tile_N % min_tile_n:
+                raise ValueError(
+                    f"SM90 half-width auxiliary output requires tile_N divisible by {min_tile_n}"
+                )
 
     def swapped_op(self):
         if (
@@ -1110,20 +1119,18 @@ class TileStore(EpiOp):
         tensor = getattr(args, self.name)
         layout = LayoutEnum.from_tensor(tensor)
         if self.gated:
-            # The smem store path degrades to a universal SIMT copy for
-            # narrow dtypes (get_smem_store_atom / SM100's get_smem_store_op),
-            # so fp8/fp4 gated postact (quantized output) works on SM100 and
-            # SM120 (the SM120 halved retile lays the narrow atom over the
-            # 16-bit C-atom geometry, same as the fp8/fp4 D store); SM90's
-            # STSM path remains 16-bit only.
-            assert tensor.element_type.width == 16 or (
-                gemm.arch in (100, 120) and tensor.element_type.width in (4, 8)
-            ), "gated aux output must be 16-bit (or fp8/fp4 on SM100/SM120)"
+            # SM90/SM120 use the 1-shuffle universal copy (STS.32 / STS.16 /
+            # STS.8); SM100 uses get_smem_store_op. FP4 output remains
+            # SM100/SM120-only (no f32->fp4 cvt on SM90).
+            assert tensor.element_type.width in (8, 16) or (
+                gemm.arch in (100, 120) and tensor.element_type.width == 4
+            ), "gated aux output must be 16-bit or 8-bit (or fp4 on SM100/SM120)"
             assert gemm.d_layout is None or gemm.d_layout.is_n_major_c()
             assert layout.is_n_major_c()
             if gemm.arch == 90:
-                assert gemm.cta_tile_shape_mnk[1] % 32 == 0, (
-                    "gated epilogue on SM90 requires tile_N divisible by 32"
+                min_tile_n = 256 // tensor.element_type.width
+                assert gemm.cta_tile_shape_mnk[1] % min_tile_n == 0, (
+                    f"gated epilogue on SM90 requires tile_N divisible by {min_tile_n}"
                 )
         setattr(gemm, self._layout_gemm_attr(), layout)
         setattr(gemm, self._dtype_gemm_attr(), tensor.element_type)
@@ -1172,23 +1179,11 @@ class TileStore(EpiOp):
     def tma_atoms(self, gemm, params):
         return [getattr(params, self._tma_atom_key())]
 
-    def epi_tile_shape_override(self, arch, cta_tile_shape_mnk, atom_layout_mnk):
-        """Static epi-tile override consulted from _setup_attributes (before
-        params exist). SM120 gated: each N warp needs 32 elems so the halved
-        postact keeps 16 per warp; tile_m may shrink to the M warp extent."""
-        if not (self.gated and arch == 120):
-            return None
-        tile_m = math.gcd(atom_layout_mnk[0] * 16, cute.size(cta_tile_shape_mnk, mode=[0]))
-        tile_n = math.gcd(atom_layout_mnk[1] * 8 * 4, cute.size(cta_tile_shape_mnk, mode=[1]))
-        return (tile_m, tile_n)
-
     # --- Device-side store path (driven by GemmBase.epilogue) ---
 
-    def _make_copy_atom_r2s(self, gemm, params, tiled_copy_t2r, dtype_override=None):
+    def _make_copy_atom_r2s(self, gemm, params, tiled_copy_t2r):
         """Build the register-to-shared copy atom for this output."""
-        dtype = (
-            dtype_override if dtype_override is not None else getattr(gemm, self._dtype_gemm_attr())
-        )
+        dtype = getattr(gemm, self._dtype_gemm_attr())
         layout = getattr(gemm, self._layout_gemm_attr())
         if gemm.arch == 100:
             return blackwell_helpers.get_smem_store_op(
@@ -1204,35 +1199,11 @@ class TileStore(EpiOp):
 
     def _make_tiled_copy_r2s(self, gemm, params, tiled_copy_r2s, tiled_copy_t2r):
         """Build the register-to-shared tiled copy for this output."""
+        if self.gated and gemm.arch in (90, 120):
+            return layout_utils.make_gated_r2s_tiled_copy(
+                tiled_copy_r2s, getattr(gemm, self._dtype_gemm_attr())
+            )
         copy_atom_r2s = self._make_copy_atom_r2s(gemm, params, tiled_copy_t2r)
-        if self.gated and gemm.arch == 120:
-            # SM120 halved postact: retile through an N-doubled permuted MMA so
-            # each warp's STSM lanes cover the halved tile contiguously. The
-            # C-side atom is always the 16-bit STSM one — for narrow (fp8/fp4)
-            # quantized postact it only provides the source-layout geometry
-            # while copy_atom_r2s is the universal narrow atom, exactly like
-            # the D path's tiled_copy_C_atom (see epilog_smem_copy_atom).
-            copy_atom_postact_c = self._make_copy_atom_r2s(
-                gemm, params, cutlass.Float16, dtype_override=cutlass.Float16
-            )
-            # dummy tiled mma: only its C-side (M, N) fragment geometry is
-            # consumed, which is identical for every mma.sync inst K and
-            # operand width — so build it 16-bit even for fp8/blockscaled
-            # GEMMs (MmaF16BF16Op rejects fp8 dtypes and inst K 32)
-            dummy_dtype = gemm.a_dtype if gemm.a_dtype.width == 16 else cutlass.BFloat16
-            op = warp.MmaF16BF16Op(dummy_dtype, gemm.acc_dtype, (16, 8, 16))
-            tC = cute.make_layout(gemm.atom_layout_mnk)
-            atom_m, atom_n, atom_k = gemm.atom_layout_mnk
-            permutation_mnk = (
-                gemm.mma_inst_mnk[0] * atom_m,
-                gemm.mma_inst_mnk[1] * atom_n * 2,
-                16 * atom_k,
-            )
-            tiled_mma_gated_postact = cute.make_tiled_mma(op, tC, permutation_mnk=permutation_mnk)
-            tiled_copy_c_atom = cute.make_tiled_copy_C_atom(
-                copy_atom_postact_c, tiled_mma_gated_postact
-            )
-            return cute.make_tiled_copy_S(copy_atom_r2s, tiled_copy_c_atom)
         if self.gated and gemm.arch == 100:
             # Gated aux is half of D's N, but make_tiled_copy_S inherits D's full-N
             # tiler and over-emits 2x — harmless under (4,1) (stride-0 duplicate),
@@ -1296,15 +1267,13 @@ class TileStore(EpiOp):
         self, gemm, tRS_rAuxOut, sr_seed, tidx, tile_coord_mnkl, num_prev_subtiles, epi_idx
     ):
         """Convert one subtile's values from acc_dtype to this op's storage
-        dtype (per-op rounding), plus the gated STSM register permute."""
+        dtype (per-op rounding), plus the gated 1-shuffle register permute."""
         dtype = getattr(gemm, self._dtype_gemm_attr())
         rounding = self.rounding if self.rounding is not None else gemm.rounding_mode
-        if const_expr(self.gated and gemm.arch in (90, 120) and dtype.width < 16):
-            # The store TV follows the 16-bit STSM C-atom contract (see
-            # _make_tiled_copy_r2s); narrow (fp8/fp4) quantized postact
-            # applies the same register permute at fp32 granularity
-            # BEFORE the convert (after quantize — placement only).
-            layout_utils.permute_gated_Cregs_f32(tRS_rAuxOut)
+        if const_expr(self.gated and gemm.arch in (90, 120) and dtype.width < 8):
+            # Sub-byte (fp4) gated postact applies the 1-shuffle permute at
+            # fp32 granularity BEFORE convert so cvt.e2m1x2 packs adjacent cols.
+            layout_utils.permute_gated_Cregs(tRS_rAuxOut)
         if const_expr(
             rounding == RoundingMode.RS
             and tRS_rAuxOut.element_type == cutlass.Float32
@@ -1314,9 +1283,10 @@ class TileStore(EpiOp):
             tRS_rAuxOut_out = convert_f32_frag_sr(tRS_rAuxOut, dtype, seed, tidx)
         else:
             tRS_rAuxOut_out = tRS_rAuxOut.to(dtype)
-        if const_expr(self.gated and gemm.arch in (90, 120) and dtype.width == 16):
-            # The STSM store contract's register permute (16-bit prmt form).
-            layout_utils.permute_gated_Cregs_b16(tRS_rAuxOut_out)
+        if const_expr(self.gated and gemm.arch in (90, 120) and dtype.width in (8, 16)):
+            # 1-shuffle (q0 <-> n1) register permute after convert (1 SHFL.BFLY
+            # + PRMT per 4 elements for both 8-bit and 16-bit outputs).
+            layout_utils.permute_gated_Cregs(tRS_rAuxOut_out)
         return tRS_rAuxOut_out
 
     @cute.jit

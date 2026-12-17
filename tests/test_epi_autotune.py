@@ -281,8 +281,9 @@ def test_bucket_preserves_operand_geometry():
 
 
 def test_prune_rules(small_space):
-    """acc_pair mods on SM90 with half-width outputs only keep tile_N % 32 == 0; a
-    too-small caller sink buffer prunes the finer-tile configs."""
+    """acc_pair mods on SM90 with half-width outputs keep tile_N % 16 == 0
+    (including tile_N=208 via the 1-shuffle STS.32 store); a too-small caller
+    sink buffer prunes the finer-tile configs."""
     if _cap() != 9:
         pytest.skip("prune-rule assertions are written for SM90")
     named = dict(
@@ -291,8 +292,17 @@ def test_prune_rules(small_space):
     )
     confs = [AutotuneConfig(config=c) for c in small_space + [_cfg(128, 208)]]
     surv = epi_autotune._prune_for_mod(rstd_swiglu_epi, None, confs, named)
-    assert all(c.kwargs["config"].tile_n % 32 == 0 for c in surv), [
+    assert all(c.kwargs["config"].tile_n % 16 == 0 for c in surv), [
         c.kwargs["config"].tile_n for c in surv
+    ]
+    assert any(c.kwargs["config"].tile_n == 208 for c in surv)
+    # 8-bit gated postact needs 16 B TMA rows (tile_N % 32 == 0), so tile_N=208 is pruned.
+    fp8_postact = torch.empty((384, 512), device="cuda", dtype=torch.float8_e4m3fn)
+    surv_fp8 = epi_autotune._prune_for_mod(
+        rstd_swiglu_epi, None, confs, named | dict(postact=fp8_postact)
+    )
+    assert all(c.kwargs["config"].tile_n % 32 == 0 for c in surv_fp8), [
+        c.kwargs["config"].tile_n for c in surv_fp8
     ]
     # sink-buffer capacity rule: a buffer sized for tile_N=256 (4 tiles) drops
     # the 128/192-tile configs.

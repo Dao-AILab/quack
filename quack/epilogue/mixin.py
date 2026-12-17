@@ -223,25 +223,6 @@ class ComposableEpiMixin:
             for op in self._epi_store_ops()
         )
 
-    def _compute_tile_shape_or_override(
-        self, cta_tile_shape_mnk, atom_layout_mnk, element_type=None, epi_tile_override=None
-    ):
-        # Store ops may impose a static epi-tile choice (SM120 gated halved
-        # tile). Consulted from _setup_attributes, before args filtering, so
-        # walk the class-level schema.
-        if epi_tile_override is None:
-            for op in type(self)._epi_ops:
-                if op.is_tile_store():
-                    override = op.epi_tile_shape_override(
-                        self.arch, cta_tile_shape_mnk, atom_layout_mnk
-                    )
-                    if override is not None:
-                        epi_tile_override = override
-                        break
-        return super()._compute_tile_shape_or_override(
-            cta_tile_shape_mnk, atom_layout_mnk, element_type, epi_tile_override
-        )
-
     # --- Device-side: kernel execution (delegates to ops) ---
 
     def epi_resolve_params(self, params):

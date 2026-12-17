@@ -38,72 +38,111 @@ def expand(a: cute.Tensor, dim: int, size: Int32 | int) -> cute.Tensor:
 
 
 @cute.jit
-def permute_gated_Cregs_f32(t: cute.Tensor) -> None:
-    """The :func:`permute_gated_Cregs_b16` data movement at fp32 granularity,
-    for gated outputs whose storage dtype is narrower than 16 bits (fp8/fp4
-    quantized postact): each 16-bit half of the b16 version is one fp32
-    register here, so the same quad shuffles + half swaps become selects +
-    shuffles, applied BEFORE the storage-dtype convert (the movement is
-    dtype-independent; the b16 version's prmt recombine cannot address
-    sub-16-bit lanes)."""
-    assert t.element_type.width == 32
+def permute_gated_Cregs(t: cute.Tensor) -> None:
+    """Swap ``(q0 <-> n1)`` within each quad via ``SHFL.BFLY(1)`` so every lane
+    holds two N-adjacent elements per row (matching :func:`make_gated_r2s_tiled_copy`).
+
+    - 16-bit (``bf16``/``fp16``): 1 ``SHFL.BFLY(1)`` + 2 ``PRMT`` per 4 elements (``STS.32``).
+    - 8-bit (``fp8``): all 4 bytes fit in one 32-bit word -> 1 ``SHFL.BFLY(1)`` + 1 ``PRMT``
+      and 0 ``SEL`` per 4 elements (``STS.16``).
+    - 32-bit (pre-convert ``f32`` for sub-byte ``fp4``): 2 ``SHFL.BFLY(1)`` per 4 elements.
+    """
+    width = const_expr(t.element_type.width)
+    assert width in (8, 16, 32), f"Expected 8-, 16-, or 32-bit tensor, got {t.element_type}"
     assert cute.size(t.shape) % 4 == 0, "Tensor size must be a multiple of 4"
-    quad_idx = cute.arch.lane_idx() % 4
-    lane_03 = quad_idx == 0 or quad_idx == 3
-    upper_idx = quad_idx // 2 if quad_idx % 2 == 0 else 3 - quad_idx // 2
-    lower_idx = upper_idx ^ 1
-    width = 4
-    mask = cute.arch.WARP_SIZE - width
-    clamp = cute.arch.WARP_SIZE - 1
-    mask_and_clamp = mask << 8 | clamp
-    for i in cutlass.range(cute.size(t.shape) // 4, unroll_full=True):
-        v0, v1, v2, v3 = t[i * 4 + 0], t[i * 4 + 1], t[i * 4 + 2], t[i * 4 + 3]
-        # upper0/lower0 halves of the b16 version, one f32 each
-        x0 = v0 if lane_03 else v2
-        x1 = v1 if lane_03 else v3
-        y0 = v2 if lane_03 else v0
-        y1 = v3 if lane_03 else v1
-        x0 = cute.arch.shuffle_sync(x0, offset=upper_idx, mask_and_clamp=mask_and_clamp)
-        x1 = cute.arch.shuffle_sync(x1, offset=upper_idx, mask_and_clamp=mask_and_clamp)
-        y0 = cute.arch.shuffle_sync(y0, offset=lower_idx, mask_and_clamp=mask_and_clamp)
-        y1 = cute.arch.shuffle_sync(y1, offset=lower_idx, mask_and_clamp=mask_and_clamp)
-        t[i * 4 + 0] = x0 if lane_03 else y0
-        t[i * 4 + 1] = y0 if lane_03 else x0
-        t[i * 4 + 2] = x1 if lane_03 else y1
-        t[i * 4 + 3] = y1 if lane_03 else x1
+    odd = (cute.arch.lane_idx() & 1) != 0
+
+    if const_expr(width == 16):
+        t_u32 = cute.recast_tensor(t, Int32)
+        sel0 = Int32(0x1054) if odd else Int32(0x5410)
+        sel1 = Int32(0x3276) if odd else Int32(0x7632)
+        for i in cutlass.range(cute.size(t_u32.shape) // 2, unroll_full=True):
+            upper, lower = t_u32[i * 2 + 0], t_u32[i * 2 + 1]
+            send = upper if odd else lower
+            keep = lower if odd else upper
+            recv = cute.arch.shuffle_sync_bfly(send, offset=1)
+            t_u32[i * 2 + 0] = cute.arch.prmt(keep, recv, sel0)
+            t_u32[i * 2 + 1] = cute.arch.prmt(keep, recv, sel1)
+    elif const_expr(width == 8):
+        t_u32 = cute.recast_tensor(t, Int32)
+        sel = Int32(0x3726) if odd else Int32(0x5140)
+        for i in cutlass.range(cute.size(t_u32.shape), unroll_full=True):
+            w = t_u32[i]
+            other = cute.arch.shuffle_sync_bfly(w, offset=1)
+            t_u32[i] = cute.arch.prmt(w, other, sel)
+    else:
+        for i in cutlass.range(cute.size(t.shape) // 4, unroll_full=True):
+            v0, v1, v2, v3 = t[i * 4 + 0], t[i * 4 + 1], t[i * 4 + 2], t[i * 4 + 3]
+            send0 = v0 if odd else v2
+            keep0 = v2 if odd else v0
+            send1 = v1 if odd else v3
+            keep1 = v3 if odd else v1
+            recv0 = cute.arch.shuffle_sync_bfly(send0, offset=1)
+            recv1 = cute.arch.shuffle_sync_bfly(send1, offset=1)
+            t[i * 4 + 0] = recv0 if odd else keep0
+            t[i * 4 + 1] = keep0 if odd else recv0
+            t[i * 4 + 2] = recv1 if odd else keep1
+            t[i * 4 + 3] = keep1 if odd else recv1
 
 
-@cute.jit
-def permute_gated_Cregs_b16(t: cute.Tensor) -> None:
-    assert t.element_type.width == 16
-    assert cute.size(t.shape) % 4 == 0, "Tensor size must be a multiple of 4 for b16 permutation"
-    t_u32 = cute.recast_tensor(t, Int32)
+def make_gated_r2s_tiled_copy(tiled_copy_r2s: cute.TiledCopy, dtype) -> cute.TiledCopy:
+    """Build the N-halved, post-shuffle ``CopyUniversalOp`` ``TiledCopy`` for
+    SM90/SM120 gated auxiliary stores directly from D's ``tiled_copy_r2s``.
 
-    quad_idx = cute.arch.lane_idx() % 4
-    lane_03 = quad_idx == 0 or quad_idx == 3
-    selector_upper = Int32(0x5410) if lane_03 else Int32(0x1054)
-    selector_lower = Int32(0x7632) if lane_03 else Int32(0x3276)
-    # upper_map = [0, 3, 1, 2]
-    # lower_map = [1, 2, 0, 3]
-    # upper_idx = upper_map[quad_idx]
-    # indexing isn't supported so we have to do arithmetic
-    upper_idx = quad_idx // 2 if quad_idx % 2 == 0 else 3 - quad_idx // 2
-    lower_idx = upper_idx ^ 1
+    Drops the innermost ``2:1`` acc-pair mode from ``tiler_n`` (halving the
+    remaining strides) and swaps ``q0`` (lane bit 0) with ``n1`` (second 4-col
+    half) in the TV layout to match :func:`permute_gated_Cregs`. Preserves any
+    non-contiguous warp-N stride in ``tiler_n`` (e.g. SM120 ``mma_n_warp_run=32``
+    or SM90 split-N warpgroups) and issues ``STS.32`` / ``STS.16`` / ``STS.8``
+    for 16-/8-/4-bit N-major outputs.
+    """
+    tiler_m, tiler_n = tiled_copy_r2s.tiler_mn
+    src_tv = tiled_copy_r2s.layout_src_tv_tiled
 
-    # 1 -> 0b11111, 2 -> 0b11110, 4 -> 0b11100, 8 -> 0b11000, 16 -> 0b10000, 32 -> 0b00000
-    width = 4
-    mask = cute.arch.WARP_SIZE - width
-    clamp = cute.arch.WARP_SIZE - 1
-    mask_and_clamp = mask << 8 | clamp
+    flat_n = cute.flatten(tiler_n)
+    shapes_n, strides_n = [], []
+    dropped = False
+    for i in range(cute.rank(flat_n)):
+        sh, st = flat_n[i].shape, flat_n[i].stride
+        if not dropped and sh == 2 and st == 1:
+            dropped = True
+            continue
+        assert st % 2 == 0, f"expected even stride in tiler_n, got {tiler_n}"
+        shapes_n.append(sh)
+        strides_n.append(st // 2)
+    assert dropped, f"expected 2:1 pair mode in tiler_n, got {tiler_n}"
+    tiler_mn_half = (tiler_m, cute.make_layout(tuple(shapes_n), stride=tuple(strides_n)))
 
-    for i in cutlass.range(cute.size(t_u32.shape) // 2, unroll_full=True):
-        upper, lower = t_u32[i * 2 + 0], t_u32[i * 2 + 1]
-        upper0 = upper if lane_03 else lower
-        lower0 = lower if lane_03 else upper
-        upper0 = cute.arch.shuffle_sync(upper0, offset=upper_idx, mask_and_clamp=mask_and_clamp)
-        lower0 = cute.arch.shuffle_sync(lower0, offset=lower_idx, mask_and_clamp=mask_and_clamp)
-        t_u32[i * 2 + 0] = cute.arch.prmt(upper0, lower0, selector_upper)
-        t_u32[i * 2 + 1] = cute.arch.prmt(upper0, lower0, selector_lower)
+    M = cute.size(tiler_m)
+    flat_t = cute.flatten(src_tv[0])
+    assert flat_t[0].shape == 4 and flat_t[0].stride == M, f"unexpected src_tv T: {src_tv[0]}"
+    assert flat_t[1].shape == M // 2 and flat_t[1].stride == 1, f"unexpected src_tv T: {src_tv[0]}"
+    atom_n = 1
+    extra_t_shapes, extra_t_strides = [], []
+    for i in range(2, cute.rank(flat_t)):
+        atom_n *= flat_t[i].shape
+        extra_t_shapes.append(flat_t[i].shape)
+        extra_t_strides.append(flat_t[i].stride)
+
+    flat_v = cute.flatten(src_tv[1])
+    v_nontrivial = [
+        (flat_v[i].shape, flat_v[i].stride)
+        for i in range(cute.rank(flat_v))
+        if flat_v[i].shape != 1
+    ]
+    assert v_nontrivial == [(2, 4 * atom_n * M), (2, M // 2), (2, 8 * atom_n * M)], (
+        f"unexpected src_tv V for gated 1-shuffle store: {src_tv[1]}"
+    )
+
+    t_shape = (2, 2, M // 2, *extra_t_shapes)
+    t_stride = (4 * atom_n * M, 2 * M, 1, *extra_t_strides)
+    v_shape = (2, 2)
+    v_stride = (M, M // 2)
+    tv_r2s = cute.make_layout((t_shape, v_shape), stride=(t_stride, v_stride))
+    atom = cute.make_copy_atom(
+        cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=2 * dtype.width
+    )
+    return cute.make_tiled_copy(atom, tv_r2s, tiler_mn_half)
 
 
 @cute.jit

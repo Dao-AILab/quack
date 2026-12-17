@@ -232,10 +232,7 @@ def _get_sm90_configs(
         # (192, 256),  # Getting IOT instruction (core dumped) in the bwd
     ]
     tile_mn_vals_pingpong = [(128, tile_n) for tile_n in tile_n_vals] + [(192, 128)]
-    if epilogue in ["gated"]:
-        tile_mn_vals_coop = [(m, n) for m, n in tile_mn_vals_coop if n % 32 == 0 and m != 192]
-        tile_mn_vals_pingpong = [(m, n) for m, n in tile_mn_vals_pingpong if n % 32 == 0]
-    elif epilogue in ["lse"]:
+    if epilogue in ["lse"]:
         tile_mn_vals_coop = [(m, n) for m, n in tile_mn_vals_coop if m != 192]
     tile_mn_vals = []
     if tune_coop:

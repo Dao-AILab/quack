@@ -328,12 +328,15 @@ def config_valid(
         if mod.mode == "acc_pair":
             if c.tile_n % 2 != 0:
                 return False
-            if (
-                device_capacity == 9
-                and c.tile_n % 32
-                and any(op.gated for op in mod.output_ops.values())
-            ):
-                return False
+            if device_capacity == 9 and any(op.gated for op in mod.output_ops.values()):
+                min_tile_n = 16
+                if operands:
+                    for name, op in mod.output_ops.items():
+                        val = operands.get(name) if op.gated else None
+                        if val is not None:
+                            min_tile_n = max(min_tile_n, op.sm90_gated_min_tile_n(val))
+                if c.tile_n % min_tile_n:
+                    return False
         if operands:
             all_ops = {**mod.ops, **{o.name: o for o in mod.extra_ops}}
             for name, op in all_ops.items():

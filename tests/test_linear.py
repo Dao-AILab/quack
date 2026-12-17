@@ -811,6 +811,77 @@ def test_gemm_gated_pingpong_configs(pingpong):
 
 
 @pytest.mark.parametrize(
+    "case",
+    [
+        # (arch, tile_m, tile_n, pingpong, input_dtype, out_dtype, postact_dtype, store_preact)
+        (9, 128, 208, True, torch.bfloat16, torch.bfloat16, torch.bfloat16, False),
+        (9, 256, 208, False, torch.bfloat16, torch.bfloat16, torch.bfloat16, True),
+        (9, 192, 256, False, torch.bfloat16, torch.bfloat16, torch.bfloat16, False),
+        (9, 192, 128, False, torch.float16, torch.float32, torch.float16, True),
+        (9, 128, 128, False, torch.bfloat16, torch.bfloat16, torch.float8_e4m3fn, False),
+        (12, 128, 160, False, torch.bfloat16, torch.bfloat16, torch.bfloat16, True),
+        (12, 128, 160, True, torch.bfloat16, torch.bfloat16, torch.bfloat16, False),
+        (12, 128, 192, False, torch.float16, torch.float32, torch.float16, True),
+        (12, 64, 128, True, torch.bfloat16, torch.bfloat16, torch.bfloat16, False),
+        (12, 128, 64, False, torch.bfloat16, torch.bfloat16, torch.float8_e4m3fn, False),
+    ],
+)
+def test_gemm_gated_tile_configs(case):
+    """Exercise SM90/SM120 gated store across tile shapes and dtypes
+    (tile_N%32!=0, split-N WGs, fp32 D with b16 postact, fp8 postact)."""
+    arch, tile_m, tile_n, pingpong, input_dtype, out_dtype, postact_dtype, store_preact = case
+    device = "cuda"
+    device_capacity = get_device_capacity(torch.device(device))[0]
+    if device_capacity != arch:
+        pytest.skip(f"case targets SM{arch}0, running on SM{device_capacity}0")
+
+    torch.random.manual_seed(0)
+    m, in_features, out_features = 400, 256, 528
+    x = torch.randn((m, in_features), device=device, dtype=input_dtype)
+    w = torch.randn((2 * out_features, in_features), device=device, dtype=input_dtype) / math.sqrt(
+        in_features
+    )
+    B = w.T
+    config = GemmConfig(
+        tile_m=tile_m,
+        tile_n=tile_n,
+        pingpong=pingpong,
+        is_dynamic_persistent=device_capacity == 12,
+        cluster_m=1,
+        cluster_n=1,
+        device_capacity=device_capacity,
+    )
+    preact, postact = gemm_act(
+        x,
+        B,
+        activation="swiglu",
+        out_dtype=out_dtype,
+        postact_dtype=postact_dtype,
+        store_preact=store_preact,
+        tuned=False,
+        config=config,
+    )
+    preact_ref, postact_ref = gemm_gated_ref(
+        x.float(), B.float(), activation="swiglu", store_preact=store_preact
+    )
+    preact_pt, postact_pt = gemm_gated_ref(
+        x,
+        B,
+        activation="swiglu",
+        out_dtype=out_dtype,
+        postact_dtype=postact_dtype,
+        store_preact=store_preact,
+    )
+    assert (postact.float() - postact_ref).abs().max() < 2 * (
+        postact_pt.float() - postact_ref
+    ).abs().max() + 1e-4
+    if store_preact:
+        assert (preact.float() - preact_ref).abs().max() < 2 * (
+            preact_pt.float() - preact_ref
+        ).abs().max() + 1e-4
+
+
+@pytest.mark.parametrize(
     "activation", ["swiglu", "swiglu_oai", "swiglu_oai-tanh", "reglu", "geglu", "glu"]
 )
 # @pytest.mark.parametrize("activation", ["swiglu"])
