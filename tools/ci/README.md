@@ -12,7 +12,7 @@ Triggered on every push to `main` and on PRs.
 | `tools/ci/docker/build.sh` | `--image` / `--push` / `--sif` / `--sqsh`: build and publish the Docker image, or convert it for Apptainer or Enroot |
 | `.github/workflows/ci.yml` | push and PR triggers, lint, change detection, GPU matrix, and **the pinned image tag** |
 | `.github/workflows/vast-reaper.yml` | scheduled cleanup for Vast rentals |
-| `.github/actions/gpu-test/action.yml` | composite action — fetches the image (Docker, sqsh, or SIF), runs single-pass pytest |
+| `.github/actions/gpu-test/action.yml` | composite action — fetches the image (Docker, sqsh, or SIF), runs parallel and distributed tests |
 
 ## Image
 
@@ -221,11 +221,6 @@ fork workflow runs) — Slurm containers are not a full security sandbox. The
 only `gpu-ci` exception is a same-repo PR whose author and original CI trigger
 are both on the maintainer allowlist (`tridao`, `drisspg`).
 
-**TODO: Enable distributed GEMM coverage in CI.** The slim image stubs NCCL,
-and each xdist worker sees only one GPU. Replace the stub with NCCL and run
-`tests/test_distributed_gemm.py` and `tests/test_blockscaled_distributed_gemm.py`
-in a separate test step with multiple GPUs visible.
-
 Four GPUs is deliberate: wall time scales almost linearly with xdist workers
 (warm cache 2.7 / 4.7 / 9.8 min and cold 8 / 16 / 32 min on 4 / 2 / 1 GPUs),
 and several workers cannot share one GPU because the largest tests need most
@@ -233,9 +228,9 @@ of its memory.
 
 ## Test strategy
 
-Per `gpu-test/action.yml`: a single pass with async kernel compilation —
+`gpu-test/action.yml` runs two phases in the same container and GPU allocation:
 
-- `CUDA_VISIBLE_DEVICES=$FREE_GPUS pytest tests/ -n $workers --dist worksteal --async-compile=$((8 * workers)) --async-compile-strict`.
+- **Parallel suite** (excluding distributed tests): `pytest tests/ -n $workers --dist worksteal --async-compile=$((8 * workers)) --async-compile-strict`.
   There is one xdist worker per selected GPU, or two on the self-hosted B200s.
   On Slurm runners the GPUs are the ones Slurm allocates. On Docker and Apptainer
   runners the action picks visible GPUs with at least 50,000 MiB free per worker, waiting up to 5 minutes and
@@ -256,6 +251,11 @@ Per `gpu-test/action.yml`: a single pass with async kernel compilation —
   directory on the container's local `/tmp`, with Inductor compiling in the
   test process (`TORCHINDUCTOR_COMPILE_THREADS=1`); the comment at the cache
   exports in `gpu-test/action.yml` says why.
+- **Distributed suite** (`pytest -n 0`, five-minute timeout): native H100 runs
+  dense all-gather GEMM; B200 runs dense and blockscaled. The tests launch
+  `torchrun` with one rank per selected GPU after xdist releases its workers.
+  B200 waits for at least two eligible GPUs instead of silently skipping the
+  suite. The H100 SM120 override and single-GPU Thor do not run this phase.
 
 ## Image caching on runners
 

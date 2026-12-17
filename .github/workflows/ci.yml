@@ -139,9 +139,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { gpu: h100, backend: slurm, cuda: cu132 }
+          - { gpu: h100, backend: slurm, cuda: cu132, distributed: dense }
           - { gpu: h100, backend: slurm, cuda: cu132, arch: '120' }
-          - { gpu: b200, backend: docker, cuda: cu132 }
+          - { gpu: b200, backend: docker, cuda: cu132, distributed: all }
           - { gpu: jetson-thor, backend: docker, cuda: cu132 }
     runs-on: [self-hosted, '${{ matrix.gpu }}']
     name: test (${{ matrix.gpu }}${{ matrix.arch && format(' / sm{0}', matrix.arch) || '' }} / ${{ matrix.cuda }})
@@ -180,6 +180,7 @@ jobs:
           } >> "$GITHUB_ENV"
       - uses: ./_ci/.github/actions/gpu-test
         env:
+          QUACK_CI_DISTRIBUTED: ${{ matrix.distributed }}
           QUACK_CI_WORKERS_PER_GPU: ${{ matrix.gpu == 'b200' && '2' || '1' }}
         with:
           backend: ${{ matrix.backend }}

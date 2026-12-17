@@ -330,8 +330,28 @@ runs:
         # require it: under QUACK_DISPATCH=native nothing can quietly run the Python runtime.
         export QUACK_DISPATCH=native
         python3 -c 'from quack.dispatch.native import load; load()'
+        export CUDA_VISIBLE_DEVICES="$FREE_GPUS"
         workers=$((NUM_GPUS * ${QUACK_CI_WORKERS_PER_GPU:-1}))
-        CUDA_VISIBLE_DEVICES="$FREE_GPUS" pytest tests/ -n "$workers" --dist worksteal --max-worker-restart "$workers" --async-compile="$((8 * workers))" --async-compile-strict
+        pytest tests/ --ignore=tests/distributed --ignore-glob='tests/test_*distributed_gemm.py' \
+          -n "$workers" --dist worksteal --max-worker-restart "$workers" \
+          --async-compile="$((8 * workers))" --async-compile-strict
+
+        # xdist pins each worker to one GPU. Once they exit, let the tests
+        # launch torchrun across the same allocation, one rank per GPU.
+        if [[ -n "${QUACK_CI_DISTRIBUTED:-}" ]]; then
+          echo "Running distributed tests ($QUACK_CI_DISTRIBUTED) on GPUs: $FREE_GPUS"
+          python3 -c 'import torch; assert torch.cuda.device_count() >= 2, "distributed CI needs at least two GPUs"'
+          if [[ -d tests/distributed ]]; then
+            # The directory suite handles architecture skips itself.
+            dist_tests=(tests/distributed)
+          else
+            dist_tests=(tests/test_distributed_gemm.py)
+            if [[ "$QUACK_CI_DISTRIBUTED" == all ]]; then
+              dist_tests+=(tests/test_blockscaled_distributed_gemm.py)
+            fi
+          fi
+          timeout --verbose --kill-after=30s 5m pytest -n 0 -x -rs "${dist_tests[@]}"
+        fi
         INNER_EOF
         )
 
@@ -378,7 +398,7 @@ runs:
             trap cleanup EXIT
             NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility \
             srun --job-name="quack-ci-$CUDA${ARCH:+-sm$ARCH}" --nodes=1 \
-              --export="$SLURM_EXPORTS" \
+              --export="$SLURM_EXPORTS,QUACK_CI_DISTRIBUTED" \
               --gres="gpu:$SLURM_GPUS" --cpus-per-task=$(( 8 * SLURM_GPUS )) --time=30 \
               --container-image="$QUACK_IMAGE_FILE" --container-writable \
               --no-container-mount-home \
@@ -415,6 +435,7 @@ runs:
               "${docker_mounts[@]}" -w /tmp \
               -e PYTHONNOUSERSITE=1 -e ISOLATED -e ARCH -e CUDA \
               -e GPU_WAIT_SECONDS -e GPU_POLL_SECONDS -e QUACK_CI_UNIFIED_MEMORY -e QUACK_CI_WORKERS_PER_GPU \
+              -e QUACK_CI_DISTRIBUTED \
               "$IMAGE" timeout --verbose --kill-after=60s "${QUACK_CI_DOCKER_TIMEOUT:-30m}" \
               bash -ec 'source /ci-action/free-gpus.sh; exec bash -ec "$1"' _ "$INNER"
             ;;
