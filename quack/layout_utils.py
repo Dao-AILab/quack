@@ -39,20 +39,35 @@ def expand(a: cute.Tensor, dim: int, size: Int32 | int) -> cute.Tensor:
 
 @cute.jit
 def permute_gated_Cregs(t: cute.Tensor) -> None:
-    """Swap ``(q0 <-> n1)`` within each quad via ``SHFL.BFLY(1)`` so every lane
-    holds two N-adjacent elements per row (matching :func:`make_gated_r2s_tiled_copy`).
+    """Permute post-gate register fragments so every lane holds contiguous N
+    columns per row (matching :func:`make_gated_r2s_tiled_copy`).
 
-    - 16-bit (``bf16``/``fp16``): 1 ``SHFL.BFLY(1)`` + 2 ``PRMT`` per 4 elements (``STS.32``).
-    - 8-bit (``fp8``): all 4 bytes fit in one 32-bit word -> 1 ``SHFL.BFLY(1)`` + 1 ``PRMT``
-      and 0 ``SEL`` per 4 elements (``STS.16``).
+    - 16-bit (``bf16``/``fp16``): 1-round ``(q0 <-> n1)`` swap via 1 ``SHFL.BFLY(1)`` +
+      2 ``PRMT`` per 4 elements (2 contiguous cols/lane -> conflict-free ``STS.32``).
+    - 8-bit (``fp8``), even ``n_rep``: 2-round butterfly over 2 N-reps (8 elements = 2 u32)
+      via ``SHFL.BFLY(2)`` then ``SHFL.BFLY(1)`` + 2 ``SEL`` + 4 ``PRMT`` (4 contiguous
+      cols/lane -> conflict-free ``STS.32``, down from 10 ALU ops via hoisted ``PRMT``
+      selectors and ``offset=2`` first on whole u32 words).
+    - 8-bit (``fp8``), odd ``n_rep``: 1-round ``SHFL.BFLY(1)`` + 1 ``PRMT`` per 4 bytes
+      (2 contiguous cols/lane -> ``STS.16``).
     - 32-bit (pre-convert ``f32`` for sub-byte ``fp4``): 2 ``SHFL.BFLY(1)`` per 4 elements.
     """
     width = const_expr(t.element_type.width)
     assert width in (8, 16, 32), f"Expected 8-, 16-, or 32-bit tensor, got {t.element_type}"
     assert cute.size(t.shape) % 4 == 0, "Tensor size must be a multiple of 4"
-    odd = (cute.arch.lane_idx() & 1) != 0
+    lane = cute.arch.lane_idx()
+    odd = (lane & 1) != 0
 
+    # Within each 4-lane quad (lane = 4*r + q, q in 0..3), one post-gate 16x8 block
+    # holds 4 elements per lane in flat order [(r, q), (r+8, q), (r, q+4), (r+8, q+4)]:
+    #   q=0: {c0, c4}   q=1: {c1, c5}   q=2: {c2, c6}   q=3: {c3, c7}
+    # No two columns in a lane are adjacent (stride 4 in N).
     if const_expr(width == 16):
+        # Pack two rows of one col per u32: upper=[(r,q),(r+8,q)], lower=[(r,q+4),(r+8,q+4)].
+        # Swap q0 <-> n1 via SHFL.BFLY(1) (q=0<->1, q=2<->3), then PRMT rows apart:
+        #   q=0: keep=c0, recv=c1 -> [(r,c0),(r,c1)], [(r+8,c0),(r+8,c1)]  (0x5410 / 0x7632)
+        #   q=1: keep=c5, recv=c4 -> [(r,c4),(r,c5)], [(r+8,c4),(r+8,c5)]  (0x1054 / 0x3276)
+        #   q=2: (c2, c3),  q=3: (c6, c7).
         t_u32 = cute.recast_tensor(t, Int32)
         sel0 = Int32(0x1054) if odd else Int32(0x5410)
         sel1 = Int32(0x3276) if odd else Int32(0x7632)
@@ -63,7 +78,60 @@ def permute_gated_Cregs(t: cute.Tensor) -> None:
             recv = cute.arch.shuffle_sync_bfly(send, offset=1)
             t_u32[i * 2 + 0] = cute.arch.prmt(keep, recv, sel0)
             t_u32[i * 2 + 1] = cute.arch.prmt(keep, recv, sel1)
+    elif const_expr(
+        width == 8
+        and cute.rank(t.shape) == 3
+        and cute.size(t.shape[0]) == 4
+        and cute.size(t.shape[2]) % 2 == 0
+    ):
+        # 2-round butterfly over two N-reps (8 fp8 bytes = 2 u32 words per lane).
+        # Let pk = [(r, c_k), (r+8, c_k)] (16-bit pair keeping both rows together so
+        # each 32-bit SHFL transfers 2 cols x 2 rows = 4 useful bytes).
+        # Input per lane (denoting cols of N-rep 0 as 0..7 and N-rep 1 as 8..15;
+        # on SM120 run=16 N-rep 1 is +16 instead of +8, same byte moves):
+        #   u0 = (p0, p1) = [q, q+4],   u1 = (p2, p3) = [q+8, q+12]
+        # Notice m_rep is inner to n_rep in t, so t_u32 is indexed 2D as (m_rep, n_rep).
+        m_rep = const_expr(cute.size(t.shape[1]))
+        n_rep = const_expr(cute.size(t.shape[2]))
+        t_u32 = cute.make_tensor(
+            cute.recast_ptr(t.iterator, dtype=Int32), cute.make_layout((m_rep, n_rep))
+        )
+        q1 = (lane & 2) != 0
+        # Round 1 (SHFL.BFLY(2), q=0<->2 and q=1<->3) swaps whole u32 words (u0 <-> u1)
+        # using 2 SEL (0 PRMT): q=0,1 keep N-rep 0; q=2,3 keep N-rep 1:
+        #   q=0: keep1=[0,4]  recv1=[2,6]     q=1: keep1=[1,5]  recv1=[3,7]
+        #   q=2: keep1=[10,14] recv1=[8,12]   q=3: keep1=[11,15] recv1=[9,13]
+        # Round 2 prep (2 PRMT with hoisted selectors) splits each 8-col group into
+        # low-4 vs high-4 pairs:
+        #   q=0: keep2=[0,2]   send2=[4,6]    (0x5410 / 0x7632)
+        #   q=1: keep2=[5,7]   send2=[1,3]    (0x7632 / 0x5410)
+        #   q=2: keep2=[8,10]  send2=[12,14]  (0x1054 / 0x3276)
+        #   q=3: keep2=[13,15] send2=[9,11]   (0x3276 / 0x1054)
+        sel_a = Int32(0x1054) if q1 else Int32(0x5410)
+        sel_b = Int32(0x3276) if q1 else Int32(0x7632)
+        sel_k2 = sel_b if odd else sel_a
+        sel_s2 = sel_a if odd else sel_b
+        # Round 2 (SHFL.BFLY(1), q=0<->1 and q=2<->3) completes the 4 consecutive cols:
+        #   q=0: keep2=[0,2]  recv2=[1,3]  -> row r:[0,1,2,3]=0x6240, row r+8:0x7351
+        #   q=1: keep2=[5,7]  recv2=[4,6]  -> row r:[4,5,6,7]=0x2604, row r+8:0x3715
+        #   q=2: [8..11] (same as q=0),  q=3: [12..15] (same as q=1).
+        sel_r0 = Int32(0x2604) if odd else Int32(0x6240)
+        sel_r8 = Int32(0x3715) if odd else Int32(0x7351)
+        for m in cutlass.range_constexpr(m_rep):
+            for n in cutlass.range_constexpr(n_rep // 2):
+                u0, u1 = t_u32[m, n * 2 + 0], t_u32[m, n * 2 + 1]
+                keep1 = u1 if q1 else u0
+                send1 = u0 if q1 else u1
+                recv1 = cute.arch.shuffle_sync_bfly(send1, offset=2)
+                keep2 = cute.arch.prmt(keep1, recv1, sel_k2)
+                send2 = cute.arch.prmt(keep1, recv1, sel_s2)
+                recv2 = cute.arch.shuffle_sync_bfly(send2, offset=1)
+                t_u32[m, n * 2 + 0] = cute.arch.prmt(keep2, recv2, sel_r0)
+                t_u32[m, n * 2 + 1] = cute.arch.prmt(keep2, recv2, sel_r8)
     elif const_expr(width == 8):
+        # Fallback for odd n_rep: all 4 fp8 bytes fit in one u32 word
+        # w = [(r,q), (r+8,q), (r,q+4), (r+8,q+4)]. One SHFL.BFLY(1) + one PRMT
+        # gives [(r,2k), (r,2k+1), (r+8,2k), (r+8,2k+1)] (0x5140 even, 0x3726 odd).
         t_u32 = cute.recast_tensor(t, Int32)
         sel = Int32(0x3726) if odd else Int32(0x5140)
         for i in cutlass.range(cute.size(t_u32.shape), unroll_full=True):
@@ -71,6 +139,8 @@ def permute_gated_Cregs(t: cute.Tensor) -> None:
             other = cute.arch.shuffle_sync_bfly(w, offset=1)
             t_u32[i] = cute.arch.prmt(w, other, sel)
     else:
+        # 32-bit pre-convert path for sub-byte fp4: same (q0 <-> n1) swap as width==16,
+        # one SHFL.BFLY(1) per row (r and r+8) so cvt.e2m1x2 sees adjacent cols in-lane.
         for i in cutlass.range(cute.size(t.shape) // 4, unroll_full=True):
             v0, v1, v2, v3 = t[i * 4 + 0], t[i * 4 + 1], t[i * 4 + 2], t[i * 4 + 3]
             send0 = v0 if odd else v2
@@ -119,46 +189,119 @@ def make_halved_tv_layout(tiled_copy_r2s: cute.TiledCopy):
     return tv_half, (tiler_m, tiler_n_half)
 
 
-def make_gated_r2s_tiled_copy(tiled_copy_r2s: cute.TiledCopy, dtype) -> cute.TiledCopy:
+def make_gated_r2s_tiled_copy(
+    tiled_copy_r2s: cute.TiledCopy, dtype, epi_aux_n: int | None = None
+) -> cute.TiledCopy:
     """Build the N-halved, post-shuffle ``CopyUniversalOp`` ``TiledCopy`` for
     SM90/SM120 gated auxiliary stores by composing gating and :func:`permute_gated_Cregs`
     onto ``tiled_copy_r2s``.
 
-    Worked example — SM120 coop ``atom=(4,2,1)``, ``mma_n_warp_run=16`` (``M=64, N=32, num_t=256``):
+    Both the 1-round (``k = 1``, ``g = 2`` cols/lane: 16-/4-bit and odd-``n_rep`` fp8) and
+    2-round (``k = 2``, ``g = 4`` cols/lane: even-``n_rep`` fp8 into conflict-free ``STS.32``)
+    cases share one formula: optionally bundle ``k`` N-reps (stride from
+    ``complement(tiler_n_half, epi_aux_n)``) into ``V``, compose with
+    ``perm_tv = ((g, num_t // g), (g, 2)) : ((2 * num_t, g), (1, num_t))``, and emit
+    ``CopyUniversalOp`` with ``num_bits_per_copy = g * dtype.width``.
+
+    Worked example (``k = 1``) — SM120 coop ``atom=(4,2,1)``, ``mma_n_warp_run=16``
+    (``M=64, N=32, num_t=256``):
 
     - Original ``tiled_copy_r2s``:
       ``tiler_m = (8,4,2):(1,16,8)``, ``tiler_n = (4,2,2,2):(2,16,1,8)``
       ``src_tv  = ((4,32,2), ((2,2,2),1)) : ((64,1,256), ((512,32,1024),0))``
       where ``T = (q=4, (r,warp_m)=32, warp_n=2)`` and ``V = (v0=2, m1=2, n1=2)``.
     - Gating (:func:`make_halved_tv_layout`):
-      ``tiler_n_half = (4,2,2):(1,8,4)`` (``q=4:1, warp_n=2:8, n1=2:4``; for ``run=32``
-      this yields ``(4,2,2):(1,16,4)`` automatically).
+      ``tiler_n_half = (4,2,2):(1,8,4)`` (``q=4:1, warp_n=2:8, n1=2:4``).
       ``s_v0 = 512``, ``mn_full_to_half = (512,2,2):(1,0,512)`` halves ``n1``'s stride
-      ``1024 -> 512``:
-      ``tv_half = ((4,32,2), (2,2)) : ((64,1,256), (32,512))``.
+      ``1024 -> 512``: ``tv_half = ((4,32,2), (2,2)) : ((64,1,256), (32,512))``.
       Lane ``(r, q)`` holds ``(r + 8*m1, q + 4*n1)`` (columns ``q`` and ``q+4``).
-    - 1-shuffle + ``PRMT`` (:func:`permute_gated_Cregs`):
+    - 1-round shuffle (``k=1, g=2``):
       In ``tv_half``'s flat ``(T, V)`` domain (``tv = t + 256*v``), ``q0`` is ``2:1``,
       ``rest_t`` is ``128:2``, ``m1`` is ``2:256``, and ``n1`` is ``2:512``. Swapping
-      ``q0 <-> n1`` and repacking ``V`` to ``(v_col, m1)`` is the pure ``(T, V)`` layout
+      ``q0 <-> n1`` and repacking ``V`` to ``(v_col=2, m1=2)`` is
       ``perm_tv = ((2,128), (2,2)) : ((512,2), (1,256))``.
-    - Composition ``tv_r2s = composition(tv_half, perm_tv)``:
-      ``((2,2,32,2), (2,2)) : ((512,128,1,256), (64,32))``, so ``v_col`` steps by 1 in
-      ``tiler_n_half`` (lane ``q=0`` owns cols ``0..1``, ``q=1`` owns ``4..5``, ``q=2``
-      owns ``2..3``, ``q=3`` owns ``6..7``), vectorized as ``STS.32`` / ``STS.16`` / ``STS.8``.
+      ``tv_r2s = composition(tv_half, perm_tv) = ((2,2,32,2), (2,2)) : ((512,128,1,256), (64,32))``,
+      vectorized as ``STS.32`` (16-bit) / ``STS.16`` (odd-``n_rep`` fp8) / ``STS.8`` (fp4).
+
+    Worked example (``k = 2``) — SM120 ``mxfp8`` ``atom=(4,2,1)``, ``mma_n_warp_run=32``,
+    ``epi_aux_n=32`` (``M=64, N_half=16, n_rep=2, num_t=256``):
+
+    - Gating gives ``tiler_n_half = (4,2,2):(1,16,4)`` (warp 0 owns ``0..7``, warp 1 owns
+      ``16..23``) and ``tv_half = ((4,32,2), (2,2)) : ((64,1,256), (32,512))``.
+    - Pairing ``k = 2`` N-reps: ``complement(tiler_n_half, 32) = 2:8`` gives ``n_rep_stride = 8``
+      (for ``run=16``, ``complement((4,2,2):(1,8,4), 32) = 2:16`` gives ``16`` automatically).
+      ``tiler_n_out = ((4,2,2), 2) : ((1,16,4), 8)`` (warp 0 now covers ``0..15``, warp 1
+      covers ``16..31``) and ``tv_in`` extends ``V`` by ``k = 2`` at stride ``64 * 16 = 1024``:
+      ``tv_in = ((4,32,2), ((2,2),2)) : ((64,1,256), ((32,512),1024))``.
+    - 2-round butterfly (``k=2, g=4``): in ``tv_in``'s flat ``(T, V)`` domain, ``q`` is ``4:1``,
+      ``rest_t`` is ``64:4``, ``m1`` is ``2:256``, and ``(n1, n_rep)`` is ``4:512``. Swapping
+      ``q <-> (n1, n_rep)`` and repacking ``V`` to ``(v_col=4, m1=2)`` is
+      ``perm_tv = ((4,64), (4,2)) : ((512,4), (1,256))``.
+      ``tv_r2s = composition(tv_in, perm_tv) = ((2,2,32,2), (4,2)) : ((512,1024,1,256), (64,32))``:
+      lane ``q`` writes 4 contiguous fp8 bytes ``4*q..4*q+3`` on rows ``r`` and ``r+8``
+      via conflict-free ``STS.32`` (``num_bits = 4 * 8 = 32``).
     """
-    tv_half, tiler_mn_half = make_halved_tv_layout(tiled_copy_r2s)
+    tv_half, (tiler_m, tiler_n_half) = make_halved_tv_layout(tiled_copy_r2s)
     num_t, num_v = cute.size(tv_half[0]), cute.size(tv_half[1])
-    assert num_t % 2 == 0 and num_v == 4, (
-        f"expected (even T, V=4) post-gate TV layout, got {tv_half}"
+    assert num_t % 4 == 0 and num_v == 4, (
+        f"expected (4-divisible T, V=4) post-gate TV layout, got {tv_half}"
     )
 
-    perm_tv = cute.make_layout(((2, num_t // 2), (2, 2)), stride=((2 * num_t, 2), (1, num_t)))
-    tv_r2s = cute.composition(tv_half, perm_tv)
-    atom = cute.make_copy_atom(
-        cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=2 * dtype.width
+    n_half_size = cute.size(tiler_n_half)
+    k = (
+        2
+        if (dtype.width == 8 and epi_aux_n is not None and (epi_aux_n // n_half_size) % 2 == 0)
+        else 1
     )
-    return cute.make_tiled_copy(atom, tv_r2s, tiler_mn_half)
+    if k > 1:
+        n_rep_stride = cute.flatten(cute.complement(tiler_n_half, epi_aux_n))[0].stride
+        tiler_n_out = cute.coalesce(
+            cute.make_layout((tiler_n_half.shape, k), stride=(tiler_n_half.stride, n_rep_stride))
+        )
+        tv_in = cute.make_layout(
+            (tv_half[0].shape, (tv_half[1].shape, k)),
+            stride=(tv_half[0].stride, (tv_half[1].stride, cute.size(tiler_m) * n_half_size)),
+        )
+    else:
+        tiler_n_out = tiler_n_half
+        tv_in = tv_half
+
+    g = 2 * k
+    perm_tv = cute.make_layout(((g, num_t // g), (g, 2)), stride=((2 * num_t, g), (1, num_t)))
+    tv_r2s = cute.composition(tv_in, perm_tv)
+    atom = cute.make_copy_atom(
+        cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=g * dtype.width
+    )
+    return cute.make_tiled_copy(atom, tv_r2s, (tiler_m, tiler_n_out))
+
+
+def retile_gated_r2s(tiled_copy: cute.TiledCopy, frag: cute.Tensor) -> cute.Tensor:
+    """View a post-shuffle gated register fragment ``(v_src, m_rep, n_rep)`` to match
+    ``tiled_copy``'s ``(v_dst, m_rep, n_rep // k)`` partitioning (``k = v_dst // v_src``).
+
+    When ``k == 1`` (1-round b16/fp4/odd-``n_rep`` fp8), delegates to
+    ``tiled_copy.retile(frag).contiguous()``. When ``k > 1`` (e.g. ``k = 2`` for 2-round
+    fp8 ``STS.32``), ``m_rep`` sits inner to ``n_rep`` in ``frag`` (compact stride
+    ``(1, v_src, v_src * m_rep)``), so ``tiled_copy.retile`` cannot merge adjacent N-reps
+    linearly; instead we regroup mode 2's inner ``k`` into mode 0:
+    e.g. SM120 pingpong ``m_rep=2, n_rep=2, v_src=4, k=2`` maps ``(4, 2, 2):(1, 4, 8)`` to
+    ``((4, 2), 2, 1):((1, 8), 4, 16)`` so each 4-byte ``v_src`` chunk stays contiguous.
+    """
+    v_dst = const_expr(cute.size(tiled_copy.layout_src_tv_tiled[1]))
+    v_src = const_expr(cute.size(frag.shape[0]))
+    if const_expr(v_dst == v_src):
+        return tiled_copy.retile(frag).contiguous()
+    k = const_expr(v_dst // v_src)
+    m_rep = const_expr(cute.size(frag.shape[1]))
+    n_rep = const_expr(cute.size(frag.shape[2]))
+    assert v_dst == k * v_src and n_rep % k == 0, (
+        f"cannot retile gated fragment {frag.shape} for tiled_copy V={v_dst}"
+    )
+    lay = cute.make_layout(
+        ((v_src, k), m_rep, n_rep // k),
+        stride=((1, v_src * m_rep), v_src, k * v_src * m_rep),
+    )
+    return cute.make_tensor(frag.iterator, lay)
 
 
 @cute.jit

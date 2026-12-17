@@ -819,11 +819,14 @@ def test_gemm_gated_pingpong_configs(pingpong):
         (9, 192, 256, False, torch.bfloat16, torch.bfloat16, torch.bfloat16, False),
         (9, 192, 128, False, torch.float16, torch.float32, torch.float16, True),
         (9, 128, 128, False, torch.bfloat16, torch.bfloat16, torch.float8_e4m3fn, False),
+        (9, 192, 256, False, torch.bfloat16, torch.bfloat16, torch.float8_e4m3fn, False),
         (12, 128, 160, False, torch.bfloat16, torch.bfloat16, torch.bfloat16, True),
         (12, 128, 160, True, torch.bfloat16, torch.bfloat16, torch.bfloat16, False),
+        (12, 128, 160, True, torch.bfloat16, torch.bfloat16, torch.float8_e4m3fn, False),
         (12, 128, 192, False, torch.float16, torch.float32, torch.float16, True),
         (12, 64, 128, True, torch.bfloat16, torch.bfloat16, torch.bfloat16, False),
         (12, 128, 64, False, torch.bfloat16, torch.bfloat16, torch.float8_e4m3fn, False),
+        (12, 128, 128, True, torch.bfloat16, torch.bfloat16, torch.float8_e4m3fn, False),
     ],
 )
 def test_gemm_gated_tile_configs(case):

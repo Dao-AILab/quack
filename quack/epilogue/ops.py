@@ -1200,8 +1200,9 @@ class TileStore(EpiOp):
     def _make_tiled_copy_r2s(self, gemm, params, tiled_copy_r2s, tiled_copy_t2r):
         """Build the register-to-shared tiled copy for this output."""
         if self.gated and gemm.arch in (90, 120):
+            epi_aux_n = cute.size(cute.shape(getattr(params, self._epi_tile_key())[1]))
             return layout_utils.make_gated_r2s_tiled_copy(
-                tiled_copy_r2s, getattr(gemm, self._dtype_gemm_attr())
+                tiled_copy_r2s, getattr(gemm, self._dtype_gemm_attr()), epi_aux_n=epi_aux_n
             )
         copy_atom_r2s = self._make_copy_atom_r2s(gemm, params, tiled_copy_t2r)
         if self.gated and gemm.arch == 100:
@@ -1295,8 +1296,12 @@ class TileStore(EpiOp):
     @cute.jit
     def store_r2s(self, gemm, tiled_copy, frag_out, tRS_s_stage, tidx):
         """Copy one converted subtile from registers to this op's smem stage."""
-        # Need contiguous for Sm80 and Sm120 where acc layout is ((2, 2), MMA_M, MMA_N)
-        cute.copy(tiled_copy, tiled_copy.retile(frag_out).contiguous(), tRS_s_stage)
+        if const_expr(self.gated and gemm.arch in (90, 120)):
+            src = layout_utils.retile_gated_r2s(tiled_copy, frag_out)
+        else:
+            # Need contiguous for Sm80 and Sm120 where acc layout is ((2, 2), MMA_M, MMA_N)
+            src = tiled_copy.retile(frag_out).contiguous()
+        cute.copy(tiled_copy, src, tRS_s_stage)
 
 
 class DStore(EpiOp):
