@@ -374,6 +374,21 @@ def test_pingpong_empty_split_with_c(dynamic):
     _assert_close_double_baseline(out, ref, a @ b + 0.5 * c)
 
 
+def test_pingpong_fp8_empty_splits():
+    """fp8 (slow accumulation) pingpong with one K tile and four splits: the three
+    empty splits must contribute zeros, not the previous tile's accumulator."""
+    if get_device_capacity(torch.device("cuda"))[0] != 9:
+        pytest.skip("SM90 fp8 pingpong")
+    m, n, k = 256, 6144, 128
+    torch.manual_seed(0)
+    A = (torch.randn(m, k, device="cuda") / 4).to(torch.float8_e4m3fn)
+    B = (torch.randn(n, k, device="cuda") / 4).to(torch.float8_e4m3fn).mT
+    cfg = GemmConfig(tile_m=128, tile_n=160, cluster_m=1, cluster_n=2, pingpong=True, split_k=4)
+    out = gemm(A, B, out_dtype=torch.bfloat16, tuned=False, config=cfg)
+    out_pt = gemm(A, B, out_dtype=torch.bfloat16, tuned=False)
+    _assert_close_double_baseline(out, gemm_ref(A.float(), B.float()), out_pt, mult=2)
+
+
 def test_gemm_split_k_larger_than_k_tiles():
     """split_k > number of k-tiles: trailing splits are empty but must still
     participate in the reduction protocol."""
