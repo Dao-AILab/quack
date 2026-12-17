@@ -842,6 +842,9 @@ class GemmSm120(GemmRegAccTmaBase):
             tCsB_copy_view,
         )
 
+    def _zero_acc_on_empty_tile(self):
+        return False
+
     @cute.jit
     def _mma_tile(
         self,
