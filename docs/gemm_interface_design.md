@@ -660,6 +660,10 @@ With a pinned configuration, supply the exact extent.
 
 ## Where to extend the implementation
 
+For the kernel side, see [How QuACK organizes GEMM kernels](gemm_kernel_design.md).
+It explains which architectures share a schedule, how warps hand off tiles and
+where to implement a new instruction or memory layout.
+
 | Requirement | Start here |
 |---|---|
 | New math over existing inputs or outputs | Define a decorated function; see [library examples](../quack/epilogue/library.py). |
