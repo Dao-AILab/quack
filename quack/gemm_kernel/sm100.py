@@ -2631,7 +2631,11 @@ class GemmSm100(GemmTmaBase):
         tiled_copy_r2s = cute.make_tiled_copy_D(copy_atom_r2s, tiled_copy_t2r)
         # (R2S, R2S_M, R2S_N, PIPE_D)
         thr_copy_r2s = tiled_copy_r2s.get_slice(tidx)
-        tRS_sD = thr_copy_r2s.partition_D(sD) if sD is not None else None
+        tRS_sD = (
+            copy_utils.partition_D_position_independent(thr_copy_r2s, sD)
+            if sD is not None
+            else None
+        )
         # (R2S, R2S_M, R2S_N)
         tRS_rD = tiled_copy_r2s.retile(tTR_rD)
         return tiled_copy_r2s, tRS_rD, tRS_sD
@@ -2663,7 +2667,7 @@ class GemmSm100(GemmTmaBase):
         tiled_copy_s2r = cute.make_tiled_copy_D(copy_atom_s2r, tiled_copy_t2r)
         thr_copy_s2r = tiled_copy_s2r.get_slice(tidx)
         # (R2S, R2S_M, R2S_N, PIPE_D)
-        tSR_sC = thr_copy_s2r.partition_S(sC)
+        tSR_sC = copy_utils.partition_S_position_independent(thr_copy_s2r, sC)
         tRS_rC = cute.make_rmem_tensor(tRS_rD_layout, dtype)
         # (R2S, R2S_M, R2S_N)
         tSR_rC = tiled_copy_s2r.retile(tRS_rC)

@@ -85,60 +85,76 @@ def permute_gated_Cregs(t: cute.Tensor) -> None:
             t[i * 4 + 3] = keep1 if odd else recv1
 
 
-def make_gated_r2s_tiled_copy(tiled_copy_r2s: cute.TiledCopy, dtype) -> cute.TiledCopy:
-    """Build the N-halved, post-shuffle ``CopyUniversalOp`` ``TiledCopy`` for
-    SM90/SM120 gated auxiliary stores directly from D's ``tiled_copy_r2s``.
+def make_halved_tv_layout(tiled_copy_r2s: cute.TiledCopy):
+    """Express gating ``(2j, 2j+1) -> j`` as a CuTe layout composition on ``tiled_copy_r2s``.
 
-    Drops the innermost ``2:1`` acc-pair mode from ``tiler_n`` (halving the
-    remaining strides) and swaps ``q0`` (lane bit 0) with ``n1`` (second 4-col
-    half) in the TV layout to match :func:`permute_gated_Cregs`. Preserves any
-    non-contiguous warp-N stride in ``tiler_n`` (e.g. SM120 ``mma_n_warp_run=32``
-    or SM90 split-N warpgroups) and issues ``STS.32`` / ``STS.16`` / ``STS.8``
-    for 16-/8-/4-bit N-major outputs.
+    Drops the innermost adjacent-N pair ``v0`` from both ``tiler_n`` (via
+    ``recast_layout(2, 1, tiler_n)``, halving all remaining N strides while
+    preserving any non-contiguous warp-N stride such as SM120 ``run=32``) and
+    ``layout_src_tv_tiled``:
+
+    1. ``gate_tv = (num_t:1, (num_v//2):2)`` slices ``v0 = 0`` out of ``V``.
+    2. ``mn_full_to_half = (s_v0, 2, mn_size // (2 * s_v0)) : (1, 0, s_v0)``
+       compresses ``v0``'s size-2 mode (at linear stride ``s_v0``) out of the
+       ``(tiler_m, tiler_n)`` codomain, halving strides above ``s_v0``.
+
+    Returns ``(tv_half, (tiler_m, tiler_n_half))``, the exact unpermuted
+    post-gate TV layout and halved tiler.
     """
     tiler_m, tiler_n = tiled_copy_r2s.tiler_mn
     src_tv = tiled_copy_r2s.layout_src_tv_tiled
+    num_t, num_v = cute.size(src_tv[0]), cute.size(src_tv[1])
+    assert num_v % 2 == 0, f"expected even V size for gated halving, got {src_tv[1]}"
 
-    flat_n = cute.flatten(tiler_n)
-    shapes_n, strides_n = [], []
-    dropped = False
-    for i in range(cute.rank(flat_n)):
-        sh, st = flat_n[i].shape, flat_n[i].stride
-        if not dropped and sh == 2 and st == 1:
-            dropped = True
-            continue
-        assert st % 2 == 0, f"expected even stride in tiler_n, got {tiler_n}"
-        shapes_n.append(sh)
-        strides_n.append(st // 2)
-    assert dropped, f"expected 2:1 pair mode in tiler_n, got {tiler_n}"
-    tiler_mn_half = (tiler_m, cute.make_layout(tuple(shapes_n), stride=tuple(strides_n)))
-
-    M = cute.size(tiler_m)
-    flat_t = cute.flatten(src_tv[0])
-    assert flat_t[0].shape == 4 and flat_t[0].stride == M, f"unexpected src_tv T: {src_tv[0]}"
-    assert flat_t[1].shape == M // 2 and flat_t[1].stride == 1, f"unexpected src_tv T: {src_tv[0]}"
-    atom_n = 1
-    extra_t_shapes, extra_t_strides = [], []
-    for i in range(2, cute.rank(flat_t)):
-        atom_n *= flat_t[i].shape
-        extra_t_shapes.append(flat_t[i].shape)
-        extra_t_strides.append(flat_t[i].stride)
-
-    flat_v = cute.flatten(src_tv[1])
-    v_nontrivial = [
-        (flat_v[i].shape, flat_v[i].stride)
-        for i in range(cute.rank(flat_v))
-        if flat_v[i].shape != 1
-    ]
-    assert v_nontrivial == [(2, 4 * atom_n * M), (2, M // 2), (2, 8 * atom_n * M)], (
-        f"unexpected src_tv V for gated 1-shuffle store: {src_tv[1]}"
+    tiler_n_half = cute.coalesce(cute.recast_layout(2, 1, tiler_n))
+    s_v0 = cute.coalesce(src_tv[1])[0].stride
+    mn_size = cute.size(tiler_m) * cute.size(tiler_n)
+    assert mn_size % (2 * s_v0) == 0, (
+        f"unexpected v0 stride {s_v0} for tile size {mn_size} in {src_tv}"
     )
 
-    t_shape = (2, 2, M // 2, *extra_t_shapes)
-    t_stride = (4 * atom_n * M, 2 * M, 1, *extra_t_strides)
-    v_shape = (2, 2)
-    v_stride = (M, M // 2)
-    tv_r2s = cute.make_layout((t_shape, v_shape), stride=(t_stride, v_stride))
+    gate_tv = (cute.make_layout(num_t, stride=1), cute.make_layout(num_v // 2, stride=2))
+    mn_full_to_half = cute.make_layout((s_v0, 2, mn_size // (2 * s_v0)), stride=(1, 0, s_v0))
+    tv_half = cute.composition(mn_full_to_half, cute.composition(src_tv, gate_tv))
+    return tv_half, (tiler_m, tiler_n_half)
+
+
+def make_gated_r2s_tiled_copy(tiled_copy_r2s: cute.TiledCopy, dtype) -> cute.TiledCopy:
+    """Build the N-halved, post-shuffle ``CopyUniversalOp`` ``TiledCopy`` for
+    SM90/SM120 gated auxiliary stores by composing gating and :func:`permute_gated_Cregs`
+    onto ``tiled_copy_r2s``.
+
+    Worked example — SM120 coop ``atom=(4,2,1)``, ``mma_n_warp_run=16`` (``M=64, N=32, num_t=256``):
+
+    - Original ``tiled_copy_r2s``:
+      ``tiler_m = (8,4,2):(1,16,8)``, ``tiler_n = (4,2,2,2):(2,16,1,8)``
+      ``src_tv  = ((4,32,2), ((2,2,2),1)) : ((64,1,256), ((512,32,1024),0))``
+      where ``T = (q=4, (r,warp_m)=32, warp_n=2)`` and ``V = (v0=2, m1=2, n1=2)``.
+    - Gating (:func:`make_halved_tv_layout`):
+      ``tiler_n_half = (4,2,2):(1,8,4)`` (``q=4:1, warp_n=2:8, n1=2:4``; for ``run=32``
+      this yields ``(4,2,2):(1,16,4)`` automatically).
+      ``s_v0 = 512``, ``mn_full_to_half = (512,2,2):(1,0,512)`` halves ``n1``'s stride
+      ``1024 -> 512``:
+      ``tv_half = ((4,32,2), (2,2)) : ((64,1,256), (32,512))``.
+      Lane ``(r, q)`` holds ``(r + 8*m1, q + 4*n1)`` (columns ``q`` and ``q+4``).
+    - 1-shuffle + ``PRMT`` (:func:`permute_gated_Cregs`):
+      In ``tv_half``'s flat ``(T, V)`` domain (``tv = t + 256*v``), ``q0`` is ``2:1``,
+      ``rest_t`` is ``128:2``, ``m1`` is ``2:256``, and ``n1`` is ``2:512``. Swapping
+      ``q0 <-> n1`` and repacking ``V`` to ``(v_col, m1)`` is the pure ``(T, V)`` layout
+      ``perm_tv = ((2,128), (2,2)) : ((512,2), (1,256))``.
+    - Composition ``tv_r2s = composition(tv_half, perm_tv)``:
+      ``((2,2,32,2), (2,2)) : ((512,128,1,256), (64,32))``, so ``v_col`` steps by 1 in
+      ``tiler_n_half`` (lane ``q=0`` owns cols ``0..1``, ``q=1`` owns ``4..5``, ``q=2``
+      owns ``2..3``, ``q=3`` owns ``6..7``), vectorized as ``STS.32`` / ``STS.16`` / ``STS.8``.
+    """
+    tv_half, tiler_mn_half = make_halved_tv_layout(tiled_copy_r2s)
+    num_t, num_v = cute.size(tv_half[0]), cute.size(tv_half[1])
+    assert num_t % 2 == 0 and num_v == 4, (
+        f"expected (even T, V=4) post-gate TV layout, got {tv_half}"
+    )
+
+    perm_tv = cute.make_layout(((2, num_t // 2), (2, 2)), stride=((2 * num_t, 2), (1, num_t)))
+    tv_r2s = cute.composition(tv_half, perm_tv)
     atom = cute.make_copy_atom(
         cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=2 * dtype.width
     )

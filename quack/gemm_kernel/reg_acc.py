@@ -1300,7 +1300,11 @@ class GemmRegAccTmaBase(GemmTmaBase):
         tiled_copy_r2s = cute.make_tiled_copy_S(copy_atom_r2s, tiled_copy_C_atom)
         # (R2S, R2S_M, R2S_N, PIPE_D)
         thr_copy_r2s = tiled_copy_r2s.get_slice(tidx)
-        tRS_sD = thr_copy_r2s.partition_D(sD) if sD is not None else None
+        tRS_sD = (
+            copy_utils.partition_D_position_independent(thr_copy_r2s, sD)
+            if sD is not None
+            else None
+        )
         sD_shape = sD.shape[:2] if sD is not None else self.epi_tile
         tRS_rD_shape = thr_copy_r2s.partition_S(cute.make_identity_tensor(sD_shape)).shape
         tRS_rD = cute.make_rmem_tensor(tRS_rD_shape, self.acc_dtype)
@@ -1319,7 +1323,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
         copy_atom_s2r = copy_utils.sm90_get_smem_load_op(c_layout, dtype)
         tiled_copy_s2r = cute.make_tiled_copy_S(copy_atom_s2r, tiled_copy_C_atom)
         thr_copy_s2r = tiled_copy_s2r.get_slice(tidx)
-        tSR_sC = thr_copy_s2r.partition_S(sC)
+        tSR_sC = copy_utils.partition_S_position_independent(thr_copy_s2r, sC)
         tRS_rC = cute.make_rmem_tensor(tRS_rD_layout, dtype)
         tSR_rC = thr_copy_s2r.retile(tRS_rC)
         return tiled_copy_s2r, tRS_rC, tSR_rC, tSR_sC

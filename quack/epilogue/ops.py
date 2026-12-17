@@ -1245,7 +1245,10 @@ class TileStore(EpiOp):
         is None (always store) or a per-tile Boolean (the mixin prepends the
         op itself and its quantize codec — see GemmBase.epilogue)."""
         tiled_copy_aux_r2s = self._make_tiled_copy_r2s(gemm, params, tiled_copy_r2s, tiled_copy_t2r)
-        tRS_sAux = tiled_copy_aux_r2s.get_slice(tidx).partition_D(smem_tensor)
+        thr_copy_aux = tiled_copy_aux_r2s.get_slice(tidx)
+        # Position-independent swizzle partitioning computes swizzle_ptr once
+        # here and folds static offsets into immediate-offset STS/STSM.
+        tRS_sAux = copy_utils.partition_D_position_independent(thr_copy_aux, smem_tensor)
         batch_idx = tile_coord_mnkl[3]
         if self.gated:
             tile_shape_mn = (gemm.cta_tile_shape_mnk[0], gemm.cta_tile_shape_mnk[1] // 2)
