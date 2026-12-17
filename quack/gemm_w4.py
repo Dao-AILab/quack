@@ -5,7 +5,7 @@ The packed weights are the WGMMA A operand (RS, decoded to bf16 in registers
 by a :class:`~quack.operand_transform.TransformAW4`), the bf16 activations
 are B, and the output is written transposed (D is (N, M) m-major = out
 row-major). See quack/operand_transform/formats/ for the formats and
-quack/blockscaled/nvfp4_utils.py for the repack layout.
+quack/operand_transform/formats/repack.py for the repack layout.
 
 Scale-factor-strip formats (nvfp4, int4*, int4awq, mxfp4, mxfp8) pass their
 repacked SF blob as ``sf``; it rides the aux A-side operand. Strip-free

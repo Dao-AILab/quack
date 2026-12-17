@@ -229,7 +229,7 @@ def test_target_capacity_uses_latched_dsl_arch(monkeypatch):
 def test_offline_int4_packing_targets_hopper():
     code = textwrap.dedent("""
         import torch
-        from quack.blockscaled import nvfp4_utils as u
+        from quack.operand_transform.formats import repack as u
         from quack.cache import jit
         from quack.cute_dsl_utils import get_compile_target_capacity
         from quack.operand_transform.formats import W4_FORMATS

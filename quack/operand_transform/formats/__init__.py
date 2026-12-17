@@ -23,9 +23,9 @@ import cutlass.cute as cute
 from cutlass import const_expr
 
 from quack.blockscaled import convert as C
-from quack.blockscaled import nvfp4_utils as U
 from quack.gemm_runtime.identity import function_semantic_key, semantic_value_key
 from quack.operand_transform.formats import qtip as Q
+from quack.operand_transform.formats import repack as U
 from quack.operand_transform.mod import TransformModBase
 
 

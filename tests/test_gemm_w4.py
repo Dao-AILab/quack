@@ -13,9 +13,9 @@ import pytest
 import torch
 
 from quack.blockscaled import convert as C
-from quack.blockscaled import nvfp4_utils as U
 from quack.operand_transform.formats import DecodeFormat, Qtip, Qtip2, W4_FORMATS
 from quack.operand_transform.formats import qtip as Q
+from quack.operand_transform.formats import repack as U
 from quack.cute_dsl_utils import get_device_capacity
 from quack.gemm_w4 import gemm_w4a16
 from quack.operand_transform import PackedInput, PackedWeight, a_transform

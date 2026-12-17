@@ -208,7 +208,7 @@ class TransformAW4(TransformA):
     """Packed 4-bit / 8-bit weights as operand A, decoded to bf16 in
     registers and fed to RS WGMMA (W4A16; Hopper has no fp4 tensor cores).
 
-    mA is the offline-repacked blob (see blockscaled/nvfp4_utils.repack_*):
+    mA is the offline-repacked blob (see operand_transform/formats/repack.py):
     per (m64, k-tile) block each thread's 16 B (32 B for 8-bit weights or
     tile_k=128 formats) LDS lands values directly in WGMMA A-fragment order,
     so the decode is shuffle-free. ``copy_block(stage, 0)`` LDSes the k-tile's
