@@ -3849,7 +3849,7 @@ _varlen_tile_load_mod = gemm_epilogue(
 
 @pytest.mark.parametrize("with_sink", [False, True])
 def test_epi_mod_varlen_m_tile_load(with_sink):
-    """TileLoad under varlen_m: plain (offset_batch_epi) and ragged zero_fill (with M-fold sink)."""
+    """TileLoad uses a ragged TMA descriptor with or without an M-fold sink."""
     device = "cuda"
     seqlens, k, n = [200, 0, 184], 256, 512
     total_m, cu, A, B = _varlen_setup(seqlens, k, n, device, 35)

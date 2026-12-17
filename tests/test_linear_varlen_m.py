@@ -1101,6 +1101,25 @@ def test_gemm_varlen_m_gather_dynamic_persistent():
     assert (out - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-5
 
 
+def test_gemm_varlen_m_residual_layout():
+    """Ragged residual loads require a strided M axis, even without a reduction sink."""
+    torch.manual_seed(42)
+    m, n, k = 256, 128, 64
+    a = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    b = a.new_empty(3, k, n).normal_() / math.sqrt(k)
+    cu = torch.tensor([0, 72, 72, m], device=a.device, dtype=torch.int32)
+    c = a.new_empty(n, m).normal_().T
+    cfg = GemmConfig(tile_m=128, tile_n=128, cluster_m=1, pingpong=False)
+    with pytest.raises(ValueError, match="varlen_m: C must be N-major"):
+        gemm_add(a, b, c, cu_seqlens_m=cu, config=cfg)
+
+    c = c.contiguous()
+    out = gemm_add(a, b, c, cu_seqlens_m=cu, config=cfg)
+    ref = gemm_add_ref(a.float(), b.float(), c.float(), cu_seqlens_m=cu)
+    baseline = gemm_add_ref(a, b, c, cu_seqlens_m=cu)
+    assert (out - ref).abs().max() < 2 * (baseline - ref).abs().max() + 1e-5
+
+
 def test_gemm_varlen_m_call_cache_warm_replay():
     """linear._call_cache must cache varlen calls and replay with fresh pointers/seqlens."""
     from quack.gemm_interface import linear

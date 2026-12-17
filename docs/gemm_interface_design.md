@@ -196,6 +196,13 @@ Using only metadata also lets PyTorch infer the result with fake tensors. Readin
 offset from the GPU to determine a shape would require a host synchronization and
 wouldn't work during fake execution.
 
+For ragged M, A must be K-major and C, D and supplemental epilogue matrices
+must be N-major. Pass `c.contiguous()` for a transposed residual. Each packed
+matrix uses a ragged TMA descriptor: loads past the sequence end read zeros and
+stores drop those rows, regardless of which reductions the epilogue requests.
+Gathered A is indexed separately. For ragged K, the bounds apply to A and B
+instead; C and D are batched normally.
+
 ### Layout changes and aliasing
 
 The kernel's matrix multiply-accumulate (MMA) instructions consume tiles of A and B.

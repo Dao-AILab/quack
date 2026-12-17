@@ -123,17 +123,9 @@ class VarlenManager:
         batch_idx: Int32,
         ragged_dim: int,
     ) -> cute.Tensor:
-        """Slice a 2D-logical varlen operand (plain rank 2 or wrap-ragged rank 4)."""
+        """Select a sequence from the two-extra-dimension view built by GemmTmaBase."""
+        assert const_expr(cute.rank(mT) == 4), "expected a ragged TMA matrix"
         offset = cu_seqlens[batch_idx]
-        extra_dims = const_expr(cute.rank(mT) - 2)
-        if const_expr(extra_dims == 0):
-            # Plain 2D tensor (e.g. gather_A or non-ragged load): avoid loading cu_seqlens[b + 1].
-            offset_tuple = (offset, None) if const_expr(ragged_dim == 0) else (None, offset)
-            return cute.domain_offset(offset_tuple, mT)
-        assert const_expr(extra_dims == 2), (
-            f"varlen GEMM operands have logical rank 2; expected TMA rank 2 or 4 (ptr_shift=False), "
-            f"got {cute.rank(mT)}"
-        )
         length = cu_seqlens[batch_idx + 1] - offset
         return copy_utils.offset_ragged_tensor(
             mT, offset, length, ragged_dim=ragged_dim, ptr_shift=False

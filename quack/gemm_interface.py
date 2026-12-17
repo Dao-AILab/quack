@@ -381,6 +381,7 @@ def gemm(
     """Return alpha * (A @ B) + beta * c + bias. Only A and B are positional.
 
     Use out=c for in-place addition. Other overlapping views are unsupported.
+    With cu_seqlens_m, c and out must be N-major (unit stride along N).
     With staged split-K bias must not overlap the destination.
     Pass a format name, BlockScaledFormat or QuantizedOut as out_dtype to return
     a BlockScaledOperand. For example, QuantizedOut("mxfp8", dim=-2) scales along M.

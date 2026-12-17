@@ -40,6 +40,8 @@ MXFP4 and MXFP6 now default to `scaling_mode="rceil"`, like MXFP8. Pass
 - Pass optional bias and scales by keyword in `gemm_add` and `gemm_add_inplace`.
   Batched GEMM and ragged-M GEMM require an explicit batch axis on B, even for
   one batch or sequence. Use `B.unsqueeze(0)` for a single matrix.
+- With `cu_seqlens_m`, residual C must now be N-major like D. Pass `c.contiguous()`
+  if C is transposed. Ragged TMA loads stop at each sequence boundary.
 - Plain GEMM and fused epilogues share configuration, tuning, and prepared launches.
   Pass `config=GemmConfig(...)` to pin a schedule, or prepare a reusable plan with
   `linear.plan(...)` and call `plan.run(...)` with new buffers of the same layout.

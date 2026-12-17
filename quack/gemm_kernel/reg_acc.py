@@ -295,44 +295,33 @@ class GemmRegAccTmaBase(GemmTmaBase):
                 if const_expr(self.a_dtype.width != 16 and self.a_dtype.width != 8):
                     raise TypeError("a_dtype should be float16 or float8")
 
-        if const_expr(varlen_args is None):
-            varlen_args = VarlenArguments()
-        assert (varlen_args.mAIdx is not None) == self.gather_A
-        varlen_m = varlen_args.mCuSeqlensM is not None
-        varlen_k = varlen_args.mCuSeqlensK is not None
-        # Stash for epilogue ops (epi_to_underlying_arguments runs later and
-        # SFD needs the varlen mode to shape its logical scale layout).
-        self.varlen_m = varlen_m
-        self.varlen_k = varlen_k
-
+        varlen_args = self._setup_varlen(varlen_args)
         self._setup_attributes(epilogue_args)
 
-        b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, 0))
-        if const_expr(not a_owned):
-            a_smem_layout = cute.slice_(self.a_smem_layout_staged, (None, None, 0))
-            tma_atom_a, tma_tensor_a, tma_atom_b, tma_tensor_b = (
-                self.make_tma_load_atoms_and_tensors(
-                    mA,
-                    mB,
-                    a_smem_layout,
-                    b_smem_layout,
-                    varlen_k,
-                    a_internal_type=self.a_tma_internal_dtype,
-                    b_internal_type=self.b_tma_internal_dtype,
-                    varlen_m_zero_fill=varlen_m and self.epilogue_zero_fill_varlen_m(epilogue_args),
-                )
-            )
-        else:
-            # packed-weight A: the transform owns A's TMA (blob boxes); its
-            # scale-factor strip rides the SFA slots below
+        # A is either a transform-owned blob, a gather source, or a TMA matrix.
+        # B always follows the ordinary TMA path.
+        if const_expr(a_owned):
             a_smem_layout = cute.slice_(self.a_smem_layout_staged, (None, None, None, 0))
             tma_atom_a, tma_tensor_a = self.transform_a.make_a_tma(mA)
-            tma_atom_b, tma_tensor_b = self._make_tma_atoms_and_tensors(
-                mB,
-                b_smem_layout,
-                (self.cta_tile_shape_mnk[1], self.cta_tile_shape_mnk[2]),
-                self.cluster_shape_mnk[0],
-            )
+        else:
+            a_smem_layout = cute.slice_(self.a_smem_layout_staged, (None, None, 0))
+            tma_atom_a, tma_tensor_a = None, mA
+            if const_expr(not self.gather_A):
+                tma_atom_a, tma_tensor_a = self._make_tma_atoms_and_tensors(
+                    self._tma_view(mA, "mk"),
+                    a_smem_layout,
+                    (self.cta_tile_shape_mnk[0], self.cta_tile_shape_mnk[2]),
+                    self.cluster_shape_mnk[1],
+                    internal_type=self.a_tma_internal_dtype,
+                )
+        b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, 0))
+        tma_atom_b, tma_tensor_b = self._make_tma_atoms_and_tensors(
+            self._tma_view(mB, "nk"),
+            b_smem_layout,
+            (self.cta_tile_shape_mnk[1], self.cta_tile_shape_mnk[2]),
+            self.cluster_shape_mnk[0],
+            internal_type=self.b_tma_internal_dtype,
+        )
 
         self.num_tma_load_bytes = cute.size_in_bytes(self.b_dtype, b_smem_layout)
         if const_expr(not self.gather_A):
@@ -349,7 +338,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
 
         tma_atom_sfa, tma_tensor_sfa, tma_atom_sfb, tma_tensor_sfb = None, None, None, None
         if const_expr(self.blockscaled):
-            mSFA = blocked_sf_view(mSFA, mA, self.sf_atom, varlen_m=varlen_m)
+            mSFA = blocked_sf_view(mSFA, mA, self.sf_atom, varlen_m=self.varlen_m)
             mSFB = blocked_sf_view(mSFB, mB, self.sf_atom)
             sfa_smem_layout = cute.slice_(self.sfa_smem_layout_staged, (None, None, 0))
             sfb_smem_layout = cute.slice_(self.sfb_smem_layout_staged, (None, None, 0))
@@ -377,14 +366,12 @@ class GemmRegAccTmaBase(GemmTmaBase):
             self.num_tma_load_bytes += cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
             self.num_tma_load_bytes += cute.size_in_bytes(self.sf_dtype, sfb_smem_layout)
 
-        if const_expr(self.split_k > 1):
-            assert mD is not None, "split_k requires an output tensor D"
         (
             tma_atom_d,
             tma_tensor_d,
             tma_atom_c,
             tma_tensor_c,
-        ) = self.make_tma_epilogue_atoms_and_tensors(mD, mC, epilogue_args, varlen_m)
+        ) = self.make_tma_epilogue_atoms_and_tensors(mD, mC, epilogue_args)
 
         epilogue_params = self.epi_to_underlying_arguments(epilogue_args)
         varlen_params = VarlenManager.to_underlying_arguments(varlen_args)
@@ -443,11 +430,10 @@ class GemmRegAccTmaBase(GemmTmaBase):
 
         self.shared_storage = SharedStorage
 
-        # Launch the kernel synchronously
         self.kernel(
             self.tiled_mma,
             tma_atom_a,
-            tma_tensor_a if const_expr(not self.gather_A) else mA,
+            tma_tensor_a,
             tma_atom_b,
             tma_tensor_b,
             tma_atom_sfa,

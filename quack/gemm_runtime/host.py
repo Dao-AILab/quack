@@ -801,6 +801,8 @@ def build_gemm_epi_plan(
         b_major = "n" if _last_dim_contiguous(B) else "k"
     d_major = _get_major(D, "m", "n") if D is not None else None
     c_major = _get_major(C, "m", "n") if C is not None else None
+    if varlen_m and c_major == "m":
+        raise ValueError("varlen_m: C must be N-major for ragged TMA loads; use C.contiguous()")
     if swap_ab:
         # Slot tensors: A-slot = caller B (k, n) native (a_transposed relabels
         # at trace) — kernel-A is (m_k, k) with m_k = caller n, so the label

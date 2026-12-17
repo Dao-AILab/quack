@@ -75,9 +75,7 @@ def assume_stride_divisibility(tensor):
     return cute.make_tensor(tensor.iterator, cute.make_layout(tensor.shape, stride=new_stride))
 
 
-def setup_epi_tensor(
-    gemm, tensor, epi_tile=None, op_type="store", stage=None, zero_fill: bool = False
-):
+def setup_epi_tensor(gemm, tensor, epi_tile=None, op_type="store", stage=None):
     """Create copy metadata + smem layout for a supplemental epilogue tensor.
 
     Args:
@@ -85,10 +83,9 @@ def setup_epi_tensor(
         tensor: The global memory tensor to set up for the epilogue.
         epi_tile: Epilogue tile shape. Defaults to gemm.epi_tile.
         op_type: "store" or "load".
-        zero_fill: Under varlen_m loads, rag the TMA descriptor so OOB rows zero-fill.
 
     Returns:
-        (copy_atom, tensor, smem_layout_staged, epi_tile). copy_atom is None for pre-TMA archs.
+        (tma_atom, tma_tensor, smem_layout_staged, epi_tile).
     """
     if epi_tile is None:
         epi_tile = gemm.epi_tile
@@ -98,17 +95,8 @@ def setup_epi_tensor(
     layout = LayoutEnum.from_tensor(tensor)
     utils_cls = blackwell_helpers if gemm.arch >= 100 else sm90_utils
     smem_layout_staged = utils_cls.make_smem_layout_epi(dtype, layout, epi_tile, stage)
-    # Ragging-for-TMA (2-extra-dim wraparound, ptr_shift=False): always for varlen_m
-    # stores, and for varlen_m loads when an active M-fold sink needs OOB rows zero-filled.
-    if getattr(gemm, "varlen_m", False) and (op_type != "load" or zero_fill):
-        assert cute.rank(tensor) == 2, (
-            f"varlen_m epilogue tensor expects rank-2 packed tensor, got rank {cute.rank(tensor)}"
-        )
-        tma_input = copy_utils.create_ragged_tensor_for_tma(tensor, ragged_dim=0, ptr_shift=False)
-    else:
-        tma_input = tensor
     tma_atom, tma_tensor = gemm._make_tma_epi_atoms_and_tensors(
-        tma_input,
+        tensor,
         smem_layout_staged,
         epi_tile,
         op_type=op_type,
@@ -337,8 +325,7 @@ class EpiOp:
     optional = False
     # Which GEMM output axes a reduce sink folds across within a CTA tile:
     # ColVecReduce folds N, RowVecReduce folds M, ScalarReduce folds both.
-    # Drives varlen_m zero-fill TMA ragging (folds_m) and check_oob=False
-    # tile-divisibility checks (folds_m / folds_n).
+    # Drives partial allocation and check_oob=False tile-divisibility checks.
     folds_m = False
     folds_n = False
     # Optional sink / quantized-output capability defaults (subclasses override).
@@ -1478,7 +1465,6 @@ class TileLoad(EpiOp):
             epi_tile=epi_tile,
             op_type="load",
             stage=gemm.epi_c_stage,
-            zero_fill=gemm.epilogue_zero_fill_varlen_m(args),
         )
         return {
             self._tma_atom_key(): tma_atom,

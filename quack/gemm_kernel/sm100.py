@@ -354,20 +354,8 @@ class GemmSm100(GemmTmaBase):
         )
         return (warp_m, warp_n, 1)
 
-    def _setup_attributes(self, epilogue_args: EpilogueArguments, varlen_args: VarlenArguments):
-        """Set up configurations that are dependent on GEMM inputs
-
-        This method configures various attributes based on the input tensor properties
-        (data types, leading dimensions) and kernel settings:
-        - Configuring tiled MMA
-        - Computing MMA/cluster/tile shapes
-        - Computing cluster layout
-        - Computing multicast CTAs for A/B
-        - Computing epilogue subtile
-        - Setting up A/B/C stage counts in shared memory
-        - Computing A/B/C shared memory layout
-        - Computing tensor memory allocation columns
-        """
+    def _setup_attributes(self, epilogue_args: EpilogueArguments):
+        """Resolve the MMA, cluster and epilogue geometry, then budget SMEM and TMEM."""
         self.epi_m_major = self.resolve_epi_m_major(epilogue_args)
 
         # Compute mma instruction shapes
@@ -525,9 +513,7 @@ class GemmSm100(GemmTmaBase):
 
         # Setup A/B/C stage count in shared memory and ACC stage count in tensor memory
         prefetch_A_idx = (
-            None
-            if not self.gather_A
-            else ("varlen_m" if varlen_args.mCuSeqlensM is not None else "varlen_k")
+            None if not self.gather_A else ("varlen_m" if self.varlen_m else "varlen_k")
         )
         (
             self.num_acc_stage,
@@ -561,11 +547,7 @@ class GemmSm100(GemmTmaBase):
         # symmetric's double store, ~3% at M=8192 K=512) and costs only 12 smem
         # ints + one mbarrier pair.
         self.sched_stage = 3 if self.use_clc_persistence else 1
-        self.a_prefetch_stage = (
-            0
-            if not self.gather_A
-            else (2 if varlen_args.mCuSeqlensM is not None else self.ab_stage)
-        )
+        self.a_prefetch_stage = 0 if not self.gather_A else (2 if self.varlen_m else self.ab_stage)
 
         # Compute A/B/SFA/SFB/C shared memory layout
         self.a_smem_layout_staged = sm100_utils.make_smem_layout_a(
@@ -705,11 +687,8 @@ class GemmSm100(GemmTmaBase):
         mSFB: Optional[cute.Tensor],
         a_smem_layout,
         b_smem_layout,
-        sfb_smem_layout,
-        epilogue_args,
-        varlen_args,
-        varlen_m: bool,
-        varlen_k: bool,
+        sfa_smem_layout,
+        mAIdx: Optional[cute.Tensor],
         cluster_shape_mnk,
         cluster_layout_vmnk,
         *,
@@ -728,21 +707,9 @@ class GemmSm100(GemmTmaBase):
         tma_atom_a, tma_tensor_a = None, mA if not fallback else None
         a_op = sm100_utils.cluster_shape_to_tma_atom_A(cluster_shape_mnk, self.tiled_mma.thr_id)
         if const_expr(need_a and not self.gather_A):
-            # varlen_m + an active M-fold reduce sink: rag A (2-extra-dim
-            # wraparound; loads can't ptr_shift) so rows past the sequence end
-            # zero-fill instead of reading the next sequence — restores the
-            # "OOB accumulator lanes are zero" invariant that the unpredicated
-            # M-fold relies on. Without such a sink, garbage rows are masked at
-            # every store, so plain domain_offset keeps the descriptor 2-D.
-            if const_expr(varlen_m and self.epilogue_zero_fill_varlen_m(epilogue_args)):
-                mA_tma = copy_utils.create_ragged_tensor_for_tma(mA, ragged_dim=0, ptr_shift=False)
-            elif const_expr(varlen_k):
-                mA_tma = copy_utils.create_ragged_tensor_for_tma(mA, ragged_dim=1, ptr_shift=False)
-            else:
-                mA_tma = mA
             tma_atom_a, tma_tensor_a = cute.nvgpu.make_tiled_tma_atom_A(
                 a_op,
-                mA_tma,
+                self._tma_view(mA, "mk"),
                 a_smem_layout,
                 self.mma_tiler,
                 self.tiled_mma,
@@ -766,15 +733,11 @@ class GemmSm100(GemmTmaBase):
             )
             a_gather_op = cpasync.CopyBulkTensor2DGather4G2SOp(self.cta_group)
             gI_layout = (
-                cute.make_layout(
-                    (varlen_args.mAIdx.shape[0], cute.size(mA, mode=[1])), stride=(1, 0)
-                )
-                if const_expr(varlen_m)
-                else cute.make_layout(
-                    (cute.size(mA, mode=[0]), varlen_args.mAIdx.shape[0]), stride=(0, 1)
-                )
+                cute.make_layout((mAIdx.shape[0], cute.size(mA, mode=[1])), stride=(1, 0))
+                if const_expr(self.varlen_m)
+                else cute.make_layout((cute.size(mA, mode=[0]), mAIdx.shape[0]), stride=(0, 1))
             )
-            gI = cute.make_tensor(varlen_args.mAIdx.iterator, gI_layout)
+            gI = cute.make_tensor(mAIdx.iterator, gI_layout)
             tma_atom_a, tma_tensor_a = cpasync.make_tiled_tma_atom(
                 a_gather_op,
                 mA,
@@ -788,7 +751,7 @@ class GemmSm100(GemmTmaBase):
             b_op = sm100_utils.cluster_shape_to_tma_atom_B(cluster_shape_mnk, self.tiled_mma.thr_id)
             tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(
                 b_op,
-                copy_utils.create_ragged_tensor_for_tma(mB, ragged_dim=1) if varlen_k else mB,
+                self._tma_view(mB, "nk"),
                 b_smem_layout,
                 self.mma_tiler,
                 self.tiled_mma,
@@ -804,7 +767,6 @@ class GemmSm100(GemmTmaBase):
         tma_atom_sfb, tma_tensor_sfb = None, None
         if const_expr(need_a and self.blockscaled):
             # Setup TMA load for SFA (same M-semantics as A: mcast across N)
-            sfa_smem_layout = cute.slice_(self.sfa_smem_layout_staged, (None, None, None, 0))
             tma_atom_sfa, tma_tensor_sfa = cute.nvgpu.make_tiled_tma_atom_A(
                 a_op,
                 mSFA,
@@ -866,26 +828,7 @@ class GemmSm100(GemmTmaBase):
         mSFA: Optional[cute.Tensor] = None,
         mSFB: Optional[cute.Tensor] = None,
     ):
-        """Execute the GEMM operation in steps:
-        - Setup static attributes before smem/grid/tma computation
-        - Setup TMA load/store atoms and tensors
-        - Compute grid size with regard to hardware constraints
-        - Define shared storage for kernel
-        - Launch the kernel synchronously
-
-        :param mA: Input tensor A
-        :type mA: cute.Tensor
-        :param mB: Input tensor B
-        :type mB: cute.Tensor
-        :param mD: Output tensor D
-        :type mD: cute.Tensor
-        :param max_active_clusters: Maximum number of active clusters
-        :type max_active_clusters: cutlass.Constexpr
-        :param stream: CUDA stream for asynchronous execution
-        :type stream: cuda.CUstream
-        :raises TypeError: If input data types are incompatible with the MMA instruction.
-        :raises AssertionError: If OOB (Out-Of-Bounds) tiles are present when TMA store is disabled.
-        """
+        """Build TMA descriptors, shared storage and scheduler state for this launch."""
         if const_expr(self.blockscaled):
             assert mSFA is not None and mSFB is not None
         # Tensors arrive batch-first: rotate (l, x, y) -> (x, y, l) at trace time.
@@ -944,22 +887,12 @@ class GemmSm100(GemmTmaBase):
         if const_expr(not self.blockscaled and self.a_dtype != self.b_dtype):
             raise TypeError(f"Type must match: {self.a_dtype} != {self.b_dtype}")
 
-        if const_expr(varlen_args is None):
-            varlen_args = VarlenArguments()
-        assert (varlen_args.mAIdx is not None) == self.gather_A
-        varlen_m = varlen_args.mCuSeqlensM is not None
-        varlen_k = varlen_args.mCuSeqlensK is not None
-        # Stash for epilogue ops (epi_to_underlying_arguments runs later and
-        # SFD needs the varlen mode to shape its logical scale layout).
-        self.varlen_m = varlen_m
-        self.varlen_k = varlen_k
-
-        # Setup attributes that dependent on gemm inputs
-        self._setup_attributes(epilogue_args, varlen_args)
+        varlen_args = self._setup_varlen(varlen_args)
+        self._setup_attributes(epilogue_args)
 
         if const_expr(self.blockscaled):
             sf_atom = blockscaled_utils.BlockScaledBasicChunk(self.sf_vec_size).layout
-            mSFA = blocked_sf_view(mSFA, mA, sf_atom, varlen_m=varlen_m)
+            mSFA = blocked_sf_view(mSFA, mA, sf_atom, varlen_m=self.varlen_m)
             mSFB = blocked_sf_view(mSFB, mB, sf_atom)
 
         atom_thr_size = cute.size(self.tiled_mma.thr_id.shape)
@@ -985,11 +918,8 @@ class GemmSm100(GemmTmaBase):
             mSFB,
             a_smem_layout,
             b_smem_layout,
-            sfb_smem_layout,
-            epilogue_args,
-            varlen_args,
-            varlen_m,
-            varlen_k,
+            sfa_smem_layout,
+            varlen_args.mAIdx,
         )
         load_tma = make_load_tma(self.cluster_shape_mnk, self.cluster_layout_vmnk)
         fallback_load_tma = None
@@ -1011,15 +941,12 @@ class GemmSm100(GemmTmaBase):
             self.num_tma_load_bytes += sfa_copy_size + sfb_copy_size
         self.num_tma_load_bytes *= atom_thr_size
 
-        # Setup TMA store for D and TMA load for C.
-        if const_expr(self.split_k > 1):
-            assert mD is not None, "split_k requires an output tensor D"
         (
             tma_atom_d,
             tma_tensor_d,
             tma_atom_c,
             tma_tensor_c,
-        ) = self.make_tma_epilogue_atoms_and_tensors(mD, mC, epilogue_args, varlen_m)
+        ) = self.make_tma_epilogue_atoms_and_tensors(mD, mC, epilogue_args)
 
         epilogue_params = self.epi_to_underlying_arguments(epilogue_args)
         varlen_params = VarlenManager.to_underlying_arguments(varlen_args)
@@ -1047,7 +974,7 @@ class GemmSm100(GemmTmaBase):
         a_idx_smem_size = 0
         if const_expr(self.gather_A):
             a_idx_smem_size = self.a_prefetch_stage * (
-                self.cta_tile_shape_mnk[0] if varlen_m else self.cta_tile_shape_mnk[2]
+                self.cta_tile_shape_mnk[0] if self.varlen_m else self.cta_tile_shape_mnk[2]
             )
 
         # Define shared storage for kernel. sched_data lives in the RESERVED

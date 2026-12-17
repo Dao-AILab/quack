@@ -23,7 +23,7 @@ from quack.tile_scheduler import (
     VarlenMTileScheduler,
     VarlenMTileSchedulerArguments,
 )
-from quack.varlen_utils import VarlenManager
+from quack.varlen_utils import VarlenArguments, VarlenManager
 
 
 class NamedBarrierGemm(enum.IntEnum):
@@ -232,6 +232,15 @@ class GemmBase:
         Only valid where the acc fragment holds contiguous column pairs and the
         epi smem swizzle makes the vectorized store 2-way conflicted."""
         return False
+
+    def _setup_varlen(self, args: Optional[VarlenArguments]) -> VarlenArguments:
+        """Normalize after rotating dense 2D inputs, before choosing tiles and TMA views."""
+        if args is None:
+            args = VarlenArguments()
+        assert (args.mAIdx is not None) == self.gather_A
+        self.varlen_m = args.mCuSeqlensM is not None
+        self.varlen_k = args.mCuSeqlensK is not None
+        return args
 
     def _init_split_k(self, split_k: int, split_k_mode: int):
         """Validate and store the constexpr split-K configuration. Call after self.gather_A."""
