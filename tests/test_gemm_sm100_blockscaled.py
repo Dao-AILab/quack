@@ -2,7 +2,10 @@ import pytest
 import torch
 
 import cutlass
+import cutlass.cute as cute
+from cutlass.cute.runtime import from_dlpack
 
+from quack.blockscaled.layout import blocked_sf_view
 from quack.epilogue.library import linear
 from quack.gemm_config import GemmConfig
 from quack.blockscaled.utils import (
@@ -601,6 +604,32 @@ def test_blockscaled_correctness(
 # ---------------------------------------------------------------------------
 # Scale layout invariants
 # ---------------------------------------------------------------------------
+def test_blocked_sf_view_consumer_atom():
+    """SM103 splits the 32-row mode into (8, 4) without changing the stored bytes."""
+
+    @cute.kernel
+    def read_sf(sf: cute.Tensor, out: cute.Tensor):
+        m, _, _ = cute.arch.thread_idx()
+        k, batch, _ = cute.arch.block_idx()
+        # Index the consumer's actual nested modes, not a flattened byte address.
+        row = ((m % 8, m // 8 % 4, m // 32 % 4), m // 128)
+        col = ((k % 16, k // 16 % 4), k // 64)
+        out[m, k, batch] = sf[row, col, batch]
+
+    @cute.jit
+    def run(sf: cute.Tensor, out: cute.Tensor):
+        atom = cute.make_layout(((8, 4, 4), (16, 4)), stride=((16, 128, 4), (0, 1)))
+        view = blocked_sf_view(sf, out, atom)
+        read_sf(view, out).launch(grid=(192, 2, 1), block=(256, 1, 1))
+
+    # Pitched rk: neither the row-block nor batch stride is tightly packed.
+    sf = torch.randint(0, 256, (2, 2, 5, 32, 4, 4), device="cuda", dtype=torch.uint8)[:, :, :3]
+    out = sf.new_empty(256, 192, 2)
+    run(from_dlpack(sf), from_dlpack(out))
+    ref = sf.permute(0, 1, 4, 3, 2, 5).reshape(2, 256, 12).repeat_interleave(16, dim=-1)
+    torch.testing.assert_close(out.permute(2, 0, 1), ref)
+
+
 @pytest.mark.parametrize("mn,sf_k,l", [(128, 4, 1), (256, 16, 1), (384, 12, 2), (512, 8, 1)])
 def test_scale_layout_matches_cublas(mn, sf_k, l):
     """The quack kernel scale-view and cuBLAS's to_blocked must share the

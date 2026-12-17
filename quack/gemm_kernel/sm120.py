@@ -524,6 +524,7 @@ class GemmSm120(GemmSm90):
         )
         super()._setup_attributes(epilogue_args)
         if self.blockscaled:
+            self.sf_atom = blockscaled_layout.BlockScaledBasicChunk(self.sf_vec_size).layout
             self.sfa_smem_layout_staged = blockscaled_layout.sm120_make_smem_layout_sfa(
                 self.tiled_mma, self.cta_tile_shape_mnk, self.sf_vec_size, self.ab_stage
             )

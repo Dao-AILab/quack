@@ -22,18 +22,15 @@ from cutlass.tensor_utils import LayoutEnum
 
 
 from quack import layout_utils
-from quack import pipeline_checks
 from quack.cute_dsl_utils import per_cta_smem_capacity
-from quack.gemm_kernel.base import GemmTmaBase, NamedBarrierGemm, reinterpret_packed_fp6
+from quack.blockscaled.layout import blocked_sf_view, reinterpret_packed_fp6
+from quack.gemm_kernel.base import NamedBarrierGemm
+from quack.gemm_kernel.tma import GemmTmaBase
 from quack.gemm_config import SplitKMode
 from quack.operand_transform.transform import TransformAOperand
 from quack.tile_scheduler import TileSchedulerOptions, ag_wait_m_tile
 from quack.varlen_utils import VarlenArguments, VarlenManager
 
-from quack.pipeline import (
-    PipelineAsync as QuackPipelineAsync,
-    PipelineClusterAsync,
-)
 import quack.copy_utils as copy_utils
 import quack.sm90_utils as quack_sm90_utils
 
@@ -558,12 +555,6 @@ class GemmSm90(GemmTmaBase):
         # continues down the standard path below.
         if const_expr(self.blockscaled):
             assert mSFA is not None and mSFB is not None
-            # Dense unbatched (rank-5) SFs: prepend the trivial batch mode so the
-            # rest of the kernel sees the usual (l, rm/rn, rk, 32, 4, 4) shape.
-            if const_expr(cute.rank(mSFA) == 5):
-                mSFA = layout_utils.expand(mSFA, 0, 1)
-            if const_expr(cute.rank(mSFB) == 5):
-                mSFB = layout_utils.expand(mSFB, 0, 1)
         else:
             # the slots are part of the unified signature; only blockscaled
             # (SM120) kernels consume them
@@ -698,30 +689,8 @@ class GemmSm90(GemmTmaBase):
 
         tma_atom_sfa, tma_tensor_sfa, tma_atom_sfb, tma_tensor_sfb = None, None, None, None
         if const_expr(self.blockscaled):
-            # Rebuild the SF logical (M/N, K, L) layouts from the blocked scale
-            # tensors' actual strides so non-packed buffers (slices of larger
-            # scale tensors) work; only the inner 512-B atom must be contiguous.
-            # For varlen the SF buffer is padded (tile-aligned per-batch padding
-            # along M for varlen_m / along K for varlen_k), so its extent comes
-            # from the SF tensor itself, not the packed operand.
-            if const_expr(cute.rank(mA) == 3):
-                sfa_shape = mA.shape
-            elif const_expr(varlen_m):
-                sfa_shape = (mSFA.shape[1] * 128, mA.shape[1])
-            else:  # varlen_k
-                sfa_shape = (mA.shape[0], mSFA.shape[2] * 128)
-            sfa_layout = layout_utils.tile_atom_to_shape_SF_strided(
-                sfa_shape, self.sf_vec_size, mSFA.stride
-            )
-            mSFA = cute.make_tensor(mSFA.iterator, sfa_layout)
-            if const_expr(cute.rank(mB) == 3):
-                sfb_shape = mB.shape
-            else:  # varlen_k
-                sfb_shape = (mB.shape[0], mSFB.shape[2] * 128)
-            sfb_layout = layout_utils.tile_atom_to_shape_SF_strided(
-                sfb_shape, self.sf_vec_size, mSFB.stride
-            )
-            mSFB = cute.make_tensor(mSFB.iterator, sfb_layout)
+            mSFA = blocked_sf_view(mSFA, mA, self.sf_atom, varlen_m=varlen_m)
+            mSFB = blocked_sf_view(mSFB, mB, self.sf_atom)
             sfa_smem_layout = cute.slice_(self.sfa_smem_layout_staged, (None, None, 0))
             sfb_smem_layout = cute.slice_(self.sfb_smem_layout_staged, (None, None, 0))
             # The SF layouts have stride-0 broadcast modes (sf_vec_size elements
@@ -760,28 +729,10 @@ class GemmSm90(GemmTmaBase):
         epilogue_params = self.epi_to_underlying_arguments(epilogue_args)
         varlen_params = VarlenManager.to_underlying_arguments(varlen_args)
 
-        self.epi_load_bytes_per_stage = self.epi_smem_bytes(
-            epilogue_args,
-            self.cta_tile_shape_mnk,
-            self.epi_tile,
-            self.epi_smem_warp_shape_mnk(),
-        ).c_stage
-        if const_expr(mC is not None):
-            c_smem_layout = cute.slice_(self.epi_c_smem_layout_staged, (None, None, 0))
-            self.epi_load_bytes_per_stage += cute.size_in_bytes(self.c_dtype, c_smem_layout)
-
-        TileSchedulerCls = self.get_scheduler_class(varlen_m=varlen_m)
-        tile_sched_args = self.get_scheduler_arguments(
+        self.epi_load_bytes_per_stage = self._compute_epi_load_bytes(mC, epilogue_args)
+        TileSchedulerCls, tile_sched_params, grid = self._setup_scheduler(
             mA, mB, mD, scheduler_args, varlen_args, epilogue_args
         )
-        tile_sched_params = TileSchedulerCls.to_underlying_arguments(tile_sched_args)
-        # max_active_clusters assumes 1 CTA/SM; with occupancy > 1 (launched with
-        # min_blocks_per_mp=occupancy) a persistent grid must scale with it,
-        # else the second resident CTA per SM is never launched.
-        max_active_clusters = scheduler_args.max_active_clusters
-        if const_expr(self.occupancy > 1):
-            max_active_clusters = max_active_clusters * self.occupancy
-        grid = TileSchedulerCls.get_grid_shape(tile_sched_params, max_active_clusters)
 
         epi_smem_size = cute.cosize(self.epi_smem_layout_staged) if mD is not None else 0
         epi_c_smem_size = cute.cosize(self.epi_c_smem_layout_staged) if mC is not None else 0
@@ -1990,7 +1941,6 @@ class GemmSm90(GemmTmaBase):
         )
 
     def make_sched_pipeline(self, cluster_layout_mnk: cute.Layout, consume_every_slot: bool):
-        sched_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
         cluster_size = cute.size(cluster_layout_mnk)
         # Each warp will contribute 1 to the arrive count.
         # When pingpong consumes every slot (varlen_k, split_k, CLC), all 8 mma warps
@@ -1998,45 +1948,11 @@ class GemmSm90(GemmTmaBase):
         sched_consumer_warps_per_cta = (
             self.mma_warp_groups if not (self.pingpong and not consume_every_slot) else 1
         ) * 4 + self.num_ab_load_warps
-        consumer_arrive_cnt = sched_consumer_warps_per_cta * cluster_size
-        # One arrive per consumer warp (elected lane); consumer_mask=0 routes every CTA
-        # in the cluster to CTA 0's barrier. per_warp is bound to elect_one_release below.
         elect_one_release = True
-        pipeline_checks.check_arrive_count(
-            "sm90 sched_pipeline.consumer",
-            consumer_arrive_cnt,
-            pipeline_checks.async_thread_arrives(
-                sched_consumer_warps_per_cta, per_warp=elect_one_release, ctas_routed=cluster_size
-            ),
-            warps_per_cta=sched_consumer_warps_per_cta,
-            cluster_size=cluster_size,
+        consumer_arrive_cnt = self._sched_consumer_arrive_cnt(
+            sched_consumer_warps_per_cta, cluster_size, elect_one_release
         )
-        sched_pipeline_consumer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread, consumer_arrive_cnt
-        )
-        if const_expr(cluster_size == 1):
-            return QuackPipelineAsync.create(
-                num_stages=self.sched_stage,
-                producer_group=sched_pipeline_producer_group,
-                consumer_group=sched_pipeline_consumer_group,
-                consumer_mask=None,
-                defer_sync=True,
-                # One arrive per consumer warp (consumer_arrive_cnt counts warps): syncwarp
-                # so every lane's slot read is complete, then one elected lane signals.
-                elect_one_release=elect_one_release,
-            )
-        return PipelineClusterAsync.create(
-            num_stages=self.sched_stage,
-            producer_group=sched_pipeline_producer_group,
-            consumer_group=sched_pipeline_consumer_group,
-            # Consumers across the cluster arrive at CTA 0's empty barrier.
-            consumer_mask=0,
-            defer_sync=True,
-            elect_one_release=elect_one_release,
-            proxy="async"
-            if const_expr(self.arch >= 100 and self.use_clc_persistence)
-            else "generic",
-        )
+        return self._make_sched_pipeline(cluster_size, consumer_arrive_cnt, elect_one_release)
 
     @classmethod
     def _compute_stages(

@@ -35,6 +35,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Boolean, Float32, Int32, const_expr
 from cutlass.tensor_utils import LayoutEnum
+from cutlass.utils.blockscaled_layout import BlockScaledBasicChunk
 
 from quack.epilogue.ops import ColVecLoad, EpiOp, EpiSmemBytes, _get_lane_warp_layouts
 from quack.gemm_tvm_ffi_utils import make_fake_sf_tensor
@@ -332,7 +333,8 @@ class BlockScaleFactorStore(EpiOp):
             sfd_shape = (m_pad, n_pad)
         else:
             sfd_shape = (m_pad, n_pad, mSFD.shape[0])
-        sfd_layout = layout_utils.tile_atom_to_shape_SF_strided(sfd_shape, vec_acc, mSFD.stride)
+        atom = BlockScaledBasicChunk(vec_acc).layout
+        sfd_layout = layout_utils.tile_atom_to_shape_SF_strided(sfd_shape, atom, mSFD.stride)
         return {self.name: cute.make_tensor(mSFD.iterator, sfd_layout)}
 
     def _to_params_col(self, gemm, mSFD, sf_dtype, vec, val_dtype, acc_mult):

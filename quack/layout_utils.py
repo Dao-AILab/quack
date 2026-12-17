@@ -373,38 +373,27 @@ def copy_partition_D_vec(
 
 def tile_atom_to_shape_SF_strided(
     shape: cute.Shape,
-    sf_vec_size: int,
+    atom: cute.Layout,
     sf_strides,
 ) -> cute.Layout:
-    """Build an SFA/SFB layout matching `shape` (A or B operand shape) but
-    honoring the scale tensor's actual strides instead of hardcoded packed
-    ones.
+    """Tile the consumer's SF atom using the scale buffer's actual outer strides.
 
-    Mirrors `cutlass.utils.blockscaled_layout.tile_atom_to_shape_SF(shape,
-    sf_vec_size)`, except outer-mode strides come from `sf_strides` (pass
-    `mSFA.stride` / `mSFB.stride` directly). The inner 512-B atom
-    `((32, 4), (sf_vec_size, 4)) : ((16, 4), (0, 1))` is hardware-fixed.
-
-    Implementation uses `cute.blocked_product(atom, outer)`; `blocked_product`
-    scales the outer layout's strides by `cosize(atom) == 512`, so we divide
-    the byte strides by 512 (one tile) before handing them in.
+    The same 512 bytes can have different mode hierarchies for different MMA
+    instructions. Preserve the chosen atom; blocked_product scales the outer
+    strides by its cosize, so supply them in units of atoms, not elements.
 
     Args:
-        shape: A/B operand shape. Rank-3 `(m/n, k, l)` or rank-2
-            `(total_mn, k)` (varlen_m).
-        sf_vec_size: Scale factor vector size (16 or 32).
+        shape: Logical matrix shape `(mn, k[, l])` including any ragged padding.
+        atom: Two-mode scale layout, including the stride-zero vector broadcast.
         sf_strides: Strides of the `(L, rmn, rk, 32, 4, 4)` scale tensor.
             Only `sf_strides[0..2]` are used: `sf_strides[1]` as the rmn
             stride, `sf_strides[2]` as the rk stride, and `sf_strides[0]` as
-            the L stride (only for rank-3 `shape`); the inner atom layout is
-            hardware-fixed.
+            the L stride (only for rank-3 `shape`).
     """
-    from cutlass.utils.blockscaled_layout import BlockScaledBasicChunk
-
-    atom = BlockScaledBasicChunk(sf_vec_size).layout
-    rmn = cute.ceil_div(shape[0], 128)
-    rk = cute.ceil_div(shape[1], sf_vec_size * 4)
-    outer = cute.make_layout((rmn, rk), stride=(sf_strides[1] // 512, sf_strides[2] // 512))
+    rmn = cute.ceil_div(shape[0], cute.size(atom, mode=[0]))
+    rk = cute.ceil_div(shape[1], cute.size(atom, mode=[1]))
+    size = cute.cosize(atom)
+    outer = cute.make_layout((rmn, rk), stride=(sf_strides[1] // size, sf_strides[2] // size))
     sf_layout = cute.blocked_product(atom, outer)
     if const_expr(len(shape) == 3):
         sf_layout = cute.append(sf_layout, cute.make_layout(shape[2], stride=sf_strides[0]))

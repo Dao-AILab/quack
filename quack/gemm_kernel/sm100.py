@@ -29,7 +29,6 @@ from cutlass.cute.experimental import iket, is_preferred_cluster
 
 from quack.pipeline import (
     PipelineAsync as QuackPipelineAsync,
-    PipelineClusterAsync,
     PipelineCpAsync,
     PipelineTmaUmma,
     PipelineTmaCpAsyncUmma,
@@ -43,15 +42,15 @@ from quack.tile_scheduler import (
 )
 from quack.varlen_utils import VarlenArguments, VarlenManager
 from quack.cute_dsl_utils import per_cta_smem_capacity
-from quack.gemm_kernel.base import GemmTmaBase, NamedBarrierGemm
+from quack.blockscaled.layout import blocked_sf_view, reinterpret_packed_fp6
+from quack.gemm_kernel.base import NamedBarrierGemm
+from quack.gemm_kernel.tma import GemmTmaBase
 from quack.gemm_config import SplitKMode, is_2cta_sm100
-from quack import layout_utils
 from quack import pipeline_checks
 import quack.copy_utils as copy_utils
 import quack.sm100_utils as quack_sm100_utils
 from quack.sm100_utils import MmaKind
 from quack.epilogue.quantize_out import active_row_sfd_reqs
-from quack.layout_utils import tile_atom_to_shape_SF_strided
 
 # TOMBSTONE — AllGather+GEMM arrival-gate placement experiment (2026-07-15,
 # MEASURED NEGATIVE, code removed; do not retry). Tried: the SCHEDULER warp
@@ -76,55 +75,6 @@ from quack.layout_utils import tile_atom_to_shape_SF_strided
 #     997.0/995.3us — parity within A/B/A drift, so the load-warp gate costs
 #     ~nothing where NVLink delivery fits the GEMM window (matches the
 #     overhead model in quack/distributed/all_gather_gemm.py's docstring).
-
-"""
-A high-performance persistent batched dense GEMM example for the NVIDIA Blackwell SM100 architecture
-using CUTE DSL.
-- Matrix A is MxKxL, L is batch dimension, A can be row-major("K") or column-major("M")
-- Matrix B is NxKxL, L is batch dimension, B can be row-major("N") or column-major("K")
-- Matrix C is MxNxL, L is batch dimension, C can be row-major("N") or column-major("M")
-
-This GEMM kernel supports the following features:
-    - Utilizes Tensor Memory Access (TMA) for efficient memory operations
-    - Utilizes Blackwell's tcgen05.mma for matrix multiply-accumulate (MMA) operations (including 2cta mma instructions)
-    - Implements TMA multicast with cluster to reduce L2 memory traffic
-    - Support persistent tile scheduling to better overlap memory load/store with mma between tiles
-    - Support warp specialization to avoid explicit pipelining between mainloop load and mma
-    - Mixed preferred/fallback cluster launches under CLC persistence: when the driver cannot
-      co-schedule a full preferred cluster it launches fallback-shaped clusters ((2, 1) for 2-CTA
-      MMA, (1, 1) otherwise) instead of serializing; one kernel body selects the shape-specific
-      load TMA atoms, multicast masks and barrier arrive counts at runtime
-
-This GEMM works as follows:
-1. DMA warp: Load A and B matrices from global memory (GMEM) to shared memory (SMEM) using TMA operations.
-2. MMA warp: Perform matrix multiply-accumulate (MMA) operations using tcgen05.mma instruction.
-3. EPILOGUE warp:
-    - Load completed accumulator from tensor memory (TMEM) to registers (RMEM) using tcgen05.ld.
-    - Type convert C matrix to output type.
-    - Optionally store C matrix from registers (RMEM) to shared memory (SMEM) to global memory (GMEM) with TMA operations,
-      or directly store C matrix from registers (RMEM) to global memory (GMEM) without TMA operations.
-
-SM100 tcgen05.mma instructions operate as follows:
-- Read matrix A from SMEM
-- Read matrix B from SMEM
-- Write accumulator to TMEM
-The accumulator in TMEM must then be loaded to registers before writing back to GMEM.
-
-Constraints:
-* Supported input data types: fp16, bf16, tf32, int8, uint8, fp8 (e4m3fn, e5m2),
-  see detailed valid dtype combinations in below GemmSm100 class documentation
-* A/B tensor must have the same data type
-* Mma tiler M must be 64/128 (use_2cta_instrs=False) or 128/256 (use_2cta_instrs=True)
-* Mma tiler N must be 32-256, step 32
-* Cluster shape M/N must be positive and power of 2, total cluster size <= 16
-* The contiguous dimension of A/B/C tensors must be at least 16 bytes aligned,
-  i.e, number of elements is a multiple of 4, 8, and 16 for TFloat32,
-  Float16/BFloat16, and Int8/Uint8/Float8, respectively.
-"""
-
-
-# canonical home moved to gemm_base (shared with the SM120 blockscaled path)
-from quack.gemm_kernel.base import reinterpret_packed_fp6 as _reinterpret_packed_fp6  # noqa: E402
 
 
 _UNSET = object()
@@ -168,14 +118,17 @@ def _select_i32(pred: Boolean, if_value: int, else_value: int) -> Int32:
 
 
 class GemmSm100(GemmTmaBase):
-    """This class implements batched matrix multiplication (C = A x B) with support for various data types
-    and architectural features specific to Blackwell GPUs with persistent tile scheduling and warp specialization.
+    """Persistent SM100-family GEMM with warp-specialized TMA, tcgen05 MMA and TMEM.
+
+    With CLC, a launch may mix preferred and fallback cluster shapes. The
+    load descriptors, multicast masks and barrier counts must agree on the
+    shape granted to each cluster.
 
     Warp roles and pipeline schedule (arrive counts validated by quack.pipeline_checks
     at construction; per-role acquire/work/commit timelines, one line per pipeline stage):
 
     Roles per CTA: epilogue warps (num_epi_warps, ids 0..n-1) | MMA warp | AB-load warp(s)
-    (1, or 4 cp.async warps when gather_A) | C-load warp (when C) | scheduler warp |
+    (1, or 4 cp.async warps when gather_A) | C-load warp (C or TileLoad) | scheduler warp |
     A-prefetch warp (gather_A only).
 
     Pipelines (producer role -> consumer role):
@@ -202,51 +155,10 @@ class GemmSm100(GemmTmaBase):
       epilogue:  [per tile]  acc.wait -> per epi subtile: tmem load -> epi_store.acquire
                  -> smem -> TMA store -> acc.release (elected, after last read)
       C-load:    [per tile]  per epi subtile: epi.acquire (arm tx) -> TMA load C
-
-    :param acc_dtype: Data type for accumulation during computation
-    :type acc_dtype: type[cutlass.Numeric]
-    :param mma_tiler_mnk: Shape of the MMA tile. Pass (M, N) to default K to
-        4 MMA instructions, or (M, N, K) to set the K tile size explicitly.
-    :type mma_tiler_mnk: Union[Tuple[int, int], Tuple[int, int, int]]
-    :param cluster_shape_mn: Cluster dimensions (M,N) for parallel processing
-    :type cluster_shape_mn: Tuple[int, int]
-
-    :note: In current version, A and B tensor must have the same data type
-        - i.e., Float8E4M3FN for A and Float8E5M2 for B is not supported
-
-    :note: Supported A/B data types:
-        - TFloat32
-        - Float16/BFloat16
-        - Int8/Uint8
-        - Float8E4M3FN/Float8E5M2
-
-    :note: Supported accumulator data types:
-        - Float32 (for all floating point A/B data types)
-        - Float16 (only for fp16 and fp8 A/B data types)
-        - Int32 (only for uint8/int8 A/B data types)
-
-    :note: Supported C data types:
-        - Float32 (for float32 and int32 accumulator data types)
-        - Int32 (for float32 and int32 accumulator data types)
-        - Float16/BFloat16 (for fp16 and fp8 accumulator data types)
-        - Int8/Uint8 (for uint8/int8 accumulator data types)
-        - Float8E4M3FN/Float8E5M2 (for float32 accumulator data types)
-
-    :note: Constraints:
-        - MMA tiler M must be 64/128 (use_2cta_instrs=False) or 128/256 (use_2cta_instrs=True)
-        - MMA tiler N must be 32-256, step 32
-        - Cluster shape M must be multiple of 2 if use_2cta_instrs=True
-        - Cluster shape M/N must be positive and power of 2, total cluster size <= 16
-
-    Example:
-        >>> gemm = GemmSm100(
-        ...     acc_dtype=Float32,
-        ...     mma_tiler_mnk=(128, 128),
-        ...     cluster_shape_mn=(2, 2)
-        ... )
-        >>> gemm(mA, mB, mD, max_active_clusters, stream)
     """
 
+    # Family discriminator for epilogues. Instruction and resource choices
+    # within this family depend on the full compile target, not this number.
     arch = 100
 
     EpilogueArguments = GemmTmaBase.EpilogueArguments
@@ -273,26 +185,9 @@ class GemmSm100(GemmTmaBase):
         a_mma_dtype: Optional[Type[cutlass.Numeric]] = None,
         b_mma_dtype: Optional[Type[cutlass.Numeric]] = None,
     ):
-        """Initializes the configuration for a Blackwell dense GEMM kernel.
+        """Configure the MMA tile and cluster. The tile spans both CTAs for 2-CTA MMA.
 
-        This configuration includes several key aspects:
-
-        1.  MMA Instruction Settings (tcgen05):
-            - acc_dtype: Data types for MMA accumulator.
-            - mma_tiler_mnk: The (M, N) or (M, N, K) shape of the MMA instruction tiler.
-            - use_2cta_instrs: Boolean indicating if the tcgen05 MMA variant
-              with cta_group=2 should be used.
-
-        2.  Cluster Shape:
-            - cluster_shape_mnk: The (ClusterM, ClusterN) shape of the CTA cluster.
-
-        :param acc_dtype: Data type of the accumulator.
-        :type acc_dtype: type[cutlass.Numeric]
-        :param mma_tiler_mnk: (M, N) or (M, N, K) shape of the MMA tile.
-            If only (M, N) is given, K defaults to 4 * instruction K.
-        :type mma_tiler_mnk: Union[Tuple[int, int], Tuple[int, int, int]]
-        :param cluster_shape_mnk: Tuple (ClusterM, ClusterN) shape of the cluster.
-        :type cluster_shape_mnk: Tuple[int, int]
+        When K is omitted, _setup_attributes chooses it from the MMA kind.
         """
 
         self.acc_dtype: Type[cutlass.Numeric] = acc_dtype
@@ -388,7 +283,7 @@ class GemmSm100(GemmTmaBase):
     # (is_persistent and use_clc_persistence) on every access, never frozen in
     # __init__: the public post_init_attrs hook setattr's knobs on the
     # constructed gemm object pre-trace, and the scheduler mode resolves from
-    # the final values (gemm_base.get_scheduler_arguments -> PersistenceMode.NONE
+    # the final values (GemmBase.get_scheduler_arguments -> PersistenceMode.NONE
     # when not is_persistent, CLC only when is_persistent and use_clc_persistence)
     # — a frozen fallback/throttle would desync from it (non-CLC scheduler +
     # fallback launch duplicates tiles and signals nonexistent peer ranks; CLC
@@ -993,12 +888,6 @@ class GemmSm100(GemmTmaBase):
         """
         if const_expr(self.blockscaled):
             assert mSFA is not None and mSFB is not None
-            # Dense unbatched (rank-5) SFs: prepend the trivial batch mode so the
-            # rest of the kernel sees the usual (l, rm/rn, rk, 32, 4, 4) shape.
-            if const_expr(cute.rank(mSFA) == 5):
-                mSFA = layout_utils.expand(mSFA, 0, 1)
-            if const_expr(cute.rank(mSFB) == 5):
-                mSFB = layout_utils.expand(mSFB, 0, 1)
         # Tensors arrive batch-first: rotate (l, x, y) -> (x, y, l) at trace time.
         # Dense rank-2 operands get a trivial batch mode appended instead.
         mA, mB, mD, mC, epilogue_args = self.rotate_batch_last(
@@ -1009,9 +898,9 @@ class GemmSm100(GemmTmaBase):
         # The fp6-typed gmem tensor is what selects the U6_UNPACK_U8 unpack
         # tensormap in the TMA atom builder.
         if const_expr(self.a_mma_dtype is not None and self.a_mma_dtype.width == 6):
-            mA = _reinterpret_packed_fp6(mA, self.a_mma_dtype)
+            mA = reinterpret_packed_fp6(mA, self.a_mma_dtype)
         if const_expr(self.b_mma_dtype is not None and self.b_mma_dtype.width == 6):
-            mB = _reinterpret_packed_fp6(mB, self.b_mma_dtype)
+            mB = reinterpret_packed_fp6(mB, self.b_mma_dtype)
         # Setup static attributes before smem/grid/tma computation
         self.a_dtype = mA.element_type  # storage/copy dtype (smem layouts, TMA, sizes)
         self.b_dtype = mB.element_type
@@ -1046,8 +935,8 @@ class GemmSm100(GemmTmaBase):
         self.b_layout = LayoutEnum.from_tensor(mB)
         self.d_layout = LayoutEnum.from_tensor(mD) if mD is not None else None
         self.c_layout = LayoutEnum.from_tensor(mC) if mC is not None else None
-        self.a_major_mode = LayoutEnum.from_tensor(mA).mma_major_mode()
-        self.b_major_mode = LayoutEnum.from_tensor(mB).mma_major_mode()
+        self.a_major_mode = self.a_layout.mma_major_mode()
+        self.b_major_mode = self.b_layout.mma_major_mode()
 
         # Check if input data types are compatible with MMA instruction.
         # Blockscaled tcgen05 kind::mxf8f6f4 supports mixed A/B element types;
@@ -1069,26 +958,9 @@ class GemmSm100(GemmTmaBase):
         self._setup_attributes(epilogue_args, varlen_args)
 
         if const_expr(self.blockscaled):
-            # Rebuild the SFA layout from mSFA's actual strides so non-packed
-            # buffers work (e.g. a slice of a larger scale tensor).
-            # Only the innermost 512-B tile must be contiguous.
-            # For varlen_m, mSFA is sized for per-expert 128-row-padded storage
-            # (tile-aligned per-batch padding), so use its own M dim (= total_padded_rm * 128)
-            # instead of mA.shape[0] (= total_m, unpadded).
-            if const_expr(cute.rank(mA) == 3):
-                sfa_shape = mA.shape
-            elif const_expr(varlen_m):
-                sfa_shape = (mSFA.shape[1] * 128, mA.shape[1])
-            else:  # varlen_k
-                sfa_shape = (mA.shape[0], mSFA.shape[2] * 128)
-            sfa_layout = tile_atom_to_shape_SF_strided(sfa_shape, self.sf_vec_size, mSFA.stride)
-            mSFA = cute.make_tensor(mSFA.iterator, sfa_layout)
-            if const_expr(cute.rank(mB) == 3):
-                sfb_shape = mB.shape
-            else:  # varlen_k: mB is (n, total_k)
-                sfb_shape = (mB.shape[0], mSFB.shape[2] * (self.sf_vec_size * 4))
-            sfb_layout = tile_atom_to_shape_SF_strided(sfb_shape, self.sf_vec_size, mSFB.stride)
-            mSFB = cute.make_tensor(mSFB.iterator, sfb_layout)
+            sf_atom = blockscaled_utils.BlockScaledBasicChunk(self.sf_vec_size).layout
+            mSFA = blocked_sf_view(mSFA, mA, sf_atom, varlen_m=varlen_m)
+            mSFB = blocked_sf_view(mSFB, mB, sf_atom)
 
         atom_thr_size = cute.size(self.tiled_mma.thr_id.shape)
 
@@ -1152,27 +1024,13 @@ class GemmSm100(GemmTmaBase):
         epilogue_params = self.epi_to_underlying_arguments(epilogue_args)
         varlen_params = VarlenManager.to_underlying_arguments(varlen_args)
 
-        self.epi_load_bytes_per_stage = self.epi_smem_bytes(
-            epilogue_args,
-            self.cta_tile_shape_mnk,
-            self.epi_tile,
-            self.epi_smem_warp_shape_mnk(),
-        ).c_stage
-        if const_expr(mC is not None):
-            c_smem_layout = cute.slice_(self.epi_c_smem_layout_staged, (None, None, 0))
-            self.epi_load_bytes_per_stage += cute.size_in_bytes(self.c_dtype, c_smem_layout)
-
-        TileSchedulerCls = self.get_scheduler_class(varlen_m=varlen_m)
-        tile_sched_args = self.get_scheduler_arguments(
-            mA, mB, mD, scheduler_args, varlen_args, epilogue_args
-        )
-        tile_sched_params = TileSchedulerCls.to_underlying_arguments(tile_sched_args)
+        self.epi_load_bytes_per_stage = self._compute_epi_load_bytes(mC, epilogue_args)
         assert self.occupancy == 1, (
             "GemmSm100 requires occupancy == 1 "
             "(TMEM allocation and setmaxnreg budgets assume 1 CTA/SM)"
         )
-        grid = TileSchedulerCls.get_grid_shape(
-            tile_sched_params, scheduler_args.max_active_clusters
+        TileSchedulerCls, tile_sched_params, grid = self._setup_scheduler(
+            mA, mB, mD, scheduler_args, varlen_args, epilogue_args
         )
 
         self.buffer_align_bytes = 1024
@@ -1405,7 +1263,6 @@ class GemmSm100(GemmTmaBase):
 
         # Initialize pipelines and states
         ab_pipeline = self.make_ab_pipeline(
-            tiled_mma=tiled_mma,
             cluster_layout_vmnk=cluster_layout_vmnk,
             is_leader_cta=is_leader_cta,
             fallback_cluster_layout_vmnk=fallback_cluster_layout_vmnk,
@@ -1420,7 +1277,7 @@ class GemmSm100(GemmTmaBase):
         if const_expr(self.is_persistent):
             sched_pipeline = self.make_sched_pipeline(
                 cluster_layout_vmnk,
-                has_C=has_epi_load,
+                has_epi_load=has_epi_load,
                 fallback_cluster_layout_vmnk=fallback_cluster_layout_vmnk,
                 is_pref=is_pref,
             )
@@ -1924,7 +1781,7 @@ class GemmSm100(GemmTmaBase):
                     ).shape[1]
                     epi_tile_num = const_expr(cute.size(epi_tile_shape))
                     # Hier subtile coords, ordered exactly as the epilogue store
-                    # loop consumes stages (gemm_base.epilogue): every copy fn
+                    # loop consumes stages (GemmBase.epilogue): every copy fn
                     # receives a subscriptable (epi_m, epi_n) coordinate — flat
                     # indices only match consumption order for m-major epilogues.
                     epi_load_layout = cute.make_ordered_layout(
@@ -2903,7 +2760,6 @@ class GemmSm100(GemmTmaBase):
     @cute.jit
     def make_ab_pipeline(
         self,
-        tiled_mma: cute.TiledMma,
         cluster_layout_vmnk: cute.Layout,
         *,
         fallback_cluster_layout_vmnk: Optional[cute.Layout] = None,
@@ -3047,20 +2903,19 @@ class GemmSm100(GemmTmaBase):
     def make_sched_pipeline(
         self,
         cluster_layout_vmnk: cute.Layout,
-        has_C: bool = False,
         *,
+        has_epi_load: bool,
         fallback_cluster_layout_vmnk: Optional[cute.Layout] = None,
         is_pref: Optional[Boolean] = None,
     ) -> pipeline.PipelineAsync:
         # Threads/warps participating in this pipeline
-        sched_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
         cluster_size = cute.size(cluster_layout_vmnk)
         # Each warp will contribute 1 to the arrive count
         extra_warp_ids = (self.a_prefetch_warp_id,) if self.gather_A else ()
         warps_per_cta = self.num_ab_load_warps + len(
             (self.mma_warp_id, *self.epilog_warp_id, self.scheduler_warp_id, *extra_warp_ids)
         )
-        if has_C:
+        if has_epi_load:
             warps_per_cta += 1
         # One arrive per consumer warp (elected lane) from every CTA of the cluster;
         # consumer_mask=0 routes every CTA to CTA 0's barrier. Under a mixed launch a
@@ -3076,52 +2931,7 @@ class GemmSm100(GemmTmaBase):
                 warps_per_cta, cute.size(fallback_cluster_layout_vmnk), elect_one_release
             )
             consumer_arrive_cnt = _select_i32(is_pref, consumer_arrive_cnt, fb_consumer_arrive_cnt)
-        sched_pipeline_consumer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread, consumer_arrive_cnt
-        )
-        # Plain PipelineAsync on purpose (vs the DSL example's PipelineClcFetchAsync):
-        # expect_tx is per-phase mbarrier state, so each mode's producer arms the full
-        # barrier as a transaction barrier itself — CLC's multicast try_cancel or
-        # STATIC/DYNAMIC's STAS st.async, both arrive_and_expect_tx(16) per CTA — and
-        # only the consumer protocol (wait full, elect-one arrive at CTA 0's empty
-        # barrier) is shared across modes. A CLC-specific pipeline would hardwire the
-        # producer and still need this one for STATIC/DYNAMIC.
-        if const_expr(cluster_size == 1):
-            return QuackPipelineAsync.create(
-                num_stages=self.sched_stage,
-                producer_group=sched_pipeline_producer_group,
-                consumer_group=sched_pipeline_consumer_group,
-                consumer_mask=None,
-                defer_sync=True,
-                # One arrive per consumer warp (consumer_arrive_cnt counts warps): syncwarp
-                # so every lane's slot read is complete, then one elected lane signals.
-                elect_one_release=elect_one_release,
-            )
-        return PipelineClusterAsync.create(
-            num_stages=self.sched_stage,
-            producer_group=sched_pipeline_producer_group,
-            consumer_group=sched_pipeline_consumer_group,
-            # Consumers across the cluster arrive at CTA 0's empty barrier.
-            consumer_mask=0,
-            defer_sync=True,
-            elect_one_release=elect_one_release,
-            proxy="async" if const_expr(self.use_clc_persistence) else "generic",
-        )
-
-    def _sched_consumer_arrive_cnt(
-        self, warps_per_cta: int, cluster_size: int, per_warp: bool
-    ) -> int:
-        consumer_arrive_cnt = warps_per_cta * cluster_size
-        pipeline_checks.check_arrive_count(
-            "sm100 sched_pipeline.consumer",
-            consumer_arrive_cnt,
-            pipeline_checks.async_thread_arrives(
-                warps_per_cta, per_warp=per_warp, ctas_routed=cluster_size
-            ),
-            warps_per_cta=warps_per_cta,
-            cluster_size=cluster_size,
-        )
-        return consumer_arrive_cnt
+        return self._make_sched_pipeline(cluster_size, consumer_arrive_cnt, elect_one_release)
 
     @cute.jit
     def make_a_prefetch_pipeline(self, varlen_m: bool) -> pipeline.PipelineAsync:
@@ -3298,8 +3108,7 @@ class GemmSm100(GemmTmaBase):
         # SharedStorage aligns sD/sC/epi/sA/sB to 1024 B. Two 16B-aligned members can
         # introduce up to 1024 B of alignment padding each: sAIdx (for gather_A) before
         # sD, and unstaged epi op smem (e.g. RowVecLoad) inside epi before TileStore/sA.
-        # Reserve one quantum for each when it can be non-1024-aligned (matching
-        # GemmSm90._compute_stages; zero for plain kernels so their stage picks stay identical).
+        # Reserve one quantum for each when it can be non-1024-aligned.
         align_pad_bytes = (1024 if epi_smem_bytes.unstaged % 1024 else 0) + (
             1024
             if (

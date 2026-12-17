@@ -60,7 +60,7 @@ benchmarks/benchmark_p2p_* and session probes):
   or be fused into a kernel that already owns SMs.
 - CE bytes transit L2 as evict_normal; access-policy windows are IGNORED
   by CE. No software control of its eviction class exists (the GEMM-side
-  L2-hint chapter is closed too — tombstones in gemm_sm100/gemm_base).
+  L2-hint chapter is closed too — tombstones in gemm_kernel/sm100.py and gemm_kernel/tma.py).
 
 Flags-contract warning for anyone hand-rolling a transport (all probed on
 this stack against a spinning gated GEMM): publishing a flag CONCURRENTLY
