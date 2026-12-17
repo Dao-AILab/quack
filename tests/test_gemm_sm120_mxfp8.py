@@ -96,6 +96,33 @@ def test_sm120_mxfp8_tiles(tile_mn, pingpong):
     assert rel < 5e-3, f"tile={tile_mn} pingpong={pingpong}: rel_err={rel}"
 
 
+@requires_sm120
+@pytest.mark.parametrize(
+    "fmt,k,split_k",
+    [
+        ("mxfp8_e4m3", 32, 1),
+        ("mxfp8_e4m3", 96, 1),
+        ("mxfp8_e4m3", 288, 2),
+        ("mxfp4", 64, 2),
+        ("mxfp4", 320, 2),
+    ],
+)
+def test_sm120_dense_poisoned_sf_tail(fmt, k, split_k):
+    """Unused scales in the final 128-K atom must not enter all-padding MMAs."""
+    a, b = _quantized_operands(fmt, 128, 128, k)
+    cfg = _sm120_config(128, 128, pingpong=split_k > 1)
+    ref = gemm_blockscaled_ref(a, b, out_dtype=torch.float32)
+    clean = gemm(a, b, config=cfg, split_k=split_k)
+    # K ends at an instruction boundary (32 for MXFP8, 64 for MXFP4),
+    # but not a scale atom boundary. E8M0 0xff is NaN, even multiplied by zero.
+    valid = (k // a.format.sf_vec_size) % 4
+    for operand in (a, b):
+        operand.scale.view(torch.uint8)[:, -1, :, :, valid:] = 0xFF
+    out = gemm(a, b, config=cfg, split_k=split_k)
+    torch.testing.assert_close(out, clean, rtol=0, atol=0)
+    assert (out - ref).abs().max() < 2 * (ref.bfloat16() - ref).abs().max() + 1e-4
+
+
 def _mixed_operand(fmt, rows, k, seed=0):
     torch.manual_seed(seed)
     x = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) * k**-0.5

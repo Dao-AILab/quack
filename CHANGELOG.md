@@ -55,3 +55,8 @@ MXFP4 and MXFP6 now default to `scaling_mode="rceil"`, like MXFP8. Pass
   are still available from `quack.gemm`.
 
 See the [GEMM interface guide](docs/gemm_interface_design.md) for examples.
+
+### Fixes
+
+- SM120 blockscaled GEMM no longer propagates NaNs from unused scale slots in
+  fully padded MMA blocks at the end of K, including with split-K.

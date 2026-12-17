@@ -202,6 +202,21 @@ def _sf_group_vmk(t, k_atoms):
     return cute.group_modes(t, 1, i)
 
 
+def _mask_sf_block(tCrSF, k_block, valid, scale_vec):
+    """Zero an all-padding k-block's scale fragment in registers.
+
+    0x00 is finite in both scale dtypes (2^-127 in UE8M0, +0.0 in E4M3FN), so
+    multiplying against TMA-zero-filled A/B adds +0.0 without NaNs while
+    keeping the peeled last K tile branchless. ``scale_vec`` (= inst_K //
+    sf_vec_size in {1, 2, 4}) matches the contiguous per-atom scale width so
+    ptxas emits one SEL per MN atom.
+    """
+    dt = cutlass.Uint32 if scale_vec == 4 else (cutlass.Uint16 if scale_vec == 2 else cutlass.Uint8)
+    v = cute.recast_tensor(cute.filter_zeros(tCrSF[None, None, k_block]), dt)
+    for i in cutlass.range_constexpr(cute.size(v)):
+        v[i] = cutlass.select_(valid, v[i], dt(0))
+
+
 def _nmajor_fp8_ldmatrix_atom(dtype: Type[cutlass.Numeric]):
     """Byte-granularity transposing ldmatrix (m16n16.x2.trans.b8, sm_100a/120a+)
     used by MN-major fp8 A and B loads."""
@@ -868,11 +883,10 @@ class GemmSm120(GemmRegAccTmaBase):
         # Hide zero-fill and the ragged-K tail calculation behind the peer WG's MMA.
         acc.fill(0.0)
         sf_valid_insts_last_tile = None
-        if const_expr(self.blockscaled and self.varlen_k):
-            # MMA instructions covering valid K in the globally LAST
-            # k-tile (the mma loop skips the rest — arbitrary SF pad,
-            # see mma(); same scheme and name as GemmSm100.mma).
-            # Splits not covering the last k-tile see a full tile.
+        if const_expr(self.blockscaled):
+            # Even dense K can end inside a scale atom. TMA zero-fills the
+            # values, not the unused scales in that atom (0 * NaN is NaN).
+            # Only the split containing the global tail may mask scales.
             k_valid = len_k - (k_tile_total - 1) * self.cta_tile_shape_mnk[2]
             sf_valid_insts_last_tile = cute.ceil_div(k_valid, self.mma_inst_mnk[2])
             if const_expr(self.split_k > 1) and k_tile_start + k_tile_cnt != k_tile_total:
@@ -1012,11 +1026,10 @@ class GemmSm120(GemmRegAccTmaBase):
         copies the SFA/SFB scale fragments smem->rmem alongside each A/B
         k-block (same stage/slot rhythm).
 
-        ``sf_valid_insts_last_tile`` (blockscaled varlen_k only) is the number
-        of MMA instructions covering valid K in the LAST k-tile — the rest are
-        skipped so the arbitrary SF pad bytes there (0xFF is e8m0 NaN) never
-        poison the accumulator via NaN * 0 against the TMA-zero-filled value
-        tail (same scheme as GemmSm100.mma)."""
+        ``sf_valid_insts_last_tile`` counts instructions touching valid K in
+        this split's last tile. Zero the scale fragments of wholly padded
+        k-blocks in registers; scales within a partially valid instruction
+        still need finite padding."""
         tCrB_copy_view = self._retile_b(smem_tiled_copy_B, tCrB)
         load_sB = partial(cute.copy, smem_tiled_copy_B)
 
@@ -1099,19 +1112,22 @@ class GemmSm120(GemmRegAccTmaBase):
                         _fp4_shift_block(tCrB, k_next)
                     if const_expr(copy_sf_block is not None):
                         copy_sf_block(stage, k_next)
+                        # The outer k_tile_cnt > 0 guarantees k == 0 is valid; zero
+                        # all-padding k_next > 0 scale fragments in registers rather
+                        # than branching around the MMA block (which spills in pingpong).
+                        if const_expr(sf_valid_insts_last_tile is not None):
+                            scale_vec = self.mma_inst_mnk[2] // self.sf_vec_size
+                            valid = k_next < sf_valid_insts_last_tile
+                            _mask_sf_block(tCrSFA, k_next, valid, scale_vec)
+                            _mask_sf_block(tCrSFB, k_next, valid, scale_vec)
                 if const_expr(tCrSFA is not None):
-                    # ragged K (varlen_k): skip the instructions covering the
-                    # zero-filled value tail — its SF pad bytes may be
-                    # arbitrary (0xFF is e8m0 NaN, and NaN * 0 would poison
-                    # the accumulator)
-                    if const_expr(sf_valid_insts_last_tile is None) or k < sf_valid_insts_last_tile:
-                        cute.gemm(
-                            tiled_mma,
-                            acc,
-                            [tCrA[None, None, k], tCrSFA[None, None, k]],
-                            [tCrB[None, None, k], tCrSFB[None, None, k]],
-                            acc,
-                        )
+                    cute.gemm(
+                        tiled_mma,
+                        acc,
+                        [tCrA[None, None, k], tCrSFA[None, None, k]],
+                        [tCrB[None, None, k], tCrSFB[None, None, k]],
+                        acc,
+                    )
                 else:
                     cute.gemm(tiled_mma, acc, tCrA[None, None, k], tCrB[None, None, k], acc)
 
