@@ -1836,22 +1836,24 @@ def test_blockscaled_residual_contract(monkeypatch, tmp_path):
 
 
 def test_mxfp8_split_k_staged_rejected():
-    """SEPARATE needs a block-scaled-reachable reduction kernel (not yet wired); it must
-    raise a clear error rather than silently misconfigure."""
+    """Reject SEPARATE in the planner and in direct kernel construction, not SERIAL."""
+    from quack.gemm_kernel.sm100 import GemmSm100
+    from quack.gemm_kernel.sm120 import GemmSm120
 
-    M, N, K = 256, 256, 2048
-    torch.manual_seed(0)
-    A_q, A_sc = blockscaled_quantize(
-        torch.randn(M, K, device="cuda", dtype=torch.bfloat16) * K**-0.5, "mxfp8_e4m3"
-    )
-    W_q, W_sc = blockscaled_quantize(
-        torch.randn(N, K, device="cuda", dtype=torch.bfloat16) * K**-0.5, "mxfp8_e4m3"
-    )
+    a, b = _quantized_operands("mxfp8_e4m3", 256, 256, 2048, batched=False)
+    out = gemm(a, b, split_k=2, split_k_mode=SplitKMode.SERIAL, tuned=False)
+    ref = gemm_blockscaled_ref(a, b, out_dtype=torch.float32)
+    assert (out - ref).abs().max() < 2 * (ref.bfloat16() - ref).abs().max() + 1e-4
     with pytest.raises(NotImplementedError, match="SEPARATE"):
-        gemm(
-            BlockScaledOperand.from_parts(A_q, A_sc, "mxfp8_e4m3"),
-            BlockScaledOperand.from_parts(W_q, W_sc, "mxfp8_e4m3").mT,
-            split_k=2,
-            split_k_mode=SplitKMode.SEPARATE,
-            tuned=False,
-        )
+        gemm(a, b, split_k=2, split_k_mode=SplitKMode.SEPARATE, tuned=False)
+    for kernel in (GemmSm100, GemmSm120):
+        with pytest.raises(AssertionError, match="block-scaled split_k does not support SEPARATE"):
+            kernel(
+                cutlass.Float32,
+                cutlass.Float8E4M3FN,
+                (128, 128),
+                (1, 1, 1),
+                sf_vec_size=32,
+                split_k=2,
+                split_k_mode=SplitKMode.SEPARATE,
+            )

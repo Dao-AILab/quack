@@ -6,6 +6,7 @@ from typing import Callable, Dict, Literal, Optional, Tuple
 
 import cutlass
 import cutlass.cute as cute
+import cutlass.pipeline as pipeline
 from cutlass import Boolean, Int32, const_expr
 
 import quack.copy_utils as copy_utils
@@ -45,6 +46,8 @@ class GemmBase:
     """Common non-mainloop pieces shared by GEMM architectures."""
 
     arch = 0
+    buffer_align_bytes = 1024
+    blockscaled = False
     rounding_mode = RoundingMode.RN
     add_to_output = False
     # Epilogue mixins that need a reduction over the full accumulator tile
@@ -233,6 +236,12 @@ class GemmBase:
         epi smem swizzle makes the vectorized store 2-way conflicted."""
         return False
 
+    def _init_epilogue_barrier(self):
+        self.epilogue_barrier = pipeline.NamedBarrier(
+            barrier_id=int(NamedBarrierGemm.Epilogue),
+            num_threads=self.num_epi_warps * cute.arch.WARP_SIZE,
+        )
+
     def _setup_varlen(self, args: Optional[VarlenArguments]) -> VarlenArguments:
         """Normalize after rotating dense 2D inputs, before choosing tiles and TMA views."""
         if args is None:
@@ -243,13 +252,19 @@ class GemmBase:
         return args
 
     def _init_split_k(self, split_k: int, split_k_mode: int):
-        """Validate and store the constexpr split-K configuration. Call after self.gather_A."""
+        """Validate split-K after configuring gather_A and blockscaled operands."""
         assert split_k >= 1, "split_k must be >= 1"
         assert split_k_mode in tuple(SplitKMode), f"invalid split_k_mode: {split_k_mode}"
         self.split_k = split_k
         self.split_k_mode = SplitKMode(split_k_mode)
         if split_k > 1:
             assert not self.gather_A, "split_k does not support gather_A"
+            # SERIAL/PARALLEL fold descaled FP32 partials in the epilogue.
+            # The standalone SEPARATE reducer isn't wired for blockscaled inputs.
+            if self.blockscaled:
+                assert self.split_k_mode != SplitKMode.SEPARATE, (
+                    "block-scaled split_k does not support SEPARATE yet; use SERIAL or PARALLEL"
+                )
 
     @cute.jit
     def epilogue(

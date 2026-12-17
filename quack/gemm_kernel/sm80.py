@@ -9,12 +9,11 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
-import cutlass.pipeline as pipeline
 from cutlass import const_expr
 from cutlass.cute.nvgpu import warp
 
 from quack.cute_dsl_utils import per_cta_smem_capacity
-from quack.gemm_kernel.base import GemmBase, NamedBarrierGemm
+from quack.gemm_kernel.base import GemmBase
 from quack.tile_scheduler import TileSchedulerOptions
 from quack.varlen_utils import VarlenArguments
 
@@ -90,7 +89,6 @@ class GemmSm80(GemmBase):
         self.threads_per_cta = self.num_warps * cute.arch.WARP_SIZE
 
         self.smem_capacity = self._smem_capacity_for_arch(self.arch)
-        self.buffer_align_bytes = 1024
         default_occupancy = 1 if self.num_warps == 8 else 2
         ab_bytes_per_stage = (tile_m + tile_n) * tile_k * a_dtype.width // 8
         if (
@@ -100,10 +98,7 @@ class GemmSm80(GemmBase):
             default_occupancy = 1
         self.occupancy = occupancy if occupancy is not None else default_occupancy
         self.num_epi_warps = self.num_warps
-        self.epilogue_barrier = pipeline.NamedBarrier(
-            barrier_id=int(NamedBarrierGemm.Epilogue),
-            num_threads=self.num_epi_warps * cute.arch.WARP_SIZE,
-        )
+        self._init_epilogue_barrier()
 
         self.ab_stage = None
         self.epi_stage = None

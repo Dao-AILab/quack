@@ -314,15 +314,12 @@ class GemmSm120(GemmRegAccTmaBase):
             use_pdl=use_pdl,
             split_k=split_k,
             split_k_mode=split_k_mode,
+            sf_vec_size=sf_vec_size,
         )
         if use_clc_persistence:
             # pingpong is fine: it consumes CLC responses one-at-a-time (both
             # WGs read every sched slot — see pingpong_sched_skip in kernel())
             assert is_persistent, "CLC persistence requires the persistent scheduler"
-        # Blockscaled (real SFA/SFB operands loaded from gmem): see
-        # _setup_tiled_mma for the supported dtype-pair / kind matrix.
-        self.sf_vec_size = sf_vec_size
-        self.blockscaled = sf_vec_size is not None
         # Mixed-dtype pairs (kind::mxf8f6f4 with independent a/b dtype
         # qualifiers) and same-dtype fp4 (kind::mxf4/mxf4nvf4): resolved in
         # _setup_tiled_mma once b_dtype is known.

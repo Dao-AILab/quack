@@ -46,9 +46,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
     EpilogueArguments = GemmTmaBase.EpilogueArguments
     EpilogueParams = GemmTmaBase.EpilogueParams
     num_threads_per_warp_group = 128
-    buffer_align_bytes = 1024
-    blockscaled = False
-    sf_vec_size = None
     b_mma_dtype_cfg = None
 
     def __init__(
@@ -66,6 +63,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
         use_pdl,
         split_k,
         split_k_mode,
+        sf_vec_size=None,
     ):
         self.acc_dtype = acc_dtype
         # The MMA compute dtype for A. Without a transform, mA must arrive
@@ -83,6 +81,8 @@ class GemmRegAccTmaBase(GemmTmaBase):
         self.concat_layout = concat_layout or ()
         if gather_A:
             assert cluster_shape_mnk[1] == 1, "Cluster shape N must be 1 for gather A "
+        self.sf_vec_size = sf_vec_size
+        self.blockscaled = sf_vec_size is not None
         self._init_split_k(split_k, split_k_mode)
 
         self.cluster_shape_mnk = cluster_shape_mnk
@@ -105,10 +105,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
         # setmaxnreg needs a complete producer warpgroup, even with one AB-load warp.
         self.threads_per_cta = (self.mma_warp_groups + 1) * self.num_threads_per_warp_group
         self.num_epi_warps = (self.mma_warp_groups if not self.pingpong else 1) * 4
-        self.epilogue_barrier = pipeline.NamedBarrier(
-            barrier_id=int(NamedBarrierGemm.Epilogue),
-            num_threads=self.num_epi_warps * cute.arch.WARP_SIZE,
-        )
+        self._init_epilogue_barrier()
         self.num_ab_load_warps = 1 if not self.gather_A else 4
         self.ab_load_warp_id = self.mma_warp_groups * 4
         # TransformA: created after the default register budgets above so it
@@ -611,6 +608,8 @@ class GemmRegAccTmaBase(GemmTmaBase):
             sC = storage.sC.get_tensor(epi_c_smem_layout.outer, swizzle=epi_c_smem_layout.inner)
         epi_smem_tensors = self.epi_get_smem_tensors(epilogue_params, storage)
 
+        # B carries logical K even when an A transform owns a packed storage layout.
+        len_k_static = Int32(cute.size(mB_nkl, mode=[1]))
         varlen_manager = VarlenManager.create(
             varlen_params,
             # Only used if not varlen_m; a layout-owning transform's mA is a
@@ -624,7 +623,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
                 if varlen_k or varlen_params.mAIdx is None
                 else varlen_params.mAIdx.shape[0]
             ),
-            len_k_static=Int32(cute.size(mB_nkl, mode=[1])),
+            len_k_static=len_k_static,
             len_n_static=Int32(cute.size(mB_nkl, mode=[0])),
         )
 
@@ -860,9 +859,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
                     self.pingpong_barrier_arrive(warp_group_idx=0, stage="mma")
                     self.pingpong_barrier_arrive(warp_group_idx=0, stage="epi")
 
-            k_tile_cnt_static = cute.ceil_div(
-                cute.size(mA_mkl, mode=[1]), self.cta_tile_shape_mnk[2]
-            )
+            k_tile_cnt_static = cute.ceil_div(len_k_static, self.cta_tile_shape_mnk[2])
             c_tile_cnt = cute.size(self.epi_tile_shape)
 
             ab_read_state = pipeline.make_pipeline_state(

@@ -228,16 +228,6 @@ class GemmSm100(GemmTmaBase):
         if use_tma_gather:
             assert gather_A, "TMA gather requires gather_A=True"
         self._init_split_k(split_k, split_k_mode)
-        if split_k > 1 and self.blockscaled:
-            # Block-scaled composes with the finalizer-only split-K device path as-is:
-            # the SF (scale-factor) TMA loads ride the same k_tile_start-offset copy_fn
-            # list as A/B, and the accumulator is already descaled f32 before the
-            # epilogue, so summing raw f32 partials over disjoint K-ranges is exact.
-            # SEPARATE additionally needs a block-scaled-reachable reduction kernel, which
-            # the block-scaled host does not yet wire.
-            assert self.split_k_mode != SplitKMode.SEPARATE, (
-                "block-scaled split_k does not support SEPARATE yet; use SERIAL or PARALLEL"
-            )
 
         self.cta_group = tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
 
@@ -254,10 +244,7 @@ class GemmSm100(GemmTmaBase):
         # For gather_A: separate A-index prefetch warp (was the empty warp)
         self.a_prefetch_warp_id = self.scheduler_warp_id + 1 if self.gather_A else None
         self.num_epi_warps = len(self.epilog_warp_id)
-        self.epilogue_barrier = pipeline.NamedBarrier(
-            barrier_id=int(NamedBarrierGemm.Epilogue),
-            num_threads=self.num_epi_warps * cute.arch.WARP_SIZE,
-        )
+        self._init_epilogue_barrier()
         # Register reallocation for gather_A (3 warp groups, 504 regs total, 168 per WG default).
         # Heavy epilogues (e.g. colvec_reduce in DGated) override these to avoid register spilling.
         # Without gather_A there are only 2 WGs (512 total, 256 per WG = max), no reallocation needed.
@@ -959,8 +946,6 @@ class GemmSm100(GemmTmaBase):
         TileSchedulerCls, tile_sched_params, grid = self._setup_scheduler(
             mA, mB, mD, scheduler_args, varlen_args, epilogue_args
         )
-
-        self.buffer_align_bytes = 1024
 
         epi_smem_size = cute.cosize(self.epi_smem_layout_staged) if mD is not None else 0
         epi_c_smem_size = cute.cosize(self.epi_c_smem_layout_staged) if mC is not None else 0
