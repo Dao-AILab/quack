@@ -36,12 +36,9 @@ ARG TORCH_CUDA=cu132
 #
 # Libraries libtorch_cuda hard-links but the suite never calls are replaced by
 # stubs (see mkstub.sh): cuDNN (whose engine libraries, ~850 MB, are deleted),
-# cuSPARSE, cuSPARSELt, cuFFT, NCCL, nvshmem. Calling into one of them kills
-# the process with SIGILL. Kept real: cuBLAS (tests use torch matmul as their
-# reference) and nvrtc (torch JIT-compiles ops such as torch.exp2 with it).
-# Consequence: the multi-GPU tests (test_distributed_gemm.py,
-# test_blockscaled_distributed_gemm.py) cannot run in this image. CI never runs
-# them: each xdist worker sees one GPU, so their two-GPU guard skips.
+# cuSPARSE, cuSPARSELt, cuFFT, nvshmem. Calling into one of them kills the
+# process with SIGILL. Keep cuBLAS for reference matmuls, nvrtc for JIT-compiled
+# torch ops, and NCCL for multi-GPU tests in tests/distributed/.
 #
 # Bytecode (.pyc) is intentionally kept so worker startup stays fast.
 RUN --mount=type=bind,from=helpers,source=/strip-elf,target=/usr/local/bin/strip-elf \
@@ -62,9 +59,9 @@ RUN --mount=type=bind,from=helpers,source=/strip-elf,target=/usr/local/bin/strip
               "$PWD/triton/FileCheck" && \
     hardlink -t -s 4MiB triton/backends/nvidia/lib && \
     mkstub nvidia/cu13/lib/libcusparse.so.12 nvidia/cusparselt/lib/libcusparseLt.so.0 \
-           nvidia/cu13/lib/libcufft.so.12 nvidia/nccl/lib/libnccl.so.2 \
+           nvidia/cu13/lib/libcufft.so.12 \
            nvidia/nvshmem/lib/libnvshmem_host.so.3 nvidia/cudnn/lib/libcudnn.so.9 && \
-    python3 -c "import torch; print('torch', torch.__version__, 'imports with stubs')"
+    python3 -c "import torch; print('torch', torch.__version__, 'NCCL', torch.cuda.nccl.version())"
 
 # Install quack-kernels and its dependencies. CI replaces the package with an
 # editable --no-deps install and then runs `pip check`, so every dependency in
