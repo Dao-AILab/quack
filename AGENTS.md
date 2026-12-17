@@ -53,7 +53,9 @@ Key rules:
 - `gemm.py` — legacy explicit-tile adapter (warn for two releases), kernel classes and AllGather arguments
 - `gemm_interface.py` — import `gemm` here. Plain GEMM projects D from `epilogue.library.linear`;
   use `config=GemmConfig(...)` to pin a tile or `mod.plan(...).run(...)` for prepared launches.
-- `quack/gemm_kernel/` — kernel bases and SM-specific implementations
+- `quack/gemm_kernel/` — `base.py` (epilogue, split-K and scheduler contracts), `tma.py`
+  (TMA primitives), `reg_acc.py` (shared SM90/120 schedule), `sm*.py` (architecture classes).
+  SM100/110 owns its TMEM schedule; SM100 and SM120 share `blockscaled/layout.py` views.
 - `quack/epilogue/` — fused epilogues: `ops.py` (EpiOp vocabulary) → `mixin.py`
   (ComposableEpiMixin) → `frontend.py`/`visit.py` (`@gemm_epilogue` fn authoring +
   minted kernel classes) → `library.py` + domain modules (rotary, scaled_exp, ...).

@@ -350,6 +350,30 @@ def test_gemm_split_k_ragged_n_strided_out():
         _assert_close_double_baseline(out, out_ref, A @ B, mult=2)
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_pingpong_empty_split_with_c(dynamic):
+    """The empty final split must hand off MMA and run the C epilogue exactly once."""
+    if get_device_capacity(torch.device("cuda"))[0] not in (9, 12):
+        pytest.skip("pingpong requires SM90/SM120")
+    # More work tiles than resident CTAs, so both WGs have to advance over
+    # peer tiles with different AB and C counts. Two K tiles, five splits.
+    m, n, k = 9 * 128, 13 * 128, 128
+    a, b = _make_inputs(m, n, k, None, torch.bfloat16)
+    c = a.new_empty(m, n).normal_()
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        tile_k=64,
+        cluster_m=1,
+        pingpong=True,
+        is_dynamic_persistent=dynamic,
+        split_k=5,
+    )
+    out = gemm_add(a, b, c, beta=0.5, config=cfg)
+    ref = a.float() @ b.float() + 0.5 * c.float()
+    _assert_close_double_baseline(out, ref, a @ b + 0.5 * c)
+
+
 def test_gemm_split_k_larger_than_k_tiles():
     """split_k > number of k-tiles: trailing splits are empty but must still
     participate in the reduction protocol."""

@@ -62,7 +62,7 @@ class SplitKMode(IntEnum):
 
     The canonical public import path is ``from quack.gemm_interface import SplitKMode``
     (re-exported there next to the gemm entry points that take it). The definition has
-    to live in this leaf module: the kernel layer (gemm_base / gemm_sm*) consumes it at
+    to live in this leaf module: the kernel layer (quack.gemm_kernel) consumes it at
     import time, and gemm_interface imports the epilogue and kernel classes, so
     defining it there would be a circular import.
 

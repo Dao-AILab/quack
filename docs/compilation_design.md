@@ -130,7 +130,7 @@ could now put incompatible code in the **right** directory.
 
 Compilation takes metadata, not application tensors, and never launches a
 kernel. Anything inferred from a live device must be made explicit if it changes
-the generated code. For example, [occupancy-two GEMMs](../quack/gemm_kernel/sm90.py)
+the generated code. For example, [occupancy-two GEMMs](../quack/gemm_kernel/reg_acc.py)
 specify a shared-memory carveout that a GPU-blind compiler cannot infer. Matching
 output values alone wouldn't catch a missing launch attribute.
 

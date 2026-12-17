@@ -12,7 +12,7 @@ from cutlass.tensor_utils import LayoutEnum
 
 from quack import copy_utils, pipeline_checks
 from quack.gemm_kernel.base import GemmBase
-from quack.pipeline import PipelineAsync, PipelineClusterAsync, PipelineTmaAsync, PipelineTmaCpAsync
+from quack.pipeline import PipelineAsync, PipelineClusterAsync, PipelineTmaAsync
 
 
 class GemmTmaBase(GemmBase):
@@ -204,59 +204,6 @@ class GemmTmaBase(GemmBase):
             cta_layout=cute.make_layout(1),
             src_tensor=src_tensor,
             dst_tensor=dst_tensor,
-        )
-
-    def make_ab_pipeline(
-        self,
-        tiled_mma: cute.TiledMma,
-        cluster_layout_vmnk: cute.Layout,
-    ):
-        # Threads/warps participating in this pipeline
-        producer_cnt = 1 if const_expr(not self.gather_A) else 1 + self.num_ab_load_warps * 32
-        # B's TMA warp contributes 1 (elect_one arrive_and_expect_tx); with gather_A the
-        # cp.async producer warps contribute all 32 lanes each (cp.async.mbarrier.arrive).
-        pipeline_checks.check_arrive_count(
-            "sm90 ab_pipeline.producer",
-            producer_cnt,
-            pipeline_checks.tma_producer_arrives(
-                num_tma_warps=1,
-                cpasync_warps=0 if const_expr(not self.gather_A) else self.num_ab_load_warps,
-            ),
-            gather_A=self.gather_A,
-            num_ab_load_warps=self.num_ab_load_warps,
-        )
-        ab_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, producer_cnt)
-        # Each warp will contribute to the arrive count with the number of mcast size
-        mcast_size = self.num_mcast_ctas_a + self.num_mcast_ctas_b - 1
-        consumer_arrive_cnt = mcast_size * tiled_mma.size // cute.arch.WARP_SIZE
-        # One arrive per consumer (mma) warp, delivered to every CTA in this CTA's A- and
-        # B-multicast groups (self counted once).
-        pipeline_checks.check_arrive_count(
-            "sm90 ab_pipeline.consumer",
-            consumer_arrive_cnt,
-            pipeline_checks.async_thread_arrives(
-                tiled_mma.size // cute.arch.WARP_SIZE,
-                per_warp=True,
-                ctas_routed=pipeline_checks.mcast_peer_ctas(
-                    num_mcast_ctas_a=self.num_mcast_ctas_a,
-                    num_mcast_ctas_b=self.num_mcast_ctas_b,
-                ),
-            ),
-            num_mma_warps=tiled_mma.size // cute.arch.WARP_SIZE,
-            num_mcast_ctas_a=self.num_mcast_ctas_a,
-            num_mcast_ctas_b=self.num_mcast_ctas_b,
-        )
-        ab_pipeline_consumer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread, consumer_arrive_cnt
-        )
-        pipeline_cls = pipeline.PipelineTmaAsync if not self.gather_A else PipelineTmaCpAsync
-        return pipeline_cls.create(
-            num_stages=self.ab_stage,
-            producer_group=ab_pipeline_producer_group,
-            consumer_group=ab_pipeline_consumer_group,
-            tx_count=self.num_tma_load_bytes,
-            cta_layout_vmnk=cluster_layout_vmnk,
-            defer_sync=True,
         )
 
     def _compute_epi_load_bytes(self, mC, epilogue_args):
