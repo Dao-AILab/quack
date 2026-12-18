@@ -7,7 +7,7 @@
 #   compat payloads and broad devel/runtime packages. Starting from Ubuntu lets
 #   us install only the CUDA apt packages needed for kernel work.
 # - Use apt for the latest CUDA compiler/profiler/debugger stack. Python runtime
-#   libraries come from the official PyTorch cu134 dependency wheel set, so
+#   libraries come from the official PyTorch cu135 dependency wheel set, so
 #   normal `pip install ...` inside the container keeps a complete CUDA
 #   dependency graph. cuBLAS exists once: the wheel is pinned to the toolkit's
 #   version and the toolkit links against it, instead of installing a second
@@ -179,32 +179,28 @@ ENV PATH=/usr/local/cuda/bin:${PATH}
 
 # ---- Python layer: torch, CuTe-DSL, dev tooling ----------------------------
 #
-# cu134 is the newest official CUDA wheel for PyTorch 2.15.0.
-ARG TORCH_CUDA=cu134
-ARG TORCH_VERSION=2.15.0
+# Match the CUDA 13.5 compiler and runtime, including cuBLAS.
+ARG TORCH_CUDA=cu135
+ARG TORCH_VERSION=2.16.0
+ARG CUDA_TOOLKIT_VERSION=13.5.1
 ARG CUDNN_VERSION=9.29.0.40
-# The cuBLAS that CUDA_APT_SUFFIX's toolkit ships (CUDA 13.5.1: 13.11.0.59); torch
-# pins an older one. Bump together with CUDA_APT_SUFFIX.
-ARG CUBLAS_VERSION=13.11.0.59
-ARG CUDNN_FRONTEND_VERSION=1.35.0
+ARG CUDNN_FRONTEND_VERSION=1.35.1
 ARG CUDA_PYTHON_VERSION=13.5.1
 ARG CUTLASS_DSL_VERSION=4.9.0
 ARG TILELANG_VERSION=0.1.16
-ARG MATMUL_HEURISTICS_VERSION=0.2.0.6
+ARG MATMUL_HEURISTICS_VERSION=0.2.1.3
 ARG NSIGHT_PYTHON_VERSION=1.1.1
 ARG COMPILEIQ_VERSION=1.1.0
-ARG UV_VERSION=0.13.13
+ARG UV_VERSION=0.14.0
 # Match .pre-commit-config.yaml and CI to keep local formatting consistent.
 ARG RUFF_VERSION=0.17.6
 # From PyPI: a 2 MB static binary, where apt's clang-format pulls in 180 MB of LLVM.
-ARG CLANG_FORMAT_VERSION=18.1.8
+ARG CLANG_FORMAT_VERSION=23.1.8
 
 # Install Python packages in one layer so replaced/stripped files do not remain
-# in lower Docker layers. Torch is installed normally from the official PyTorch
-# cu134 index, including Triton and CUDA wheel dependencies. Override cuDNN to
-# CUDNN_VERSION for newer frontend testing and cuBLAS to the toolkit's
-# CUBLAS_VERSION, then patch torch's installed METADATA so pip's resolver and
-# `pip check` treat those versions as the expected ones.
+# in lower Docker layers. Use the official PyTorch cu135 index. Override cuDNN
+# for newer frontend testing and cuda-toolkit for the matching cuBLAS, then
+# patch torch's installed METADATA so pip's resolver and `pip check` agree.
 #
 # Install basic nsight-python, not nsight-python[cu13], so cuda-core[cu13] does
 # not pull an additional CUDA toolkit stack.
@@ -217,38 +213,26 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 set -euo pipefail
 export UV_LINK_MODE=copy PYTHONDONTWRITEBYTECODE=1
 python${PYTHON_VERSION} -m pip install 'setuptools<82' wheel packaging "uv==${UV_VERSION}"
+# uv overrides replace the whole requirement, including torch's Linux extras.
+export toolkit='cuda-toolkit[cublas,cudart,cufft,cufile,cupti,cusolver,cusparse,nvjitlink,nvrtc,nvtx]'
 uv pip install --system --index-url "https://download.pytorch.org/whl/${TORCH_CUDA}" \
+    --overrides <(printf '%s\n' "${toolkit}==${CUDA_TOOLKIT_VERSION}" "nvidia-cudnn-cu13==${CUDNN_VERSION}") \
     "torch==${TORCH_VERSION}"
-uv pip install --system "nvidia-cudnn-cu13==${CUDNN_VERSION}" "nvidia-cublas==${CUBLAS_VERSION}"
 python${PYTHON_VERSION} - <<'PY'
 from importlib.metadata import distribution, version
-import platform
+import os
 import re
 
 torch = distribution("torch")
 meta, = (f.locate() for f in torch.files if f.match("*.dist-info/METADATA"))
 text = meta.read_text()
-for name in ("nvidia-cudnn-cu13", "nvidia-cublas"):
+for name in ("nvidia-cudnn-cu13", os.environ["toolkit"]):
     text, count = re.subn(
         rf'^(Requires-Dist: {re.escape(name)})[<>=!~][^;\s]*(?=; platform_system == "Linux"$)',
-        rf"\g<1>=={version(name)}", text, flags=re.MULTILINE,
+        rf"\g<1>=={version(name.partition('[')[0])}", text, flags=re.MULTILINE,
     )
     assert count == 1, f"expected one torch pin for {name}, found {count}"
 meta.write_text(text)
-
-# The 0.8.1 aarch64 wheel's filename is correct, but its internal WHEEL tag
-# says manylinux2014_sbsa (not a Python platform). Verify the ELF machine
-# before correcting the tag so `uv pip check` can validate the installation.
-cusparselt = distribution("nvidia-cusparselt-cu13")
-wheel, = (f.locate() for f in cusparselt.files if f.match("*.dist-info/WHEEL"))
-tag = "Tag: py3-none-manylinux2014_sbsa\n"
-text = wheel.read_text()
-if tag in text:
-    assert platform.machine() == "aarch64" and cusparselt.version == "0.8.1"
-    with cusparselt.locate_file("nvidia/cusparselt/lib/libcusparseLt.so.0").open("rb") as lib:
-        header = lib.read(20)
-    assert header[:6] == b"\x7fELF\x02\x01" and int.from_bytes(header[18:20], "little") == 183
-    wheel.write_text(text.replace(tag, "Tag: py3-none-manylinux2014_aarch64\n"))
 PY
 
 uv pip install --system \
@@ -328,7 +312,7 @@ BASH
 
 # Independent CLI: a version bump needn't reinstall CUDA or torch. dpkg does not
 # resolve dependencies; gh's only one is git, installed by the system layer.
-ARG GH_VERSION=2.106.1
+ARG GH_VERSION=2.108.0
 RUN curl -fsSL -o /tmp/gh.deb \
         "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${TARGETARCH}.deb" && \
     dpkg -i /tmp/gh.deb && rm /tmp/gh.deb

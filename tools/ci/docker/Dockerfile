@@ -22,8 +22,8 @@ RUN apt-get update -y && apt-get install -y --no-install-recommends \
     rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub && \
     rm -rf /var/lib/apt/lists/*
 
-ARG TORCH_VERSION=2.15.0
-# The wheel index pyproject.toml's `cu13` extra and the README install line use.
+ARG TORCH_VERSION=2.16.0
+# Match the cu13.2 image tag in build.sh.
 ARG TORCH_CUDA=cu132
 
 # Install pinned stable torch from the matching cu wheel index. Torch's wheel

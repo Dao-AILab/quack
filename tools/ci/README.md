@@ -18,12 +18,12 @@ Triggered on every push to `main` and on PRs.
 
 | Docker image (latest) | Notes |
 |------------------------|-------|
-| `tridao/quack-kernels:cu13.2-DATE` | PyTorch 2.15 cu132 wheels, cute-dsl[cu13] |
+| `tridao/quack-kernels:cu13.2-DATE` | PyTorch 2.16 cu132 wheels, cute-dsl[cu13] |
 | `tridao/quack-kernels:cu13.2-DATE-arm64` | ARM64 CI image for Thor (`IMAGE_CU132_THOR`) |
 
 The image is CUDA 13 only and bundles no forward-compatibility libcuda, so a
 runner's driver must itself support CUDA 13. The `cu13.2` tag names torch's wheel
-index, the same one `pyproject.toml`'s `cu13` extra installs.
+index.
 
 The Dockerfile no longer builds a CUDA 12 image, and `ci.yml` no longer runs
 `cu129` legs.
