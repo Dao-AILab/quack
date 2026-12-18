@@ -894,6 +894,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
             num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
             sinks = slice_sinks(mod, epi_args, shape[:-1], shape[-1], tile_m, c.tile_n, num_seqs)
             epi_args.update(sinks)
+        from quack.epilogue.ops import EpiTileGeometryError
         from quack.operand_transform.kinds import StripGeometryError
 
         try:
@@ -924,7 +925,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
                 if ta_names
                 else None,
             )
-        except StripGeometryError as exc:
+        except (StripGeometryError, EpiTileGeometryError) as exc:
             raise ConfigRejected(str(exc)) from exc
         return TunedModGemm(plan, c, sinks)
 
