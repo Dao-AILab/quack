@@ -9,6 +9,7 @@ from quack.autotuner import AutotuneConfig
 from quack.cute_dsl_utils import get_device_capacity
 from quack.rmsnorm import (
     RMSNorm,
+    QuackRMSNorm,
     RMSNormBackward,
     _compile_rmsnorm_bwd_kernel,
     _compile_rmsnorm_fwd_kernel,
@@ -2209,3 +2210,30 @@ def test_rmsnorm_alignment_tuning_key_empty_and_overlap_edges(monkeypatch):
     assert out1.shape == (7, 1) and out1.stride() == (1, 7)
     _rmsnorm_fwd(x1, None, out1, eps=1e-6)
     torch.testing.assert_close(out1, rmsnorm_ref(x1, eps=1e-6), atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("normalized_shape", "x_shape"),
+    [((2, 3), (4, 2, 3)), ((2, 2, 2), (4, 2, 2, 2))],
+)
+def test_quack_rmsnorm_tuple_normalized_shape(normalized_shape, x_shape, dtype):
+    """torch.nn.RMSNorm normalizes all trailing normalized_shape axes, not just one."""
+    torch.manual_seed(0)
+    x = torch.randn(x_shape, device="cuda", dtype=dtype, requires_grad=True)
+    module = QuackRMSNorm(normalized_shape, eps=1e-6).cuda().to(dtype)
+    ref = torch.nn.RMSNorm(normalized_shape, eps=1e-6).cuda().to(dtype)
+    ref.load_state_dict(module.state_dict())
+
+    out = module(x)
+    out_ref = ref(x)
+    tol = TOLERANCES[dtype]
+    torch.testing.assert_close(out, out_ref, atol=tol, rtol=tol)
+
+    grad = torch.randn_like(out)
+    (dx,) = torch.autograd.grad(out, x, grad, retain_graph=True)
+    (dx_ref,) = torch.autograd.grad(out_ref, x, grad, retain_graph=True)
+    torch.testing.assert_close(dx, dx_ref, atol=tol, rtol=tol)
+    (dw,) = torch.autograd.grad(out, module.weight, grad, retain_graph=True)
+    (dw_ref,) = torch.autograd.grad(out_ref, ref.weight, grad, retain_graph=True)
+    torch.testing.assert_close(dw, dw_ref, atol=tol, rtol=tol)
