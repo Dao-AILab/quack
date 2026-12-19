@@ -341,6 +341,34 @@ docker run --rm --device nvidia.com/gpu=all -v "$PWD:/src:ro" -w /src \
   python3 -m pytest -xq tests/test_rmsnorm.py::test_rmsnorm_forward_backward -k 'False-199-1024'
 ```
 
+### ROCm dev image (AMD gfx942 / gfx950)
+
+`tools/dev/docker/Dockerfile.rocm` is the dev image's AMD counterpart, for MI300X/MI325X
+(gfx942) and MI350X/MI355X (gfx950): ROCm from TheRock's pip wheels with only those two
+kernel packs, PyTorch, Triton, AITER, FlyDSL, TileLang, hipcc/rocprofv3/rocgdb, and the
+same dev tooling. Its header explains the version choices and size cuts. It publishes a
+separate tag, `tridao/quack-kernels-dev:DATE-rocm`; CI does not build or test it.
+
+Any x86 host with Docker Buildx can build it; no GPU is needed. As with the ARM64 images,
+push through a `docker-container` builder: a plain dockerd's built-in builder silently
+pushes gzip layers instead of zstd (`build.sh` warns).
+
+```bash
+export BUILDX_BUILDER=rocm-$$ ROCM=1 DATE=$(date +%y.%m.%d)
+docker buildx create --driver docker-container --name "$BUILDX_BUILDER"
+tools/dev/docker/build.sh --push
+docker buildx rm "$BUILDX_BUILDER"   # its cache holds another full copy of the image
+```
+
+Then pull it on an AMD GPU host and run the smoke test as yourself on one idle GPU (the
+header of `tools/dev/docker/rocm/smoke.sh` has the full `docker run` line: `/dev/kfd`
+and `/dev/dri`, the host's `video`/`render` GIDs, `ROCR_VISIBLE_DEVICES=N`). It exits
+non-zero on any failure.
+
+The host's amdgpu kernel driver must support the image's ROCm user space (AMD's
+compatibility matrix). ROCm 10.2 passed on amdgpu 30.10.2, which AMD lists only up to
+ROCm 10.1; on a newer driver this is not a concern.
+
 ## Manual / local SIF testing (off-CI)
 
 For ad-hoc debugging on a runner, pull the same image CI uses:

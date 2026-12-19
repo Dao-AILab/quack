@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # General amd64/arm64 CUDA/PyTorch kernel-development image.
+# (The AMD ROCm counterpart is Dockerfile.rocm, built with ROCM=1 build.sh.)
 #
 # Design notes:
 # - Use Ubuntu as the final stage rather than nvidia/cuda:*-(base|devel). The

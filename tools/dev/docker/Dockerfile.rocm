@@ -1,0 +1,358 @@
+# syntax=docker/dockerfile:1.7
+# AMD Instinct MI300X/MI325X (gfx942) and MI350X/MI355X (gfx950) ROCm/PyTorch
+# kernel-development image. ROCm counterpart of ./Dockerfile (CUDA): same layout and
+# conventions, published as tridao/quack-kernels-dev:YY.MM.DD-rocm.
+#
+# Design notes:
+# - Start from plain Ubuntu, not rocm/pytorch. Since ROCm 7.14 (TheRock), the official
+#   image installs `torch[device-all]`: device code for every supported GPU, ~12.5 GB
+#   compressed with a single ~19 GB wheel layer. Here ROCm comes from TheRock's pip
+#   wheels with only the gfx942 and gfx950 kernel packs (`rocm[...,device-gfx942,...]`).
+# - ROCm version vs host driver. Containers use the host's amdgpu kernel driver. The
+#   MI350X host this was validated on runs amdgpu 30.10.2 (shipped with ROCm 7.0.2),
+#   which AMD lists as compatible with ROCm user space up to 10.1. 10.2 is outside that
+#   list but passed every smoke test there (rocm/smoke.sh: HIP, hipBLASLt, SDPA, Triton,
+#   FlyDSL, AITER). 10.1 is not an option: FlyDSL
+#   (0.5.5 and 0.6.0) aborts with "LLVM ERROR: inconsistency in registered CommandLine
+#   options" once torch+rocm10.1 is loaded. 10.2 also has the gfx950 LLVM fix for
+#   packed-FP32 (v_pk_fma/add/mul_f32 op_sel) miscompiles.
+# - ROCm wheels go through pip, not uv: uv rejects rocm-sdk-core's console script
+#   named "amdclang++" ("Invalid entry point name").
+# - torch comes from download.pytorch.org with --no-deps: its metadata requires
+#   rocm[device-all,libraries]. The METADATA pin is rewritten to our device extras so
+#   `pip check` stays clean. Only the gfx942/gfx950 AOTriton (SDPA) images are kept.
+# - AITER is the prebuilt release wheel (gfx942+gfx950 modules; built for ROCm 10.1
+#   against torch < 2.13), not a source build (~1 h). Against torch 2.16 its modules miss
+#   exactly one symbol, the pre-2.13 c10_cuda_check_implementation overload;
+#   rocm/aiter_torch_compat.cpp defines it and patchelf adds it to the modules that
+#   need it.
+#   aiter/jit is world-writable so a non-root container user can JIT modules that were
+#   not prebuilt; otherwise AITER copies its whole jit/ dir (GBs) into ~/.aiter on first
+#   import.
+# - FlyDSL stays at AITER's exact pin: AITER ships FlyDSL kernels precompiled by that
+#   version and runs them in FLYDSL_RUNTIME_RUN_ONLY mode, so with any other FlyDSL its
+#   MoE GEMMs fail ("no usable AOT cache"). Bump FLYDSL_VERSION together with AITER.
+# - Keep this image Apptainer-friendly: no baked-in non-root user; writable workspaces are
+#   bind-mounted at runtime. Run with the GPU device nodes and the host's render/video GIDs:
+#     docker run --device /dev/kfd --device /dev/dri \
+#       --group-add "$(getent group render | cut -d: -f3)" --group-add "$(getent group video | cut -d: -f3)" \
+#       --security-opt seccomp=unconfined --cap-add SYS_PTRACE --ipc=host \
+#       -e ROCR_VISIBLE_DEVICES=N IMAGE
+#
+# Build (BuildKit: RUN heredocs, cache and bind mounts), from the repo root on any x86
+# Docker host (no GPU needed; see tools/ci/README.md "ROCm dev image" for pushing):
+#   ROCM=1 tools/dev/docker/build.sh [--image] [--push] [--sif] [--sqsh]
+#   (tags tridao/quack-kernels-dev:YY.MM.DD-rocm), or by hand:
+#   docker buildx build --load -f tools/dev/docker/Dockerfile.rocm -t quack-kernels-dev:rocm .
+# Then on a gfx942/gfx950 host, run tools/dev/docker/rocm/smoke.sh in it (see its header).
+# Every version pin is a build arg; the ARG lines below are the single source of truth.
+
+# GPU targets, `;`-separated (AITER/PyTorch syntax). Declared before FROM so it can feed
+# the ENV below; changing it rebuilds everything.
+ARG GFX_ARCHS="gfx942;gfx950"
+
+ARG BASE_IMAGE=ubuntu:24.04
+
+# Build-time helpers, bind-mounted into the RUN steps below; never part of the image.
+FROM scratch AS helpers
+COPY --chmod=755 tools/docker/strip-elf.sh /strip-elf
+COPY --chmod=755 tools/docker/check-needed.sh /check-needed
+COPY tools/dev/docker/rocm/aiter_torch_compat.cpp /aiter_torch_compat.cpp
+
+FROM ${BASE_IMAGE} AS base
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ARG GFX_ARCHS
+
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    TZ=Etc/UTC \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_COMPILE=1 \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    UV_BREAK_SYSTEM_PACKAGES=1 \
+    ROCM_PATH=/opt/rocm \
+    ROCM_HOME=/opt/rocm \
+    HIP_PATH=/opt/rocm \
+    GPU_ARCHS=${GFX_ARCHS} \
+    PYTORCH_ROCM_ARCH=${GFX_ARCHS}
+
+# ---- System layer: apt toolchain and dev tools ------------------------------
+#
+# ARGs are declared right before the RUN that consumes them: every ARG in scope is part
+# of the cache key of all later RUNs.
+ARG DEBIAN_FRONTEND=noninteractive
+ARG PYTHON_VERSION=3.12
+
+# No ROCm apt packages: ROCm (compiler, runtime, libraries, profilers, rocgdb, amd-smi)
+# comes from pip below, with its own bundled sysdeps (libdrm, libelf, libnuma, ...).
+# nvtop shows AMD GPUs too.
+RUN <<'BASH'
+set -euo pipefail
+apt-get update
+apt-get install -y --no-install-recommends \
+        bash-completion \
+        build-essential \
+        ca-certificates \
+        ccache \
+        cmake \
+        curl \
+        fd-find \
+        file \
+        gdb \
+        git \
+        git-lfs \
+        htop \
+        jq \
+        less \
+        ltrace \
+        mosh \
+        ninja-build \
+        numactl \
+        nvtop \
+        openssh-client \
+        openssh-server \
+        patchelf \
+        pciutils \
+        pkg-config \
+        python${PYTHON_VERSION} \
+        python${PYTHON_VERSION}-dev \
+        python${PYTHON_VERSION}-venv \
+        python3-pip \
+        python-is-python3 \
+        ripgrep \
+        rsync \
+        sollya \
+        sqlite3 \
+        strace \
+        tmux \
+        tree \
+        unison \
+        unzip \
+        vim \
+        wget \
+        zip \
+        zsh
+ln -sf /usr/bin/fdfind /usr/local/bin/fd
+mkdir -p /run/sshd
+rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
+rm -rf /var/lib/apt/lists/*
+BASH
+
+# ---- ROCm + torch + Triton layer --------------------------------------------
+ARG ROCM_VERSION=10.2.0
+ARG ROCM_INDEX=https://stable.repo.amd.com/rocm/whl-next/
+ARG TORCH_VERSION=2.16.0
+ARG TRITON_ROCM_VERSION=3.9.0
+ARG UV_VERSION=0.14.0
+
+# Wheel downloads (~6 GB) persist in BuildKit cache mounts, outside the image layers.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,from=helpers,source=/strip-elf,target=/usr/local/bin/strip-elf \
+    --mount=type=bind,from=helpers,source=/check-needed,target=/usr/local/bin/check-needed <<'BASH'
+set -euo pipefail
+unset PIP_NO_CACHE_DIR                                      # let pip use the cache mount
+export PYTHONDONTWRITEBYTECODE=1 UV_LINK_MODE=copy
+rocm_mm=${ROCM_VERSION%.*}                                  # 10.2
+torch_index=https://download.pytorch.org/whl/rocm${rocm_mm}
+packages=/usr/local/lib/python${PYTHON_VERSION}/dist-packages
+IFS=';' read -ra archs <<< "$GFX_ARCHS"
+device_extras=$(printf 'device-%s,' "${archs[@]}"); device_extras=${device_extras%,}
+export DEVICE_EXTRAS=$device_extras
+python${PYTHON_VERSION} -m pip install 'setuptools<82' wheel packaging "uv==${UV_VERSION}"
+
+# ROCm SDK for our GPU targets: core (compiler, runtime, rocprofv3, rocgdb, amd-smi),
+# libraries (hipBLASLt, MIOpen, ...), devel (headers, cmake, hipcc), one kernel pack per target.
+python${PYTHON_VERSION} -m pip install --index-url "$ROCM_INDEX" \
+    "rocm[libraries,devel,${device_extras}]==${ROCM_VERSION}"
+rocm-sdk init >/dev/null
+rocm_root=$(rocm-sdk path --root)
+ln -s "$rocm_root" /opt/rocm
+
+uv pip install --system --no-deps --index-url "$torch_index" "torch==${TORCH_VERSION}+rocm${rocm_mm}"
+uv pip install --system --index-url "$torch_index" "triton-rocm==${TRITON_ROCM_VERSION}"
+uv pip install --system filelock 'typing-extensions>=4.15' sympy networkx jinja2 fsspec numpy
+python${PYTHON_VERSION} - <<'PY'
+import os, re
+from importlib.metadata import distribution
+extras = os.environ["DEVICE_EXTRAS"]
+torch = distribution("torch")
+meta, = (f.locate() for f in torch.files if f.match("*.dist-info/METADATA"))
+text, count = re.subn(r"^(Requires-Dist: rocm\[)device-all,", rf"\g<1>{extras},", meta.read_text(), flags=re.M)
+assert count == 1, f"expected one rocm[device-all,...] requirement in torch, found {count}"
+meta.write_text(text)
+PY
+
+# Size (3.3 GB), all in this layer so the space is really gone. ROCm's pip packages
+# hardlink files between _rocm_sdk_core/_libraries/_devel, so each pattern is applied to
+# all three, and strip-elf rewrites files in place to keep those links (it also falls
+# back to llvm-strip for the kpack-split libraries GNU strip breaks; see
+# tools/docker/strip-elf.sh). check-needed then fails the build if anything still links
+# a library removed here (clinfo's OpenCL ICD loader was never part of the SDK).
+# - device code for other GPUs: AOTriton images, rocSHMEM device bitcode;
+# - MIOpen's grouped-conv CK kernels and tuning/find/kernel databases (1.2 GB): torch
+#   links libMIOpen, so it stays; convolutions still work, through untuned solvers
+#   (and JIT-compiled kernels on first use);
+# - LLVM pieces only needed to build against LLVM itself: static archives, C++ headers,
+#   MLIR (libraries + tools; only MLIR's own tools/runners link them), libclang (nothing links it),
+#   clang-tidy and friends; Fortran;
+# - RPP (image processing; nothing here links it); rocgdb/rocpd builds for other Pythons;
+# - Triton's NVIDIA binaries, and its bundled copy of the HIP runtime and ld.lld: with
+#   TheRock's rocm_sdk importable, Triton always uses TheRock's libamdhip64 (and refuses
+#   to mix runtimes), and it links in-process.
+keep=(); for a in "${archs[@]}"; do keep+=(! -name "amd-$a"); done
+find "$packages"/torch/lib/aotriton.images -mindepth 1 -maxdepth 1 "${keep[@]}" -exec rm -rf {} +
+# Triton discovers backends by entry point: keep nvidia's Python, drop its ptxas/CUPTI payload.
+rm -rf "$packages"/triton/backends/nvidia/{bin,lib} "$packages"/triton/backends/amd/llvm
+rm -f "$packages"/triton/backends/amd/lib/lib{amdhip64,hsa-runtime64,amd_comgr,drm,drm_amdgpu,elf,numa,tinfo,rocprofiler-register}.so
+keep=(); for a in "${archs[@]}"; do keep+=(! -name "librocshmem_device_$a.bc"); done
+for sdk in "$packages"/_rocm_sdk_*/; do
+    llvm=${sdk}lib/llvm
+    rm -f "$llvm"/lib/*.a "$llvm"/lib/libMLIR*.so* "$llvm"/lib/libmlir_*.so* "$llvm"/lib/libclang.so*
+    rm -rf "$llvm"/bin/{flang,flang-*,bbc,fir-opt,fir-lsp-server,f18-parse-demo,tco,amdflang} \
+        "$llvm"/bin/mlir-* "$llvm"/bin/{tblgen-lsp-server,tblgen-to-irdl,llvm-omp-kernel-replay,yaml-bench} \
+        "$llvm"/bin/{clang-tidy,run-clang-tidy,clang-query,clang-apply-replacements,pp-trace,clang-doc} \
+        "$llvm"/bin/{clang-move,clang-include-fixer,clang-include-cleaner,find-all-symbols} \
+        "$llvm"/bin/{clang-reorder-fields,clang-change-namespace} \
+        "$llvm"/include/{flang,mlir,mlir-c,llvm,llvm-c,clang,clang-c,clang-tidy} \
+        "$llvm"/lib/libflang* "$sdk"bin/amdflang
+    rm -rf "$sdk"lib/librpp* "$sdk"include/rpp
+    rm -f "$sdk"lib/libMIOpenCKGroupedConv_*.so* "$sdk"bin/rocshmem_info
+    # Keep the small (63 MB) TunaNet/LGBM solver-selection models; drop the perf/find dbs
+    # and precompiled kernel dbs (500 MB).
+    rm -f "$sdk"share/miopen/db/*.db.txt "$sdk"share/miopen/db/*.fdb.txt "$sdk"share/miopen/db/*.kdb
+    find "$sdk"lib -maxdepth 1 -name 'librocshmem_device_gfx*.bc' "${keep[@]}" -delete
+    find "$sdk"lib -maxdepth 1 -name 'python3.*' ! -name "python${PYTHON_VERSION}" -exec rm -rf {} +
+    find "$sdk"bin -maxdepth 1 \( -name 'rocgdb-py*' -o -name 'rocgcore-py*' \) \
+        ! -name "*-py${PYTHON_VERSION}" -delete 2>/dev/null || true
+done
+find "$packages" -type d -name __pycache__ -prune -exec rm -rf {} +
+strip-elf -x "$packages"/_rocm_sdk_core "$packages"/_rocm_sdk_libraries "$packages"/_rocm_sdk_devel
+strip-elf "$packages"/torch "$packages"/triton
+hardlink -t -s 1MiB "$packages" >/dev/null
+check-needed --allow libOpenCL.so.1 "$packages"
+
+# Compile and link (no GPU needed) to prove the toolchain survived the cleanup.
+printf '%s\n' '#include <hip/hip_runtime.h>' \
+    '__global__ void k(float* x) { x[threadIdx.x] += 1.f; }' \
+    'int main() { float* x; (void)hipMalloc(&x, 256); k<<<1, 64>>>(x); return hipDeviceSynchronize() != hipSuccess; }' \
+    > /tmp/t.hip
+hipcc "${archs[@]/#/--offload-arch=}" -O2 /tmp/t.hip -o /tmp/t
+rm /tmp/t /tmp/t.hip
+python${PYTHON_VERSION} - <<'PY'
+import os, torch, triton
+from pathlib import Path
+assert torch.version.hip, "torch is not a ROCm build"
+archs = os.environ["GFX_ARCHS"].split(";")
+flags = torch._C._cuda_getArchFlags()
+assert all(a in flags for a in archs), flags
+images = sorted(p.name for p in (Path(torch.__file__).parent / "lib/aotriton.images").iterdir())
+assert images == sorted(f"amd-{a}" for a in archs), images
+print("torch", torch.__version__, "hip", torch.version.hip, "triton", triton.__version__)
+PY
+BASH
+
+ENV PATH=${PATH}:/opt/rocm/bin:/opt/rocm/lib/llvm/bin
+
+# ---- AITER, FlyDSL, TileLang, dev tooling -----------------------------------
+ARG AITER_VERSION=0.1.32
+# Newest ROCm line AITER publishes wheels for; its modules need only libamdhip64.so.7.
+ARG AITER_ROCM=10.1
+# Must equal AITER_VERSION's own flydsl pin (see the design notes).
+ARG FLYDSL_VERSION=0.5.5
+ARG TILELANG_VERSION=0.1.16
+# Match .pre-commit-config.yaml and CI to keep local formatting consistent.
+ARG RUFF_VERSION=0.17.6
+# From PyPI: a 2 MB static binary, where apt's clang-format pulls in 180 MB of LLVM.
+ARG CLANG_FORMAT_VERSION=23.1.8
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,from=helpers,source=/strip-elf,target=/usr/local/bin/strip-elf \
+    --mount=type=bind,from=helpers,source=/check-needed,target=/usr/local/bin/check-needed \
+    --mount=type=bind,from=helpers,source=/aiter_torch_compat.cpp,target=/tmp/aiter_torch_compat.cpp <<'BASH'
+set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1 UV_LINK_MODE=copy
+packages=/usr/local/lib/python${PYTHON_VERSION}/dist-packages
+
+uv pip install --system \
+    "clang-format==${CLANG_FORMAT_VERSION}" \
+    "flydsl==${FLYDSL_VERSION}" \
+    "ruff==${RUFF_VERSION}" \
+    "tilelang==${TILELANG_VERSION}" \
+    cloudpickle einops ipdb ipython loguru matplotlib ninja numpy pandas pre-commit psutil py-spy \
+    pybind11 pyelftools pytest pytest-benchmark pytest-timeout pytest-xdist pyyaml tabulate \
+    ty tyro
+
+# AITER release wheel (deps installed above).
+whl=amd_aiter-${AITER_VERSION}+rocm${AITER_ROCM}.manylinux.2.28-cp${PYTHON_VERSION/./}-cp${PYTHON_VERSION/./}-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+curl -fsSL -o "/tmp/$whl" "https://github.com/ROCm/aiter/releases/download/v${AITER_VERSION}/${whl//+/%2B}"
+uv pip install --system --no-deps "/tmp/$whl"
+rm "/tmp/$whl"
+# Code for GPUs we don't target, and CUDA-only DLPack add-ons (tilelang's torch-c-dlpack-ext).
+IFS=';' read -ra archs <<< "$GFX_ARCHS"
+keep=(); for a in "${archs[@]}"; do keep+=(! -name "$a"); done
+find "$packages"/aiter_meta/hsa -mindepth 1 -maxdepth 1 -name 'gfx*' "${keep[@]}" -exec rm -rf {} +
+rm -f "$packages"/aiter/jit/*gfx1250*.so "$packages"/torch_c_dlpack_ext/*-cuda.so
+# Strip before patchelf below: strip can mangle a patchelf-edited ELF.
+strip-elf "$packages"/aiter "$packages"/flydsl "$packages"/tilelang /usr/local/bin/py-spy
+
+# Shim the one torch symbol the prebuilt modules miss (see rocm/aiter_torch_compat.cpp), then
+# prove nothing else is missing: every undefined symbol must resolve somewhere.
+jit=$packages/aiter/jit
+old_check=_ZN3c104cuda29c10_cuda_check_implementationEiPKcS2_jb
+g++ -shared -fPIC -O2 -std=c++17 /tmp/aiter_torch_compat.cpp -o "$jit"/libaiter_torch_compat.so \
+    -L"$packages"/torch/lib -lc10_hip -Wl,-rpath,'$ORIGIN/../../torch/lib'
+# (grep reads files, not pipes: under pipefail, `nm | grep -q` fails when grep's early
+# exit SIGPIPEs nm, which happens on the large modules.)
+modules=(); for so in "$jit"/*.so; do [[ $so == */libaiter_torch_compat.so ]] || modules+=("$so"); done
+syms=$(mktemp -d)
+for so in "${modules[@]}"; do
+    nm -D --undefined-only "$so" | awk '{print $2}' | sed 's/@.*//' > "$syms/${so##*/}"
+    grep -qx "$old_check" "$syms/${so##*/}" || continue
+    patchelf --add-needed libaiter_torch_compat.so "$so"
+    readelf -d "$so" > "$syms/dyn"
+    grep -qE 'R(UN)?PATH' "$syms/dyn" || patchelf --set-rpath '$ORIGIN' "$so"
+done
+for so in "$packages"/torch/lib/*.so* "$packages"/_rocm_sdk_core/lib/*.so* "$packages"/_rocm_sdk_libraries/lib/*.so* \
+          "${modules[@]}" /lib/x86_64-linux-gnu/lib{c,m,stdc++,gcc_s}.so* /lib64/ld-linux-x86-64.so.2 \
+          /usr/lib/x86_64-linux-gnu/libpython${PYTHON_VERSION}.so*; do
+    [[ -f $so ]] && nm -D --defined-only "$so" 2>/dev/null | awk '{print $3}' || true
+done | sed 's/@.*//' | sort -u > "$syms/defined"
+# Without the shim, the old overload must be the only unresolved symbol...
+missing=$(for so in "${modules[@]}"; do cat "$syms/${so##*/}"; done |
+    grep -vE '^(_?Py|__gmon_start__|_ITM_|__cxa_finalize)' | sort -u | comm -23 - "$syms/defined" | grep -vx "$old_check" || true)
+if [[ -n $missing ]]; then echo "aiter modules miss symbols:" >&2; c++filt <<< "$missing" >&2; exit 1; fi
+# ...and every module that references it must now load the shim.
+for so in "${modules[@]}"; do
+    grep -qx "$old_check" "$syms/${so##*/}" || continue
+    readelf -d "$so" > "$syms/dyn"
+    grep -q 'NEEDED.*\[libaiter_torch_compat.so\]' "$syms/dyn" || { echo "shim not linked into $so" >&2; exit 1; }
+done
+rm -rf "$syms"
+chmod -R a+rwX "$packages"/aiter/jit
+# Also enforces FLYDSL_VERSION == AITER's flydsl pin.
+python${PYTHON_VERSION} -m pip check
+
+find "$packages" -type d -name __pycache__ -prune -exec rm -rf {} +
+# Only within this layer's packages: linking to a lower-layer file would copy it up.
+hardlink -t -s 1MiB "$packages"/z3 "$packages"/aiter "$packages"/aiter_meta >/dev/null
+check-needed --allow libOpenCL.so.1 "$packages" /usr/local/bin
+
+# Bake bytecode for the imports nearly every session starts with (no GPU needed).
+PYTHONDONTWRITEBYTECODE= python${PYTHON_VERSION} -c 'import torch, numpy, triton, pytest'
+BASH
+
+# Independent CLI: a version bump needn't reinstall ROCm or torch.
+ARG GH_VERSION=2.108.0
+RUN curl -fsSL -o /tmp/gh.deb \
+        "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.deb" && \
+    dpkg -i /tmp/gh.deb && rm /tmp/gh.deb
+
+RUN mkdir -p /workspace && chmod 0777 /workspace
+
+WORKDIR /workspace
+
+CMD ["/bin/bash"]

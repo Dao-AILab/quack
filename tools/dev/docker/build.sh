@@ -22,6 +22,8 @@
 # DATE (YY.MM.DD) defaults to today; override it when the image was built or
 # pushed on an earlier day.
 # Set ARCH=arm64 to target linux/arm64 and publish a separate -arm64 tag.
+# Set ROCM=1 to build the AMD ROCm image (Dockerfile.rocm, gfx942 + gfx950) instead,
+# published as a separate -rocm tag (amd64 only).
 set -e
 
 ARCH=${ARCH:-amd64}
@@ -30,6 +32,12 @@ case "$ARCH" in
     arm64) arch_suffix=-arm64 ;;
     *) echo "Unsupported ARCH: $ARCH" >&2; exit 1 ;;
 esac
+DOCKERFILE=Dockerfile
+if [ "${ROCM:-0}" = 1 ]; then
+    [ "$ARCH" = amd64 ] || { echo "ROCM=1 supports ARCH=amd64 only" >&2; exit 1; }
+    DOCKERFILE=Dockerfile.rocm
+    arch_suffix=-rocm
+fi
 DATE="${DATE:-$(date +%y.%m.%d)}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null)"; then
@@ -65,7 +73,7 @@ fi
 
 if [ "$DO_IMAGE" = 1 ]; then
     echo "=== Building $IMAGE ==="
-    docker buildx build --load --platform "linux/$ARCH" -f "$SCRIPT_DIR/Dockerfile" -t "$IMAGE" "$REPO_ROOT"
+    docker buildx build --load --platform "linux/$ARCH" -f "$SCRIPT_DIR/$DOCKERFILE" -t "$IMAGE" "$REPO_ROOT"
     echo "Done: $IMAGE"
 fi
 
@@ -76,11 +84,20 @@ if [ "$DO_PUSH" = 1 ]; then
     fi
     # Push OCI zstd-compressed layers via BuildKit (regular `docker push`
     # always re-pushes gzip). Reuses BuildKit's cache when --image ran first.
+    # A plain dockerd's built-in builder (`docker` driver, classic image store)
+    # ignores the compression options and pushes gzip anyway, still exiting 0;
+    # use a docker-container builder there (BUILDX_BUILDER, see tools/ci/README.md).
+    if docker buildx inspect | grep -qE '^Driver: +docker$' &&
+        ! docker info -f '{{json .DriverStatus}}' | grep -q containerd.snapshotter; then
+        echo "WARNING: builder '$(docker buildx inspect | sed -n 's/^Name: *//p' | head -1)' uses the" \
+            "docker driver without the containerd image store: layers will be pushed as" \
+            "gzip, not zstd. Set BUILDX_BUILDER to a docker-container builder." >&2
+    fi
     echo "=== Pushing $IMAGE (OCI zstd level $ZSTD_LEVEL) ==="
     docker buildx build \
         --platform "linux/$ARCH" \
         --output "type=image,name=${IMAGE},push=true,oci-mediatypes=true,compression=zstd,compression-level=${ZSTD_LEVEL},force-compression=true" \
-        -f "$SCRIPT_DIR/Dockerfile" \
+        -f "$SCRIPT_DIR/$DOCKERFILE" \
         "$REPO_ROOT"
 fi
 
