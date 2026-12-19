@@ -454,6 +454,7 @@ def _fit_bwd_smem(
     is_layernorm: bool,
     capacity: Optional[int],
     tma_aligned: bool = True,
+    stages: int = 2,
 ) -> RmsNormBwdConfig:
     """Fit ``(cluster_n, smem_stages)`` under ``capacity`` while keeping derived flags in sync.
 
@@ -472,7 +473,6 @@ def _fit_bwd_smem(
     if capacity is None:
         capacity = _max_dynamic_smem_bytes(arch_major)
     cn = min(cluster_n, max_cluster)
-    stages = 2
     cfg = make_cfg(cn, stages)
     if capacity > 0:
         layout = dict(
@@ -592,6 +592,8 @@ def _select_sm90_plus_bwd_config(
       - ``row_bytes >= 48 KB`` (bf16 32K, fp32 16K, mixed 32K): 8-CTA clusters
         (step back to 4 only when ``T_hint <= 1024`` and ``row_bytes <= 64 KB``
         so small batches keep enough clusters per wave).
+      - fp32/fp32 12K-16K on SM12x with ``T_hint > 512``: 4-CTA clusters with one
+        smem stage (RTX 5090).
       - Both cap at ``max_full_gpu_cluster_size`` (4 on SM110, whose 8-CTA
         clusters only run on 8 of 20 SMs: c4 beat c8 by up to 1.8x at bf16
         32K-128K / fp32 32K-64K on Thor).
@@ -656,8 +658,19 @@ def _select_sm90_plus_bwd_config(
     max_cluster = max_cluster_size(arch_major)
     spread_cluster = max_full_gpu_cluster_size(arch_major)
 
+    # fp32 rows of 12K-16K elements on SM12x: 4-CTA clusters, single-buffered. Not for small
+    # batches (up to 4% slower) or wider rows (fused-residual LayerNorm is 1.2-1.4x slower at 24K).
+    sm12x_fp32_c4 = (
+        arch_major == 12
+        and min(dtype_width, dout_width) >= 32
+        and 48 * 1024 <= row_bytes <= 64 * 1024
+        and T_hint > 512
+    )
+
     if stage_row_bytes >= 256 * 1024:
         cluster_n = spread_cluster
+    elif sm12x_fp32_c4:
+        cluster_n = 4
     elif row_bytes >= 48 * 1024:
         cluster_n = min(4 if 0 < T_hint <= 1024 and row_bytes <= 64 * 1024 else 8, spread_cluster)
     elif row_bytes > 16 * 1024:
@@ -751,6 +764,7 @@ def _select_sm90_plus_bwd_config(
         is_layernorm,
         capacity,
         tma_aligned=tma_aligned,
+        stages=1 if sm12x_fp32_c4 else 2,
     )
 
 
