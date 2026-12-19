@@ -884,6 +884,29 @@ def test_gemm_gated_tile_configs(case):
         ).abs().max() + 1e-4
 
 
+@pytest.mark.long_running
+def test_gemm_gated_fp8_postact_tuned():
+    """Tuning a gated GEMM with an 8-bit postact skips tiles whose gated store is
+    not whole smem atoms (SM100 tile_N 16) instead of aborting on them."""
+    if get_device_capacity(torch.device("cuda"))[0] not in (10, 11):
+        pytest.skip("targets the SM100 gated store geometry")
+    postact_dtype = torch.float8_e4m3fn
+    torch.random.manual_seed(0)
+    x = torch.randn((400, 256), device="cuda", dtype=torch.bfloat16)
+    B = (torch.randn((2 * 528, 256), device="cuda", dtype=torch.bfloat16) / 16).T
+    kw = dict(activation="swiglu", out_dtype=torch.bfloat16, postact_dtype=postact_dtype)
+    out, postact = gemm_act(x, B, tuned=True, **kw)
+    out_ref, postact_ref = gemm_act(x, B, tuned=False, **kw)
+    assert postact.dtype == postact_dtype
+    torch.testing.assert_close(out, out_ref, atol=1e-2, rtol=1e-2)
+    tol = 0.125  # one e4m3 step at these magnitudes
+    torch.testing.assert_close(postact.float(), postact_ref.float(), atol=tol, rtol=tol)
+    from quack.epilogue.ops import EpiTileGeometryError
+
+    with pytest.raises(EpiTileGeometryError, match="128-bit smem atom"):
+        gemm_act(x, B, tuned=False, config=GemmConfig(tile_m=128, tile_n=16), **kw)
+
+
 @pytest.mark.parametrize(
     "activation", ["swiglu", "swiglu_oai", "swiglu_oai-tanh", "reglu", "geglu", "glu"]
 )

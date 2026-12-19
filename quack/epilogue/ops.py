@@ -903,6 +903,10 @@ class ColVecLoad(VecLoad):
 ColVec = ColVecLoad
 
 
+class EpiTileGeometryError(AssertionError):
+    """The epilogue tile does not fit this output's smem store atom."""
+
+
 def _gated_epi_tile_fn(gemm, epi_tile):
     """Halve the N dimension of the epi_tile for gated postact."""
     if isinstance(epi_tile[1], cute.Layout):
@@ -1135,6 +1139,18 @@ class TileStore(EpiOp):
         setattr(gemm, self._layout_gemm_attr(), layout)
         setattr(gemm, self._dtype_gemm_attr(), tensor.element_type)
         epi_tile = self.epi_tile_fn(gemm, gemm.epi_tile) if self.epi_tile_fn else None
+        if self.gated and gemm.arch >= 100:
+            # Same rule as the assert in blackwell_helpers.get_smem_layout_atom_ab, which
+            # setup_epi_tensor reaches for arch >= 100: the contiguous N run (as TMA sees
+            # it) must be whole 128-bit smem atoms.
+            n = epi_tile[1]
+            if isinstance(n, cute.Layout):
+                n = cute.size(cute.coalesce(cute.right_inverse(n)))
+            if n * tensor.element_type.width % 128 != 0:
+                raise EpiTileGeometryError(
+                    f"gated {self.name}: {n} x {tensor.element_type} per epilogue row is "
+                    f"not a multiple of the 128-bit smem atom (tile_n {gemm.cta_tile_shape_mnk[1]})"
+                )
         tma_atom, tma_tensor, smem_layout, epi_tile_out = setup_epi_tensor(
             gemm, tensor, epi_tile=epi_tile
         )
