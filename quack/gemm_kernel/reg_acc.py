@@ -964,7 +964,16 @@ class GemmRegAccTmaBase(GemmTmaBase):
                     k_tile_total,
                     warp_group_idx,
                 )
-                if const_expr(self.use_pdl and self.split_k > 1 and not math_needs_pdl_wait):
+                if const_expr(self._zero_acc_on_empty_tile()):
+                    if k_tile_cnt == 0:
+                        if const_expr(
+                            self.use_pdl and self.split_k > 1 and not math_needs_pdl_wait
+                        ):
+                            # Empty split-K tile skips ab_pipeline.consumer_wait;
+                            # wait on PDL before the epilogue touches gmem.
+                            cute.arch.griddepcontrol_wait()
+                        acc.fill(0.0)
+                elif const_expr(self.use_pdl and self.split_k > 1 and not math_needs_pdl_wait):
                     if k_tile_cnt == 0:
                         # Empty split-K tile skips ab_pipeline.consumer_wait;
                         # wait on PDL before the epilogue touches gmem.

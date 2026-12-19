@@ -247,6 +247,9 @@ class GemmSm90(GemmRegAccTmaBase):
                 copy_block = self.canonical_a_load(tiled_mma, sA, tidx, tCrA)
         return acc, (tCrA, tCrB, acc_slow, mma_fn, copy_block, promote_fn)
 
+    def _zero_acc_on_empty_tile(self):
+        return self.varlen_k or self.split_k > 1 or self._k_zero
+
     @cute.jit
     def _mma_tile(
         self,
@@ -295,9 +298,6 @@ class GemmSm90(GemmRegAccTmaBase):
                 # the epilogue reads acc (mirrors fp8_slow_accum)
                 if k_tile_cnt > 0:
                     acc.store(acc_slow.load())
-        if const_expr(self.varlen_k or self.split_k > 1 or self._k_zero):
-            if k_tile_cnt == 0:
-                acc.fill(0.0)
         iket.range_pop()
         return ab_read_state
 
