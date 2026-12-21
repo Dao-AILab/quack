@@ -15,6 +15,7 @@ from quack.epilogue.ops import (
     ColVecLoad,
     ColVecReduce,
     ColVecReduceExclude,
+    DStore,
     OnlineLSEReduce,
     RowVecReduce,
     Scalar,
@@ -22,7 +23,7 @@ from quack.epilogue.ops import (
     TileLoad,
     TileStore,
 )
-from quack.epilogue.frontend import gemm_epilogue, pack, unpack
+from quack.epilogue.frontend import F2, gemm_epilogue, pack, unpack
 from quack.gemm_config import GemmConfig, cta_tile_shape_m
 import math
 import torch
@@ -51,7 +52,7 @@ from quack.epilogue.rotary import (
     rotary_cos_sin_load,
     xpos_posfreq_epi,
 )
-from quack.activation import dswiglu_oai_tanh, swiglu
+from quack.activation import dswiglu, dswiglu_oai_tanh, swiglu
 from quack.epilogue.library import (
     amax_epi,
     dgelu_dbias_mod,
@@ -641,7 +642,7 @@ def test_epi_mod_identity_is_its_content():
 
     assert _cache_add_mod.semantic_digest != _cache_max_mod.semantic_digest
     # trailing (): arg_forms; trailing False: add_to_output
-    mint_key = ((), 10, False, False, (), RoundingMode.RN, (), False)
+    mint_key = ((), 10, False, (), RoundingMode.RN, (), False)
     copy = cloudpickle.loads(cloudpickle.dumps(_cache_add_mod))
     assert copy is not _cache_add_mod and copy.semantic_digest == _cache_add_mod.semantic_digest
     # equal by content, so the in-memory jit cache (keyed by the arguments)
@@ -893,7 +894,7 @@ def test_library_mods_ship_to_a_fresh_process(tmp_path):
     epi_mods["gated_quant_mod"] = library.gated_quant_mod("geglu")
     transforms = [_lce_dx_scale, _lce_dw_scale, dropout_a(0.3), W4_FORMATS["qtip2s"]]
 
-    mint_key = ((), 10, False, False, (), RoundingMode.RN, (), False)
+    mint_key = ((), 10, False, (), RoundingMode.RN, (), False)
     digests = [mod.semantic_digest for mod in (*epi_mods.values(), *transforms)]
     shipped = tmp_path / "shipped.pkl"
     # exactly how the pool serializes a compile request's arguments
@@ -1063,7 +1064,7 @@ def test_epi_mod_dact():
         W.mT,
         out={"D": dx, "postact": postact},
         config=_tile(tile_m=128, tile_n=256, cluster_m=_CLUSTER_M),
-        c=preact,
+        preact=preact,
     )
 
     x = preact.float()
@@ -1081,7 +1082,7 @@ def test_epi_mod_dact():
         W.mT,
         out={"D": dx2, "mAuxOut": postact2},
         config=_tile(tile_m=128, tile_n=256, cluster_m=_CLUSTER_M),
-        c=preact,
+        preact=preact,
     )
     _rel_check(dx, dx2.float(), "dx vs handwritten", tol=1e-3)
     _rel_check(postact, postact2.float(), "postact vs handwritten", tol=1e-3)
@@ -1112,7 +1113,7 @@ def test_epi_mod_dgelu_dbias(m):
         out={"D": dx, "postact": postact},
         config=_tile(tile_m=tile_M, tile_n=tile_N, cluster_m=cluster_M),
         dbias=dbias,
-        c=preact,
+        preact=preact,
     )
 
     x = preact.float()
@@ -1249,7 +1250,7 @@ def test_epi_mod_gated_full_width_output(cluster_M):
 
     # Reverse the eager test's output order to catch stores grouped by width.
     @gemm_epilogue(
-        outputs=(TileStore("preact", paired=True), TileStore("postact")), mode="acc_pair"
+        outputs=(TileStore("preact"), TileStore("postact", elems_per_acc=0.5)), mode="acc_pair"
     )
     def swiglu_preact_mod(acc):
         gate, up = unpack(acc)
@@ -1313,7 +1314,7 @@ def test_epi_mod_dgated():
         W.mT,
         out={"D": out_mod, "postact": postact},
         config=_tile(tile_m=128, tile_n=256),
-        c=preact,
+        preact=preact,
     )
 
     dout = torch.einsum("lmk,lnk->lmn", dout_in.float(), W.float())
@@ -1330,7 +1331,7 @@ def test_epi_mod_dgated():
         W.mT,
         out={"D": out_hand, "mAuxOut": postact_hand},
         config=_tile(tile_m=128, tile_n=256),
-        c=preact,
+        preact=preact,
     )
     _rel_check(out_mod.float(), out_hand.float(), "D vs handwritten", tol=1e-3)
     _rel_check(postact, postact_hand.float(), "postact vs handwritten", tol=1e-3)
@@ -1359,7 +1360,7 @@ def test_epi_mod_dgated_norm_reduce(tile_N):
         config=_tile(tile_m=tile_M, tile_n=tile_N),
         rstd=rstd,
         dsum=dsum,
-        c=preact,
+        preact=preact,
     )
 
     dout = torch.einsum("lmk,lnk->lmn", dout_in.float(), W.float())
@@ -1384,7 +1385,7 @@ def test_epi_mod_dgated_norm_reduce(tile_N):
         config=_tile(tile_m=tile_M, tile_n=tile_N),
         mColVecBroadcast=rstd,
         mColVecReduce=dsum_hand,
-        c=preact,
+        preact=preact,
     )
     _rel_check(out_mod.float(), out_hand.float(), "D vs handwritten", tol=1e-3)
     _rel_check(postact, postact_hand.float(), "postact vs handwritten", tol=1e-3)
@@ -1462,7 +1463,7 @@ def test_epi_mod_dgated_moe(tile_N, activation):
         dscore=dscore,
         dbias_g=dbias_g,
         dbias_u=dbias_u,
-        c=preact,
+        preact=preact,
     )
 
     dout = torch.einsum("lmk,lnk->lmn", dout_in.float(), W.float())
@@ -1505,7 +1506,7 @@ def test_epi_mod_dswiglu_dpreact():
         out={"D": out_mod, "postact": postact},
         config=_tile(tile_m=tile_M, tile_n=tile_N),
         dsum=dsum,
-        c=preact,
+        preact=preact,
     )
 
     dout = torch.einsum("lmk,lnk->lmn", dout_in.float(), W.float())
@@ -1743,7 +1744,7 @@ class RopeOp(TileLoad):
 @gemm_epilogue(
     ops={"rope": RopeOp("rope")},
     reduces={"rowsum": ColVecReduce("rowsum")},
-    paired=("acc",),
+    mode="acc_pair",
 )
 def rope_rowsum_epi(acc, rope, alpha):
     """The composition ask: rope(acc) * alpha, then row sum — an apply-port op
@@ -3279,12 +3280,13 @@ def test_epi_mod_rms_bwd_apply(last):
     dw = torch.empty((l, m_tiles, n), device=device, dtype=torch.float32)
     mod = rms_bwd_apply_last_epi if last else rms_bwd_apply_epi
     epi_args = dict(y=y, w=w, corr=corr, dw=dw)
+    if not last:
+        epi_args["c"] = c
     mod(
         dgu,
         Wt.mT,
         out={"D": D},
         config=_tile(tile_m=tile_M, tile_n=tile_N),
-        c=None if last else c,
         **epi_args,
     )
 
@@ -3462,7 +3464,7 @@ def test_epi_mod_dgated_rstd_preact(tile_N, activation):
         config=_tile(tile_m=128, tile_n=tile_N),
         rstd=rstd,
         dsum=dsum,
-        c=preact,
+        preact=preact,
     )
 
     ds = torch.einsum("lmk,lnk->lmn", ds_in.float(), W.float())
@@ -3630,7 +3632,7 @@ def test_epi_mod_dact_ln_stats(activation, sinks):
     if sinks == "full":
         args["dwg"] = torch.empty((m // tile_M, n), device=device, dtype=torch.float32)
     dact_ln_stats_mod(activation, sinks)(
-        A, B.mT, out={"D": D}, config=_tile(tile_m=tile_M, tile_n=tile_N), c=z, **args
+        A, B.mT, out={"D": D}, config=_tile(tile_m=tile_M, tile_n=tile_N), preact=z, **args
     )
     dp = A.float() @ B.float().mT
     zf = z.float().detach().requires_grad_()
@@ -3668,7 +3670,7 @@ def test_epi_mod_dact_dbias(activation):
     D = torch.empty((m, n), device=device, dtype=torch.bfloat16)
     dwb = torch.empty((m // tile_M, n), device=device, dtype=torch.float32)
     dact_dbias_mod(activation)(
-        A, B.mT, out={"D": D}, config=_tile(tile_m=tile_M, tile_n=tile_N), dwb=dwb, c=z
+        A, B.mT, out={"D": D}, config=_tile(tile_m=tile_M, tile_n=tile_N), dwb=dwb, preact=z
     )
     dp = A.float() @ B.float().mT
     zf = z.float().detach().requires_grad_()
@@ -3751,7 +3753,7 @@ def test_epi_mod_varlen_rowvec_sink():
         config=_tile(tile_m=tile_M, tile_n=tile_N),
         cu_seqlens_m=cu,
         dwb=dwb,
-        c=z,
+        preact=z,
     )
     dwb_seq = op.host_finalize_varlen(dwb, cu, cta_m)
     assert dwb_seq.shape == (num_seqs, n)
@@ -4228,3 +4230,154 @@ def test_epi_mod_prepass_rejects_tile_load():
     extra = torch.randn((128, 128), device=device, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="TileLoad / C inputs are not staged"):
         bad_mod(A, B, tuned=False, qk=128, extra=extra)
+
+
+@gemm_epilogue(
+    ops={"c": TileLoad("c", convert_dtype=False)},
+    outputs=(DStore(convert_dtype=False), TileStore("aux", convert_dtype=False)),
+)
+def _raw_cd_aux_epi(acc, c):
+    # Verify at trace time that c arrives in raw 16-bit (not promoted to Float32).
+    if cutlass.const_expr(isinstance(c, tuple)):
+        assert c[0].dtype.width == 16 and c[1].dtype.width == 16
+        c_f32 = F2(c[0].to(cutlass.Float32), c[1].to(cutlass.Float32))
+        d_f32 = acc + c_f32
+        dst_dt = c[0].dtype
+        return {
+            "D": (d_f32[0].to(dst_dt), d_f32[1].to(dst_dt)),
+            "aux": (c[0], c[1]),
+        }
+    assert c.dtype.width == 16
+    dst_dt = c.dtype
+    return {"D": (acc + c.to(cutlass.Float32)).to(dst_dt), "aux": c}
+
+
+@gemm_epilogue(outputs=(DStore(convert_dtype=False),))
+def _raw_c_passthrough_epi(acc, c=TileLoad(convert_dtype=False)):
+    if cutlass.const_expr(isinstance(c, tuple)):
+        assert c[0].dtype.width == 16
+    else:
+        assert c.dtype.width == 16
+    return {"D": c}
+
+
+@gemm_epilogue(
+    ops={"preact": TileLoad("preact", elems_per_acc=2, convert_dtype=False)},
+    outputs=(
+        DStore(elems_per_acc=2, convert_dtype=False),
+        TileStore("postact", convert_dtype=False),
+    ),
+)
+def _raw_dswiglu_packed_epi(acc, preact):
+    x, y = unpack(preact)
+    assert x.dtype.width == 16 and y.dtype.width == 16
+    dst_dt = x.dtype
+    dx, dy, out = dswiglu(x.to(cutlass.Float32), y.to(cutlass.Float32), acc)
+    return {"D": pack(dx.to(dst_dt), dy.to(dst_dt)), "postact": out.to(dst_dt)}
+
+
+@gemm_epilogue(outputs=(TileStore("pair_out", elems_per_acc=2),))
+def _aux_double_elem_only_epi(acc):
+    """Asymmetric elems_per_acc=2: 1x D plus 2-elem-per-acc aux TileStore with no packed input."""
+    return {"D": acc, "pair_out": pack(acc + 1.0, acc - 1.0)}
+
+
+@gemm_epilogue(ops={"preact": TileLoad("preact", elems_per_acc=2)})
+def _in_double_elem_only_epi(acc, preact):
+    """Asymmetric elems_per_acc=2: 2-elem-per-acc TileLoad with ordinary 1x D."""
+    x, y = unpack(preact)
+    return {"D": acc + x * y}
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_epi_mod_convert_dtype_false_element(dtype):
+    """TileLoad/TileStore/DStore with convert_dtype=False pass raw 16-bit lanes."""
+    device = "cuda"
+    torch.random.manual_seed(42)
+    m, n, k = 256, 256, 128
+    A = torch.randn((m, k), device=device, dtype=dtype) / math.sqrt(k)
+    B = torch.randn((n, k), device=device, dtype=dtype) / math.sqrt(k)
+    C = torch.randn((m, n), device=device, dtype=dtype)
+    res = _raw_cd_aux_epi(A, B.mT, c=C, tuned=False)
+    ref = (A.float() @ B.float().T + C.float()).to(dtype)
+    torch.testing.assert_close(res["D"], ref, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(res["aux"], C, atol=0, rtol=0)
+
+    # Zero-conversion 16-bit passthrough via default marker c=TileLoad(convert_dtype=False)
+    res_pass = _raw_c_passthrough_epi(A, B.mT, c=C, tuned=False)
+    torch.testing.assert_close(res_pass["D"], C, atol=0, rtol=0)
+
+
+def test_epi_mod_convert_dtype_false_packed_cd():
+    """elems_per_acc=2 with convert_dtype=False on preact, D, and postact."""
+    device = "cuda"
+    torch.random.manual_seed(43)
+    m, n, k = 256, 256, 128
+    A = torch.randn((m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
+    B = torch.randn((n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
+    preact = torch.randn((m, 2 * n), device=device, dtype=torch.bfloat16)
+    D = torch.empty_like(preact)
+    postact = torch.empty((m, n), device=device, dtype=torch.bfloat16)
+    _raw_dswiglu_packed_epi(A, B.mT, preact=preact, out={"D": D, "postact": postact}, tuned=False)
+    dout = A.float() @ B.float().T
+    x, y = preact.float()[..., 0::2], preact.float()[..., 1::2]
+    dx_ref, dy_ref, out_ref = _dswiglu_torch_ref(x, y, dout)
+    _rel_check(D[..., 0::2], dx_ref, "raw packed dx")
+    _rel_check(D[..., 1::2], dy_ref, "raw packed dy")
+    _rel_check(postact, out_ref, "raw packed postact")
+    with pytest.raises(TypeError, match="unexpected epilogue operand"):
+        _raw_dswiglu_packed_epi(A, B.mT, c=preact, out={"D": D, "postact": postact}, tuned=False)
+
+
+def test_epi_mod_asymmetric_elems_per_acc_2():
+    """elems_per_acc=2 works independently on TileStore and TileLoad without packing D."""
+    device = "cuda"
+    torch.random.manual_seed(44)
+    m, n, k = 256, 256, 128
+    A = torch.randn((m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
+    B = torch.randn((n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
+    acc_ref = A.float() @ B.float().T
+
+    res_out = _aux_double_elem_only_epi(A, B.mT, tuned=False)
+    assert res_out["D"].shape == (m, n)
+    assert res_out["pair_out"].shape == (m, 2 * n)
+    _rel_check(res_out["D"], acc_ref, "1x D")
+    _rel_check(res_out["pair_out"][..., 0::2], acc_ref + 1.0, "2x aux even")
+    _rel_check(res_out["pair_out"][..., 1::2], acc_ref - 1.0, "2x aux odd")
+
+    preact = torch.randn((m, 2 * n), device=device, dtype=torch.bfloat16)
+    res_in = _in_double_elem_only_epi(A, B.mT, preact=preact, tuned=False)
+    assert res_in["D"].shape == (m, n)
+    in_ref = acc_ref + preact.float()[..., 0::2] * preact.float()[..., 1::2]
+    _rel_check(res_in["D"], in_ref, "1x D from 2x TileLoad")
+
+
+def test_epi_mod_convert_dtype_validation():
+    """Invalid DStore / convert_dtype / elems_per_acc / c op combinations must fail."""
+    from quack.epilogue.ops import DStore, RowVecLoad
+    from quack.epilogue.quantize_out import BlockScaleFactorStore
+
+    with pytest.raises(ValueError, match="duplicate DStore"):
+        gemm_epilogue(outputs=(DStore(), DStore(convert_dtype=False)))(lambda acc: {"D": acc})
+    with pytest.raises(ValueError, match="convert_dtype=False is incompatible with quant"):
+        TileStore("aux", convert_dtype=False, quant=BlockScaleFactorStore("aux_sf", output="aux"))
+    with pytest.raises(ValueError, match="elems_per_acc=2 is incompatible with quant"):
+        TileStore("aux", elems_per_acc=2, quant=BlockScaleFactorStore("aux_sf", output="aux"))
+    with pytest.raises(ValueError, match="DStore\\(convert_dtype=False\\) is incompatible"):
+        gemm_epilogue(
+            outputs=(DStore(convert_dtype=False),),
+            extra_ops=(BlockScaleFactorStore("d_sf", output="D"),),
+        )(lambda acc: {"D": acc})
+    with pytest.raises(ValueError, match="DStore\\(elems_per_acc=2\\) is incompatible"):
+        gemm_epilogue(
+            outputs=(DStore(elems_per_acc=2),),
+            extra_ops=(BlockScaleFactorStore("d_sf", output="D"),),
+        )(lambda acc: {"D": acc})
+    with pytest.raises(ValueError, match="elems_per_acc=0.5 requires mode='acc_pair'"):
+        gemm_epilogue(outputs=(TileStore("aux", elems_per_acc=0.5),))(
+            lambda acc: {"D": acc, "aux": acc}
+        )
+    with pytest.raises(ValueError, match=r"DStore\(elems_per_acc=2\) requires mode='element'"):
+        gemm_epilogue(outputs=(DStore(elems_per_acc=2),), mode="acc_pair")(lambda acc: {"D": acc})
+    with pytest.raises(ValueError, match="op for 'c' must be a TileLoad"):
+        gemm_epilogue(ops={"c": RowVecLoad("c")})(lambda acc, c: {"D": acc + c})

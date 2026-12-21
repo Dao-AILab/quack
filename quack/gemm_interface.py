@@ -449,8 +449,7 @@ def gemm(
                     a,
                     b,
                     out,
-                    c,
-                    {**operands, bias_name: bias},
+                    {**operands, "c": c, bias_name: bias},
                     cu_seqlens_m,
                     cu_seqlens_k,
                     isinstance(A, BlockScaledOperand),
@@ -508,9 +507,10 @@ def gemm(
                 raise NotImplementedError("K=0 GEMM does not support stochastic rounding")
             if n_out is not None and n_out != n_full:
                 if n == n_full:
+                    operands["c"] = c
                     operands["bias"] = bias
-                    c = pad_packed_inputs(linear, a.shape[-2], n_out, n_full, c, operands)
-                    bias = operands["bias"]
+                    pad_packed_inputs(linear, a.shape[-2], n_out, n_full, operands)
+                    c, bias = operands["c"], operands["bias"]
                 else:
                     c = c[..., :n] if c is not None else None
                     bias = bias[..., :n] if bias is not None else None
@@ -974,8 +974,7 @@ def gemm_act(
                 a,
                 b,
                 _values(preact_out),
-                C,
-                {**operands, "mAuxOut": _values(postact_out)},
+                {**operands, "c": C, "mAuxOut": _values(postact_out)},
                 cu_seqlens_m,
                 cu_seqlens_k,
                 isinstance(A, BlockScaledOperand),
@@ -1175,11 +1174,12 @@ def gemm_dact(
             results.append(torch.zeros(colvec_shape, dtype=torch.float32, device=a.device))
         return tuple(results)
     mod = (dgated_mod if is_dgated else dact_mod)(activation, has_reduce=colvec_reduce)
-    operands = {} if colvec_scale is None else {"mColVecBroadcast": colvec_scale}
+    operands = {"preact": PreAct}
+    if colvec_scale is not None:
+        operands["mColVecBroadcast"] = colvec_scale
     res = mod(
         A,
         B,
-        c=PreAct,
         out={"D": dx_out, "mAuxOut": postact_out},
         config=config,
         tuned=tuned,
@@ -1415,8 +1415,7 @@ class _SymmetricGemmMod(GemmMod):
                 A,
                 B,
                 D,
-                C,
-                None if plan.epi_static is not None else {"alpha": alpha, "beta": beta},
+                None if plan.epi_static is not None else {"c": C, "alpha": alpha, "beta": beta},
                 tile_count_semaphore=torch.zeros(1, dtype=torch.int32, device=A.device)
                 if plan.scheduler_uses_semaphore
                 else None,
@@ -1427,7 +1426,7 @@ class _SymmetricGemmMod(GemmMod):
             return {"D": D}
 
         shape = _gemm_out_shape(A, B, cu_seqlens_k=cu_seqlens_k)
-        D = alloc_outputs(self, shape, A, C, out, True, out_dtype, ())["D"]
+        D = alloc_outputs(self, shape, A, out, True, out_dtype, ())["D"]
         plan = _gemm_symmetric_execute(
             A,
             B,

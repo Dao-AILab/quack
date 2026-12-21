@@ -75,7 +75,7 @@ def active_row_sfd_reqs(epi_ops, epilogue_args):
         min_vals, mult = vec, 1
         if op.quant_output != "D":
             store = next(o for o in epi_ops if o.is_tile_store() and o.name == op.quant_output)
-            mult = 2 if store.gated else 1
+            mult = 2 if store.elems_per_acc == 0.5 else 1
             aux_width = getattr(epilogue_args, op.quant_output).element_type.width
             min_vals = max(vec, 128 // aux_width)
         vec_acc = max(vec_acc, vec * mult)
@@ -270,9 +270,9 @@ class BlockScaleFactorStore(EpiOp):
             store = next(
                 op for op in gemm._epi_ops if op.is_tile_store() and op.name == self.quant_output
             )
-            acc_mult = 2 if store.gated else 1
-            assert not getattr(gemm, "_epi_mod_packed_cd", False), (
-                "aux quantization does not support packed_cd mods"
+            acc_mult = 2 if store.elems_per_acc == 0.5 else 1
+            assert store.elems_per_acc != 2, (
+                "aux quantization does not support elems_per_acc=2 outputs"
             )
         # Both directions and aux-output (postact) quantization run on the
         # SM100 tmem epilogue and the SM90-style register epilogue (SM120

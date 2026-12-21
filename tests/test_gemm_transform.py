@@ -49,7 +49,6 @@ def _run_gemm(A, B, D, tile_mnk, cluster_mnk, pingpong, mma_is_rs, transform_a=N
         A_arg,
         B,
         D,
-        None,
         epi_values={},
         tile_M=tile_mnk[0],
         tile_N=tile_mnk[1],
@@ -59,7 +58,7 @@ def _run_gemm(A, B, D, tile_mnk, cluster_mnk, pingpong, mma_is_rs, transform_a=N
         pingpong=pingpong,
         transform_a=transform_a,
     )
-    run_gemm_epi_plan(plan, A_arg, B, D, None, {})
+    run_gemm_epi_plan(plan, A_arg, B, D, {})
 
 
 def _run_gemm_rs(A, B, D, tile_mnk, cluster_mnk, pingpong):
@@ -84,8 +83,8 @@ def _run_gemm_rs(A, B, D, tile_mnk, cluster_mnk, pingpong):
     gemm_obj = GemmDefaultSm90(
         cutlass.Float32, a_dtype, tile_mnk, cluster_mnk, pingpong=pingpong, mma_is_rs=True
     )
-    compiled = cute.compile(gemm_obj, mA, mB, mD, None, epi_args, scheduler_args, None, stream)
-    compiled(mA, mB, mD, None, epi_args, scheduler_args, None, stream)
+    compiled = cute.compile(gemm_obj, mA, mB, mD, epi_args, scheduler_args, None, stream)
+    compiled(mA, mB, mD, epi_args, scheduler_args, None, stream)
 
 
 def _check_rs_vs_ss(m, n, k, tile_mnk, cluster_mnk, pingpong, a_major, dtype):
@@ -479,7 +478,6 @@ def test_a_transform_colvec_ktile_via_host_plan():
             a_arg,
             B,
             torch.empty(m, n, device="cuda", dtype=torch.bfloat16),
-            None,
             epi_values={},
             tile_M=128,
             tile_N=128,
@@ -489,9 +487,9 @@ def test_a_transform_colvec_ktile_via_host_plan():
         )
 
     D_t = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
-    run_gemm_epi_plan(make_plan(bundle, _colvec_ktile_scale_a), bundle, B, D_t, None, {})
+    run_gemm_epi_plan(make_plan(bundle, _colvec_ktile_scale_a), bundle, B, D_t, {})
     D_ref = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
-    run_gemm_epi_plan(make_plan(A_pre, None), A_pre.contiguous(), B, D_ref, None, {})
+    run_gemm_epi_plan(make_plan(A_pre, None), A_pre.contiguous(), B, D_ref, {})
     torch.cuda.synchronize()
     assert torch.equal(D_t, D_ref)
 
@@ -537,7 +535,6 @@ def test_a_transform_via_host_plan():
             A,
             B,
             torch.empty(m, n, device="cuda", dtype=torch.bfloat16),
-            None,
             epi_values={},
             tile_M=128,
             tile_N=128,
@@ -547,9 +544,9 @@ def test_a_transform_via_host_plan():
         )
 
     D_t = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
-    run_gemm_epi_plan(make_plan(_halve_a), A, B, D_t, None, {})
+    run_gemm_epi_plan(make_plan(_halve_a), A, B, D_t, {})
     D_ref = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
-    run_gemm_epi_plan(make_plan(None), (A * 0.5).contiguous(), B, D_ref, None, {})
+    run_gemm_epi_plan(make_plan(None), (A * 0.5).contiguous(), B, D_ref, {})
     torch.cuda.synchronize()
     assert torch.equal(D_t, D_ref)
 

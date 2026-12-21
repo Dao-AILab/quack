@@ -94,7 +94,6 @@ class GemmTmaBase(GemmBase):
     def make_tma_epilogue_atoms_and_tensors(
         self,
         mD: Optional[cute.Tensor],
-        mC: Optional[cute.Tensor],
         epilogue_args,
     ):
         if const_expr(self.split_k > 1):
@@ -114,20 +113,7 @@ class GemmTmaBase(GemmBase):
                 self.epi_tile,
                 op_type="store" if not add_to_output else "add",
             )
-        tma_atom_c, tma_tensor_c = None, None
-        if const_expr(mC is not None):
-            tma_atom_c, tma_tensor_c = self._make_tma_epi_atoms_and_tensors(
-                mC,
-                self.epi_c_smem_layout_staged,
-                self.epi_tile,
-                op_type="load",
-            )
-        return (
-            tma_atom_d,
-            tma_tensor_d,
-            tma_atom_c,
-            tma_tensor_c,
-        )
+        return (tma_atom_d, tma_tensor_d)
 
     def epilog_gmem_copy_and_partition(
         self,
@@ -161,17 +147,13 @@ class GemmTmaBase(GemmBase):
             dst_tensor=dst_tensor,
         )
 
-    def _compute_epi_load_bytes(self, mC, epilogue_args):
-        nbytes = self.epi_smem_bytes(
+    def _compute_epi_load_bytes(self, epilogue_args):
+        return self.epi_smem_bytes(
             epilogue_args,
             self.cta_tile_shape_mnk,
             self.epi_tile,
             self.epi_smem_warp_shape_mnk(),
         ).c_stage
-        if const_expr(mC is not None):
-            c_smem_layout = cute.slice_(self.epi_c_smem_layout_staged, (None, None, 0))
-            nbytes += cute.size_in_bytes(self.c_dtype, c_smem_layout)
-        return nbytes
 
     def _sched_consumer_arrive_cnt(
         self, warps_per_cta: int, cluster_size: int, per_warp: bool
@@ -265,7 +247,7 @@ class GemmTmaBase(GemmBase):
         epi_tile: Tuple[int, int],
         op_type: Literal["store", "load", "add"],
     ) -> Tuple[cute.CopyAtom, cute.Tensor]:
-        """Build a descriptor for D, C or a supplemental TileStore/TileLoad."""
+        """Build a descriptor for D or a TileStore/TileLoad."""
         assert op_type in ["load", "store", "add"]
         tensor_d = self._tma_view(tensor_d, "mn")
         epi_smem_layout = cute.slice_(epi_smem_layout_staged, (None, None, 0))

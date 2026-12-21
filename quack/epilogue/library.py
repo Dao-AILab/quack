@@ -44,6 +44,7 @@ from quack.epilogue.ops import (
     ColVecLoad,
     ColVecReduce,
     ColVecSelect,
+    DStore,
     OnlineLSEReduce,
     RowVec,
     RowVecLoad,
@@ -51,6 +52,7 @@ from quack.epilogue.ops import (
     Scalar,
     ScalarReduce,
     Tile,
+    TileLoad,
     TileStore,
 )
 from quack.epilogue.head_rmsnorm import HeadRstd
@@ -98,18 +100,22 @@ relu_mod = make_act_mod(relu)
 relu_sq_mod = make_act_mod(relu_sq)
 
 
-@gemm_epilogue(outputs=("postact",))
-def dgelu_mod(acc, c):
-    """GemmDAct as a mod: c is the preact, acc is dout; D = dx, postact = act(c)."""
-    dx, out = dgelu_tanh_approx(c, acc)
+@gemm_epilogue(outputs=("postact",), ops={"preact": TileLoad("preact")})
+def dgelu_mod(acc, preact):
+    """GemmDAct as a mod: preact is the saved pre-activation, acc is dout; D = dx, postact = act(preact)."""
+    dx, out = dgelu_tanh_approx(preact, acc)
     return {"D": dx, "postact": out}
 
 
-@gemm_epilogue(outputs=("postact",), reduces={"dbias": RowVecReduce("dbias")})
-def dgelu_dbias_mod(acc, c):
+@gemm_epilogue(
+    outputs=("postact",),
+    ops={"preact": TileLoad("preact")},
+    reduces={"dbias": RowVecReduce("dbias")},
+)
+def dgelu_dbias_mod(acc, preact):
     """dgelu_mod + fused bias grad: dbias[n] = sum_m dx, the post-act-grad
     rowvec (the preact bias's gradient)."""
-    dx, out = dgelu_tanh_approx(c, acc)
+    dx, out = dgelu_tanh_approx(preact, acc)
     return {"D": dx, "postact": out, "dbias": dx}
 
 
@@ -120,11 +126,14 @@ def rms_fused(acc, weight):
     return {"D": acc * weight, "sqsum": (acc, acc), "premult": acc}
 
 
-@gemm_epilogue(outputs=("postact",), mode="packed_cd_b16x2")
-def dswiglu_mod(acc, c):
-    """GemmDGated as a mod: acc = dout (per pair), c = packed (x, y) preact.
-    Packing is declared by mode and validated against 16-bit C/D at twice GEMM-N."""
-    x, y = unpack(c)
+@gemm_epilogue(
+    ops={"preact": TileLoad("preact", elems_per_acc=2)},
+    outputs=(DStore(elems_per_acc=2), "postact"),
+)
+def dswiglu_mod(acc, preact):
+    """GemmDGated as a mod: acc = dout (per pair), preact = interleaved (x, y) preact.
+    Both preact and D carry elems_per_acc=2 (twice the contiguous extent)."""
+    x, y = unpack(preact)
     dx, dy, out = dswiglu(x, y, acc)
     return {"D": pack(dx, dy), "postact": out}
 
@@ -144,17 +153,19 @@ def make_dgated_moe_mod(dgate):
         db[1::2] = dbias_u, matching the packed (x, y) preact layout."""
 
     @gemm_epilogue(
-        outputs=("postact",),
-        ops={"score": ColVecLoad("score")},
+        outputs=(DStore(elems_per_acc=2), "postact"),
+        ops={
+            "preact": TileLoad("preact", elems_per_acc=2),
+            "score": ColVecLoad("score"),
+        },
         reduces={
             "dscore": ColVecReduce("dscore", scaled=True),
             "dbias_g": RowVecReduce("dbias_g"),
             "dbias_u": RowVecReduce("dbias_u"),
         },
-        mode="packed_cd_b16x2",
     )
-    def dgated_moe_mod(acc, c, score):
-        x, y = unpack(c)
+    def dgated_moe_mod(acc, preact, score):
+        x, y = unpack(preact)
         dx, dy, out = dgate(x, y, acc * score)
         return {
             "D": pack(dx, dy),
@@ -175,31 +186,38 @@ dswiglu_moe_mod = make_dgated_moe_mod(dswiglu)
 dswiglu_oai_moe_mod = make_dgated_moe_mod(lambda x, y, dout: dswiglu_oai(x, y, dout, limit=7.0))
 
 
-@gemm_epilogue(outputs=("postact",), reduces={"dsum": ColVecReduce("dsum")}, mode="packed_cd_b16x2")
-def dswiglu_dpreact_mod(acc, c):
+@gemm_epilogue(
+    ops={"preact": TileLoad("preact", elems_per_acc=2)},
+    outputs=(DStore(elems_per_acc=2), "postact"),
+    reduces={"dsum": ColVecReduce("dsum")},
+)
+def dswiglu_dpreact_mod(acc, preact):
     """dswiglu_mod + the rstd-correction stat on the raw preact: dsum[m] =
     sum over the full 2N preact dim of dpreact * preact (= dx*x + dy*y per
     pair — dswiglu_rstd_preact_mod's dsum without the deferred rstd). A
     two-product sum, so the scaled (val, scale) fma fold does not apply."""
-    x, y = unpack(c)
+    x, y = unpack(preact)
     dx, dy, out = dswiglu(x, y, acc)
     return {"D": pack(dx, dy), "postact": out, "dsum": dx * x + dy * y}
 
 
 @gemm_epilogue(
-    outputs=("postact",),
+    ops={
+        "preact": TileLoad("preact", elems_per_acc=2),
+        "rstd": ColVecLoad("rstd"),
+    },
+    outputs=(DStore(elems_per_acc=2), "postact"),
     reduces={"dsum": ColVecReduce("dsum", scaled=True)},
-    mode="packed_cd_b16x2",
 )
-def dswiglu_norm_mod(acc, c, rstd):
+def dswiglu_norm_mod(acc, preact, rstd):
     """Full dgated: colvec-scaled dout, reduce on unscaled dout (folded as
     fma(out, dout, acc) via the scaled reduce), scaled postact."""
-    x, y = unpack(c)
+    x, y = unpack(preact)
     dx, dy, out = dswiglu(x, y, acc * rstd)
     return {"D": pack(dx, dy), "postact": out * rstd, "dsum": (out, acc)}
 
 
-@gemm_epilogue(outputs=("postact",), mode="acc_pair")
+@gemm_epilogue(outputs=(TileStore("postact", elems_per_acc=0.5),), mode="acc_pair")
 def swiglu_mod(acc):
     """GemmGated as a mod: the accumulator pairs over adjacent N because the
     postact buffer is half of GEMM-N."""
@@ -215,6 +233,7 @@ def _make_gated_quant_mod(activation):
         outputs=(
             TileStore(
                 "postact",
+                elems_per_acc=0.5,
                 quant=BlockScaleFactorStore("postact_sf", output="postact"),
             ),
         ),
@@ -265,7 +284,7 @@ def gated_quant_mod(activation):
 swiglu_quant_mod = _GATED_QUANT_MODS["swiglu"]
 
 
-@gemm_epilogue(outputs=("postact",), mode="acc_pair")
+@gemm_epilogue(outputs=(TileStore("postact", elems_per_acc=0.5),), mode="acc_pair")
 def norm_swiglu_mod(acc, rstd, bias):
     """Gated with rowvec bias (arrives paired) + colvec (scalar), D writeback.
     Pair arithmetic is lane-wise, so the affine part runs before unpacking."""
@@ -391,10 +410,14 @@ def scaled_mm_stats_epi(acc, sa=ColVec(), sb=RowVec()):
 
 
 @gemm_epilogue(
-    outputs=("postact",),
+    outputs=(TileStore("postact", elems_per_acc=0.5),),
     reduces={
-        "sqsum": ScalarReduce("sqsum", combine="add", transform="sq", gated=True, optional=True),
-        "amax": ScalarReduce("amax", combine="max", transform="abs", gated=True, optional=True),
+        "sqsum": ScalarReduce(
+            "sqsum", combine="add", transform="sq", elems_per_acc=0.5, optional=True
+        ),
+        "amax": ScalarReduce(
+            "amax", combine="max", transform="abs", elems_per_acc=0.5, optional=True
+        ),
     },
     mode="acc_pair",
 )
@@ -407,17 +430,21 @@ def swiglu_stats_epi(acc):
 
 
 @gemm_epilogue(
-    outputs=("postact",),
+    ops={"preact": TileLoad("preact", elems_per_acc=2)},
+    outputs=(DStore(elems_per_acc=2), "postact"),
     reduces={
-        "sqsum": ScalarReduce("sqsum", combine="add", transform="sq", packed=True, optional=True),
-        "amax": ScalarReduce("amax", combine="max", transform="abs", packed=True, optional=True),
+        "sqsum": ScalarReduce(
+            "sqsum", combine="add", transform="sq", elems_per_acc=2, optional=True
+        ),
+        "amax": ScalarReduce(
+            "amax", combine="max", transform="abs", elems_per_acc=2, optional=True
+        ),
     },
-    mode="packed_cd_b16x2",
 )
-def dswiglu_stats_epi(acc, c):
+def dswiglu_stats_epi(acc, preact):
     """MLP down_proj dgrad + dSwiGLU: writes packed ``dpreact`` to D and
     recomputed ``postact``, plus optional per-tile (sqsum, amax) on ``dpreact``."""
-    x, y = unpack(c)
+    x, y = unpack(preact)
     dx, dy, out = dswiglu(x, y, acc)
     d = pack(dx, dy)
     return {"D": d, "postact": out, "sqsum": d, "amax": d}
@@ -480,7 +507,7 @@ def qknorm_epi(acc, qk, w):
 
 
 @gemm_epilogue(
-    outputs=(TileStore("preact", paired=True, optional=True),),
+    outputs=(TileStore("preact", optional=True),),
     ops={
         "cs": rotary_cos_sin_load("cs"),
         "qk": HeadRstd("qk", eps=1e-6),
@@ -657,7 +684,7 @@ def _make_linear_act_mod(activation, gated: bool, sr: bool):
             return {"D": x, "mAuxOut": act(x) if act is not None else x}
 
     return gemm_epilogue(
-        outputs=("mAuxOut",),
+        outputs=(TileStore("mAuxOut", elems_per_acc=0.5 if gated else 1),),
         mode="acc_pair" if gated else None,
         extra_ops=(_SR_OPS if sr else ()) + _D_QUANT_OPS + _AUX_QUANT_OPS,
     )(linear_act_epi)
@@ -716,7 +743,7 @@ def _make_norm_act_mod(activation, gated: bool, sr: bool):
             return {"D": x, "mAuxOut": act(x) if act is not None else x}
 
     return gemm_epilogue(
-        outputs=("mAuxOut",),
+        outputs=(TileStore("mAuxOut", elems_per_acc=0.5 if gated else 1),),
         mode="acc_pair" if gated else None,
         extra_ops=(_SR_OPS if sr else ()) + _D_QUANT_OPS + _AUX_QUANT_OPS,
     )(norm_act_epi)
@@ -725,13 +752,13 @@ def _make_norm_act_mod(activation, gated: bool, sr: bool):
 def _make_dact_mod(activation, has_reduce: bool):
     dact = dact_fn_map[activation]
 
-    def dact_epi(acc, c, mColVecBroadcast=ColVec(), alpha=Scalar(neutral=1.0)):
+    def dact_epi(acc, preact, mColVecBroadcast=ColVec(), alpha=Scalar(neutral=1.0)):
         acc = acc * alpha if alpha is not None else acc
         dout = acc * mColVecBroadcast if mColVecBroadcast is not None else acc
         if dact is None:
-            dx, out = dout, c
+            dx, out = dout, preact
         else:
-            dx, out = dact(c, dout)
+            dx, out = dact(preact, dout)
         postact = out * mColVecBroadcast if mColVecBroadcast is not None else out
         if has_reduce:
             return {"D": dx, "mAuxOut": postact, "mColVecReduce": (out, acc)}
@@ -739,6 +766,7 @@ def _make_dact_mod(activation, has_reduce: bool):
 
     return gemm_epilogue(
         outputs=("mAuxOut",),
+        ops={"preact": TileLoad("preact")},
         reduces={"mColVecReduce": ColVecReduce("mColVecReduce", scaled=True)}
         if has_reduce
         else None,
@@ -748,9 +776,9 @@ def _make_dact_mod(activation, has_reduce: bool):
 def _make_dgated_mod(activation, has_reduce: bool):
     dgate = dgate_fn_map[activation]
 
-    def dgated_epi(acc, c, mColVecBroadcast=ColVec(), alpha=Scalar(neutral=1.0)):
+    def dgated_epi(acc, preact, mColVecBroadcast=ColVec(), alpha=Scalar(neutral=1.0)):
         acc = acc * alpha if alpha is not None else acc
-        x, y = unpack(c)
+        x, y = unpack(preact)
         dout = acc * mColVecBroadcast if mColVecBroadcast is not None else acc
         dx, dy, out = dgate(x, y, dout)
         postact = out * mColVecBroadcast if mColVecBroadcast is not None else out
@@ -759,18 +787,22 @@ def _make_dgated_mod(activation, has_reduce: bool):
         return {"D": pack(dx, dy), "mAuxOut": postact}
 
     return gemm_epilogue(
-        outputs=("mAuxOut",),
+        outputs=(DStore(elems_per_acc=2), "mAuxOut"),
+        ops={"preact": TileLoad("preact", elems_per_acc=2)},
         reduces={"mColVecReduce": ColVecReduce("mColVecReduce", scaled=True)}
         if has_reduce
         else None,
-        mode="packed_cd_b16x2",
     )(dgated_epi)
 
 
 def _make_rstd_gated_mod(activation):
     gate = gate_fn_map[activation]
 
-    @gemm_epilogue(outputs=("postact",), ops={"rstd": ColVec("rstd")}, mode="acc_pair")
+    @gemm_epilogue(
+        outputs=(TileStore("postact", elems_per_acc=0.5),),
+        ops={"rstd": ColVec("rstd")},
+        mode="acc_pair",
+    )
     def rstd_gated_epi(acc, rstd):
         g, u = unpack(acc * rstd)
         return {"postact": gate(g, u)}
@@ -781,7 +813,11 @@ def _make_rstd_gated_mod(activation):
 def _make_rstd_gated_preact_mod(activation):
     gate = gate_fn_map[activation]
 
-    @gemm_epilogue(outputs=("postact",), ops={"rstd": ColVec("rstd")}, mode="acc_pair")
+    @gemm_epilogue(
+        outputs=(TileStore("postact", elems_per_acc=0.5),),
+        ops={"rstd": ColVec("rstd")},
+        mode="acc_pair",
+    )
     def rstd_gated_preact_epi(acc, rstd):
         g, u = unpack(acc)
         gs, us = unpack(acc * rstd)
@@ -794,13 +830,15 @@ def _make_dgated_rstd_preact_mod(activation):
     dgate = dgate_fn_map[activation]
 
     @gemm_epilogue(
-        outputs=("postact",),
-        ops={"rstd": ColVec("rstd")},
+        outputs=(DStore(elems_per_acc=2), "postact"),
+        ops={
+            "preact": TileLoad("preact", elems_per_acc=2),
+            "rstd": ColVec("rstd"),
+        },
         reduces={"dsum": ColVecReduce("dsum")},
-        mode="packed_cd_b16x2",
     )
-    def dgated_rstd_preact_epi(acc, c, rstd):
-        g, u = unpack(c)
+    def dgated_rstd_preact_epi(acc, preact, rstd):
+        g, u = unpack(preact)
         gs, us = g * rstd, u * rstd
         dgs, dus, s = dgate(gs, us, acc)
         return {"D": pack(dgs * rstd, dus * rstd), "postact": s, "dsum": dgs * g + dus * u}
@@ -856,7 +894,7 @@ def _make_ln_affine_act_mod(activation):
 
 def _make_dact_ln_stats_mod(activation, sinks: str):
     dact = dact_fn_map[activation]
-    ops = {"s": ColVec("s")}
+    ops = {"preact": TileLoad("preact"), "s": ColVec("s")}
     reduces = {"r1": ColVecReduce("r1", scaled=True)}
     if sinks in ("full", "dwb"):
         reduces["dwb"] = RowVecReduce("dwb")
@@ -864,17 +902,17 @@ def _make_dact_ln_stats_mod(activation, sinks: str):
         ops["t"] = ColVec("t")
         reduces["dwg"] = RowVecReduce("dwg", scaled=True)
 
-        def dact_ln_stats_epi(acc, c, s, t):
-            dz, _ = (acc, c) if dact is None else dact(c, acc)
-            return {"D": dz * s, "r1": (dz, c), "dwb": dz, "dwg": (dz, t)}
+        def dact_ln_stats_epi(acc, preact, s, t):
+            dz, _ = (acc, preact) if dact is None else dact(preact, acc)
+            return {"D": dz * s, "r1": (dz, preact), "dwb": dz, "dwg": (dz, t)}
 
     else:
 
-        def dact_ln_stats_epi(acc, c, s):
-            dz, _ = (acc, c) if dact is None else dact(c, acc)
+        def dact_ln_stats_epi(acc, preact, s):
+            dz, _ = (acc, preact) if dact is None else dact(preact, acc)
             if sinks == "dwb":
-                return {"D": dz * s, "r1": (dz, c), "dwb": dz}
-            return {"D": dz * s, "r1": (dz, c)}
+                return {"D": dz * s, "r1": (dz, preact), "dwb": dz}
+            return {"D": dz * s, "r1": (dz, preact)}
 
     return gemm_epilogue(ops=ops, reduces=reduces)(dact_ln_stats_epi)
 
@@ -904,9 +942,9 @@ def _make_ln_bwd_apply_mod(sinks: str):
 def _make_dact_dbias_mod(activation):
     dact = dact_fn_map[activation]
 
-    @gemm_epilogue(reduces={"dwb": RowVecReduce("dwb")})
-    def dact_dbias_epi(acc, c):
-        dz, _ = (acc, c) if dact is None else dact(c, acc)
+    @gemm_epilogue(ops={"preact": TileLoad("preact")}, reduces={"dwb": RowVecReduce("dwb")})
+    def dact_dbias_epi(acc, preact):
+        dz, _ = (acc, preact) if dact is None else dact(preact, acc)
         return {"D": dz, "dwb": dz}
 
     return dact_dbias_epi
@@ -1026,7 +1064,7 @@ def norm_act_mod(activation, *, gated=False, sr=False):
 
 
 def dact_mod(activation, *, has_reduce=False):
-    """gemm_dact as a mod: c is the preact, acc is dout; D = dx, aux = act(c).
+    """gemm_dact as a mod: preact is the saved pre-activation, acc is dout; D = dx, aux = act(preact).
     Scale multiplies dout (dact is linear in it) and the postact; reduce
     accumulates postact * unscaled dout, matching dgated_mod. Optional
     mColVecBroadcast compiles out via its default port marker."""
@@ -1034,7 +1072,7 @@ def dact_mod(activation, *, has_reduce=False):
 
 
 def dgated_mod(activation, *, has_reduce=False):
-    """gemm_dgated as a mod: acc = dout (per pair), c = packed (x, y) preact.
+    """gemm_dgated as a mod: acc = dout (per pair), preact = interleaved (x, y) preact.
     Reduce accumulates postact * unscaled dout; postact is scaled after.
     Optional mColVecBroadcast compiles out via its default port marker."""
     return _DGATED_MODS[(activation, bool(has_reduce))]
@@ -1057,7 +1095,7 @@ def rstd_gated_preact_mod(activation):
 def dgated_rstd_preact_mod(activation):
     """Backward of s = gate(rstd * GU) — scale BEFORE activation, the
     llama/Gemma rstd_gated_preact_mod convention (dgated_mod/dswiglu_norm_mod
-    invert s = rstd * gate(GU), scale-after). acc = ds (dout), c = packed
+    invert s = rstd * gate(GU), scale-after). acc = ds (dout), preact = packed
     UNSCALED preact GU, rstd colvec. Emits D = dGU (grad wrt the unscaled
     preact — rstd folded here so both downstream bwd GEMMs are plain), the
     exact recomputed postact s (fc2-wgrad operand), and the rstd-gradient stat
@@ -1138,7 +1176,7 @@ def ln_partial_epi(acc, c, bias, weight):
 
 
 def dact_ln_stats_mod(activation, sinks="full"):
-    """SigLIP/ViT fc2-dgrad: acc = dpostact, c = saved bf16 preact z. dz
+    """SigLIP/ViT fc2-dgrad: acc = dpostact, preact = saved bf16 preact z. dz
     through act' (dact_fn_map key); D = s*dz (the boundary's sig folded so
     fc1-dgrad AND fc1-wgrad stay plain). Boundary-bwd stats: r1 = per-row sum
     dz*z (feeds dsig with the wb-dot host correction), dwb = column-sum dz
@@ -1181,7 +1219,7 @@ ln_bwd_apply_epi = _LN_BWD_APPLY_MODS["full"]
 
 def dact_dbias_mod(activation):
     """Standard-organization fc2-dgrad (SigLIP/ViT): act' (dact_fn_map key)
-    from the saved preact c, UNSCALED dz out (the boundary's LN-bwd runs as a
+    from the saved preact, UNSCALED dz out (the boundary's LN-bwd runs as a
     separate narrow fused kernel), plus the fc1-bias grad column-sums. Contrast
     dact_ln_stats_mod (deferred org: sig-folded D + 3 boundary-stat sinks)."""
     return _DACT_DBIAS_MODS[activation]

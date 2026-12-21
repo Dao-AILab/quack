@@ -382,19 +382,28 @@ an `apply` port supplies a callable, and a `sink` consumes a named result. Use
 `apply` when the author should decide *where* to run an operation: `rope(acc) + bias`
 and `rope(acc + bias)` use the same resources but compute different results.
 
-### Loop modes
+### Loop modes and `elems_per_acc`
 
 Choose the loop mode to match the **mathematics**, not the instruction width:
 
-- `element` computes independent values. The SM100 visitor can process two independent
-  fp32 lanes as [`F2`](../quack/epilogue/math.py), so one packed instruction can do two
-  operations without reducing precision. Packing isn't always best: for a 16-bit
+- `element` computes independent accumulator elements. The SM100 visitor can process two
+  independent fp32 lanes as [`F2`](../quack/epilogue/math.py), so one packed instruction can do
+  two operations without reducing precision. Packing isn't always best: for a 16-bit
   residual, `F16Lanes` preserves the original lanes so `acc + c` can lower to `FHADD`,
   folding the conversion into the add. Scaling C by an fp32 beta needs promoted arithmetic.
 - `acc_pair` couples adjacent N columns, as in SwiGLU or RoPE. Use `unpack` and `pack`.
-  Auxiliary stores default to one value per pair; `TileStore(..., paired=True)` keeps both.
-- `packed_cd_b16x2` packs two 16-bit C/D values into each 32-bit slot, as in gated
-  activation backward. The contiguous axis of C and D carries the doubled extent.
+
+Per-op logical width relative to the GEMM accumulator is controlled independently via
+`elems_per_acc` (`0.5`, `1`, or `2`, default `1`) on `TileLoad`, `DStore`, `TileStore`, and
+`ScalarReduce`:
+
+- `elems_per_acc=0.5` (in `mode="acc_pair"`): half-width `(M, N // 2)` aux `TileStore` or
+  `ScalarReduce` taking one scalar per pair (e.g. SwiGLU `postact`).
+- `elems_per_acc=1` (default): full GEMM width `(M, N)` in both `element` and `acc_pair`.
+- `elems_per_acc=2` (in `mode="element"`): two adjacent values per accumulator element,
+  recast to a double-width TMA slot (doubled contiguous axis on `TileLoad`, `DStore`, or
+  `TileStore`, or a 2-lane `Pair` on `ScalarReduce`; currently `bf16`/`fp16`), as in gated
+  activation backward.
 
 ### Reductions and prepasses
 

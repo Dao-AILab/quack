@@ -229,7 +229,7 @@ def test_gemm_split_k_config_autotuner_surface(monkeypatch):
         out = torch.full((m, n), 42.0, dtype=torch.bfloat16, device="cuda")
         # A trace-time caller only asks for the decision. It must agree with
         # the real launch below without writing the synthetic output.
-        picked = linear._autotune_synthetic(A, B, out, None, epi_args={}, split_k=split_k)
+        picked = linear._autotune_synthetic(A, B, out, epi_args={}, split_k=split_k)
         torch.testing.assert_close(out, torch.full_like(out, 42))
         plan = linear.plan(A, B, out={"D": out}, config=cfg, split_k=split_k)
         assert picked == (plan.config, plan.gemm_plan.split_k)

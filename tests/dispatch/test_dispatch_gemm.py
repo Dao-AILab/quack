@@ -284,10 +284,10 @@ def test_linear_func_forward_backward_matches_reference():
         _check_dispatch(d, 9)
 
 
-def _dgelu_dbias(a, b, c):
-    """dx = (a @ b) * gelu'(c), gelu(c), and dbias = dx summed over M. The sum is a
+def _dgelu_dbias(a, b, preact):
+    """dx = (a @ b) * gelu'(preact), gelu(preact), and dbias = dx summed over M. The sum is a
     RowVecReduce: per-M-tile partials, the one sink geometry that ties M down."""
-    res = dgelu_dbias_mod(a, b, c=c, tuned=False)
+    res = dgelu_dbias_mod(a, b, preact=preact, tuned=False)
     return res["D"], res["postact"], res["dbias"]
 
 

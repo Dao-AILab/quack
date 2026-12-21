@@ -65,8 +65,8 @@ def output_shape(A, B, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, *, n_ov
     return (*A.shape[:-1], n)
 
 
-def pad_packed_inputs(mod, m, n_out, n_full, c, operands, *, prepare=False):
-    """Pad C and the call's N-dependent operands, also for the host K=0 epilogue."""
+def pad_packed_inputs(mod, m, n_out, n_full, operands, *, prepare=False):
+    """Pad N-dependent operands in place, also for the host K=0 epilogue."""
 
     def pad(name, value):
         # Replay rebinds pointers; never plan against a temporary padded tensor.
@@ -74,8 +74,6 @@ def pad_packed_inputs(mod, m, n_out, n_full, c, operands, *, prepare=False):
             raise ValueError(f"plan() requires {name!r} padded to n_full={n_full}")
         return torch.nn.functional.pad(value, (0, n_full - n_out))
 
-    if c is not None and c.shape[-1] == n_out:
-        c = pad("c", c)
     for name, value in operands.items():
         if not isinstance(value, torch.Tensor) or name in mod.sinks:
             continue
@@ -91,7 +89,6 @@ def pad_packed_inputs(mod, m, n_out, n_full, c, operands, *, prepare=False):
             )
         if needs_pad:
             operands[name] = pad(name, value)
-    return c
 
 
 def storage_width(n, dtype):
@@ -120,30 +117,62 @@ def output_buffer(name, buf, shape, dtype, device):
     return buf
 
 
-def alloc_outputs(mod, shape, A, C, out, store_d, out_dtype, active_outputs):
+def double_elem_ref_input(mod, operands):
+    """First active elems_per_acc=2 TileLoad tensor in operands, or None."""
+    if not operands:
+        return None
+    from quack.epilogue.ops import TileLoad
+
+    return next(
+        (
+            operands[n]
+            for n, op in mod.ops.items()
+            if isinstance(op, TileLoad) and op.elems_per_acc == 2 and operands.get(n) is not None
+        ),
+        None,
+    )
+
+
+def _alloc_double_elem(name, buf, shape, dt, device, ref_in=None):
+    if buf is None:
+        if ref_in is not None:
+            return torch.empty_like(ref_in, dtype=dt)
+        return torch.empty((*shape[:-1], 2 * shape[-1]), dtype=dt, device=device)
+    exp = (
+        (*shape[:-1], 2 * shape[-1])
+        if buf.stride(-1) == 1
+        else (*shape[:-2], 2 * shape[-2], shape[-1])
+    )
+    require_shape(name, buf, exp)
+    return buf
+
+
+def alloc_outputs(mod, shape, A, out, store_d, out_dtype, active_outputs, operands=None):
     """Bind supplied tile buffers or allocate missing ones. Sinks need a config."""
     if mod.mode == "acc_pair" and shape[-1] % 2:
         raise ValueError("acc_pair mode requires even GEMM N")
     out = dict(out) if out else {}
     dt = out_dtype if out_dtype is not None else A.dtype
     if store_d:
-        if mod.mode == "packed_cd_b16x2":
-            if C is None:
-                raise ValueError("packed_cd_b16x2 requires C; D matches its shape/dtype")
-            if out.get("D") is None:
-                out["D"] = torch.empty_like(C)
-            else:
-                require_shape("D", out["D"], C.shape)
+        if getattr(getattr(mod, "d_store_op", None), "elems_per_acc", 1) == 2:
+            ref_in = double_elem_ref_input(mod, operands)
+            d_dt = out_dtype or (ref_in.dtype if ref_in is not None else dt)
+            out["D"] = _alloc_double_elem("D", out.get("D"), shape, d_dt, A.device, ref_in=ref_in)
         else:
             out["D"] = output_buffer("D", out.get("D"), shape, dt, A.device)
     for name in active_outputs:
+        store = mod.output_ops[name]
         buf = out.get(name)
-        width = mod.output_ops[name].storage_n(shape[-1], dt if buf is None else buf.dtype)
-        aux_shape = (*shape[:-1], width)
-        if buf is None:
-            out[name] = torch.empty(aux_shape, dtype=dt, device=A.device)
+        if store.elems_per_acc == 2:
+            out[name] = _alloc_double_elem(name, buf, shape, dt, A.device)
         else:
-            require_shape(name, buf, aux_shape)
+            width = store.storage_n(shape[-1], dt if buf is None else buf.dtype)
+            aux_shape = (*shape[:-1], width)
+            out[name] = (
+                torch.empty(aux_shape, dtype=dt, device=A.device)
+                if buf is None
+                else (require_shape(name, buf, aux_shape) or buf)
+            )
     return out
 
 

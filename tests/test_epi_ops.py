@@ -2,7 +2,7 @@ import cutlass
 import cutlass.cute as cute
 import pytest
 
-from quack.epilogue.ops import ColVecReduce, EpiSmemBytes, RowVecLoad, TileLoad, TileStore
+from quack.epilogue.ops import ColVecReduce, DStore, EpiSmemBytes, RowVecLoad, TileLoad, TileStore
 from quack.layout_utils import convert_layout_zero_stride
 from quack.testing.trace import run_traced
 
@@ -68,6 +68,30 @@ def test_tile_load_smem_accounting_is_c_stage():
         )
 
     run_traced(check)
+
+
+def test_convert_dtype_config_keys_and_validation():
+    assert TileLoad("c").convert_dtype is True
+    assert TileLoad("c", convert_dtype=False).convert_dtype is False
+    assert TileLoad("c").config_key() != TileLoad("c", convert_dtype=False).config_key()
+    assert TileLoad("c").config_key() != TileLoad("c", elems_per_acc=2).config_key()
+    assert TileStore("aux").config_key() != TileStore("aux", convert_dtype=False).config_key()
+    assert TileStore("aux").config_key() != TileStore("aux", elems_per_acc=0.5).config_key()
+    assert TileStore("aux").config_key() != TileStore("aux", elems_per_acc=2).config_key()
+    assert DStore().config_key() != DStore(convert_dtype=False).config_key()
+    assert DStore().config_key() != DStore(elems_per_acc=2).config_key()
+    assert TileLoad("c", convert_dtype=False).supports_swap_ab is True
+    assert TileLoad("c", elems_per_acc=2).supports_swap_ab is False
+    assert TileStore("aux", elems_per_acc=0.5).supports_swap_ab is False
+    assert TileStore("aux", elems_per_acc=2).supports_swap_ab is False
+    with pytest.raises(ValueError, match="elems_per_acc"):
+        TileLoad("c", elems_per_acc=0.5)
+    with pytest.raises(ValueError, match="elems_per_acc"):
+        DStore(elems_per_acc=0.5)
+    with pytest.raises(ValueError, match="elems_per_acc"):
+        TileStore("aux", elems_per_acc=True)
+    with pytest.raises(ValueError, match="elems_per_acc"):
+        TileStore("aux", elems_per_acc=4)
 
 
 def test_convert_layout_zero_stride():

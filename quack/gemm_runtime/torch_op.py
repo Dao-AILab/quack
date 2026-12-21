@@ -51,7 +51,13 @@ from quack.gemm_config import (
     cta_tile_shape_m,
 )
 from quack.gemm_runtime.autotune import select_valid_config, slice_sinks
-from quack.gemm_runtime.geometry import alloc_outputs, alloc_sink, finalize_sink, output_shape
+from quack.gemm_runtime.geometry import (
+    alloc_outputs,
+    alloc_sink,
+    double_elem_ref_input,
+    finalize_sink,
+    output_shape,
+)
 from quack.gemm_runtime.host import BoundedPlanCache
 from quack.dispatch.key import MAX_POLICY_INTS, MAX_SLOTS
 from quack.dispatch.spec import policy_str
@@ -117,6 +123,10 @@ def _synthetic_tensor(shape, dtype, device, last_contig=True):
     return t if last_contig else t.mT
 
 
+def _double_elem_shape(lead, m_syn, n_syn, n_major):
+    return (*lead, 2 * n_syn) if n_major else (*lead[:-1], 2 * m_syn, n_syn)
+
+
 def _build_synthetic_operands(
     mod,
     op_specs: tuple,
@@ -154,6 +164,13 @@ def _build_synthetic_operands(
             epi_args[name] = _synthetic_tensor(shape, getattr(torch, dt_s), dev)
         elif kind == "tile":
             epi_args[name] = _synthetic_tensor((*lead, n_syn), getattr(torch, dt_s), dev, ld == -1)
+        elif kind == "packed_tile":
+            epi_args[name] = _synthetic_tensor(
+                _double_elem_shape(lead, m_syn, n_syn, ld == -1),
+                getattr(torch, dt_s),
+                dev,
+                ld == -1,
+            )
     return epi_args
 
 
@@ -365,38 +382,42 @@ def _cold_resolve_config(
             C_syn = None
             if c_dt_s and not add_to_out:
                 c_dt = getattr(torch, c_dt_s)
-                if mod.mode == "packed_cd_b16x2":
-                    c_shape = (*lead, 2 * n_b) if c_nmaj else (*lead[:-1], 2 * m_b, n_b)
-                    C_syn = _mk(c_shape, c_dt, c_nmaj)
-                else:
-                    C_syn = _mk((*lead, n_b), c_dt, c_nmaj)
+                c_shape = (
+                    _double_elem_shape(lead, m_b, n_b, c_nmaj)
+                    if getattr(mod.ops.get("c"), "elems_per_acc", 1) == 2
+                    else (*lead, n_b)
+                )
+                C_syn = _mk(c_shape, c_dt, c_nmaj)
             if d_dt_s:
-                if mod.mode == "packed_cd_b16x2":
-                    if C_syn is not None and d_nmaj == c_nmaj:
-                        D_syn = torch.empty_like(C_syn, dtype=d_dt)
-                    else:
-                        d_shape = (*lead, 2 * n_b) if d_nmaj else (*lead[:-1], 2 * m_b, n_b)
-                        D_syn = _mk(d_shape, d_dt, d_nmaj)
-                else:
-                    d_n = n_b // 2 if d_dt == torch.float4_e2m1fn_x2 else n_b
-                    D_syn = _mk((*lead, d_n), d_dt, d_nmaj)
+                d_shape = (
+                    _double_elem_shape(lead, m_b, n_b, d_nmaj)
+                    if mod.d_store_op.elems_per_acc == 2
+                    else (*lead, n_b // 2 if d_dt == torch.float4_e2m1fn_x2 else n_b)
+                )
+                D_syn = _mk(d_shape, d_dt, d_nmaj)
             else:
                 D_syn = None
             epi_args = {}
             for out_name, dtype_name, n_major in aux_specs:
                 o_dt = getattr(torch, dtype_name)
-                o_n = mod.output_ops[out_name].storage_n(n_b, o_dt)
-                epi_args[out_name] = _mk((*lead, o_n), o_dt, n_major)
+                store = mod.output_ops[out_name]
+                o_shape = (
+                    _double_elem_shape(lead, m_b, n_b, n_major)
+                    if store.elems_per_acc == 2
+                    else (*lead, store.storage_n(n_b, o_dt))
+                )
+                epi_args[out_name] = _mk(o_shape, o_dt, n_major)
 
             op_specs = ast.literal_eval(op_spec_repr) if op_spec_repr else ()
             vec_l = l_b if l_b > 0 else 1
             epi_args.update(_build_synthetic_operands(mod, op_specs, m_b, n_b, vec_l, lead, dev))
 
+            if C_syn is not None:
+                epi_args["c"] = C_syn
             cfg_win, sk_win = mod._autotune_synthetic(
                 A_syn,
                 B_syn,
                 D_syn,
-                C_syn,
                 epi_args=epi_args,
                 dynamic_scheduler=dyn_sched,
                 active_sinks=active_sink_list,
@@ -476,6 +497,8 @@ def _gemm_epi_impl(
         i += 1
 
     C = out["D"] if m["c_aliases_d"] else named.get("C")
+    for name in m.get("op_aliases_d", ()):
+        operands[name] = out["D"]
     cfg = _tuple_to_cfg(m["config"]) if m["config"] is not None else None
     t = m.get("transform")
     transform_a = None
@@ -509,10 +532,11 @@ def _gemm_epi_impl(
                 named.get("cu_seqlens_m"),
                 m_bins,
             )
+        if C is not None:
+            operands["c"] = C
         mod(
             named["A"],
             named["B"],
-            c=C,
             out=out,
             store_d=m["store_d"],
             config=cfg,
@@ -564,6 +588,9 @@ def _alloc_outs_from_meta(digest: str, ins: list[torch.Tensor], meta: str) -> li
     ins_dec = _decode_tensors(ins, m["in_views"])
     named = dict(zip(m["ins_names"], ins_dec))
     A, B, C = named["A"], named["B"], named.get("C")
+    operands = {k[4:]: v for k, v in named.items() if k.startswith("op__")}
+    if C is not None:
+        operands["c"] = C
     cu, cu_k, A_idx = named.get("cu_seqlens_m"), named.get("cu_seqlens_k"), named.get("A_idx")
     dt = getattr(torch, m["out_dtype"]) if m.get("out_dtype") else None
     t = m.get("transform")
@@ -571,7 +598,7 @@ def _alloc_outs_from_meta(digest: str, ins: list[torch.Tensor], meta: str) -> li
     if t is not None and t["owned"]:
         n_ov = _resolve(t["digest"], t["locator"], "transform").padded_n(B)
     shape = output_shape(A, B, cu, cu_k, A_idx, n_override=n_ov)
-    out = alloc_outputs(mod, shape, A, C, None, m["store_d"], dt, m["out_names"])
+    out = alloc_outputs(mod, shape, A, None, m["store_d"], dt, m["out_names"], operands=operands)
     outs = ([out["D"]] if m["store_d"] else []) + [out[name] for name in m["out_names"]]
     if m["sink_names"]:
         cfg = _tuple_to_cfg(m["config"])
@@ -611,6 +638,7 @@ def _gemm_epi_f_fake(digest, ins, float_scalars, int_scalars, meta):
 def _classify_compile_operands(mod, operands, m_i, n_i):
     """Only reconstruct operands whose full geometry follows from their port."""
     from quack.epilogue.frontend import _KIND_TO_OP, _infer_kind
+    from quack.epilogue.ops import TileLoad
 
     all_ops = {**mod.ops, **{o.name: o for o in mod.extra_ops}}
     specs = []
@@ -625,7 +653,9 @@ def _classify_compile_operands(mod, operands, m_i, n_i):
             # extent (e.g. a rotary table's width is head_dim, not N).
             if type(op) is not _KIND_TO_OP.get(op.fn_port):
                 return False, ()
-            kind = op.fn_port
+            kind = (
+                "packed_tile" if isinstance(op, TileLoad) and op.elems_per_acc == 2 else op.fn_port
+            )
         else:
             try:
                 kind = _infer_kind(name, val, m_i, n_i)
@@ -657,7 +687,7 @@ def _classify_compile_operands(mod, operands, m_i, n_i):
             ndim = 0
         # TileLoad's leading dimension is part of both the tuning key and the
         # synthetic input. A column-major residual must not tune as row-major.
-        ld = -2 if kind == "tile" and val.stride(-1) != 1 else -1
+        ld = -2 if kind in ("tile", "packed_tile") and val.stride(-1) != 1 else -1
         specs.append((name, kind, dt_s, mode_s, ndim, ld))
     return True, tuple(specs)
 
@@ -806,18 +836,25 @@ def resolve_bucketed_config(
         return _fallback()
     c_dt_s = _DTYPE_TO_STR.get(C.dtype, "") if C is not None else ""
     c_nmaj = (True if C.stride(-1) == 1 else False) if C is not None else True
+    d_double = getattr(getattr(mod, "d_store_op", None), "elems_per_acc", 1) == 2
+    ref_in = (
+        double_elem_ref_input(mod, {**operands, "c": C} if C is not None else operands)
+        if d_double
+        else None
+    )
+    ref_nmaj = (True if ref_in.stride(-1) == 1 else False) if ref_in is not None else True
     eff_out_dt = out_dtype if out_dtype is not None else A.dtype
     if store_d:
         d_dt_val = (
             out["D"].dtype
             if (out and out.get("D") is not None)
-            else (C.dtype if mod.mode == "packed_cd_b16x2" and C is not None else eff_out_dt)
+            else (ref_in.dtype if d_double and ref_in is not None else eff_out_dt)
         )
         d_dt_s = _DTYPE_TO_STR.get(d_dt_val, "")
         d_nmaj = (
             (True if out["D"].stride(-1) == 1 else False)
             if (out and out.get("D") is not None)
-            else (c_nmaj if mod.mode == "packed_cd_b16x2" and C is not None else True)
+            else (ref_nmaj if d_double and ref_in is not None else True)
         )
     else:
         d_dt_s = ""
@@ -960,11 +997,13 @@ def _gemm_epi_n_resolve(k):
     if (
         build_plan is None
         or mod.mode != "element"
+        or getattr(mod, "has_double_elems", False)
         or len(k.outs) != len(outs_order)
         or any(n not in _NATIVE_INS and not n.startswith("op__") for n in m["ins_names"])
         or m["out_views"]
         or m["mut_op_names"]
         or m["c_aliases_d"]
+        or m.get("op_aliases_d")
         or m["concat_layout"]
         or m["transform"]
         or m["add_to_output"]
@@ -1146,10 +1185,11 @@ def _gemm_epi_n_resolve(k):
                     shape = tuple(sf.size(d) for d in range(sf.ndim))
                     atom = torch.empty((32, 4, 4), dtype=fa.scale_dtype, device=dev)
                     bs_args[name] = atom.expand(shape)
+            if C_s is not None:
+                epi["c"] = C_s
             plan = build_plan(
                 A_s,
                 B_s,
-                c=C_s,
                 out=tile_outs,
                 config=cfg,
                 split_k=1,
@@ -1162,12 +1202,16 @@ def _gemm_epi_n_resolve(k):
         except ValueError:
             return BODY  # not a valid call: the body reports it, with the real tensors
     epi_keys = {**operands, **epi_outs}
+    if C is not None:
+        epi_keys["c"] = C
     slots = _gemm_launch_slots(plan)
     if slots is None:
         return BODY
     epi_slots, sched_static = slots
 
     bound = {n: op_arg("ins", ins_idx["op__" + n]) for n in operands}
+    if C is not None:
+        bound["c"] = op_arg("ins", ins_idx["C"])
     bound.update({n: op_arg("outs", j) for j, n in enumerate(outs_order) if n != "D"})
     epi_args = []
     for slot in epi_slots:
@@ -1205,7 +1249,6 @@ def _gemm_epi_n_resolve(k):
             b_b if cfg.swap_ab else a_b,
             a_b if cfg.swap_ab else b_b,
             op_arg("outs", 0) if D is not None else None,
-            op_arg("ins", ins_idx["C"]) if C is not None else None,
             tuple(epi_args),
             tuple(sched_static),
             (op_arg("ins", ins_idx["cu_seqlens_m"]), None, None) if varlen else None,
@@ -1268,8 +1311,10 @@ def _gemm_native_ports(
     if getattr(mod, "plan", None) is None:
         return None
     varlen = cu_seqlens_m is not None
-    if mod.mode != "element" or (
-        SFA is None and (A.dtype not in _GEMM_NATIVE_DTYPES or B.dtype != A.dtype)
+    if (
+        mod.mode != "element"
+        or getattr(mod, "has_double_elems", False)
+        or (SFA is None and (A.dtype not in _GEMM_NATIVE_DTYPES or B.dtype != A.dtype))
     ):
         return None
     if (A.ndim, B.ndim) not in (((2, 3),) if varlen else ((2, 2), (3, 3))):
@@ -1423,7 +1468,9 @@ def compile_call(
     caller_sink_map = {k: operands[k] for k in caller_sink_names}
     slice_caller_sinks = tuned and config is None
 
-    c_aliases_d = bool(store_d and out and out.get("D") is not None and C is out.get("D"))
+    d_buf = out.get("D") if (store_d and out) else None
+    c_aliases_d = bool(d_buf is not None and C is d_buf)
+    op_aliases_d = tuple(k for k, v in operands.items() if d_buf is not None and v is d_buf)
     # A plain call: what the launchers that bind arguments without the Python host serve.
     plain = (
         not concat_layout
@@ -1434,6 +1481,7 @@ def compile_call(
         and batch_idx_permute is None
         and not add_to_output
         and not c_aliases_d
+        and not op_aliases_d
         and not mut_op_names
         and int(rounding_mode) == int(RoundingMode.RN)
     )
@@ -1542,7 +1590,7 @@ def compile_call(
         )
 
     raw_ins_names, raw_ins = [], []
-    mut_set = set(mut_op_names) | set(caller_sink_names)
+    mut_set = set(mut_op_names) | set(caller_sink_names) | set(op_aliases_d)
     for name, t in (
         ("A", A),
         ("B", B),
@@ -1613,6 +1661,7 @@ def compile_call(
                 in_views=in_views,
                 out_views=out_views_t,
                 c_aliases_d=True if c_alias else False,
+                **({"op_aliases_d": op_aliases_d} if op_aliases_d else {}),
                 store_d=True if store_d else False,
                 tuned=True if tuned else False,
                 dynamic_scheduler=True if dynamic_scheduler else False,
@@ -1635,7 +1684,10 @@ def compile_call(
         )
 
     if caller_owned or native:
-        out_dict = alloc_outputs(mod, shape, A, C, out, store_d, out_dtype, out_names)
+        alloc_ops = {**operands, "c": C} if C is not None else operands
+        out_dict = alloc_outputs(
+            mod, shape, A, out, store_d, out_dtype, out_names, operands=alloc_ops
+        )
         partials = {
             name: alloc_sink(
                 mod.sinks[name], lead, n_gemm, cta_tile_m, cfg.tile_n, num_seqs, A.device

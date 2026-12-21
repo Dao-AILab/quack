@@ -54,6 +54,34 @@ MXFP4 and MXFP6 now default to `scaling_mode="rceil"`, like MXFP8. Pass
   import `GemmSm100` from `quack.gemm_kernel.sm100`. The `GemmDefaultSm*` classes
   are still available from `quack.gemm`.
 
+### Breaking changes: epilogue ops and `@gemm_epilogue`
+
+- Unified GEMM residual `C` into `TileLoad` and removed the separate `C` parameter
+  from internal host runtime APIs (`build_gemm_epi_plan`, `run_gemm_epi_plan`,
+  `EpiMod._gemm`, `tuned_mod_gemm`, `resolve_mod_config`) as well as the special
+  `c=` keyword on `EpiMod.__call__` and `EpiPlan.run` (`c` is now passed like any
+  other epilogue operand, only for epilogues whose function declares `c`).
+- Added `convert_dtype: bool = True` to `TileLoad`, `TileStore`, and `DStore`
+  (re-exported from `quack.epilogue`) to opt out of automatic `acc_dtype` dtype
+  conversion per operand.
+- Replaced `mode="packed_cd_b16x2"`, `paired=` (on `@gemm_epilogue` and `TileStore`),
+  `gated=` (on `TileStore` and `ScalarReduce`), and `packed=` (on `ScalarReduce`)
+  with a single `elems_per_acc` parameter (`0.5`, `1`, or `2`, default `1`) on
+  `TileLoad`, `DStore`, `TileStore`, and `ScalarReduce`:
+  - `elems_per_acc=0.5` (in `mode="acc_pair"`): half-width `(M, N // 2)` aux
+    `TileStore` or `ScalarReduce` (replaces implicit/explicit `gated=True`).
+  - `elems_per_acc=1` (default): full-width `(M, N)` in both `mode="element"` and
+    `mode="acc_pair"` (replaces `TileStore(..., paired=True)`).
+  - `elems_per_acc=2` (in `mode="element"`): independent 2-element-per-acc
+    `TileLoad`, `DStore`, or `TileStore` (currently `bf16`/`fp16`), or 2-lane
+    `ScalarReduce` (replaces `mode="packed_cd_b16x2"`).
+- Renamed the pre-activation operand from `c` to `preact` in activation-backward
+  epilogue mods (`dgelu_mod`, `dgelu_dbias_mod`, `dswiglu_mod`, `dswiglu_moe_mod`,
+  `dswiglu_oai_moe_mod`, `dswiglu_dpreact_mod`, `dswiglu_norm_mod`,
+  `dswiglu_stats_epi`, `dact_mod`, `dgated_mod`, `dgated_rstd_preact_mod`,
+  `dact_ln_stats_mod`, and `dact_dbias_mod`). Pass `preact=...` instead of `c=...`
+  when calling these mods directly (`gemm_dact` / `gemm_dgated` are unchanged).
+
 See the [GEMM interface guide](docs/gemm_interface_design.md) for examples.
 
 ### Fixes

@@ -1110,7 +1110,7 @@ def test_gemm_varlen_m_residual_layout():
     cu = torch.tensor([0, 72, 72, m], device=a.device, dtype=torch.int32)
     c = a.new_empty(n, m).normal_().T
     cfg = GemmConfig(tile_m=128, tile_n=128, cluster_m=1, pingpong=False)
-    with pytest.raises(ValueError, match="varlen_m: C must be N-major"):
+    with pytest.raises(ValueError, match=r"(?i)varlen_m: c must be N-major"):
         gemm_add(a, b, c, cu_seqlens_m=cu, config=cfg)
 
     c = c.contiguous()

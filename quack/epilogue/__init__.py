@@ -33,12 +33,15 @@ from quack.epilogue.math import (  # noqa: F401
 
 _FRONTEND = (
     "ColVec",
+    "DStore",
     "EpiMod",
     "EpiPlan",
     "RowVec",
     "Scalar",
     "StaticEpi",
     "Tile",
+    "TileLoad",
+    "TileStore",
     "epilogue_from_class",
     "gemm_epilogue",
 )

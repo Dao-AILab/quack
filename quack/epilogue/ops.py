@@ -903,149 +903,24 @@ class ColVecLoad(VecLoad):
 ColVec = ColVecLoad
 
 
-def _gated_epi_tile_fn(gemm, epi_tile):
-    """Halve the N dimension of the epi_tile for gated postact."""
+def _half_n_epi_tile_fn(gemm, epi_tile):
+    """Halve the N dimension of the epi_tile for elems_per_acc=0.5 outputs."""
     if isinstance(epi_tile[1], cute.Layout):
         return (epi_tile[0], cute.recast_layout(2, 1, epi_tile[1]))
     return (epi_tile[0], epi_tile[1] // 2)
 
 
-class TileStore(EpiOp):
-    """Tile-sized output tensor stored via TMA (e.g. postact).
+def _normalize_elems_per_acc(val, allowed):
+    if isinstance(val, bool) or val not in allowed:
+        raise ValueError(f"elems_per_acc must be one of {allowed}, got {val!r}")
+    return 0.5 if val == 0.5 else int(val)
 
-    Owns the whole device store path for its tensor: the arch-specific
-    register-to-smem tiled copy, dtype conversion with per-op rounding, the
-    gated halved-tile machinery (epi tile, 1-shuffle register permute and
-    post-shuffle tiled copy), the store predicate, and the
-    smem-to-gmem TMA copy. The driver (GemmBase.epilogue) only sequences the
-    hooks: ``store_setup`` once per CTA tile, ``store_convert`` once per
-    subtile; each op derives everything from its own tensor, so multiple
-    TileStores with mixed dtypes compose.
 
-    Args:
-        name: field name in EpilogueArguments/Params (e.g. "postact")
-        epi_tile_fn: optional (gemm, epi_tile) -> epi_tile override
-        paired: in ``mode="acc_pair"``, store a Pair per invocation (full N)
-            instead of a scalar (half N). The two lanes are interleaved like D.
-        gated: low-level half-N store for hand-written epilogues. The function
-            frontend selects this automatically for scalar acc_pair outputs.
-        rounding: per-op RoundingMode override; None = the kernel-global
-            ``gemm.rounding_mode`` (the legacy mixin behavior)
-        store_pred_fn: optional ``(gemm, tile_coord_mnkl) -> Boolean``
-            evaluated once per CTA tile; False skips this op's gmem store
-            (e.g. GemmSymmetric skips the mirrored write on diagonal tiles)
-        quant: optional quantize codec (BlockScaleFactorStore) for this
-            output, declared where the output is declared. Declaration sugar:
-            the EpiMod frontend lifts it into the op set (extra_ops), and the
-            driver runs it on the final fragment right before store_convert
-            (see GemmBase.epilogue and ComposableEpiMixin._epi_store_quant).
-    """
+class _TileOpBase(EpiOp):
+    """Shared TMA, smem-stage, and host-schema plumbing for TileLoad and TileStore."""
 
-    is_mutated = True
-
-    def __init__(
-        self,
-        name,
-        epi_tile_fn=None,
-        gated=False,
-        rounding=None,
-        store_pred_fn=None,
-        quant=None,
-        optional=False,
-        *,
-        paired=False,
-    ):
-        super().__init__(name)
-        if paired and gated:
-            raise ValueError(f"output {name!r}: paired=True conflicts with gated=True")
-        self.paired = paired
-        self.epi_tile_fn = epi_tile_fn
-        self._set_gated(gated)
-        self.rounding = rounding
-        self.store_pred_fn = store_pred_fn
-        if quant is not None:
-            assert getattr(quant, "quant_output", None) == name, (
-                f"quantize codec for output {name!r} must declare output={name!r}"
-            )
-        self.quant = quant
-        self.optional = bool(optional)
-
-    def _set_gated(self, gated):
-        self.gated = gated
-        if gated and self.epi_tile_fn is None:
-            self.epi_tile_fn = _gated_epi_tile_fn
-
-    def bind_mode(self, mode):
-        """Lower scalar acc_pair outputs to half-N stores without mutating the declaration."""
-        if mode != "acc_pair":
-            if self.paired or self.gated:
-                raise ValueError(
-                    f"output {self.name!r}: paired or gated stores require mode='acc_pair'"
-                )
-            return self
-        if self.paired or self.gated:
-            return self
-        import copy
-
-        store = copy.copy(self)
-        store._set_gated(True)
-        return store
-
-    def storage_n(self, n, dtype):
-        """Stored columns: apply logical pairing before packing FP4 values into bytes."""
-        if self.gated:
-            n = n // 2
-        return n // 2 if dtype == torch.float4_e2m1fn_x2 else n
-
-    @staticmethod
-    def sm90_gated_min_tile_n(tensor) -> int:
-        if tensor.dtype == torch.float4_e2m1fn_x2:
-            return 64
-        return 32 if tensor.element_size() == 1 else 16
-
-    def validate_output(self, aux, D, tile_N, device_major):
-        # Only the half-N store uses the gated register permutation and copy layout.
-        if not self.gated:
-            return
-        if aux.element_size() != 2 and aux.dtype not in (
-            torch.float8_e4m3fn,
-            torch.float8_e5m2,
-            torch.float4_e2m1fn_x2,
-        ):
-            raise TypeError(f"half-width output {self.name!r} must be 16-bit (or fp8/fp4)")
-        if aux.stride(-1) != 1 or (D is not None and D.stride(-1) != 1):
-            raise ValueError(f"half-width output {self.name!r} and D must be N-major")
-        if device_major == 9:
-            min_tile_n = self.sm90_gated_min_tile_n(aux)
-            if tile_N % min_tile_n:
-                raise ValueError(
-                    f"SM90 half-width auxiliary output requires tile_N divisible by {min_tile_n}"
-                )
-
-    def swapped_op(self):
-        if (
-            type(self) is TileStore
-            and self.epi_tile_fn is None
-            and not self.gated
-            and self.store_pred_fn is None
-            and self.quant is None
-        ):
-            return self
-        return None
-
-    def config_key(self):
-        base = (
-            _callable_config_key(self.epi_tile_fn),
-            self.gated,
-            self.paired,
-            self.rounding,
-            _callable_config_key(self.store_pred_fn),
-            self.quant.cache_key() if self.quant is not None else None,
-        )
-        return (*base, True) if self.optional else base
-
-    def is_tile_store(self):
-        return True
+    _smem_stage_field = "d_stage"
+    _gemm_attr_prefix = "_tile"
 
     def _tma_atom_key(self):
         return f"tma_atom_{self.name}"
@@ -1056,14 +931,11 @@ class TileStore(EpiOp):
     def _epi_tile_key(self):
         return f"epi_tile_{self.name}"
 
-    # Same gemm-stash pattern as TileLoad: LayoutEnum/dtype can't be recovered
-    # from the TMA-prepared tensor in params, so to_params saves them for the
-    # device-side hooks. The dtype is also a params field for smem_struct_field.
     def _layout_gemm_attr(self):
-        return f"_tile_store_layout_{self.name}"
+        return f"{self._gemm_attr_prefix}_layout_{self.name}"
 
     def _dtype_gemm_attr(self):
-        return f"_tile_store_dtype_{self.name}"
+        return f"{self._gemm_attr_prefix}_dtype_{self.name}"
 
     def _dtype_field(self):
         return f"{self.name}_dtype"
@@ -1071,8 +943,12 @@ class TileStore(EpiOp):
     def host_arg_key(self, value):
         if value is None:
             return None
-
-        major = "n" if value.stride(-1) == 1 else "m"
+        # Match host._last_dim_contiguous: when shape[-1] == 1 and shape[-2] > 1
+        # with stride(-2) == 1, dim -2 is the non-trivial contiguous dim.
+        is_n_major = value.stride(-1) == 1 and not (
+            value.shape[-1] == 1 and value.shape[-2] > 1 and value.stride(-2) == 1
+        )
+        major = "n" if is_n_major else "m"
         return (torch2cute_dtype_map[value.dtype], major)
 
     def host_layout(self, key):
@@ -1084,7 +960,12 @@ class TileStore(EpiOp):
 
     def host_fake_arg(self, key, fctx):
         dtype, major = key
-        # A halved/reshaped tile (epi_tile_fn, e.g. gated postact) has an N
+        batch = (fctx.l,) if (fctx.batched and not fctx.varlen_m) else ()
+        if self.elems_per_acc == 2:
+            assert not fctx.swapped, "swap_ab: elems_per_acc=2 tiles unsupported"
+            dc_x, dc_y = (fctx.m, cute.sym_int()) if major == "n" else (cute.sym_int(), fctx.n)
+            return make_fake_tensor(dtype, (*batch, dc_x, dc_y), *self.host_layout(key))
+        # A halved/reshaped tile (epi_tile_fn, e.g. elems_per_acc=0.5 postact) has an N
         # extent unrelated to the GEMM's n: use a fresh sym. Such tiles are
         # n-major by construction (asserted in to_params). Sub-byte (fp4)
         # tiles also need a fresh sym: their packed contiguous extent must be
@@ -1093,7 +974,6 @@ class TileStore(EpiOp):
             n = cute.sym_int(divisibility=div_for_dtype(dtype))
         else:
             n = fctx.n
-        batch = (fctx.l,) if (fctx.batched and not fctx.varlen_m) else ()
         if fctx.swapped:
             # Crossing order is caller-oriented (n_k, m_k); the caller-stride
             # major label flips with the shape order, so the layout's leading dim is
@@ -1115,22 +995,183 @@ class TileStore(EpiOp):
             (self._dtype_field(), object, None),
         ]
 
+    def smem_bytes(self, arg_tensor, cta_tile_shape_mnk, epi_tile, warp_shape_mnk=None):
+        if self.epi_tile_fn is not None:
+            epi_tile = self.epi_tile_fn(None, epi_tile)
+        # epi_tile may contain Layout entries (e.g. SM100 2-CTA CTA-M=64 (2,2)
+        # warp layout); extract the int shape first.
+        # multiply before dividing: sub-byte dtypes (fp4) would floor to 0
+        nbytes = cute.size(cute.shape(epi_tile)) * arg_tensor.element_type.width // 8
+        return EpiSmemBytes(**{self._smem_stage_field: nbytes})
+
+    def smem_struct_field(self, gemm, params):
+        smem_layout = getattr(params, self._smem_layout_key())
+        dtype = getattr(params, self._dtype_field())
+        return (
+            f"s_{self.name}",
+            cute.struct.Align[
+                cute.struct.MemRange[dtype, cute.cosize(smem_layout)],
+                gemm.buffer_align_bytes,
+            ],
+        )
+
+    def get_smem_tensor(self, gemm, params, storage_epi):
+        smem_layout = getattr(params, self._smem_layout_key())
+        return getattr(storage_epi, f"s_{self.name}").get_tensor(
+            smem_layout.outer,
+            swizzle=smem_layout.inner,
+        )
+
+    def tma_atoms(self, gemm, params):
+        return [getattr(params, self._tma_atom_key())]
+
+
+class TileStore(_TileOpBase):
+    """Tile-sized output tensor stored via TMA (e.g. postact).
+
+    Owns the whole device store path for its tensor: the arch-specific
+    register-to-smem tiled copy, dtype conversion with per-op rounding, the
+    half-N halved-tile machinery (``elems_per_acc=0.5``: epi tile, 1-shuffle
+    register permute and post-shuffle tiled copy), the 2-elements-per-acc store
+    (``elems_per_acc=2``), the store predicate, and the smem-to-gmem TMA copy.
+    The driver (GemmBase.epilogue) only sequences the hooks: ``store_setup``
+    once per CTA tile, ``store_convert`` once per subtile; each op derives
+    everything from its own tensor, so multiple TileStores with mixed dtypes
+    compose.
+
+    Args:
+        name: field name in EpilogueArguments/Params (e.g. "postact")
+        epi_tile_fn: optional (gemm, epi_tile) -> epi_tile override
+        elems_per_acc: logical output elements per accumulator element
+            (``0.5`` for half-N in ``mode="acc_pair"``, ``1`` for full-N,
+            ``2`` for 2-element-per-acc tiles in ``mode="element"``).
+        rounding: per-op RoundingMode override; None = the kernel-global
+            ``gemm.rounding_mode`` (the legacy mixin behavior)
+        store_pred_fn: optional ``(gemm, tile_coord_mnkl) -> Boolean``
+            evaluated once per CTA tile; False skips this op's gmem store
+            (e.g. GemmSymmetric skips the mirrored write on diagonal tiles)
+        quant: optional quantize codec (BlockScaleFactorStore) for this
+            output, declared where the output is declared. Declaration sugar:
+            the EpiMod frontend lifts it into the op set (extra_ops), and the
+            driver runs it on the final fragment right before store_convert
+            (see GemmBase.epilogue and ComposableEpiMixin._epi_store_quant).
+        optional: when True, callers may omit this output buffer from ``out=``;
+            the store compiles out when omitted (zero TMA/smem overhead).
+        convert_dtype: when True (default), the epilogue converts the fragment
+            from ``acc_dtype`` to the output tensor's dtype; when False, the fn
+            returns values already in the output tensor's dtype.
+    """
+
+    is_mutated = True
+    _smem_stage_field = "d_stage"
+    _gemm_attr_prefix = "_tile_store"
+
+    def __init__(
+        self,
+        name,
+        epi_tile_fn=None,
+        *,
+        elems_per_acc=1,
+        rounding=None,
+        store_pred_fn=None,
+        quant=None,
+        optional=False,
+        convert_dtype: bool = True,
+    ):
+        super().__init__(name)
+        elems_per_acc = _normalize_elems_per_acc(elems_per_acc, (0.5, 1, 2))
+        if not convert_dtype and quant is not None:
+            raise ValueError(f"output {name!r}: convert_dtype=False is incompatible with quant=")
+        if elems_per_acc == 2 and quant is not None:
+            raise ValueError(f"output {name!r}: elems_per_acc=2 is incompatible with quant=")
+        self.elems_per_acc = elems_per_acc
+        self.epi_tile_fn = (
+            _half_n_epi_tile_fn if (elems_per_acc == 0.5 and epi_tile_fn is None) else epi_tile_fn
+        )
+        self.rounding = rounding
+        self.store_pred_fn = store_pred_fn
+        if quant is not None:
+            assert getattr(quant, "quant_output", None) == name, (
+                f"quantize codec for output {name!r} must declare output={name!r}"
+            )
+        self.quant = quant
+        self.optional = bool(optional)
+        self.convert_dtype = bool(convert_dtype)
+
+    def storage_n(self, n, dtype):
+        """Stored columns along N (for N-major tiles), before FP4 byte packing."""
+        if self.elems_per_acc == 0.5:
+            n = n // 2
+        elif self.elems_per_acc == 2:
+            n = n * 2
+        return n // 2 if dtype == torch.float4_e2m1fn_x2 else n
+
+    @staticmethod
+    def sm90_half_n_min_tile_n(tensor) -> int:
+        if tensor.dtype == torch.float4_e2m1fn_x2:
+            return 64
+        return 32 if tensor.element_size() == 1 else 16
+
+    def validate_output(self, aux, D, tile_N, device_major):
+        # Only the half-N store uses the 1-shuffle register permutation and copy layout.
+        if self.elems_per_acc != 0.5:
+            return
+        if aux.element_size() != 2 and aux.dtype not in (
+            torch.float8_e4m3fn,
+            torch.float8_e5m2,
+            torch.float4_e2m1fn_x2,
+        ):
+            raise TypeError(f"half-width output {self.name!r} must be 16-bit (or fp8/fp4)")
+        if aux.stride(-1) != 1 or (D is not None and D.stride(-1) != 1):
+            raise ValueError(f"half-width output {self.name!r} and D must be N-major")
+        if device_major == 9:
+            min_tile_n = self.sm90_half_n_min_tile_n(aux)
+            if tile_N % min_tile_n:
+                raise ValueError(
+                    f"SM90 half-width auxiliary output requires tile_N divisible by {min_tile_n}"
+                )
+
+    def swapped_op(self):
+        if (
+            type(self) is TileStore
+            and self.epi_tile_fn is None
+            and self.elems_per_acc == 1
+            and self.store_pred_fn is None
+            and self.quant is None
+        ):
+            return self
+        return None
+
+    def config_key(self):
+        base = (
+            _callable_config_key(self.epi_tile_fn),
+            self.elems_per_acc,
+            self.rounding,
+            _callable_config_key(self.store_pred_fn),
+            self.quant.cache_key() if self.quant is not None else None,
+            self.convert_dtype,
+        )
+        return (*base, True) if self.optional else base
+
+    def is_tile_store(self):
+        return True
+
     def to_params(self, gemm, args):
         tensor = getattr(args, self.name)
         layout = LayoutEnum.from_tensor(tensor)
-        if self.gated:
+        if self.elems_per_acc == 0.5:
             # SM90/SM120 use the 1-shuffle universal copy (STS.32 / STS.16 /
             # STS.8); SM100 uses get_smem_store_op. FP4 output remains
             # SM100/SM120-only (no f32->fp4 cvt on SM90).
             assert tensor.element_type.width in (8, 16) or (
                 gemm.arch in (100, 120) and tensor.element_type.width == 4
-            ), "gated aux output must be 16-bit or 8-bit (or fp4 on SM100/SM120)"
+            ), "half-width aux output must be 16-bit or 8-bit (or fp4 on SM100/SM120)"
             assert gemm.d_layout is None or gemm.d_layout.is_n_major_c()
             assert layout.is_n_major_c()
             if gemm.arch == 90:
                 min_tile_n = 256 // tensor.element_type.width
                 assert gemm.cta_tile_shape_mnk[1] % min_tile_n == 0, (
-                    f"gated epilogue on SM90 requires tile_N divisible by {min_tile_n}"
+                    f"half-width epilogue on SM90 requires tile_N divisible by {min_tile_n}"
                 )
         setattr(gemm, self._layout_gemm_attr(), layout)
         setattr(gemm, self._dtype_gemm_attr(), tensor.element_type)
@@ -1145,39 +1186,6 @@ class TileStore(EpiOp):
             self._epi_tile_key(): epi_tile_out,
             self._dtype_field(): tensor.element_type,
         }
-
-    def smem_bytes(self, arg_tensor, cta_tile_shape_mnk, epi_tile, warp_shape_mnk=None):
-        if self.epi_tile_fn is not None:
-            epi_tile = self.epi_tile_fn(None, epi_tile)
-        # epi_tile may contain Layout entries (e.g. SM100 2-CTA CTA-M=64 (2,2)
-        # warp layout), so extract the int shape first.
-        return EpiSmemBytes(
-            # multiply before dividing: sub-byte dtypes (fp4) would floor to 0
-            d_stage=cute.size(cute.shape(epi_tile)) * arg_tensor.element_type.width // 8
-        )
-
-    def smem_struct_field(self, gemm, params):
-        smem_layout = getattr(params, self._smem_layout_key())
-        return (
-            f"s_{self.name}",
-            cute.struct.Align[
-                cute.struct.MemRange[
-                    getattr(params, self._dtype_field()),
-                    cute.cosize(smem_layout),
-                ],
-                gemm.buffer_align_bytes,
-            ],
-        )
-
-    def get_smem_tensor(self, gemm, params, storage_epi):
-        smem_layout = getattr(params, self._smem_layout_key())
-        return getattr(storage_epi, f"s_{self.name}").get_tensor(
-            smem_layout.outer,
-            swizzle=smem_layout.inner,
-        )
-
-    def tma_atoms(self, gemm, params):
-        return [getattr(params, self._tma_atom_key())]
 
     # --- Device-side store path (driven by GemmBase.epilogue) ---
 
@@ -1199,21 +1207,21 @@ class TileStore(EpiOp):
 
     def _make_tiled_copy_r2s(self, gemm, params, tiled_copy_r2s, tiled_copy_t2r):
         """Build the register-to-shared tiled copy for this output."""
-        if self.gated and gemm.arch in (90, 120):
+        if self.elems_per_acc == 0.5 and gemm.arch in (90, 120):
             epi_aux_n = cute.size(cute.shape(getattr(params, self._epi_tile_key())[1]))
             return layout_utils.make_gated_r2s_tiled_copy(
                 tiled_copy_r2s, getattr(gemm, self._dtype_gemm_attr()), epi_aux_n=epi_aux_n
             )
         copy_atom_r2s = self._make_copy_atom_r2s(gemm, params, tiled_copy_t2r)
-        if self.gated and gemm.arch == 100:
-            # Gated aux is half of D's N, but make_tiled_copy_S inherits D's full-N
+        if self.elems_per_acc == 0.5 and gemm.arch == 100:
+            # Half-N aux is half of D's N, but make_tiled_copy_S inherits D's full-N
             # tiler and over-emits 2x — harmless under (4,1) (stride-0 duplicate),
             # corrupting under (2,2) (cta_tile_m=64 + 2-CTA). Retile from aux's own
             # tile: one thread per (M row, N warp) = the tmem_load ownership of regs.
             cta_tile_aux_m = gemm.cta_tile_shape_mnk[0]
             _, num_n_warps, _ = gemm.epi_smem_warp_shape_mnk()
             assert cta_tile_aux_m * num_n_warps == gemm.num_epi_warps * cute.arch.WARP_SIZE, (
-                f"gated aux store on SM100 needs one M row per epilogue thread, but "
+                f"half-width aux store on SM100 needs one M row per epilogue thread, but "
                 f"cta_tile_m={cta_tile_aux_m} x num_n_warps={num_n_warps} != "
                 f"{gemm.num_epi_warps * cute.arch.WARP_SIZE} threads. tile_m=64 without 2-CTA "
                 f"gives 16 tmem datapaths per warp and is already wrong there without this "
@@ -1222,7 +1230,7 @@ class TileStore(EpiOp):
             # Index [1] first: on SM100 both epi-tile modes are Layouts, not ints.
             epi_tile_aux_n = cute.size(getattr(params, self._epi_tile_key())[1])
             assert epi_tile_aux_n % num_n_warps == 0, (
-                f"gated aux epi tile N={epi_tile_aux_n} must split evenly across "
+                f"half-width aux epi tile N={epi_tile_aux_n} must split evenly across "
                 f"{num_n_warps} N warps"
             )
             thr_layout = cute.make_layout((cta_tile_aux_m, num_n_warps), stride=(1, cta_tile_aux_m))
@@ -1251,7 +1259,7 @@ class TileStore(EpiOp):
         # here and folds static offsets into immediate-offset STS/STSM.
         tRS_sAux = copy_utils.partition_D_position_independent(thr_copy_aux, smem_tensor)
         batch_idx = tile_coord_mnkl[3]
-        if self.gated:
+        if self.elems_per_acc == 0.5:
             tile_shape_mn = (gemm.cta_tile_shape_mnk[0], gemm.cta_tile_shape_mnk[1] // 2)
         else:
             tile_shape_mn = gemm.cta_tile_shape_mnk[:2]
@@ -1274,8 +1282,8 @@ class TileStore(EpiOp):
         dtype (per-op rounding), plus the gated 1-shuffle register permute."""
         dtype = getattr(gemm, self._dtype_gemm_attr())
         rounding = self.rounding if self.rounding is not None else gemm.rounding_mode
-        if const_expr(self.gated and gemm.arch in (90, 120) and dtype.width < 8):
-            # Sub-byte (fp4) gated postact applies the 1-shuffle permute at
+        if const_expr(self.elems_per_acc == 0.5 and gemm.arch in (90, 120) and dtype.width < 8):
+            # Sub-byte (fp4) half-width postact applies the 1-shuffle permute at
             # fp32 granularity BEFORE convert so cvt.e2m1x2 packs adjacent cols.
             layout_utils.permute_gated_Cregs(tRS_rAuxOut)
         if const_expr(
@@ -1285,9 +1293,13 @@ class TileStore(EpiOp):
         ):
             seed = epilogue_aux_out_sr_seed(sr_seed, tile_coord_mnkl, num_prev_subtiles + epi_idx)
             tRS_rAuxOut_out = convert_f32_frag_sr(tRS_rAuxOut, dtype, seed, tidx)
-        else:
+        elif const_expr(tRS_rAuxOut.element_type != dtype):
             tRS_rAuxOut_out = tRS_rAuxOut.to(dtype)
-        if const_expr(self.gated and gemm.arch in (90, 120) and dtype.width in (8, 16)):
+        else:
+            tRS_rAuxOut_out = tRS_rAuxOut
+        if const_expr(
+            self.elems_per_acc == 0.5 and gemm.arch in (90, 120) and dtype.width in (8, 16)
+        ):
             # 1-shuffle (q0 <-> n1) register permute after convert (1 SHFL.BFLY
             # + PRMT per 4 elements for both 8-bit and 16-bit outputs).
             layout_utils.permute_gated_Cregs(tRS_rAuxOut_out)
@@ -1296,7 +1308,7 @@ class TileStore(EpiOp):
     @cute.jit
     def store_r2s(self, gemm, tiled_copy, frag_out, tRS_s_stage, tidx):
         """Copy one converted subtile from registers to this op's smem stage."""
-        if const_expr(self.gated and gemm.arch in (90, 120)):
+        if const_expr(self.elems_per_acc == 0.5 and gemm.arch in (90, 120)):
             src = layout_utils.retile_gated_r2s(tiled_copy, frag_out)
         else:
             # Need contiguous for Sm80 and Sm120 where acc layout is ((2, 2), MMA_M, MMA_N)
@@ -1321,8 +1333,13 @@ class DStore(EpiOp):
 
     is_mutated = True
 
-    def __init__(self):
+    def __init__(self, *, convert_dtype: bool = True, elems_per_acc: int = 1):
         super().__init__("D")
+        self.convert_dtype = bool(convert_dtype)
+        self.elems_per_acc = _normalize_elems_per_acc(elems_per_acc, (1, 2))
+
+    def config_key(self):
+        return (self.convert_dtype, self.elems_per_acc)
 
     @cute.jit
     def store_convert(
@@ -1367,70 +1384,45 @@ class _TileLoadState(NamedTuple):
     tSR_sTile: object
 
 
-class TileLoad(EpiOp):
-    """Tile-sized auxiliary input loaded through the epilogue load pipeline.
+class TileLoad(_TileOpBase):
+    """Tile-sized epilogue input loaded through the staged TMA pipeline.
 
-    TileLoad uses the same staged gmem->smem->register pipeline as GEMM's C operand,
-    but it is exposed to the epilogue as ``epi_loop_tensors[name]`` instead of as
-    ``tRS_rC``. That lets custom epilogues consume extra MxN tensors without using
-    the GEMM C argument.
+    Every tile-shaped epilogue input (including traditional GEMM residual ``c``
+    and backward ``preact``) uses this op and is exposed to the epilogue as
+    ``epi_loop_tensors[name]``.
 
     Its shared memory is accounted as ``EpiSmemBytes.c_stage``, so it is allocated
     per epilogue load stage. Multiple TileLoads are supported: each has its own TMA
-    descriptor and smem buffer, and the pipeline transaction count includes C plus
-    all enabled TileLoad buffers. Supported on SM90, SM100, and SM120.
+    descriptor and smem buffer, and the pipeline transaction count sums all enabled
+    TileLoad buffers. Supported on SM90, SM100, and SM120.
     """
 
     fn_port = "tile"
+    _smem_stage_field = "c_stage"
+    _gemm_attr_prefix = "_tile_load"
 
-    def __init__(self, name=None, epi_tile_fn=None):
+    def __init__(
+        self,
+        name=None,
+        epi_tile_fn=None,
+        *,
+        convert_dtype: bool = True,
+        elems_per_acc: int = 1,
+    ):
         super().__init__(name)
         self.epi_tile_fn = epi_tile_fn
+        self.convert_dtype = bool(convert_dtype)
+        self.elems_per_acc = _normalize_elems_per_acc(elems_per_acc, (1, 2))
 
     def swapped_op(self):
-        return self if type(self) is TileLoad and self.epi_tile_fn is None else None
+        return (
+            self
+            if type(self) is TileLoad and self.epi_tile_fn is None and self.elems_per_acc == 1
+            else None
+        )
 
     def config_key(self):
-        return (_callable_config_key(self.epi_tile_fn),)
-
-    def _tma_atom_key(self):
-        return f"tma_atom_{self.name}"
-
-    def _smem_layout_key(self):
-        return f"epi_{self.name}_smem_layout_staged"
-
-    def _epi_tile_key(self):
-        return f"epi_tile_{self.name}"
-
-    # The original LayoutEnum and element_type can't be recovered from the
-    # TMA-prepared tensor that ends up in params (`from_tensor` returns a typing
-    # annotation post-TMA, not a Numeric class). We stash both on the gemm at
-    # to_params time and read them back in begin(). The dtype is also exposed on
-    # the params dataclass for smem_struct_field.
-    def _layout_gemm_attr(self):
-        return f"_tile_load_layout_{self.name}"
-
-    def _dtype_gemm_attr(self):
-        return f"_tile_load_dtype_{self.name}"
-
-    def _dtype_field(self):
-        return f"{self.name}_dtype"
-
-    # Same host schema as TileStore: an (m, n[, l]) tile keyed by dtype + major.
-    host_arg_key = TileStore.host_arg_key
-    host_layout = TileStore.host_layout
-    host_fake_arg = TileStore.host_fake_arg
-
-    def param_fields(self):
-        # Defaults are None so EpilogueParams can be constructed when this op is
-        # filtered out (inactive). Active calls always set all five via to_params.
-        return [
-            (self._tma_atom_key(), object, None),
-            (self.name, object, None),
-            (self._smem_layout_key(), object, None),
-            (self._epi_tile_key(), object, None),
-            (self._dtype_field(), object, None),
-        ]
+        return (_callable_config_key(self.epi_tile_fn), self.convert_dtype, self.elems_per_acc)
 
     def to_params(self, gemm, args):
         tensor = getattr(args, self.name)
@@ -1454,37 +1446,6 @@ class TileLoad(EpiOp):
 
     def is_tile_load(self):
         return True
-
-    def smem_bytes(self, arg_tensor, cta_tile_shape_mnk, epi_tile, warp_shape_mnk=None):
-        if self.epi_tile_fn is not None:
-            epi_tile = self.epi_tile_fn(None, epi_tile)
-        # epi_tile may contain Layout entries (e.g. SM100 2-CTA CTA-M=64 (2,2)
-        # warp layout); extract the int shape first.
-        return EpiSmemBytes(
-            # multiply before dividing: sub-byte dtypes (fp4) would floor to 0
-            c_stage=cute.size(cute.shape(epi_tile)) * arg_tensor.element_type.width // 8
-        )
-
-    def smem_struct_field(self, gemm, params):
-        smem_layout = getattr(params, self._smem_layout_key())
-        dtype = getattr(params, self._dtype_field())
-        return (
-            f"s_{self.name}",
-            cute.struct.Align[
-                cute.struct.MemRange[dtype, cute.cosize(smem_layout)],
-                gemm.buffer_align_bytes,
-            ],
-        )
-
-    def get_smem_tensor(self, gemm, params, storage_epi):
-        smem_layout = getattr(params, self._smem_layout_key())
-        return getattr(storage_epi, f"s_{self.name}").get_tensor(
-            smem_layout.outer,
-            swizzle=smem_layout.inner,
-        )
-
-    def tma_atoms(self, gemm, params):
-        return [getattr(params, self._tma_atom_key())]
 
     def load_g2s_copy_fn(
         self,
@@ -2719,9 +2680,10 @@ class ScalarReduce(EpiOp):
     ``combine`` is the associative monoid (``"add"``, ``"max"``, or ``"min"``);
     ``transform`` is an optional elementwise pre-map (``None``, ``"sq"`` for
     x^2, or ``"abs"`` for |x|). Also supports ``scaled=True`` (binary
-    ``(val, scale)`` dot product with ``combine="add"``, ``transform=None``),
-    ``gated=True`` (half-width post-gate values in ``mode="acc_pair"``), and
-    ``packed=True`` (2-lane ``Pair`` values in ``mode="packed_cd_b16x2"``).
+    ``(val, scale)`` dot product with ``combine="add"``, ``transform=None``)
+    and ``elems_per_acc`` (``0.5`` for half-width scalar values in
+    ``mode="acc_pair"``, ``1`` default, ``2`` for 2-lane ``Pair`` values in
+    ``mode="element"``).
 
     OOB policy: signed max and any min mask OOB elements to ``-inf`` / ``+inf``
     when ``check_oob=True`` (default). Otherwise OOB zeros from TMA loads are
@@ -2747,17 +2709,15 @@ class ScalarReduce(EpiOp):
         scaled=False,
         check_oob=None,
         optional=False,
-        gated=False,
-        packed=False,
+        elems_per_acc=1,
         mask_oob=False,
         atomic=False,
     ):
         super().__init__(name)
         self._op = _make_reduce_op(combine, transform, scaled=scaled)
-        if gated and packed:
-            raise ValueError("ScalarReduce cannot set both gated=True and packed=True")
-        if packed and scaled:
-            raise ValueError("ScalarReduce does not support scaled=True with packed=True")
+        elems_per_acc = _normalize_elems_per_acc(elems_per_acc, (0.5, 1, 2))
+        if elems_per_acc == 2 and scaled:
+            raise ValueError("ScalarReduce does not support scaled=True with elems_per_acc=2")
         if atomic and combine != "max":
             raise ValueError("ScalarReduce atomic=True supports combine='max' only")
         self.combine = combine
@@ -2769,15 +2729,14 @@ class ScalarReduce(EpiOp):
             )
         self.check_oob = check_oob if check_oob is not None else True
         self.mask_oob = bool(mask_oob)
-        if packed and self._mask_oob_active():
+        if elems_per_acc == 2 and self._mask_oob_active():
             raise ValueError(
-                "ScalarReduce with packed=True does not support per-element OOB masking "
+                "ScalarReduce with elems_per_acc=2 does not support per-element OOB masking "
                 "(use check_oob=False for signed max/min and mask_oob=False)"
             )
         self.scaled = scaled
         self.optional = bool(optional)
-        self.gated = bool(gated)
-        self.packed = bool(packed)
+        self.elems_per_acc = elems_per_acc
 
     def zero_is_identity(self):
         return self._op.zero_is_identity
@@ -2786,16 +2745,16 @@ class ScalarReduce(EpiOp):
         return self._op.identity
 
     def config_key(self):
-        base = (self.combine, self.transform, self.scaled, self.check_oob)
-        if self.atomic:
-            return (*base, self.optional, self.gated, self.packed, self.mask_oob, True)
-        if self.mask_oob:
-            return (*base, self.optional, self.gated, self.packed, True)
-        if self.packed:
-            return (*base, self.optional, self.gated, True)
-        if self.gated:
-            return (*base, self.optional, True)
-        return (*base, True) if self.optional else base
+        return (
+            self.combine,
+            self.transform,
+            self.scaled,
+            self.check_oob,
+            self.optional,
+            self.elems_per_acc,
+            self.mask_oob,
+            self.atomic,
+        )
 
     def sink_alloc_shape(self, lead, n, tile_m, tile_n, num_seqs=None):
         if self.atomic:
@@ -2862,7 +2821,11 @@ class ScalarReduce(EpiOp):
             self.check_oob
             and (
                 not self.zero_is_identity()
-                or (gemm is not None and getattr(gemm, "blockscaled", False) and not self.packed)
+                or (
+                    gemm is not None
+                    and getattr(gemm, "blockscaled", False)
+                    and self.elems_per_acc != 2
+                )
             )
         )
 
@@ -2928,7 +2891,7 @@ class ScalarReduce(EpiOp):
     def begin_loop(self, gemm, state, epi_coord):
         if const_expr(self._mask_oob_active(gemm)):
             c_cur = state[2][None, None, None, epi_coord[0], epi_coord[1]]
-            if const_expr(self.gated):
+            if const_expr(self.elems_per_acc == 0.5):
                 c_cur = cute.flat_divide(c_cur, cute.make_layout(2))[0, ...]
             return (state[0], c_cur, state[3], state[4])
         return state[0]

@@ -13,11 +13,11 @@ def test_symmetric_sm80_caller_layout(monkeypatch):
     cap = gi.get_device_capacity(device)
     build = sym.build_gemm_epi_plan
 
-    def build_on_device(cls, target, A, B, D, C, **kwargs):
+    def build_on_device(cls, target, A, B, D, **kwargs):
         assert cls is sym.GemmSymmetricSm80 and target == (8, 0)
-        assert A is a and B is b and D is d and C is c
+        assert A is a and B is b and D is d and kwargs["epi_values"].get("c") is c
         assert kwargs["b_kn"] and kwargs["epi_values"].get("mAuxOut") is None
-        return build(sym._SM_TO_SYMMETRIC_CLS[cap[0]], cap, A, B, D, C, **kwargs)
+        return build(sym._SM_TO_SYMMETRIC_CLS[cap[0]], cap, A, B, D, **kwargs)
 
     monkeypatch.setattr(gi, "get_device_capacity", lambda device: (8, 0))
     monkeypatch.setattr(sym, "get_device_capacity", lambda device: (8, 0))

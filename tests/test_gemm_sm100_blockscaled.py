@@ -1153,7 +1153,6 @@ def test_config_valid_blockscaled_swap_ab(monkeypatch):
             a,
             b,
             None,
-            None,
             {"mAuxOut": aux_bf16},
             (),
             transform_a=None,
@@ -1295,7 +1294,9 @@ def test_epi_op_swap_ab_properties():
     for bad in (
         TileLoad("t", epi_tile_fn=lambda _g, t: t),
         TileStore("aux", epi_tile_fn=lambda _g, t: t),
-        TileStore("aux", gated=True),
+        TileStore("aux", elems_per_acc=0.5),
+        TileStore("aux", elems_per_acc=2),
+        TileLoad("t", elems_per_acc=2),
         TileStore("aux", store_pred_fn=lambda _g, _c: True),
         rotary_cos_sin_load("cs", tma=False),
         rotary_cos_sin_load("cs", tma=True),

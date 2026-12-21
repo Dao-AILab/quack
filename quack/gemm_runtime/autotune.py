@@ -1,7 +1,7 @@
 # Copyright (c) 2026, Tri Dao.
 """Generic autotuning for @gemm_epilogue mods.
 
-``tuned_mod_gemm(mod, A, B, D, C, epi_args=...)`` sweeps the arch's GemmConfig
+``tuned_mod_gemm(mod, A, B, D, epi_args=...)`` sweeps the arch's GemmConfig
 space directly through ``mod._gemm()`` with the existing Autotuner machinery
 (CUDA-graph L2-cold bench, async-compile pool overlap, disk cache under
 ``$QUACK_AUTOTUNE_CACHE_DIR``, default ``$QUACK_CACHE_DIR``) — no per-variant
@@ -139,7 +139,7 @@ def active_sfd_flags(mod, operands=None, mut_op_names=None) -> tuple[bool, bool,
                 else 32
             )
             store = getattr(mod, "output_ops", {}).get(op.quant_output)
-            acc_mult = 2 if store is not None and store.gated else 1
+            acc_mult = 2 if store is not None and store.elems_per_acc == 0.5 else 1
             min_tile_n = max(min_tile_n, vec * acc_mult)
     if mut_set and not extra_ops:
         sfd = sfd or ("mSFD" in mut_set)
@@ -297,6 +297,7 @@ def config_valid(
                 varlen_m
                 or gather_A
                 or mod.mode != "element"
+                or getattr(mod, "has_double_elems", False)
                 or bool(active_sinks)
                 or getattr(mod, "prepass", None) is not None
             ):
@@ -328,13 +329,15 @@ def config_valid(
         if mod.mode == "acc_pair":
             if c.tile_n % 2 != 0:
                 return False
-            if device_capacity == 9 and any(op.gated for op in mod.output_ops.values()):
+            if device_capacity == 9 and any(
+                op.elems_per_acc == 0.5 for op in mod.output_ops.values()
+            ):
                 min_tile_n = 16
                 if operands:
                     for name, op in mod.output_ops.items():
-                        val = operands.get(name) if op.gated else None
+                        val = operands.get(name) if op.elems_per_acc == 0.5 else None
                         if val is not None:
-                            min_tile_n = max(min_tile_n, op.sm90_gated_min_tile_n(val))
+                            min_tile_n = max(min_tile_n, op.sm90_half_n_min_tile_n(val))
                 if c.tile_n % min_tile_n:
                     return False
         if operands:
@@ -452,7 +455,11 @@ def _config_space(mod, device, transform_a=None):
     """Coarse per-arch config list for this mod (before per-call pruning)."""
     cap = _get_device_capacity_const(device)[0]
     cfg_cap = config_capacity(cap)
-    hint = "gated" if mod is not None and mod.mode in ("acc_pair", "packed_cd_b16x2") else None
+    hint = (
+        "gated"
+        if mod is not None and (mod.mode == "acc_pair" or getattr(mod, "has_double_elems", False))
+        else None
+    )
     swap_at_trace = getattr(mod, "swap_at_trace", True) if mod is not None else False
     cfgs = [
         c
@@ -463,6 +470,7 @@ def _config_space(mod, device, transform_a=None):
             and c.swap_ab
             and (
                 mod.mode != "element"
+                or getattr(mod, "has_double_elems", False)
                 or getattr(mod, "prepass", None) is not None
                 or any(not getattr(op, "optional", False) for op in mod.sinks.values())
             )
@@ -765,7 +773,7 @@ def _mod_constraints(mod, transform_a, kwargs):
     return lead[-1], n_gemm, constraints
 
 
-def resolve_mod_config(mod, config, A, B, D, C, epi_args, active_sinks, **kwargs):
+def resolve_mod_config(mod, config, A, B, D, epi_args, active_sinks, **kwargs):
     """Use the tuner's exact constraints for explicit tiles and heuristic selection."""
     transform_a = kwargs["transform_a"]
     m, n, constraints = _mod_constraints(mod, transform_a, dict(kwargs, A=A, B=B, D=D, **epi_args))
@@ -783,7 +791,7 @@ def resolve_mod_config(mod, config, A, B, D, C, epi_args, active_sinks, **kwargs
             transform_operands=kwargs["transform_operands"],
             split_k=kwargs["split_k"] or 1,
             allow_small_m_swap=not kwargs["concat_layout"],
-            pure_linear=C is None
+            pure_linear=epi_args.get("c") is None
             and not kwargs["add_to_output"]
             and epi_args.get("bias") is None
             and epi_args.get("col_bias") is None,
@@ -862,7 +870,6 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
         A=None,
         B=None,
         D=None,
-        C=None,
         mod_digest=None,
         cu_seqlens_m=None,
         cu_seqlens_k=None,
@@ -884,25 +891,26 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
         config=None,
         **epi_flat,  # epi args by name + transform operands as ta__<name>
     ):
-        c = config
+        cfg = config
         epi_args = {name: epi_flat[name] for name in epi_names}
         sinks = {}
         if mod.sinks:
             n_override = transform_a.padded_n(B) if transform_a is not None else None
             shape = output_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx, n_override=n_override)
-            tile_m = cta_tile_shape_m(c.tile_m, c.cluster_m, c.device_capacity, SFA is not None)
+            tile_m = cta_tile_shape_m(
+                cfg.tile_m, cfg.cluster_m, cfg.device_capacity, SFA is not None
+            )
             num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
-            sinks = slice_sinks(mod, epi_args, shape[:-1], shape[-1], tile_m, c.tile_n, num_seqs)
+            sinks = slice_sinks(mod, epi_args, shape[:-1], shape[-1], tile_m, cfg.tile_n, num_seqs)
             epi_args.update(sinks)
         from quack.operand_transform.kinds import StripGeometryError
 
         try:
             plan = mod._launch_config(
-                c,
+                cfg,
                 A,
                 B,
                 D,
-                C,
                 epi_args=epi_args,
                 dynamic_scheduler=dynamic_scheduler,
                 cu_seqlens_m=cu_seqlens_m,
@@ -926,7 +934,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
             )
         except StripGeometryError as exc:
             raise ConfigRejected(str(exc)) from exc
-        return TunedModGemm(plan, c, sinks)
+        return TunedModGemm(plan, cfg, sinks)
 
     fn.__name__ = f"mod_{mod._ident}"
     return fn
@@ -958,7 +966,7 @@ def _mod_fallback(mod, transform_a, ta_names, /, **kwargs):
 
 def _get_tuner(mod, epi_names, device, transform_a=None, ta_names=()):
     # Key only the generated trial function and candidate space. The tuner
-    # itself keys C's metadata and epi_host_key per call.
+    # itself keys epi tensor metadata and epi_host_key per call.
     key = (
         mod.semantic_digest,
         epi_names,
@@ -997,7 +1005,6 @@ def tuned_mod_gemm(
     A,
     B,
     D,
-    C=None,
     *,
     epi_args,
     cu_seqlens_m=None,
@@ -1047,7 +1054,6 @@ def tuned_mod_gemm(
         A=A,
         B=B,
         D=D,
-        C=C,
         mod_digest=mod.semantic_digest,
         cu_seqlens_m=cu_seqlens_m,
         cu_seqlens_k=cu_seqlens_k,

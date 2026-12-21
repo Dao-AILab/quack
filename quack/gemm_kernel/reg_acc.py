@@ -144,7 +144,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
             self.a_smem_dtype,
             self.b_smem_dtype,
             self.d_dtype,
-            self.c_dtype,
             epilogue_args,
             self.smem_capacity,
             self.occupancy,
@@ -169,7 +168,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
             self.a_smem_layout_staged,
             self.b_smem_layout_staged,
             self.epi_smem_layout_staged,
-            self.epi_c_smem_layout_staged,
         ) = self._make_smem_layouts(
             self.cta_tile_shape_mnk,
             self.epi_tile,
@@ -181,9 +179,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
             self.d_dtype,
             self.d_layout,
             self.epi_stage,
-            self.c_dtype,
-            self.c_layout,
-            self.epi_c_stage,
         )
         if const_expr(self.transform_a is not None and self.transform_a.owns_a_layout):
             # the transform owns A's smem layout (its storage format, not
@@ -201,7 +196,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
         mA: Union[cute.Tensor, TransformAOperand],
         mB: cute.Tensor,
         mD: Optional[cute.Tensor],
-        mC: Optional[cute.Tensor],
         epilogue_args: tuple,
         scheduler_args: TileSchedulerOptions,
         varlen_args: Optional[VarlenArguments],
@@ -232,16 +226,16 @@ class GemmRegAccTmaBase(GemmTmaBase):
         if const_expr(not a_owned):
             # Tensors arrive batch-first: rotate (l, x, y) -> (x, y, l) at trace time.
             # Dense rank-2 operands get a trivial batch mode appended instead.
-            mA, mB, mD, mC, epilogue_args = self.rotate_batch_last(
-                mA, mB, mD, mC, epilogue_args, append_batch_if_2d=const_expr(varlen_args is None)
+            mA, mB, mD, epilogue_args = self.rotate_batch_last(
+                mA, mB, mD, epilogue_args, append_batch_if_2d=const_expr(varlen_args is None)
             )
         else:
             # Layout-owning transform: mA (the storage blob) and mAuxA cross
-            # kernel-native and untouched; B/D/C are ordinary operands and
+            # kernel-native and untouched; B/D are ordinary operands and
             # rotate as usual (2-D callers get the trivial batch appended).
             assert mD is not None, "a layout-owning transform_a requires an output tensor D"
-            _, mB, mD, mC, epilogue_args = self.rotate_batch_last(
-                None, mB, mD, mC, epilogue_args, append_batch_if_2d=const_expr(varlen_args is None)
+            _, mB, mD, epilogue_args = self.rotate_batch_last(
+                None, mB, mD, epilogue_args, append_batch_if_2d=const_expr(varlen_args is None)
             )
 
         if const_expr(self.blockscaled):
@@ -257,7 +251,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
         self.a_dtype = cutlass.Uint8 if const_expr(a_owned) else mA.element_type
         self.b_dtype = mB.element_type
         self.d_dtype = mD.element_type if mD is not None else None
-        self.c_dtype = mC.element_type if mC is not None else None
         self.sf_dtype = mSFA.element_type if const_expr(mSFA is not None) else None
         # smem storage / TMA-internal dtypes default to the element dtypes; the
         # SM120 mixed-blockscaled path overrides sub-byte (fp4/fp6) sides to
@@ -270,7 +263,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
         self.a_layout = LayoutEnum.COL_MAJOR if const_expr(a_owned) else LayoutEnum.from_tensor(mA)
         self.b_layout = LayoutEnum.from_tensor(mB)
         self.d_layout = LayoutEnum.from_tensor(mD) if mD is not None else None
-        self.c_layout = LayoutEnum.from_tensor(mC) if mC is not None else None
 
         if const_expr(not a_owned):
             # (For layout-owning transforms, self.a_dtype is the storage
@@ -363,23 +355,17 @@ class GemmRegAccTmaBase(GemmTmaBase):
             self.num_tma_load_bytes += cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
             self.num_tma_load_bytes += cute.size_in_bytes(self.sf_dtype, sfb_smem_layout)
 
-        (
-            tma_atom_d,
-            tma_tensor_d,
-            tma_atom_c,
-            tma_tensor_c,
-        ) = self.make_tma_epilogue_atoms_and_tensors(mD, mC, epilogue_args)
+        tma_atom_d, tma_tensor_d = self.make_tma_epilogue_atoms_and_tensors(mD, epilogue_args)
 
         epilogue_params = self.epi_to_underlying_arguments(epilogue_args)
         varlen_params = VarlenManager.to_underlying_arguments(varlen_args)
 
-        self.epi_load_bytes_per_stage = self._compute_epi_load_bytes(mC, epilogue_args)
+        self.epi_load_bytes_per_stage = self._compute_epi_load_bytes(epilogue_args)
         TileSchedulerCls, tile_sched_params, grid = self._setup_scheduler(
             mA, mB, mD, scheduler_args, varlen_args, epilogue_args
         )
 
         epi_smem_size = cute.cosize(self.epi_smem_layout_staged) if mD is not None else 0
-        epi_c_smem_size = cute.cosize(self.epi_c_smem_layout_staged) if mC is not None else 0
         aux_a_smem_size = 0
         if const_expr(self.aux_a is not None):
             aux_a_smem_size = cute.cosize(self.aux_a_smem_layout_staged)
@@ -392,12 +378,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
             sD: cute.struct.Align[
                 cute.struct.MemRange[
                     self.d_dtype if self.d_dtype is not None else Int32, epi_smem_size
-                ],
-                self.buffer_align_bytes,
-            ]
-            sC: cute.struct.Align[
-                cute.struct.MemRange[
-                    self.c_dtype if self.c_dtype is not None else Int32, epi_c_smem_size
                 ],
                 self.buffer_align_bytes,
             ]
@@ -439,8 +419,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
             tma_tensor_sfb,
             tma_atom_d,
             tma_tensor_d,
-            tma_atom_c,
-            tma_tensor_c,
             epilogue_params,
             varlen_params,
             self.cluster_layout_mnk,
@@ -449,7 +427,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
             self.sfa_smem_layout_staged,
             self.sfb_smem_layout_staged,
             self.epi_smem_layout_staged,
-            self.epi_c_smem_layout_staged,
             tma_atom_aux_a,
             tma_tensor_aux_a,
             self.aux_a_smem_layout_staged,
@@ -488,8 +465,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
         mSFB_nkl: Optional[cute.Tensor],
         tma_atom_d: Optional[cute.CopyAtom],
         mD_mnl: Optional[cute.Tensor],
-        tma_atom_c: Optional[cute.CopyAtom],
-        mC_mnl: Optional[cute.Tensor],
         epilogue_params,
         varlen_params: VarlenManager.Params,
         cluster_layout_mnk: cute.Layout,
@@ -499,7 +474,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
         sfa_smem_layout: Optional[cute.Layout],
         sfb_smem_layout: Optional[cute.Layout],
         epi_smem_layout: cute.ComposedLayout,
-        epi_c_smem_layout: cute.ComposedLayout,
         # aux A-side operand slots (e.g. a transform's scale-factor strip
         # riding the AB pipeline, or a raw dropout seed tensor)
         tma_atom_aux_a: Optional[cute.CopyAtom],
@@ -517,7 +491,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
         if const_expr(self.gather_A):
             assert varlen_m or varlen_k
         has_D = const_expr(mD_mnl is not None)
-        has_C = const_expr(mC_mnl is not None)
 
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
@@ -529,8 +502,8 @@ class GemmRegAccTmaBase(GemmTmaBase):
                 tma_atom_sfa,
                 tma_atom_sfb,
                 tma_atom_d,
-                tma_atom_c,
                 tma_atom_aux_a,
+                *self.epi_get_tma_atoms(epilogue_params),
             ):
                 if const_expr(tma_atom is not None):
                     cpasync.prefetch_descriptor(tma_atom)
@@ -603,9 +576,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
         sD = None
         if const_expr(has_D):
             sD = storage.sD.get_tensor(epi_smem_layout.outer, swizzle=epi_smem_layout.inner)
-        sC = None
-        if const_expr(has_C):
-            sC = storage.sC.get_tensor(epi_c_smem_layout.outer, swizzle=epi_c_smem_layout.inner)
         epi_smem_tensors = self.epi_get_smem_tensors(epilogue_params, storage)
 
         # B carries logical K even when an A transform owns a packed storage layout.
@@ -993,17 +963,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
                         tile_coord_mnkl,
                     )
 
-                copy_C = None
-                if const_expr(has_C):
-                    copy_C_fn, _, _ = self.epilog_gmem_copy_and_partition(
-                        tma_atom_c,
-                        varlen_manager.offset_batch_epi(mC_mnl, tile_coord_mnkl[3]),
-                        self.cta_tile_shape_mnk[:2],
-                        self.epi_tile,
-                        sC,
-                        tile_coord_mnkl,
-                    )
-                    copy_C = copy_utils.tma_producer_copy_fn(copy_C_fn, epi_pipeline)
+                copy_epi_load = None
                 if const_expr(has_epi_load):
                     tile_load_copy_fns = self.epi_tile_load_g2s_copy_fns(
                         epi_params,
@@ -1012,7 +972,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
                         varlen_manager,
                         epi_pipeline,
                     )
-                    copy_C = copy_utils.chain_tma_producer_copy_fns((copy_C, *tile_load_copy_fns))
+                    copy_epi_load = copy_utils.chain_tma_producer_copy_fns(tile_load_copy_fns)
 
                 d_dtype_for_layout = self.d_dtype if self.d_dtype is not None else cutlass.BFloat16
                 tiled_copy_r2s, tRS_rD, tRS_sD = self.epilog_smem_store_and_partition(
@@ -1021,12 +981,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
                 # (R2S, R2S_M, R2S_N, (epi_M, epi_N))
                 tRS_rAcc = self.epi_retile_acc(acc, tiled_copy_r2s)
                 load_acc_subtile = partial(self.epi_load_acc_subtile, tRS_rAcc)
-                if const_expr(has_C):
-                    tiled_copy_s2r, tRS_rC, tSR_rC, tSR_sC = self.epilog_smem_load_and_partition(
-                        tiled_mma, self.c_layout, self.c_dtype, sC, tRS_rD.layout, tidx
-                    )
-                else:
-                    tiled_copy_s2r, tSR_sC, tRS_rC, tSR_rC = None, None, None, None
 
                 self.epi_visit_acc(epi_params, acc, tiled_mma, tile_coord_mnkl, tidx)
 
@@ -1045,15 +999,11 @@ class GemmRegAccTmaBase(GemmTmaBase):
                     self.epi_tile,
                     # load_acc_subtile is the one argument left unbound
                     tRS_rD=tRS_rD,
-                    tRS_rC=tRS_rC,
                     tiled_copy_t2r=None,  # Sm100 only
                     tiled_copy_r2s=tiled_copy_r2s,
                     tRS_sD=tRS_sD,
-                    tiled_copy_s2r=tiled_copy_s2r,
-                    tSR_rC=tSR_rC,
-                    tSR_sC=tSR_sC,
                     copy_D=copy_D,
-                    copy_C=copy_C,
+                    copy_epi_load=copy_epi_load,
                     tile_coord_mnkl=tile_coord_mnkl,
                     varlen_manager=varlen_manager,
                     epilogue_barrier=self.epilogue_barrier,
@@ -1267,7 +1217,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
             and self.d_dtype.width == 32
             and (self.d_layout is None or self.d_layout.is_n_major_c())
             and self.epi_tile[1] % 16 == 0
-            and self.c_dtype is None
+            and self.epi_c_stage == 0
         )
 
     def epilog_smem_copy_atom(self, tiled_mma: cute.TiledMma) -> cute.TiledCopy:
@@ -1416,7 +1366,6 @@ class GemmRegAccTmaBase(GemmTmaBase):
         a_dtype: Type[cutlass.Numeric],
         b_dtype: Type[cutlass.Numeric],
         d_dtype: Optional[Type[cutlass.Numeric]],
-        c_dtype: Optional[Type[cutlass.Numeric]],
         epilogue_args: EpilogueArguments,
         smem_capacity: int,
         occupancy: int,
@@ -1461,11 +1410,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
         d_bytes_per_stage = epi_tile_elems * d_dtype.width // 8 if d_dtype is not None else 0
         epi_bytes_per_stage = d_bytes_per_stage + epi_smem_bytes.d_stage
         epi_bytes = epi_smem_bytes.unstaged + epi_bytes_per_stage * epi_stage
-        epi_c_stage = (
-            0 if c_dtype is None and not has_tile_load else min(epi_tiles, cls.epi_c_stage_base)
-        )
-        if c_dtype is not None:
-            epi_bytes += epi_tile_elems * c_dtype.width // 8 * epi_c_stage
+        epi_c_stage = 0 if not has_tile_load else min(epi_tiles, cls.epi_c_stage_base)
         if has_tile_load:
             epi_bytes += epi_smem_bytes.c_stage * epi_c_stage
 
@@ -1480,21 +1425,17 @@ class GemmRegAccTmaBase(GemmTmaBase):
             a_bytes + cute.size(b_shape) * b_dtype.width // 8 + ab_extra_bytes_per_stage
         )
         mbar_helpers_bytes = 1024
-        # SharedStorage packs [sD|sC|epi op smem][sA|sB][sAuxA] with sA/sB
+        # SharedStorage packs [sD|epi op smem][sA|sB][sAuxA] with sA/sB
         # Align[1024] and the struct size rounded up to its 1024 alignment.
-        # The byte-packed sums here can't see two alignment pads (≤1KB each):
-        # the epi op-smem member pads up to sA's alignment, and a non-empty
-        # sAuxA (128B-granular strip/SF boxes) leaves the struct end
-        # unaligned so the total rounds up. Reserve a quantum for each
-        # exactly when it can be nonzero — plain kernels (no op smem, no
-        # aux) keep identical stage picks. Otherwise the epi-stage
-        # refinement below can fill smem to the exact byte and the real
-        # struct overflows at launch.
-        # (op-smem member total varies with the refined stage counts, so any
-        # op smem at all reserves; the aux total is per_stage * ab_stage, so
-        # a 1024-multiple per_stage provably never pads.)
-        op_smem_bytes = epi_smem_bytes.unstaged + epi_smem_bytes.d_stage + epi_smem_bytes.c_stage
-        align_pad_bytes = (1024 if op_smem_bytes else 0) + (
+        # Reserve one 1 KiB quantum when epi op smem can introduce non-1024
+        # alignment padding before sA, and one when sAuxA leaves the struct
+        # end unaligned.
+        needs_epi_pad = (
+            epi_smem_bytes.unstaged > 0
+            or (epi_smem_bytes.d_stage % 1024 != 0)
+            or (epi_smem_bytes.c_stage % 1024 != 0)
+        )
+        align_pad_bytes = (1024 if needs_epi_pad else 0) + (
             1024 if ab_extra_bytes_per_stage % 1024 else 0
         )
 
@@ -1520,9 +1461,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
         # current tile, so deeper than epi_tiles is dead smem. The rest goes
         # to D stages.
         leftover = remaining_bytes - ab_bytes_per_stage * ab_stage
-        c_bytes_per_stage = (
-            epi_tile_elems * c_dtype.width // 8 if c_dtype is not None else 0
-        ) + epi_smem_bytes.c_stage
+        c_bytes_per_stage = epi_smem_bytes.c_stage
         if epi_c_stage > 0 and c_bytes_per_stage > 0:
             add = min(leftover // c_bytes_per_stage, min(5, epi_tiles) - epi_c_stage)
             if add > 0:
@@ -1544,13 +1483,8 @@ class GemmRegAccTmaBase(GemmTmaBase):
         d_dtype: Optional[Type[cutlass.Numeric]],
         d_layout: LayoutEnum,
         epi_stage: int,
-        c_dtype: Optional[Type[cutlass.Numeric]],
-        c_layout: Optional[LayoutEnum],
-        epi_c_stage: int,
-    ) -> Tuple[
-        cute.ComposedLayout, cute.ComposedLayout, cute.ComposedLayout, Optional[cute.ComposedLayout]
-    ]:
-        """Create shared memory layouts for A, B, and C tensors.
+    ) -> Tuple[cute.ComposedLayout, cute.ComposedLayout, Optional[cute.ComposedLayout]]:
+        """Create shared memory layouts for A, B, and D tensors.
 
         :param cta_tile_shape_mnk: CTA tile shape (M,N,K)
         :type cta_tile_shape_mnk: Tuple[int, int, int]
@@ -1568,13 +1502,13 @@ class GemmRegAccTmaBase(GemmTmaBase):
         :type ab_stage: int
         :param d_dtype: Data type for output matrix D
         :type d_dtype: type[cutlass.Numeric]
-        :param d_layout: Layout enum for the output matrix C
+        :param d_layout: Layout enum for output matrix D
         :type d_layout: LayoutEnum
         :param epi_stage: Number of epilogue stages
         :type epi_stage: int
 
-        :return: Tuple of shared memory layouts for A, B, and C
-        :rtype: Tuple[cute.ComposedLayout, cute.ComposedLayout, cute.ComposedLayout]
+        :return: Tuple of shared memory layouts for A, B, and D
+        :rtype: Tuple[cute.ComposedLayout, cute.ComposedLayout, Optional[cute.ComposedLayout]]
         """
         a_smem_shape = cute.slice_(cta_tile_shape_mnk, (None, 0, None))
 
@@ -1610,16 +1544,8 @@ class GemmRegAccTmaBase(GemmTmaBase):
                 d_dtype, d_layout, epi_tile, epi_stage
             )
 
-        epi_c_smem_layout_staged = None
-        if c_dtype is not None:
-            assert c_layout is not None
-            epi_c_smem_layout_staged = quack_sm90_utils.make_smem_layout_epi(
-                c_dtype, c_layout, epi_tile, epi_c_stage
-            )
-
         return (
             a_smem_layout_staged,
             b_smem_layout_staged,
             epi_smem_layout_staged,
-            epi_c_smem_layout_staged,
         )

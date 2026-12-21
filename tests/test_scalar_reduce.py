@@ -16,7 +16,14 @@ from quack.epilogue.library import (
     scaled_mm_stats_epi,
     swiglu_stats_epi,
 )
-from quack.epilogue.ops import ColVecReduce, RowVecReduce, ScalarReduce
+from quack.epilogue.ops import (
+    ColVecReduce,
+    DStore,
+    RowVecReduce,
+    ScalarReduce,
+    TileLoad,
+    TileStore,
+)
 from quack.epilogue.math import pack, unpack
 from quack.gemm_runtime.autotune import sink_arg_shapes, slice_sinks
 
@@ -68,10 +75,10 @@ def _vec_transform_epi(acc):
 
 
 @gemm_epilogue(
-    outputs=("postact",),
+    outputs=(TileStore("postact", elems_per_acc=0.5),),
     reduces={
-        "g_scaled": ScalarReduce("g_scaled", combine="add", scaled=True, gated=True),
-        "g_max": ScalarReduce("g_max", combine="max", gated=True),
+        "g_scaled": ScalarReduce("g_scaled", combine="add", scaled=True, elems_per_acc=0.5),
+        "g_max": ScalarReduce("g_max", combine="max", elems_per_acc=0.5),
     },
     mode="acc_pair",
 )
@@ -82,11 +89,12 @@ def _scalar_gated_scaled_max_epi(acc):
 
 
 @gemm_epilogue(
-    reduces={"p_max": ScalarReduce("p_max", combine="max", packed=True, check_oob=False)},
-    mode="packed_cd_b16x2",
+    ops={"preact": TileLoad("preact", elems_per_acc=2)},
+    outputs=(DStore(elems_per_acc=2),),
+    reduces={"p_max": ScalarReduce("p_max", combine="max", elems_per_acc=2, check_oob=False)},
 )
-def _scalar_packed_max_no_oob_epi(acc, c):
-    x, y = unpack(c)
+def _scalar_packed_max_no_oob_epi(acc, preact):
+    x, y = unpack(preact)
     d = pack(x + acc, y - acc)
     return {"D": d, "p_max": d}
 
@@ -254,7 +262,7 @@ def test_dswiglu_stats_epi(m, n, k):
     B = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.1
     C = torch.randn(m, 2 * n, dtype=torch.bfloat16, device="cuda") * 0.5
 
-    res = dswiglu_stats_epi(A, B.mT, c=C, want_sinks=("sqsum", "amax"), tuned=False)
+    res = dswiglu_stats_epi(A, B.mT, preact=C, want_sinks=("sqsum", "amax"), tuned=False)
 
     dout = _ref_gemm(A, B)
     x = C[:, 0::2].float().detach().requires_grad_(True)
@@ -474,7 +482,7 @@ def test_scalar_reduce_packed_max_no_oob():
     B = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.1
     C = torch.randn(m, 2 * n, dtype=torch.bfloat16, device="cuda") * 0.5
 
-    res = _scalar_packed_max_no_oob_epi(A, B.mT, c=C, tuned=False)
+    res = _scalar_packed_max_no_oob_epi(A, B.mT, preact=C, tuned=False)
     acc_ref = _ref_gemm(A, B)
     d_ref = torch.stack([C[:, 0::2].float() + acc_ref, C[:, 1::2].float() - acc_ref], dim=-1)
     torch.testing.assert_close(res["p_max"], d_ref.amax(), atol=2e-2, rtol=1e-2)
@@ -616,16 +624,18 @@ def test_scalar_reduce_invalid_config_guards():
         ColVecReduce("x", combine="max", transform="sq")
     with pytest.raises(ValueError, match="scaled reduces"):
         ScalarReduce("x", transform="sq", scaled=True)
-    with pytest.raises(ValueError, match="gated=True and packed=True"):
-        ScalarReduce("x", gated=True, packed=True)
-    with pytest.raises(ValueError, match="scaled=True with packed=True"):
-        ScalarReduce("x", scaled=True, packed=True)
+    with pytest.raises(ValueError, match="scaled=True with elems_per_acc=2"):
+        ScalarReduce("x", scaled=True, elems_per_acc=2)
     with pytest.raises(ValueError, match="OOB masking"):
-        ScalarReduce("x", combine="max", packed=True)
+        ScalarReduce("x", combine="max", elems_per_acc=2)
     with pytest.raises(ValueError, match="OOB masking"):
-        ScalarReduce("x", combine="add", packed=True, mask_oob=True)
+        ScalarReduce("x", combine="add", elems_per_acc=2, mask_oob=True)
     with pytest.raises(ValueError, match="mode='acc_pair'"):
-        gemm_epilogue(reduces={"x": ScalarReduce("x", gated=True)})(
+        gemm_epilogue(reduces={"x": ScalarReduce("x", elems_per_acc=0.5)})(
+            lambda acc: {"D": acc, "x": acc}
+        )
+    with pytest.raises(ValueError, match="mode='element'"):
+        gemm_epilogue(reduces={"x": ScalarReduce("x", elems_per_acc=2)}, mode="acc_pair")(
             lambda acc: {"D": acc, "x": acc}
         )
     with pytest.raises(ValueError, match="atomic=True supports combine='max' only"):

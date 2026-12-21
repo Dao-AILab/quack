@@ -473,7 +473,7 @@ def plan_scheduler_args(plan, tile_count_semaphore, batch_idx_permute=None, ag_a
     )
 
 
-def launch_gemm(plan, A, B, D, C, epi_args, scheduler_args, varlen_args, SFA=None, SFB=None):
+def launch_gemm(plan, A, B, D, epi_args, scheduler_args, varlen_args, SFA=None, SFB=None):
     """Invoke the compiled kernel. Kernel signatures uniformly take trailing
     (SFA, SFB) — None unless blockscaled — and the compiled TVM-FFI arg spec
     bakes the full declared arity, so they are always passed. A layout-owning
@@ -481,37 +481,35 @@ def launch_gemm(plan, A, B, D, C, epi_args, scheduler_args, varlen_args, SFA=Non
     unpacks it."""
     if SFA is not None:
         _validate_tma_unpack_operands(A, B)
-    plan.compiled_fn(A, B, D, C, epi_args, scheduler_args, varlen_args, SFA, SFB)
+    plan.compiled_fn(A, B, D, epi_args, scheduler_args, varlen_args, SFA, SFB)
 
 
 def make_fake_gemm_tensors(
     a_dtype,
     b_dtype,
     d_dtype,
-    c_dtype,
     a_major,
     b_major,
     d_major,
-    c_major,
     varlen_m=False,
     varlen_k=False,
     gather_A=False,
     batched=True,
     b_kn=False,
     swap_ab=False,
-    packed_cd=None,
+    d_elems_per_acc=1,
     a_mma_dtype=None,
     b_mma_dtype=None,
 ):
-    """Create fake tensors for mA, mB, mD, mC with shared sym_ints.
-    Pass dtype=None to get None for that tensor (e.g. optional C).
-    Returns (mA, mB, mD, mC, m, n, k, l).
-    When varlen_m, m is total_m (flattened M of D/C). When varlen_k, k is total_k.
+    """Create fake tensors for mA, mB, mD with shared sym_ints.
+    Pass dtype=None to get None for that tensor (e.g. optional D).
+    Returns (mA, mB, mD, m, n, k, l).
+    When varlen_m, m is total_m (flattened M of D). When varlen_k, k is total_k.
 
-    ``packed_cd`` ("n" | "m", dgated packed-native): D/C cross in their RAW
-    16-bit dtype with the packed extent DOUBLE the f32 view's — it gets its
-    OWN sym (no 2n = 2*n compile-time link); the trace derives the f32 view
-    by halving (GemmBase._recast_packed_cd).
+    ``d_elems_per_acc=2``: D crosses in its natural dtype with its contiguous
+    extent DOUBLE the recast TMA view's — it gets its OWN sym (no 2n = 2*n
+    compile-time link); the trace derives the recast view by halving
+    (GemmBase._recast_double_elem).
 
     3D tensors are built batch-first (l, x, y); see :func:`fake_batched`.
     ``batched=False`` (dense only) builds 2D (x, y) operand fakes: the kernel
@@ -529,12 +527,13 @@ def make_fake_gemm_tensors(
     assert not (swap_ab and (varlen_m or gather_A or b_kn)), (
         "swap_ab: dense or non-gather varlen_k, b_kn folded in"
     )
-    assert packed_cd is None or not swap_ab, "packed_cd: non-swapped only"
-    assert packed_cd != "m" or not varlen_m, "varlen packed C/D is n-major"
+    assert d_elems_per_acc != 2 or not swap_ab, "elems_per_acc=2 D: non-swapped only"
+    assert d_elems_per_acc != 2 or not varlen_m or d_major == "n", (
+        "varlen elems_per_acc=2 D is n-major"
+    )
     a_leading = 1 if a_major == "k" else 0
     b_leading = 1 if b_major == "k" else 0
     d_leading = 1 if d_major == "n" else 0
-    c_leading = 1 if c_major == "n" else 0
     m, l = cute.sym_int(), cute.sym_int()
     # Sub-byte (fp4) D is n-major with a statically packed contiguous extent.
     n_div = div_for_dtype(d_dtype) if d_dtype is not None and d_dtype.width < 8 else 1
@@ -568,11 +567,10 @@ def make_fake_gemm_tensors(
     div_a = 256 // a_dtype.width if a_unpack else div_for_dtype(a_dtype)
     div_b = 256 // b_dtype.width if b_unpack else div_for_dtype(b_dtype)
     div_d = div_for_dtype(d_dtype) if d_dtype is not None else 1
-    div_c = div_for_dtype(c_dtype) if c_dtype is not None else 1
-    # Doubled packed extent for raw 16-bit D/C — its own independent sym.
-    pd = cute.sym_int() if packed_cd is not None else None
+    # Doubled contiguous extent for elems_per_acc=2 D — its own sym.
+    pd = cute.sym_int() if d_elems_per_acc == 2 else None
     if varlen_m:
-        # m is total_m in this case: the flattened M dimension of D/C
+        # m is total_m in this case: the flattened M dimension of D
         m = cute.sym_int()
         a_m = cute.sym_int() if gather_A else m
         mA = fake_batched(a_dtype, a_m, a_k_sym, None, a_leading, div_a)
@@ -580,45 +578,39 @@ def make_fake_gemm_tensors(
             mB = fake_batched(b_dtype, b_k_sym, n, l, 1 - b_leading, div_b)
         else:
             mB = fake_batched(b_dtype, n, b_k_sym, l, b_leading, div_b)
-        dc_n = pd if packed_cd is not None else n  # "n" form only under varlen
+        dc_n = pd if d_elems_per_acc == 2 else n  # n-major only under varlen
         mD = fake_batched(d_dtype, m, dc_n, None, d_leading, div_d)
-        mC = fake_batched(c_dtype, m, dc_n, None, c_leading, div_c)
     elif varlen_k:
         # k is total_k in this case: the flattened K dimension of A/B
         k = cute.sym_int()
         if swap_ab:
             # Swap-at-trace (dims are KERNEL m/n; m = caller n). Slot-A is
             # caller's (total_k, m_k) B crossing natively -> a_transposed;
-            # slot-B is caller's (n_k, total_k) A; D/C cross (l, n_k, m_k) -> cd_transposed.
+            # slot-B is caller's (n_k, total_k) A; D crosses (l, n_k, m_k) -> cd_transposed.
             mA = fake_batched(a_dtype, k, m, None, 1 - a_leading, div_a)
             mB = fake_batched(b_dtype, n, k, None, b_leading, div_b)
             mD = fake_batched(d_dtype, n, m, l, 1 - d_leading, div_d)
-            mC = fake_batched(c_dtype, n, m, l, 1 - c_leading, div_c)
-            return mA, mB, mD, mC, m, n, k, l
+            return mA, mB, mD, m, n, k, l
         a_k = cute.sym_int() if gather_A else k
         mA = fake_batched(a_dtype, m, a_k, None, a_leading, div_a)
         if b_kn:
             mB = fake_batched(b_dtype, k, n, None, 1 - b_leading, div_b)
         else:
             mB = fake_batched(b_dtype, n, k, None, b_leading, div_b)
-        dc_x, dc_y = (m, pd) if packed_cd == "n" else (pd, n) if packed_cd == "m" else (m, n)
+        dc_x, dc_y = ((m, pd) if d_major == "n" else (pd, n)) if d_elems_per_acc == 2 else (m, n)
         mD = fake_batched(d_dtype, dc_x, dc_y, l, d_leading, div_d)
-        mC = fake_batched(c_dtype, dc_x, dc_y, l, c_leading, div_c)
     else:
         bl = l if batched else None
         if swap_ab:
             # Swap-at-trace (dims are KERNEL m/n; m = caller n). Slot-A is the
             # caller's (k, n) B crossing natively -> a_transposed relabels to
             # (m, k, l); slot-B is the caller's (m, k) A, already kernel-
-            # ordered (n_k, k); D/C cross caller-oriented (n_k, m_k) ->
-            # cd_transposed. The caller-stride major labels flip with the
-            # shape order, so the standard leading formulas hold (build_
-            # gemm_epi_plan flips d/c majors, the only non-cancelling pair).
+            # ordered (n_k, k); D crosses caller-oriented (n_k, m_k) ->
+            # cd_transposed.
             mA = fake_batched(a_dtype, a_k_sym, m, bl, 1 - a_leading, div_a)
             mB = fake_batched(b_dtype, n, b_k_sym, bl, b_leading, div_b)
             mD = fake_batched(d_dtype, n, m, bl, 1 - d_leading, div_d)
-            mC = fake_batched(c_dtype, n, m, bl, 1 - c_leading, div_c)
-            return mA, mB, mD, mC, m, n, k, l
+            return mA, mB, mD, m, n, k, l
         mA = fake_batched(a_dtype, m, a_k_sym, bl, a_leading, div_a)
         if b_kn:
             # (k, n) orientation: b_major is still the logical (n, k) label, so
@@ -626,10 +618,9 @@ def make_fake_gemm_tensors(
             mB = fake_batched(b_dtype, b_k_sym, n, bl, 1 - b_leading, div_b)
         else:
             mB = fake_batched(b_dtype, n, b_k_sym, bl, b_leading, div_b)
-        dc_x, dc_y = (m, pd) if packed_cd == "n" else (pd, n) if packed_cd == "m" else (m, n)
+        dc_x, dc_y = ((m, pd) if d_major == "n" else (pd, n)) if d_elems_per_acc == 2 else (m, n)
         mD = fake_batched(d_dtype, dc_x, dc_y, bl, d_leading, div_d)
-        mC = fake_batched(c_dtype, dc_x, dc_y, bl, c_leading, div_c)
-    return mA, mB, mD, mC, m, n, k, l
+    return mA, mB, mD, m, n, k, l
 
 
 def make_fake_sf_tensor(sf_dtype, l):
@@ -669,7 +660,6 @@ def compile_gemm_kernel(
     mA,
     mB,
     mD,
-    mC,
     epi_args,
     scheduler_args,
     varlen_args,
@@ -687,7 +677,6 @@ def compile_gemm_kernel(
     b_transposed=False,
     a_transposed=False,
     cd_transposed=False,
-    cd_packed=None,
     a_mma_dtype=None,
     b_mma_dtype=None,
 ):
@@ -750,7 +739,6 @@ def compile_gemm_kernel(
     gemm_obj.b_transposed = b_transposed
     gemm_obj.a_transposed = a_transposed
     gemm_obj.cd_transposed = cd_transposed
-    gemm_obj.cd_packed = cd_packed
     if post_init:
         post_init(gemm_obj)
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
@@ -764,7 +752,6 @@ def compile_gemm_kernel(
         mA,
         mB,
         mD,
-        mC,
         epi_args,
         scheduler_args,
         varlen_args,

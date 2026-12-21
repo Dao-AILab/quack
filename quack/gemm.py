@@ -26,7 +26,7 @@ __all__ = [
 # Importable identity specializations for direct kernel experiments and StaticEpi.
 # Subclassing gives the generated class a stable module locator for worker processes.
 def _identity(sm):
-    return linear._mint((), sm, False, False, (), RoundingMode.RN, (), False)
+    return linear._mint((), sm, False, (), RoundingMode.RN, (), False)
 
 
 class GemmDefaultSm80(_identity(8)):
@@ -179,8 +179,8 @@ def _gemm(
         A,
         B,
         D,
-        C,
         epi_args={
+            "c": C,
             "alpha": alpha,
             "beta": beta,
             "bias": rowvec_bias,

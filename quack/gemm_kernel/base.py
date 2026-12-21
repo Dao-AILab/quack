@@ -86,25 +86,18 @@ class GemmBase:
     b_transposed = False
     a_transposed = False
     cd_transposed = False
-    # dgated packed-native: D/C cross the FFI boundary in their RAW 16-bit
-    # dtype with 2 lanes packed per f32 element; rotate_batch_last recasts
-    # them to the f32 view the epilogue expects. "n": lanes pack along the
-    # contiguous N dim; "m": along the contiguous M dim (the AB-swapped-caller
-    # layout). Replaces the per-call torch .view(float32) host views.
-    cd_packed = None
     # Explicit kernel-mode concat relabels ((slot_name, mode), ...), applied at
     # trace time in rotate_batch_last (main operands) and _epi_ops_to_params_dict
     # (epilogue vec operands).
     concat_layout = ()
 
-    def _recast_packed_cd(self, mT):
-        """Trace-time f32 view of a kernel-order 16-bit packed tensor: halve
-        the packed extent and every dynamic stride (element counts halve when
-        re-typed 32-bit; the contiguous dim keeps its static stride 1). Host
-        validation guarantees evenness; the divby assume preserves the 16 B
-        alignment knowledge the old f32 host views carried (raw strides are
-        8-element-divisible fakes, so halves are 4-divisible)."""
-        packed_dim = 1 if self.cd_packed == "n" else 0
+    def _recast_double_elem(self, mT):
+        """Trace-time recast of a kernel-order elems_per_acc=2 tensor: halve
+        the contiguous extent and every non-unit stride (element counts halve
+        when re-typed to double width; the contiguous dim keeps its static
+        stride 1). Host validation guarantees evenness; the divby assume
+        preserves 16 B alignment across the double-width TMA view."""
+        packed_dim = 1 if const_expr(cute.is_static(mT.stride[1]) and mT.stride[1] == 1) else 0
         shape = tuple(s // 2 if i == packed_dim else s for i, s in enumerate(mT.shape))
         # Halve every stride except the packed dim's unit stride. Static
         # strides halve too (a fully-static tensor, e.g. a direct-compiled
@@ -121,7 +114,7 @@ class GemmBase:
             cute.make_layout(shape, stride=stride),
         )
 
-    def rotate_batch_last(self, mA, mB, mD, mC, epilogue_args, append_batch_if_2d=False):
+    def rotate_batch_last(self, mA, mB, mD, epilogue_args, append_batch_if_2d=False):
         """Rotate all batched inputs from caller order (l, x, y) to kernel order (x, y, l).
 
         Batched tensors cross the FFI boundary in caller order; __call__ rotates
@@ -140,7 +133,7 @@ class GemmBase:
         ([l,] k, n) or varlen_k (total_k, n) orientation and is transposed to
         kernel order (n, k[, l]) here, saving the host a per-call .mT view.
         """
-        mA, mB, mD, mC = (self.permute_batch_last(t, append_batch_if_2d) for t in (mA, mB, mD, mC))
+        mA, mB, mD = (self.permute_batch_last(t, append_batch_if_2d) for t in (mA, mB, mD))
         if const_expr(self.a_transposed and mA is not None):
             mA = layout_utils.select(mA, [1, 0] if cute.rank(mA) == 2 else [1, 0, 2])
         if const_expr(self.b_transposed and mB is not None):
@@ -148,22 +141,18 @@ class GemmBase:
         if const_expr(self.cd_transposed):
             if const_expr(mD is not None):
                 mD = layout_utils.select(mD, [1, 0, 2])
-            if const_expr(mC is not None):
-                mC = layout_utils.select(mC, [1, 0, 2])
-        if const_expr(self.cd_packed is not None):
-            if const_expr(mD is not None):
-                mD = self._recast_packed_cd(mD)
-            if const_expr(mC is not None):
-                mC = self._recast_packed_cd(mC)
+        if const_expr(mD is not None and self._epi_d_store().elems_per_acc == 2):
+            self._d_elem_dtype = mD.element_type
+            mD = self._recast_double_elem(mD)
         if const_expr(self.concat_layout):
             concat_map = dict(self.concat_layout)
-            mA, mB, mD, mC = (
+            mA, mB, mD = (
                 layout_utils.concat_to_interleave(mT, concat_map[name])
                 if const_expr(name in concat_map and mT is not None)
                 else mT
-                for name, mT in (("A", mA), ("B", mB), ("out", mD), ("C", mC))
+                for name, mT in (("A", mA), ("B", mB), ("out", mD))
             )
-        return mA, mB, mD, mC, self.permute_batch_last_epi_args(epilogue_args, append_batch_if_2d)
+        return mA, mB, mD, self.permute_batch_last_epi_args(epilogue_args, append_batch_if_2d)
 
     def permute_batch_last(
         self, mT: Optional[cute.Tensor], append_batch_if_2d=False
@@ -197,6 +186,11 @@ class GemmBase:
             return epilogue_args
         epi_ops = getattr(self, "_epi_ops", ())
         tile_fields = {op.name for op in epi_ops if isinstance(op, (TileLoad, TileStore))}
+        double_elem_tile_fields = {
+            op.name
+            for op in epi_ops
+            if isinstance(op, (TileLoad, TileStore)) and op.elems_per_acc == 2
+        }
         # Dense 2D VecReduce/ScalarReduce partials arrive rank-2 (e.g. (m_tiles, n_tiles)),
         # while non-varlen kernel code indexes batch-first (l, ...), so prepend batch=1 below.
         reduce_fields = {op.name for op in epi_ops if isinstance(op, (VecReduce, ScalarReduce))}
@@ -212,6 +206,10 @@ class GemmBase:
                     rotated[name] = layout_utils.expand(v, 2, 1)
                 if const_expr(self.cd_transposed) and name in rotated:
                     rotated[name] = layout_utils.select(rotated[name], [1, 0, 2])
+                if const_expr(name in double_elem_tile_fields):
+                    cur = rotated.get(name, v)
+                    setattr(self, f"_tile_elem_dtype_{name}", cur.element_type)
+                    rotated[name] = self._recast_double_elem(cur)
                 if const_expr(name in concat_map):
                     rotated[name] = layout_utils.concat_to_interleave(
                         rotated.get(name, v), concat_map[name]
@@ -278,15 +276,11 @@ class GemmBase:
         epi_tile: cute.Tile,
         load_acc_subtile: Callable,
         tRS_rD: cute.Tensor,
-        tRS_rC: Optional[cute.Tensor],
         tiled_copy_t2r: Optional[cute.TiledCopy],  # Only for Sm100
         tiled_copy_r2s: cute.TiledCopy,
         tRS_sD: cute.Tensor,
-        tiled_copy_s2r: Optional[cute.ThrCopy],
-        tSR_rC: Optional[cute.Tensor],
-        tSR_sC: Optional[cute.Tensor],
         copy_D: Optional[Callable],
-        copy_C: Optional[Callable],
+        copy_epi_load: Optional[Callable],
         tile_coord_mnkl: cute.Coord,
         varlen_manager: VarlenManager,
         epilogue_barrier: cutlass.pipeline.NamedBarrier,
@@ -296,12 +290,10 @@ class GemmBase:
     ) -> Tuple[cutlass.pipeline.PipelineState, cutlass.pipeline.PipelineState]:
         from cutlass.cute.experimental import iket
 
-        has_C = const_expr(tRS_rC is not None)
         has_epi_load = const_expr(self.epi_c_stage > 0)
         has_D = const_expr(copy_D is not None)
         use_tma_epi = const_expr(epi_store_pipeline is not None)
-        use_tma_c = const_expr(epi_pipeline is not None)
-        inline_epi_load = const_expr(copy_C is not None)
+        inline_epi_load = const_expr(copy_epi_load is not None)
 
         # Store contexts — one per stored output, D first (when present), then
         # the aux TileStore outputs. Each is ``(op, quant, tiled_copy, tRS_s,
@@ -323,7 +315,14 @@ class GemmBase:
         )
         if const_expr(has_D):
             store_ctxs = (
-                (DStore(), self._epi_store_quant("D"), tiled_copy_r2s, tRS_sD, copy_D, None),
+                (
+                    self._epi_d_store(),
+                    self._epi_store_quant("D"),
+                    tiled_copy_r2s,
+                    tRS_sD,
+                    copy_D,
+                    None,
+                ),
             ) + store_ctxs
 
         epi_tile_shape = cute.zipped_divide(
@@ -374,17 +373,12 @@ class GemmBase:
         if const_expr(inline_epi_load):
             for epi_idx in cutlass.range(min(epi_tile_num, self.epi_c_stage), unroll=1):
                 epi_coord_C = epi_tile_layout.get_hier_coord(epi_idx)
-                if const_expr(use_tma_c):
-                    if is_tma_warp:
-                        epi_pipeline.producer_acquire(epi_producer_state)
-                        copy_C(src_idx=epi_coord_C, producer_state=epi_producer_state)
-                        epi_pipeline.producer_commit(epi_producer_state)
-                    epi_producer_state.advance()
-                else:
-                    # TODO: turn this to cp.async instead of direct G2R copy
-                    copy_C(src_idx=epi_coord_C, dst_idx=epi_idx % self.epi_c_stage)
-            if const_expr(use_tma_c):
-                epilogue_barrier.arrive_and_wait()
+                if is_tma_warp:
+                    epi_pipeline.producer_acquire(epi_producer_state)
+                    copy_epi_load(src_idx=epi_coord_C, producer_state=epi_producer_state)
+                    epi_pipeline.producer_commit(epi_producer_state)
+                epi_producer_state.advance()
+            epilogue_barrier.arrive_and_wait()
 
         for epi_idx in cutlass.range_constexpr(epi_tile_num):
             epi_coord = epi_tile_layout.get_hier_coord(epi_idx)  # (epi_m, epi_n)
@@ -393,45 +387,27 @@ class GemmBase:
             # completed accumulator — the epilogue itself is split-K-free.
             load_acc_subtile(tRS_rD, epi_coord)
             if const_expr(has_epi_load):
-                if const_expr(use_tma_c):
-                    iket.range_push("epi_c_wait")
-                    epi_pipeline.consumer_wait(epi_read_state)
-                    iket.range_pop()
-                    iket.range_push("epi_c_s2r")
-                    if const_expr(has_C):
-                        cute.copy(
-                            tiled_copy_s2r, tSR_sC[None, None, None, epi_read_state.index], tSR_rC
-                        )
-                    self.epi_tile_load_s2r(params, epi_tensors, epi_read_state.index)
-                    cute.arch.fence_view_async_shared()
-                    epi_pipeline.consumer_release(epi_read_state)
-                    epi_read_state.advance()
-                    iket.range_pop()
-                else:
-                    c_buffer = epi_idx % self.epi_c_stage
-                    cute.copy(tiled_copy_s2r, tSR_sC[None, None, None, c_buffer], tSR_rC)
-                    # TODO: cp.async wait once we switch to cp.async
-                    epilogue_barrier.arrive_and_wait()
+                iket.range_push("epi_c_wait")
+                epi_pipeline.consumer_wait(epi_read_state)
+                iket.range_pop()
+                iket.range_push("epi_c_s2r")
+                self.epi_tile_load_s2r(params, epi_tensors, epi_read_state.index)
+                cute.arch.fence_view_async_shared()
+                epi_pipeline.consumer_release(epi_read_state)
+                epi_read_state.advance()
+                iket.range_pop()
             epi_loop_tensors = self.epi_begin_loop(params, epi_tensors, epi_coord)
             if const_expr(inline_epi_load and epi_idx + self.epi_c_stage < epi_tile_num):
                 epi_coord_C = epi_tile_layout.get_hier_coord(epi_idx + self.epi_c_stage)
-                if const_expr(use_tma_c):
-                    if is_tma_warp:
-                        epi_pipeline.producer_acquire(epi_producer_state)
-                        copy_C(src_idx=epi_coord_C, producer_state=epi_producer_state)
-                        epi_pipeline.producer_commit(epi_producer_state)
-                    epi_producer_state.advance()
-                else:
-                    epilogue_barrier.arrive_and_wait()
-                    copy_C(
-                        src_idx=epi_coord_C,
-                        dst_idx=(epi_idx + self.epi_c_stage) % self.epi_c_stage,
-                    )
-            # Returns a tuple of register tensors — one per aux output.
-            # Length matches ``aux_out_ctxs``. ``()`` for the default
-            # epilogue (no aux output).
+                if is_tma_warp:
+                    epi_pipeline.producer_acquire(epi_producer_state)
+                    copy_epi_load(src_idx=epi_coord_C, producer_state=epi_producer_state)
+                    epi_pipeline.producer_commit(epi_producer_state)
+                epi_producer_state.advance()
+            # Returns a tuple of register tensors — one per aux output (or
+            # (d_out, *aux_outs) when _epi_returns_d is True for DStore(convert_dtype=False)).
             iket.range_push("epi_math")
-            tRS_rAuxOuts = self.epi_visit_subtile(params, epi_loop_tensors, tRS_rD, tRS_rC)
+            tRS_rAuxOuts = self.epi_visit_subtile(params, epi_loop_tensors, tRS_rD)
             iket.range_pop()
             # end_loop sees the final D fragment and may mutate it in place
             # before the dtype convert below.
@@ -451,7 +427,10 @@ class GemmBase:
             # output to its storage dtype. The quantize rescales the final
             # fragment in place and collects the SF bytes (flushed in the
             # codec's end), so the convert below emits the quantized values.
-            store_frags = ((tRS_rD,) if has_D else ()) + tRS_rAuxOuts
+            if const_expr(self._epi_returns_d):
+                store_frags = tRS_rAuxOuts
+            else:
+                store_frags = ((tRS_rD,) if has_D else ()) + tRS_rAuxOuts
             store_frags_out = []
             # range_constexpr: store_ctxs/store_frags are static Python
             # tuples — a staged loop var cannot index them.
@@ -965,12 +944,16 @@ class GemmBase:
     ) -> Tuple[cute.Tensor, ...]:
         return ()
 
+    _epi_returns_d = False
+
+    def _epi_d_store(self):
+        return DStore()
+
     def epi_visit_subtile(
         self,
         params: EpilogueParams,
         epi_loop_tensors: Tuple[cute.Tensor, ...],
         tRS_rD: cute.Tensor,
-        tRS_rC: Optional[cute.Tensor] = None,
     ) -> Tuple[cute.Tensor, ...]:
         return ()
 

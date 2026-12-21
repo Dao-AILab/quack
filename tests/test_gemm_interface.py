@@ -1077,7 +1077,7 @@ def _colsum(acc):
     return {"D": acc, "colsum": acc}
 
 
-@gemm_epilogue(outputs=("postact", TileStore("preact", paired=True)), mode="acc_pair")
+@gemm_epilogue(outputs=(TileStore("postact", elems_per_acc=0.5), "preact"), mode="acc_pair")
 def _swiglu_preact(acc):
     gate, up = unpack(acc)
     return {"postact": swiglu(gate, up), "preact": acc}
@@ -3590,7 +3590,6 @@ def test_per_cta_smem_capacity_and_stage_floor():
             a_dtype=cutlass.BFloat16,
             b_dtype=cutlass.BFloat16,
             d_dtype=cutlass.BFloat16,
-            c_dtype=None,
             epi_tile=(64, 16),
             smem_capacity=99 * 1024,
             occupancy=2,
@@ -3607,7 +3606,6 @@ def test_per_cta_smem_capacity_and_stage_floor():
                 a_dtype=cutlass.BFloat16,
                 b_dtype=cutlass.BFloat16,
                 d_dtype=cutlass.BFloat16,
-                c_dtype=None,
                 epi_tile=(64, 16),
                 smem_capacity=99 * 1024,
                 occupancy=2,

@@ -7,7 +7,7 @@ from cutlass import Float32, Int32, const_expr
 
 import quack.layout_utils as layout_utils
 from quack.cute_dsl_utils import get_device_capacity, mlir_namedtuple
-from quack.epilogue.ops import Scalar, TileStore
+from quack.epilogue.ops import Scalar, TileLoad, TileStore
 from quack.gemm_config import cta_tile_shape_m
 from quack.epilogue.mixin import ComposableEpiMixin
 from quack.gemm_default_epi import apply_linear_epilogue
@@ -46,6 +46,7 @@ class GemmSymmetricMixin(ComposableEpiMixin):
     needs no separate host tensor or launch argument."""
 
     _epi_ops = (
+        TileLoad("c"),
         Scalar("alpha", neutral=1.0),
         Scalar("beta", neutral=1.0),
         Scalar("sr_seed", dtype=Int32),
@@ -54,6 +55,7 @@ class GemmSymmetricMixin(ComposableEpiMixin):
 
     @mlir_namedtuple
     class EpilogueArguments(NamedTuple):
+        c: Optional[cute.Tensor] = None
         mAuxOut: Optional[cute.Tensor] = None
         alpha: Optional[Float32 | cute.Tensor] = None
         beta: Optional[Float32 | cute.Tensor] = None
@@ -65,18 +67,23 @@ class GemmSymmetricMixin(ComposableEpiMixin):
     def get_scheduler_class(self, varlen_m: bool = False):
         return TriangularTileScheduler
 
-    def rotate_batch_last(self, mA, mB, mD, mC, epilogue_args, append_batch_if_2d=False):
-        mA, mB, mD, mC, epilogue_args = super().rotate_batch_last(
-            mA, mB, mD, mC, epilogue_args, append_batch_if_2d=append_batch_if_2d
+    def rotate_batch_last(self, mA, mB, mD, epilogue_args, append_batch_if_2d=False):
+        mA, mB, mD, epilogue_args = super().rotate_batch_last(
+            mA, mB, mD, epilogue_args, append_batch_if_2d=append_batch_if_2d
         )
         if const_expr(epilogue_args.mAuxOut is None and mD is not None):
             epilogue_args = epilogue_args._replace(mAuxOut=layout_utils.select(mD, [1, 0, 2]))
-        return mA, mB, mD, mC, epilogue_args
+        return mA, mB, mD, epilogue_args
 
     @cute.jit
-    def epi_visit_subtile(self, params, epi_loop_tensors, tRS_rD, tRS_rC=None):
+    def epi_visit_subtile(self, params, epi_loop_tensors, tRS_rD):
         apply_linear_epilogue(
-            tRS_rD, tRS_rC, epi_loop_tensors.get("alpha"), epi_loop_tensors.get("beta"), None, None
+            tRS_rD,
+            epi_loop_tensors.get("c"),
+            epi_loop_tensors.get("alpha"),
+            epi_loop_tensors.get("beta"),
+            None,
+            None,
         )
         # The mirrored output IS the (linear-epilogue) D values.
         return (tRS_rD,)
@@ -197,8 +204,7 @@ def gemm_symmetric(
         A,
         B,
         D,
-        C,
-        None if plan.epi_static is not None else {"alpha": alpha, "beta": beta},
+        None if plan.epi_static is not None else {"c": C, "alpha": alpha, "beta": beta},
         tile_count_semaphore=tile_count_semaphore,
         cu_seqlens_k=cu_seqlens_k,
         SFA=SFA,
@@ -296,8 +302,7 @@ def _build_gemm_symmetric_plan(
         A,
         B,
         D,
-        C,
-        epi_values={"alpha": alpha, "beta": beta},
+        epi_values={"c": C, "alpha": alpha, "beta": beta},
         post_init_attrs=() if use_pdl else (("use_pdl", False),),
         tile_M=tile_M,
         tile_N=tile_N,

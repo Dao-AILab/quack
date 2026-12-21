@@ -44,11 +44,13 @@ guesses about vectorization.
   python scalar or 1-element tensor -> Scalar. ``c`` is reserved for the GEMM
   C operand. ``ops={name: EpiOp(...)}`` pins a name to an explicit op when
   inference is ambiguous (m == n) or the op is custom.
-* PAIRING is explicit. ``mode="acc_pair"`` groups adjacent N columns into a
-  :class:`Pair` per invocation. Aux outputs default to one scalar per pair
-  (half N); ``TileStore(name, paired=True)`` takes a Pair (full N, like D).
-  ``mode="packed_cd_b16x2"`` instead packs two 16-bit C/D lanes per f32
-  element. Use ``unpack``/``pack`` to access or construct the lanes.
+* PAIRING / ELEMS-PER-ACC is explicit. ``mode="acc_pair"`` groups adjacent N
+  columns into a :class:`Pair` per invocation. Tile ops (``TileLoad``,
+  ``DStore``, ``TileStore``) and ``ScalarReduce`` all default to
+  ``elems_per_acc=1`` (full GEMM width); declare ``elems_per_acc=0.5`` in
+  ``mode="acc_pair"`` for half-N scalar outputs/reduces, or ``elems_per_acc=2``
+  in ``mode="element"`` for 2-element-per-acc tiles / 2-lane reduces. Use
+  ``unpack``/``pack`` to access or construct the lanes.
 * SINKS: ``outputs=(names,)`` declares aux tile stores (each TileStore owns
   its own dtype/rounding, so multiple mixed-dtype outputs compose); ``reduces={name:
   ColVecReduce/RowVecReduce/ScalarReduce(name, combine="add"|"max"|"min", transform=None|"sq"|"abs")}`` declares reduce
@@ -213,10 +215,11 @@ import torch
 from torch import Tensor
 
 from quack.blockscaled.operand import BlockScaledOperand
-from quack.cute_dsl_utils import get_device_capacity, mlir_namedtuple, torch2cute_dtype_map
+from quack.cute_dsl_utils import get_device_capacity, mlir_namedtuple
 from quack.epilogue.ops import (
     ColVec,  # noqa: F401  (re-export)
     ColVecLoad,
+    DStore,
     EpiOp,
     RowVec,  # noqa: F401  (re-export)
     RowVecLoad,
@@ -276,7 +279,7 @@ from quack.rounding import RoundingMode
 
 _SM_BASE = {8: GemmSm80, 9: GemmSm90, 10: GemmSm100, 11: GemmSm100, 12: GemmSm120}
 
-_EPI_MODES = {"element", "acc_pair", "packed_cd_b16x2"}
+_EPI_MODES = {"element", "acc_pair"}
 
 
 _KIND_TO_OP = {
@@ -316,13 +319,40 @@ def _infer_kind(name, value, m, n, varlen_m=False):
     )
 
 
-def _validate_packed_tensor(name, tensor):
+def _validate_double_elem_tensor(name, tensor, base_shape, varlen_m, batch):
     if tensor.dtype not in (torch.float16, torch.bfloat16):
-        raise TypeError(f"{name} must be float16 or bfloat16 in packed_cd_b16x2 mode")
-    if tensor.stride(-1) != 1:
-        raise ValueError(f"{name} must be N-major in packed_cd_b16x2 mode")
-    if tensor.storage_offset() % 2 or any(s % 2 for s in tensor.stride()[:-1]):
-        raise ValueError(f"{name} storage offset and outer strides must permit a float32 view")
+        raise TypeError(f"{name}: elems_per_acc=2 currently supports float16 and bfloat16")
+    m, n = base_shape[-2], base_shape[-1]
+    if tensor.stride(-1) == 1 or varlen_m:
+        _require_shape(name, tensor, (*base_shape[:-1], 2 * n))
+        if tensor.stride(-1) != 1:
+            raise ValueError(f"{name}: elems_per_acc=2 with varlen_m must be N-major")
+        if tensor.storage_offset() % 2 or any(s % 2 for s in tensor.stride()[:-1]):
+            raise ValueError(
+                f"{name}: elems_per_acc=2 storage offset and outer strides must be even"
+            )
+    else:
+        _require_shape(name, tensor, (*base_shape[:-2], 2 * m, n))
+        if tensor.stride(-2) != 1:
+            raise ValueError(f"{name}: M-major elems_per_acc=2 tensor must be contiguous along M")
+        if tensor.storage_offset() % 2:
+            raise ValueError(f"{name}: M-major elems_per_acc=2 storage offset must be even")
+        if any(s % 2 for s in tensor.stride()[-1:]) or (batch is not None and tensor.stride(0) % 2):
+            raise ValueError(f"{name}: M-major elems_per_acc=2 outer strides must be even")
+
+
+def _double_elem_parity(mod, D, epi_args):
+    if not mod.has_double_elem_tiles:
+        return None
+    parts = (
+        [("D", D.storage_offset() & 1)]
+        if (mod.d_store_op.elems_per_acc == 2 and D is not None)
+        else []
+    )
+    for name, op in (*mod.ops.items(), *mod.output_ops.items()):
+        if getattr(op, "elems_per_acc", 1) == 2 and (t := epi_args.get(name)) is not None:
+            parts.append((name, t.storage_offset() & 1))
+    return tuple(parts)
 
 
 def _operand_key(ops, operands):
@@ -357,7 +387,7 @@ def _output_key(out):
     return tuple(sorted((name, tensor_key(t)) for name, t in out.items()))
 
 
-def _mod_gemm_key(A, B, D, C, epi_args, epi_key_overrides, *tail) -> tuple:
+def _mod_gemm_key(A, B, D, epi_args, epi_key_overrides, *tail) -> tuple:
     """Plan-cache key for EpiMod._gemm, built from raw call inputs only (no
     validation, no kind inference): full tensor metadata for the GEMM operands
     and every epi_args entry (tensor metadata subsumes the inferred kinds and
@@ -373,7 +403,6 @@ def _mod_gemm_key(A, B, D, C, epi_args, epi_key_overrides, *tail) -> tuple:
         tensor_key(A),
         tensor_key(B),
         tensor_key(D),
-        tensor_key(C),
         epi_meta,
         overrides,
         *tail,
@@ -392,7 +421,6 @@ class EpiMod(GemmMod):
         ops=None,
         reduces=None,
         mode=None,
-        paired=(),
         outs=None,
         prepass=None,
         prepass_outs=(),
@@ -400,29 +428,29 @@ class EpiMod(GemmMod):
         vectorize=None,
     ):
         self.fn = fn
-        paired = tuple(paired)
-        if paired:
-            if set(paired) != {"acc"}:
-                raise ValueError("paired= only supports ('acc',)")
-            if mode not in (None, "acc_pair"):
-                raise ValueError("paired=('acc',) conflicts with the requested mode")
-            mode = "acc_pair"
         self.mode = "element" if mode is None else mode
         if self.mode not in _EPI_MODES:
             raise ValueError(f"unsupported epilogue mode {self.mode!r}; choose one of {_EPI_MODES}")
-        self.paired = ("acc",) if self.mode == "acc_pair" else ()
 
         # Resolve width once for allocation, validation, autotuning and device stores.
         self.output_ops = {}
+        self.d_store_op = None
         quant_ops = []
         for out in outputs:
+            if isinstance(out, DStore):
+                if self.d_store_op is not None:
+                    raise ValueError("duplicate DStore in outputs=")
+                self.d_store_op = out
+                continue
             if not isinstance(out, TileStore):
                 out = TileStore(out)
             if out.name in self.output_ops:
                 raise ValueError("duplicate output names")
-            self.output_ops[out.name] = out.bind_mode(self.mode)
+            self.output_ops[out.name] = out
             if out.quant is not None:
                 quant_ops.append(out.quant)
+        if self.d_store_op is None:
+            self.d_store_op = DStore()
         self.outputs = tuple(self.output_ops)
         self.optional_outputs = frozenset(
             name for name, op in self.output_ops.items() if op.optional
@@ -433,6 +461,11 @@ class EpiMod(GemmMod):
         # targeting an aux output) is lifted here so its SF tensor arg, params,
         # and begin/end lifecycle ride the standard op plumbing.
         self.extra_ops = tuple(extra_ops) + tuple(quant_ops)
+        if any(op.quant_output == "D" for op in self.extra_ops):
+            if not self.d_store_op.convert_dtype:
+                raise ValueError("DStore(convert_dtype=False) is incompatible with quantized D")
+            if self.d_store_op.elems_per_acc == 2:
+                raise ValueError("DStore(elems_per_acc=2) is incompatible with quantized D")
         self._quant_op_owner = {
             op.name: op.quant_output for op in self.extra_ops if op.quant_output not in (None, "D")
         }
@@ -482,18 +515,12 @@ class EpiMod(GemmMod):
                 continue
             optional_operands.add(pname)
             if isinstance(param.default, EpiOp):
-                if pname == "c":
-                    if not isinstance(param.default, TileLoad):
-                        raise ValueError(
-                            f"parameter 'c' only accepts Tile() or None as default, got {param.default!r}"
-                        )
-                else:
-                    bound = param.default.bind_name(pname)
-                    if pname in self.ops and self.ops[pname].cache_key() != bound.cache_key():
-                        raise ValueError(
-                            f"conflicting op definitions for {pname!r} in ops= and default marker"
-                        )
-                    self.ops[pname] = bound
+                bound = param.default.bind_name(pname)
+                if pname in self.ops and self.ops[pname].cache_key() != bound.cache_key():
+                    raise ValueError(
+                        f"conflicting op definitions for {pname!r} in ops= and default marker"
+                    )
+                self.ops[pname] = bound
             elif param.default is not None:
                 raise ValueError(
                     f"epilogue parameter {pname!r} default must be None or an EpiOp port marker "
@@ -505,8 +532,12 @@ class EpiMod(GemmMod):
                 self.ops[name] = op
             if not isinstance(op, EpiOp) or op.name != name:
                 raise ValueError(f"op for {name!r} must be an EpiOp named {name!r}")
+            if name == "c" and not isinstance(op, TileLoad):
+                raise ValueError(f"op for 'c' must be a TileLoad, got {op!r}")
             if isinstance(op, Scalar) and op.neutral is not None:
                 optional_operands.add(name)
+        if "c" in self.operand_names and "c" not in self.ops:
+            self.ops["c"] = TileLoad("c")
         self.optional_operands = frozenset(optional_operands)
 
         for name, op in self.sinks.items():
@@ -517,16 +548,35 @@ class EpiMod(GemmMod):
             if (
                 getattr(op, "scaled", False)
                 and self.mode == "acc_pair"
-                and not getattr(op, "gated", False)
+                and getattr(op, "elems_per_acc", 1) != 0.5
             ):
                 raise ValueError(
                     f"sink {name!r}: scaled reduces are not supported in acc_pair mode yet "
-                    "unless gated=True (a tuple return already carries the two lanes otherwise)"
+                    "unless elems_per_acc=0.5 (a tuple return already carries the two lanes otherwise)"
                 )
-            if getattr(op, "gated", False) and self.mode != "acc_pair":
-                raise ValueError(f"sink {name!r}: gated=True requires mode='acc_pair'")
-            if getattr(op, "packed", False) and self.mode != "packed_cd_b16x2":
-                raise ValueError(f"sink {name!r}: packed=True requires mode='packed_cd_b16x2'")
+        for label, op in (
+            ("DStore(elems_per_acc=2)", self.d_store_op),
+            *((f"op {n!r}:", o) for n, o in self.ops.items()),
+            *((f"output {n!r}:", o) for n, o in self.output_ops.items()),
+            *((f"sink {n!r}:", o) for n, o in self.sinks.items()),
+        ):
+            epa = getattr(op, "elems_per_acc", 1)
+            if epa == 0.5 and self.mode != "acc_pair":
+                raise ValueError(f"{label} elems_per_acc=0.5 requires mode='acc_pair'")
+            if epa == 2 and self.mode != "element":
+                msg = (
+                    f"{label} requires mode='element'"
+                    if op is self.d_store_op
+                    else f"{label} elems_per_acc=2 requires mode='element'"
+                )
+                raise ValueError(msg)
+        self.has_double_elem_tiles = self.d_store_op.elems_per_acc == 2 or any(
+            getattr(op, "elems_per_acc", 1) == 2
+            for op in (*self.ops.values(), *self.output_ops.values())
+        )
+        self.has_double_elems = self.has_double_elem_tiles or any(
+            getattr(op, "elems_per_acc", 1) == 2 for op in self.sinks.values()
+        )
         reserved = {"acc", "D"}
         all_names = set(self.operand_names) | set(self.outputs) | set(self.sinks)
         if all_names & reserved - {"D"}:
@@ -538,7 +588,7 @@ class EpiMod(GemmMod):
             frozenset(self.operand_names)
             | frozenset(self.sinks)
             | frozenset(op.name for op in self.extra_ops)
-        ) - {"c"}
+        )
         self._identify(
             (
                 _function_semantic_key(fn),
@@ -549,6 +599,7 @@ class EpiMod(GemmMod):
                 tuple(op.cache_key() for _, op in sorted(self.ops.items())),
                 tuple(op.cache_key() for op in self.sinks.values()),
                 tuple(op.cache_key() for _, op in sorted(self.output_ops.items())),
+                self.d_store_op.cache_key(),
                 tuple(op.cache_key() for op in self.extra_ops),
                 ("vectorize", self.vectorize),
                 *(
@@ -583,7 +634,6 @@ class EpiMod(GemmMod):
         kind_sig,
         sm,
         paired_acc,
-        packed_c,
         prepass_sig,
         rounding,
         arg_forms,
@@ -598,7 +648,6 @@ class EpiMod(GemmMod):
                 kind_sig,
                 sm,
                 paired_acc,
-                packed_c,
                 prepass_sig,
                 rounding,
                 arg_forms,
@@ -609,7 +658,6 @@ class EpiMod(GemmMod):
                 kind_sig,
                 sm,
                 paired_acc,
-                packed_c,
                 prepass_sig,
                 rounding,
                 arg_forms,
@@ -632,7 +680,7 @@ class EpiMod(GemmMod):
                     # re-mints from mint_key alone reconstruct the same class.
                     op = _KIND_TO_OP[kind](name)
                 epi_ops.append(op)
-            elif kind != "c":
+            else:
                 epi_ops.append(_KIND_TO_OP[kind](name))
         eff_out_set = set(eff_outputs)
         epi_ops.extend(self.output_ops[name] for name in eff_outputs)
@@ -694,13 +742,13 @@ class EpiMod(GemmMod):
                 "_epi_mod_outputs": eff_outputs,
                 "_epi_mod_sinks": eff_sinks,
                 "_epi_mod_group_n": 2 if paired_acc else 1,
-                "_epi_mod_packed_cd": packed_c,
                 "_epi_mod_prepass_fn": staticmethod(self.prepass) if self.prepass else None,
                 "_epi_mod_prepass_operands": prepass_sig,
                 "_epi_mod_prepass_inactive_defaults": prepass_inactive_defaults,
                 "_epi_mod_prepass_outs": self.prepass_outs,
                 "_epi_mod_rounding": rounding,
                 "_epi_mod_vectorize": self.vectorize,
+                "_epi_mod_d_store": self.d_store_op,
                 "_extra_param_fields": (
                     ("split_k_semaphore", Optional[cute.Tensor], None),
                     ("split_k_workspace", Optional[cute.Tensor], None),
@@ -738,7 +786,6 @@ class EpiMod(GemmMod):
         A,
         B,
         D,
-        C=None,
         *,
         epi_args: dict,
         config: GemmConfig,
@@ -781,6 +828,7 @@ class EpiMod(GemmMod):
     ) -> GemmEpiPlan:
         # one spelling per value in the mint key (the torch custom op passes
         # an int): see "Staying async-compilable" in the module docstring
+        C = epi_args.get("c")
         rounding_mode = RoundingMode(rounding_mode)
         tile_M, tile_N, tile_K = config.tile_m, config.tile_n, config.tile_k
         cluster_M, cluster_N = config.cluster_m, config.cluster_n
@@ -817,7 +865,12 @@ class EpiMod(GemmMod):
             if owned_fmt is not None:
                 if config.pingpong:
                     raise ValueError("layout-owning transform_a does not support pingpong")
-                if self.mode != "element" or active_sink_names_pre or self.prepass is not None:
+                if (
+                    self.mode != "element"
+                    or self.has_double_elems
+                    or active_sink_names_pre
+                    or self.prepass is not None
+                ):
                     raise ValueError(
                         "layout-owning transform_a supports element-mode sink-less epilogues only"
                     )
@@ -853,6 +906,7 @@ class EpiMod(GemmMod):
             if get_device_capacity(A.device)[0] == 8:
                 if not self.is_linear:
                     raise ValueError("SM80 add_to_output requires the linear epilogue")
+                epi_args = {**epi_args, "c": D}
                 C, add_to_output, use_d_as_c = D, False, True
         if split_k > 1:
             split_k_mode = SplitKMode(split_k_mode)
@@ -876,7 +930,12 @@ class EpiMod(GemmMod):
 
             if varlen_m or gather_A:
                 raise ValueError("swap_ab does not support varlen_m or gather_A")
-            if self.mode != "element" or active_sink_names_pre or self.prepass is not None:
+            if (
+                self.mode != "element"
+                or self.has_double_elems
+                or active_sink_names_pre
+                or self.prepass is not None
+            ):
                 raise ValueError(
                     "swap_ab supports prepass-less element-mode sink-less epilogues only"
                 )
@@ -897,7 +956,6 @@ class EpiMod(GemmMod):
             A,
             B,
             D,
-            C,
             epi_args,
             epi_key_overrides,
             config,
@@ -935,11 +993,7 @@ class EpiMod(GemmMod):
                     for name, op in self._all_ops_map.items()
                 )
             ),
-            (
-                (C.storage_offset() & 1, D.storage_offset() & 1)
-                if (self.mode == "packed_cd_b16x2" and C is not None and D is not None)
-                else None
-            ),
+            _double_elem_parity(self, D, epi_args),
         )
         plan = self._plan_cache.get(key)
         if plan is not None:
@@ -949,7 +1003,6 @@ class EpiMod(GemmMod):
                     A_slot,
                     B_slot,
                     D,
-                    C,
                     epi_args,
                     ag_args=ag_args,
                     batch_idx_permute=batch_idx_permute,
@@ -1005,59 +1058,18 @@ class EpiMod(GemmMod):
         # trace transposes); operand-kind inference and vec shape checks use
         # kernel coords.
         paired_acc = self.mode == "acc_pair"
-        packed_c = self.mode == "packed_cd_b16x2"
         if paired_acc and (n_gemm % 2 or tile_N % 2):
             raise ValueError("acc_pair mode requires even GEMM N and tile_N")
         post_init_attrs = tuple(post_init_attrs)
-        packed_form = None
-        if packed_c:
-            # Callers pass C (preact pairs) and D (dx/dy out) in their natural
-            # 16-bit dtype; the tensors cross the boundary RAW and the trace
-            # recasts them to the f32 packed view (GemmBase._recast_packed_cd
-            # via cd_packed — no per-call torch views). The original dtype
-            # travels to the trace via post_init (implicit_dtype) exactly like
-            # the hand-written dgated host path.
-            if "c" not in self.operand_names:
-                raise ValueError("packed_cd_b16x2 mode requires a 'c' fn parameter")
-            if C is None or D is None:
-                raise ValueError("packed_cd_b16x2 mode requires both C and D")
-            if D.dtype != C.dtype or D.shape != C.shape:
-                raise ValueError("packed C requires a matching D of the same dtype and shape")
-            if C.dtype not in (torch.float16, torch.bfloat16):
-                raise TypeError("C must be float16 or bfloat16 in packed_cd_b16x2 mode")
-            post_init_attrs = (*post_init_attrs, ("implicit_dtype", torch2cute_dtype_map[C.dtype]))
         n = n_gemm
         # Inference/vec-check dims in kernel coords; base_shape (D/C/outputs)
         # stays caller-oriented (swap-at-trace transposes those at trace).
         m_i, n_i = (n_gemm, m) if (swap_ab or owned_fmt is not None) else (m, n_gemm)
         batch = cu_seqlens_k.shape[0] - 1 if varlen_k else (B.shape[0] if B.ndim == 3 else None)
-        if packed_c:
-            if C.stride(-1) == 1 or varlen_m:
-                packed_shape = (*base_shape[:-1], 2 * n_gemm)
-                _require_shape("C", C, packed_shape)
-                _require_shape("D", D, packed_shape)
-                _validate_packed_tensor("C", C)
-                _validate_packed_tensor("D", D)
-                packed_form = "n"
+        if D is not None:
+            if self.d_store_op.elems_per_acc == 2:
+                _validate_double_elem_tensor("D", D, base_shape, varlen_m, batch)
             else:
-                # AB-swapped callers pass m-major C/D: the 16-bit pairs pack
-                # along the contiguous M dim (the trace halves M instead of N;
-                # same layout the hand-written dgated host's .mT views built).
-                packed_shape = (*base_shape[:-2], 2 * m, n_gemm)
-                _require_shape("C", C, packed_shape)
-                _require_shape("D", D, packed_shape)
-                if C.stride(-2) != 1 or D.stride(-2) != 1:
-                    raise ValueError("packed m-major C/D must be contiguous along M")
-                if C.storage_offset() % 2 or D.storage_offset() % 2:
-                    raise ValueError("packed m-major C/D storage offsets must permit a f32 view")
-                if any(s % 2 for s in (*C.stride()[-1:], *D.stride()[-1:])) or (
-                    batch is not None and any(s % 2 for s in (C.stride(0), D.stride(0)))
-                ):
-                    raise ValueError("packed m-major C/D outer strides must permit a f32 view")
-                packed_form = "m"
-        else:
-            _require_shape("C", C, base_shape)
-            if D is not None:
                 _require_shape("D", D, storage_shape(base_shape, D.dtype))
         device_capacity = get_device_capacity(A.device)
         active_outputs = []
@@ -1068,8 +1080,11 @@ class EpiMod(GemmMod):
                     continue
                 raise ValueError(f"missing epilogue output buffer '{out_name}'")
             active_outputs.append(out_name)
-            out_n = store.storage_n(n_gemm, aux.dtype)
-            _require_shape(out_name, aux, (*base_shape[:-1], out_n))
+            if store.elems_per_acc == 2:
+                _validate_double_elem_tensor(out_name, aux, base_shape, varlen_m, batch)
+            else:
+                out_n = store.storage_n(n_gemm, aux.dtype)
+                _require_shape(out_name, aux, (*base_shape[:-1], out_n))
             store.validate_output(aux, D, tile_N, device_capacity[0])
         active_outputs = tuple(active_outputs)
         # Swap-at-trace relabels pinned vec pins into KERNEL coordinates: a
@@ -1095,13 +1110,6 @@ class EpiMod(GemmMod):
         epi_values = {}
         kind_sig = []
         for name in self.operand_names:
-            if name == "c":
-                if C is None:
-                    if "c" in self.optional_operands:
-                        continue
-                    raise ValueError("epilogue fn takes 'c' but no C operand was passed")
-                kind_sig.append(("c", "c"))
-                continue
             val = epi_args.get(name)
             pin_op = pins.get(name)
             inactive = pin_op.is_inactive_value(val) if pin_op is not None else (val is None)
@@ -1119,12 +1127,6 @@ class EpiMod(GemmMod):
                 if flipped and kind in ("row", "col"):
                     kind = "col" if kind == "row" else "row"
             visit_kind = _pinned_visit_kind(pins[name]) if kind == "pinned" else kind
-            if varlen_m and (visit_kind == "tile" or isinstance(pins.get(name), TileLoad)):
-                if val.ndim != 2 or val.stride(-1) != 1:
-                    raise ValueError(
-                        f"operand '{name}': varlen_m TileLoad expects rank-2 N-major tensor, "
-                        f"got shape {tuple(val.shape)} stride {tuple(val.stride())}"
-                    )
             batch_l = batch if batch is not None else 1
             if kind == "pinned":
                 validate = getattr(pins[name], "host_validate", None)
@@ -1140,7 +1142,10 @@ class EpiMod(GemmMod):
                         epi_args=epi_args,
                     )
                 elif type(pins[name]) is TileLoad:
-                    _require_shape(name, val, base_shape)
+                    if pins[name].elems_per_acc == 2:
+                        _validate_double_elem_tensor(name, val, base_shape, varlen_m, batch)
+                    else:
+                        _require_shape(name, val, base_shape)
             elif visit_kind == "row":
                 _require_shape(name, val, (batch_l, n_i))
             elif visit_kind == "col":
@@ -1277,8 +1282,8 @@ class EpiMod(GemmMod):
         )
         prepass_sig = ()
         if self.prepass is not None:
-            if packed_c:
-                raise ValueError("prepass + packed C: not supported")
+            if self.has_double_elem_tiles:
+                raise ValueError("prepass + elems_per_acc=2 tiles: not supported")
             unknown = (
                 set(self.prepass_operand_names)
                 - self.optional_prepass_operands
@@ -1291,21 +1296,20 @@ class EpiMod(GemmMod):
                     raise ValueError(f"prepass out '{out_name}' must be a declared op")
             prepass_sig = tuple((n, k) for n, k in visit_sig if n in self.prepass_operand_names)
             for pname, pkind in prepass_sig:
-                if pkind in ("tile", "c") or isinstance(pins.get(pname), TileLoad):
+                if pkind == "tile" or isinstance(pins.get(pname), TileLoad):
                     raise ValueError(
                         f"prepass operand '{pname}': TileLoad / C inputs are not staged "
                         "during the accumulator prepass"
                     )
         arg_forms = tuple(
-            (name, pins[name].host_arg_form(epi_args[name]))
+            (name, pins[name].host_arg_form(epi_args.get(name)))
             for name, _ in kind_sig
-            if name in pins and pins[name].host_arg_form(epi_args[name])
+            if name in pins and pins[name].host_arg_form(epi_args.get(name))
         )
         base_mint_key = (
             visit_sig,
             device_capacity[0],
             paired_acc,
-            packed_c,
             prepass_sig,
             rounding_mode,
             arg_forms,
@@ -1328,7 +1332,6 @@ class EpiMod(GemmMod):
             A_slot,
             B_slot,
             D,
-            C,
             epi_values=epi_values,
             epi_key_overrides=epi_key_overrides,
             tile_M=tile_M,
@@ -1361,7 +1364,6 @@ class EpiMod(GemmMod):
             b_mma_dtype=b_mma_dtype,
             post_init_attrs=post_init_attrs,
             minted_by=(self, mint_key),
-            packed_cd=packed_form,
             has_ag=ag_args is not None,
             has_batch_idx_permute=batch_idx_permute is not None,
             use_d_as_c=use_d_as_c,
@@ -1375,7 +1377,6 @@ class EpiMod(GemmMod):
                 A_slot,
                 B_slot,
                 D,
-                C,
                 epi_values,
                 ag_args=ag_args,
                 batch_idx_permute=batch_idx_permute,
@@ -1403,7 +1404,6 @@ class EpiMod(GemmMod):
         A_syn,
         B_syn,
         D_syn,
-        C_syn,
         *,
         epi_args,
         dynamic_scheduler=False,
@@ -1437,7 +1437,6 @@ class EpiMod(GemmMod):
             A_syn,
             B_syn,
             D_syn,
-            C_syn,
             epi_args=epi_args,
             dynamic_scheduler=dynamic_scheduler,
             concat_layout=concat_layout,
@@ -1494,7 +1493,6 @@ class EpiMod(GemmMod):
         A,
         B,
         D,
-        C,
         *,
         dynamic_scheduler,
         split_k,
@@ -1525,7 +1523,6 @@ class EpiMod(GemmMod):
             A,
             B,
             D,
-            C,
             config=config,
             dynamic_scheduler=dynamic_scheduler,
             tile_count_semaphore=sem,
@@ -1540,7 +1537,6 @@ class EpiMod(GemmMod):
         A,
         B,  # (k, n) or (l, k, n) — torch convention; physical layout free
         *,
-        c=None,
         out=None,  # {name: buffer} incl. "D"; missing entries are allocated
         out_dtype=None,
         store_d=True,
@@ -1589,13 +1585,17 @@ class EpiMod(GemmMod):
         (with ``_module_locator`` for cross-process graphs), runtime operand
         tensors ride the op's input list, and the bundle is rebuilt inside the
         op body."""
-        C = c
+        C = operands.get("c")
+        if add_to_output and C is not None:
+            raise ValueError("add_to_output accumulates onto D (no C operand); pass C=None")
         if operands:
             unknown = set(operands) - self.valid_kwargs
             if unknown:
                 raise TypeError(
                     f"{self.fn.__name__}() got unexpected epilogue operand(s): {sorted(unknown)}"
                 )
+            if any(v is None for v in operands.values()):
+                operands = {k: v for k, v in operands.items() if v is not None}
         split_k = split_k_request(split_k, split_k_mode, store_d, config)
         if ag_args is not None:
             if torch.compiler.is_compiling():
@@ -1709,11 +1709,8 @@ class EpiMod(GemmMod):
             raise ValueError(
                 "epilogue-mod GEMM does not support SplitKMode.SEPARATE; use SERIAL or PARALLEL"
             )
-        if add_to_output:
-            if C is not None:
-                raise ValueError("add_to_output accumulates onto D (no C operand); pass C=None")
-            if not store_d or out is None or out.get("D") is None:
-                raise ValueError('add_to_output requires the accumulator as out={"D": buf}')
+        if add_to_output and (not store_d or out is None or out.get("D") is None):
+            raise ValueError('add_to_output requires the accumulator as out={"D": buf}')
 
         if n_out_clip is not None:
             provided_out = tuple(out or ())
@@ -1724,9 +1721,8 @@ class EpiMod(GemmMod):
                         f"requires out=None or n_full-wide output buffers, got {name!r} "
                         f"with shape {tuple(out[name].shape)}"
                     )
-            C = pad_packed_inputs(
-                self, A.shape[-2], n_out_clip, n_pad_clip, C, operands, prepare=_prepare
-            )
+            pad_packed_inputs(self, A.shape[-2], n_out_clip, n_pad_clip, operands, prepare=_prepare)
+            C = operands.get("c")
 
         if torch.compiler.is_compiling():
             if epi_key_overrides is not None:
@@ -1735,6 +1731,9 @@ class EpiMod(GemmMod):
                 )
             from quack.gemm_runtime.torch_op import compile_call
 
+            compile_operands = (
+                {k: v for k, v in operands.items() if k != "c"} if "c" in operands else operands
+            )
             result = compile_call(
                 self,
                 A,
@@ -1756,7 +1755,7 @@ class EpiMod(GemmMod):
                 bs_format_a=bs_format_a,
                 bs_format_b=bs_format_b,
                 rounding_mode=rounding_mode,
-                operands=operands,
+                operands=compile_operands,
                 transform_a=transform_a,
                 transform_sf=transform_sf,
                 transform_operands=transform_operands,
@@ -1775,21 +1774,16 @@ class EpiMod(GemmMod):
         ck = None
         if not _prepare and not (config is None and tuned and m_bins is not None):
             all_ops_map = self._all_ops_map
-            packed_parity = (
-                (
-                    None if C is None else (C.storage_offset() & 1),
-                    None
-                    if (out is None or out.get("D") is None)
-                    else (out["D"].storage_offset() & 1),
-                )
-                if self.mode == "packed_cd_b16x2"
-                else None
+            d_in = out.get("D") if (store_d and out is not None) else None
+            parity_args = (
+                {**operands, **(out or {})} if (self.has_double_elem_tiles and out) else operands
             )
+            packed_parity = _double_elem_parity(self, d_in, parity_args)
+            in_aliases_d = d_in is not None and any(v is d_in for v in operands.values())
             ck = (
                 A.device,
                 tensor_key(A),
                 tensor_key(B),
-                tensor_key(C),
                 packed_parity,
                 _operand_key(all_ops_map, operands) if operands else (),
                 _output_key(out) if out else (),
@@ -1797,7 +1791,7 @@ class EpiMod(GemmMod):
                 active_sinks,
                 out_dtype,
                 store_d,
-                bool(store_d and out is not None and C is not None and C is out.get("D")),
+                in_aliases_d,
                 config,
                 tuned,
                 dynamic_scheduler,
@@ -1838,7 +1832,6 @@ class EpiMod(GemmMod):
                 replay._replay(
                     A,
                     B,
-                    C,
                     outs,
                     operands,
                     cu_seqlens_m,
@@ -1864,7 +1857,9 @@ class EpiMod(GemmMod):
         n_override = transform_a.padded_n(B) if transform_a is not None else None
         shape = output_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx, n_override=n_override)
         provided_out = tuple(out or ())
-        out = alloc_outputs(self, shape, A, C, out, store_d, out_dtype, active_outputs)
+        out = alloc_outputs(
+            self, shape, A, out, store_d, out_dtype, active_outputs, operands=operands
+        )
         D = out.get("D") if store_d else None
         lead, n = shape[:-1], shape[-1]
         if config is None and tuned and m_bins is not None:
@@ -1872,6 +1867,9 @@ class EpiMod(GemmMod):
             from quack.gemm_runtime.torch_op import resolve_bucketed_config
 
             caller_sinks = {k: operands[k] for k in active_sinks if operands.get(k) is not None}
+            bucket_operands = (
+                {k: v for k, v in operands.items() if k != "c"} if "c" in operands else operands
+            )
             config, split_k = resolve_bucketed_config(
                 self,
                 A,
@@ -1890,7 +1888,7 @@ class EpiMod(GemmMod):
                 bs_format_a=bs_format_a,
                 bs_format_b=bs_format_b,
                 rounding_mode=rounding_mode,
-                operands=operands,
+                operands=bucket_operands,
                 add_to_output=add_to_output,
                 m_bins=m_bins,
                 active_outputs=active_outputs,
@@ -1969,14 +1967,14 @@ class EpiMod(GemmMod):
                     if epi_args.get(name) is None:
                         epi_args[name] = self.sinks[name].sink_alloc_buffer(sink_shape, A.device)
                         owned_sinks[name] = True
-            res = tuned_mod_gemm(self, A, B, D, C, epi_args=epi_args, **launch_args)
+            res = tuned_mod_gemm(self, A, B, D, epi_args=epi_args, **launch_args)
             sink_bufs = {name: res.sinks[name] for name in owned_sinks}
             cfg_used, plan_used = res.config, res.plan
         else:
             from quack.gemm_runtime.autotune import resolve_mod_config
 
             cfg_used = resolve_mod_config(
-                self, config, A, B, D, C, epi_args, active_sinks, **launch_args
+                self, config, A, B, D, epi_args, active_sinks, **launch_args
             )
             sink_bufs = self._alloc_sinks(
                 epi_args,
@@ -1993,7 +1991,6 @@ class EpiMod(GemmMod):
                 A,
                 B,
                 D,
-                C,
                 epi_args=epi_args,
                 epi_key_overrides=epi_key_overrides,
                 ag_args=ag_args,
@@ -2067,7 +2064,6 @@ def gemm_epilogue(
     ops=None,
     reduces=None,
     mode=None,
-    paired=(),
     outs=None,
     prepass=None,
     prepass_outs=(),
@@ -2081,15 +2077,18 @@ def gemm_epilogue(
     the per-element value to accumulate under that name, the buffer arrives in
     ``epi_args`` shaped (l, m, n_tiles) for col / (l, m_tiles, n) for row.
 
-    ``mode='acc_pair'`` is expressed in the fn body with ``unpack``/``pack``
-    (see :class:`Pair`). For SwiGLU, interleave gate/up along N in B and
-    use ``gate, up = unpack(acc)``. Each aux output takes one scalar per
-    invocation (half N) unless declared ``TileStore(name, paired=True)``,
-    which takes a Pair (full N, like D). Row/tile/c operands arrive paired,
-    col operands as one scalar since they broadcast along N. Use
-    ``mode='packed_cd_b16x2'`` for dgated:
-    ``x, y = unpack(c)`` + ``"D": pack(dx, dy)`` with C/D passed as their
-    natural 16-bit n-major tensors at twice GEMM-N.
+    ``mode='acc_pair'`` pairs adjacent-N accumulator columns (``gate, up = unpack(acc)``).
+    Tile ops (``TileLoad``, ``DStore``, ``TileStore``) and ``ScalarReduce`` all
+    default to ``elems_per_acc=1`` (full GEMM width ``(M, N)``):
+
+    * ``elems_per_acc=0.5`` (``mode='acc_pair'``): half-width ``(M, N // 2)``
+      aux ``TileStore`` or ``ScalarReduce`` (1 scalar per pair, e.g. SwiGLU ``postact``).
+    * ``elems_per_acc=1`` (default): full-width ``(M, N)`` (1 scalar in
+      ``mode='element'``, ``Pair`` in ``mode='acc_pair'``).
+    * ``elems_per_acc=2`` (``mode='element'``): 2-element-per-acc tile
+      (``(M, 2*N)`` N-major or ``(2*M, N)`` M-major; currently ``bf16``/``fp16``)
+      or 2-lane ``ScalarReduce``; crosses the fn boundary as a ``Pair`` per
+      accumulator element (e.g. dgated).
 
     ``vectorize=False`` keeps the SM100 fn-loop vectorizer off for this
     epilogue (no effect on other archs — only SM100 vectorizes this loop).
@@ -2110,7 +2109,6 @@ def gemm_epilogue(
             ops=ops,
             reduces=reduces,
             mode=mode,
-            paired=paired,
             outs=outs,
             prepass=prepass,
             prepass_outs=prepass_outs,
@@ -2181,7 +2179,6 @@ class EpiPlan:
         A,
         B,  # (k, n) logical, as given to plan()
         *,
-        c=None,
         out,
         scratch=None,
         split_k_buffers=None,
@@ -2235,7 +2232,6 @@ class EpiPlan:
         self._replay(
             A,
             B,
-            c,
             out,
             epi_values,
             cu_seqlens_m,
@@ -2255,7 +2251,6 @@ class EpiPlan:
         self,
         A,
         B,
-        C,
         out,
         epi_values,
         cu_seqlens_m,
@@ -2278,7 +2273,7 @@ class EpiPlan:
             check_w4_alignment("A", A)
             check_w4_alignment("blob", B)
             check_w4_alignment("sf", transform_sf)
-            check_w4_alignment("C", C)
+            check_w4_alignment("C", epi_values.get("c"))
             check_w4_alignment("D", D)
             A_slot, B_slot = TransformAOperand(B, transform_sf), A
         else:
@@ -2297,7 +2292,6 @@ class EpiPlan:
             A_slot,
             B_slot,
             D,
-            C,
             epi_values,
             tile_count_semaphore=tile_count_semaphore,
             split_k_buffers=split_k_buffers,
@@ -2352,8 +2346,10 @@ class StaticEpi:
         if unknown:
             raise ValueError(f"Unknown static epilogue arguments: {sorted(unknown)}")
         ports = getattr(self.GemmCls, "_epi_mod_operands", None)
-        if C is not None and ports is not None and "c" not in dict(ports):
-            raise ValueError("Static epilogue has no C port; use linear.plan for a residual")
+        if C is not None:
+            if ports is not None and "c" not in dict(ports):
+                raise ValueError("Static epilogue has no C port; use linear.plan for a residual")
+            epi_args = {**epi_args, "c": C}
         cfg = config if config is not None else default_config(A.device)
         capacity = get_device_capacity(A.device)
         if (
@@ -2371,7 +2367,6 @@ class StaticEpi:
             A,
             B,
             D,
-            C,
             epi_values=epi_args,
             epi_key_overrides=epi_key_overrides,
             tile_M=cfg.tile_m,

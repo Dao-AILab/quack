@@ -107,7 +107,6 @@ class GemmSm80(GemmBase):
         self.a_smem_layout_staged = None
         self.b_smem_layout_staged = None
         self.epi_smem_layout_staged = None
-        self.epi_c_smem_layout_staged = None
         self.epi_tile = None
         self.shared_storage = None
 
@@ -136,7 +135,6 @@ class GemmSm80(GemmBase):
         mA: cute.Tensor,
         mB: cute.Tensor,
         mD: Optional[cute.Tensor],
-        mC: Optional[cute.Tensor],
         epilogue_args: tuple,
         scheduler_args: TileSchedulerOptions,
         varlen_args: Optional[VarlenArguments],
@@ -145,7 +143,7 @@ class GemmSm80(GemmBase):
         mSFB: Optional[cute.Tensor] = None,
     ):
         assert mSFA is None and mSFB is None, "mSFA/mSFB require a blockscaled GEMM"
-        mA, mB, mD, mC, epilogue_args = self.rotate_batch_last(
-            mA, mB, mD, mC, epilogue_args, append_batch_if_2d=const_expr(varlen_args is None)
+        mA, mB, mD, epilogue_args = self.rotate_batch_last(
+            mA, mB, mD, epilogue_args, append_batch_if_2d=const_expr(varlen_args is None)
         )
         raise NotImplementedError("Gemm Sm80 is not implemented yet")

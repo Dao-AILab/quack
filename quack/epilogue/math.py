@@ -16,15 +16,17 @@ __all__ = ["F2", "F16Lanes", "Pair", "pack", "pexp", "pexp2", "unpack"]
 class Pair(NamedTuple):
     """A two-lanes-per-logical-element epilogue value.
 
-    Pairing is declared with ``mode=`` — the fn body calls ``unpack``/``pack``
-    where it uses the lanes:
+    Used with ``unpack``/``pack`` in two situations:
 
-    * ``acc_pair`` — the accumulator pairs over adjacent N columns:
-      ``gate, up = unpack(acc)``. D and ``TileStore(..., paired=True)``
-      write both lanes back; other aux outputs take one scalar per pair.
-    * 16-bit C at twice GEMM-N — C and D pack two lanes per 32-bit element
-      (dgated): ``x, y = unpack(c)``, return ``"D": pack(dx, dy)``; pass C/D
-      as their natural 16-bit tensors.
+    * ``mode="acc_pair"`` — the accumulator pairs over adjacent N columns:
+      ``gate, up = unpack(acc)``. D and full-width ``TileStore`` (default
+      ``elems_per_acc=1``) write both lanes back; half-width aux outputs
+      declare ``TileStore(..., elems_per_acc=0.5)`` and take one scalar per pair.
+    * ``elems_per_acc=2`` (in ``mode="element"``) — a ``TileLoad``,
+      ``DStore``, or ``TileStore`` stores two adjacent elements per accumulator
+      element (recast to double-width for TMA, e.g. dgated):
+      ``x, y = unpack(preact)``, return ``"D": pack(dx, dy)``; tensors cross in
+      their natural dtype at twice the contiguous extent.
 
     As a value it is a plain tuple of the two lanes with lane-wise ``+ - *``
     (scalars broadcast), so ``acc * rstd + bias`` works before unpacking."""
@@ -65,7 +67,7 @@ def unpack(value):
     Fails loudly at trace time if the tensors didn't imply pairing."""
     assert isinstance(value, Pair), (
         "unpack() got a non-paired value. Declare mode='acc_pair' to pair adjacent "
-        "accumulator lanes or mode='packed_cd_b16x2' to unpack 16-bit C/D lanes."
+        "accumulator lanes or elems_per_acc=2 to unpack 2-element-per-acc tile lanes."
     )
     return value.a, value.b
 
