@@ -10,7 +10,7 @@ import cuda.bindings.driver as cuda
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 import cutlass.pipeline as pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 import cutlass.utils.blackwell_helpers as sm100_utils
@@ -45,7 +45,12 @@ from quack.cute_dsl_utils import per_cta_smem_capacity
 from quack.blockscaled.layout import blocked_sf_view, reinterpret_packed_fp6
 from quack.gemm_kernel.base import NamedBarrierGemm
 from quack.gemm_kernel.tma import GemmTmaBase
-from quack.gemm_config import SplitKMode, is_2cta_sm100
+from quack.gemm_config import (
+    SplitKMode,
+    is_2cta_sm100,
+    sm100_blockscaled_extent_ok,
+    sm100_tile_n_ok,
+)
 from quack import pipeline_checks
 import quack.copy_utils as copy_utils
 import quack.sm100_utils as quack_sm100_utils
@@ -354,6 +359,14 @@ class GemmSm100(GemmTmaBase):
             mma_inst_shape_n,
             self.mma_inst_bits_k // self.mma_kind.k_element_bits,
         )
+        b_layout = (self.b_dtype.width, self.b_major_mode == OperandMajorMode.MN)
+        assert sm100_tile_n_ok(
+            self.mma_tiler[0],
+            self.mma_tiler[1],
+            self.cluster_shape_mnk[0],
+            blockscaled=self.blockscaled,
+            b=b_layout,
+        ), f"tile_n {self.mma_tiler[1]} breaks sm100_tile_n_ok for B {b_layout}"
         if const_expr(self.blockscaled):
             # Per-architecture support gate: each GemmSmXXX owns the asserts for
             # the (A, B, SF, D) dtype combinations it implements.
@@ -427,16 +440,10 @@ class GemmSm100(GemmTmaBase):
             #      atom), domain_offset shifts tCtSFB by +2 TMEM cols once per
             #      tile — skipping the first 64-N and reading contiguously across
             #      the atom boundary (for tile_n=192, cols 2..7 across [a, a+1]).
-            # tile_n must be a multiple of 64: tcgen05.mma's [scale-B-tmem] is
-            # 2-TMEM-col (64-N) aligned (odd col offsets +1/+3 trap with
-            # CUDA_ERROR_MISALIGNED_ADDRESS), so odd multiples of 32 (32 for N>32,
-            # 96, 160, 224) are hardware-blocked without repacking SFB in SMEM.
-            assert (
-                self.cta_tile_shape_mnk[1] % 64 == 0 and 64 <= self.cta_tile_shape_mnk[1] <= 256
-            ), (
-                f"blockscaled tile_n must be a multiple of 64 in [64, 256], "
-                f"got {self.cta_tile_shape_mnk[1]}"
-            )
+            # tcgen05.mma's [scale-B-tmem] is 2-TMEM-col (64-N) aligned (odd col offsets
+            # +1/+3 trap with CUDA_ERROR_MISALIGNED_ADDRESS): other widths than multiples of
+            # 64 only work as the single N tile (first atom 0, no shift), which the host
+            # checks (gemm_config.sm100_blockscaled_extent_ok).
             self.sfb_n_atom_misaligned = (self.cta_tile_shape_mnk[1] // 64) % 2 == 1
 
         # Compute cluster layout
@@ -3277,20 +3284,17 @@ class GemmSm100(GemmTmaBase):
                 is_valid = False
         mma_inst_n = mma_tiler_mnk[1] if mma_tiler_mnk[1] <= 256 else mma_tiler_mnk[1] // 2
         use_2cta = is_2cta_sm100(mma_tiler_mnk[0], cluster_shape_mn[0], blockscaled)
-        if not blockscaled:
-            # 2-CTA with tile_m=128 splits per-CTA M to 64 (2x2 epi warps), requiring
-            # tile_n >= 32 for N-major 8-bit outputs; restrict tile_n=16 to 1-CTA.
-            if mma_inst_n == 16:
-                if use_2cta:
-                    is_valid = False
-            elif mma_inst_n not in range(32, 257, 32):
-                is_valid = False
-        else:
-            # Blockscaled supports tile_n multiples of 64: the SF tmem datapath
-            # (tcgen05.cp write and MMA read) is 64-N granular, so odd
-            # multiples of 32 (96, 160, 224) are unreachable.
-            if mma_tiler_mnk[1] % 64 != 0 or not (64 <= mma_tiler_mnk[1] <= 256):
-                is_valid = False
+        if not sm100_tile_n_ok(
+            mma_tiler_mnk[0],
+            mma_tiler_mnk[1],
+            cluster_shape_mn[0],
+            blockscaled=blockscaled,
+        ):
+            is_valid = False
+        # Without the output dtype, keep 2-CTA dense tile_n >= 32: with tile_m=128 (2x2 epi
+        # warps) an N-major 8-bit output needs it (sm100_tile_n_ok's outs rule).
+        if not blockscaled and use_2cta and mma_inst_n < 32:
+            is_valid = False
         if cluster_shape_mn[0] % (2 if mma_tiler_mnk[0] == 256 else 1) != 0:
             is_valid = False
         # Skip invalid cluster shape
@@ -3446,6 +3450,12 @@ class GemmSm100(GemmTmaBase):
             # Skip invalid mma tile shape and cluster shape
             if not GemmSm100.is_valid_mma_tiler_and_cluster_shape(
                 mma_tiler_mnk, cluster_shape_mn, blockscaled=False
+            ) or not sm100_tile_n_ok(
+                mma_tiler_mnk[0],
+                mma_tiler_mnk[1],
+                cluster_shape_mn[0],
+                b=(ab_dtype.width, b_major == "n"),
+                outs=((d_dtype.width, d_major == "n"),),
             ):
                 can_implement = False
             # Skip illegal problem shape for load/store alignment
@@ -3500,7 +3510,7 @@ class GemmSm100(GemmTmaBase):
             can_implement = False
         if not GemmSm100.is_valid_mma_tiler_and_cluster_shape(
             mma_tiler_mnk, cluster_shape_mn, blockscaled=True
-        ):
+        ) or not sm100_blockscaled_extent_ok(mma_tiler_mnk[1], n):
             can_implement = False
         if not GemmSm100.is_valid_tensor_alignment(
             m,

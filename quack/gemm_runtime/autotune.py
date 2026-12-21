@@ -53,6 +53,8 @@ from quack.gemm_config import (
     cta_tile_shape_m,
     default_config,
     get_all_configs,
+    sm100_blockscaled_extent_ok,
+    sm100_tile_n_ok,
     small_m_swap_config,
 )
 
@@ -224,6 +226,29 @@ def has_packed_fp4_out(tensors) -> bool:
     return any(isinstance(t, torch.Tensor) and t.dtype == torch.float4_e2m1fn_x2 for t in tensors)
 
 
+def _sm100_operand_layouts(c, operands, mod):
+    """sm100_tile_n_ok's ``b`` / ``outs`` from the call's tensors: A (.., M, K), B (.., K, N) and
+    outputs (.., M, N). The kernel's N is dim -1 of B and the outputs; swap_ab makes it dim -2 of
+    A and the outputs, with A on the kernel's N side. A gated output has one column per
+    accumulator pair, i.e. half its bits per accumulator column."""
+    n_dim, other_dim = (-2, -1) if c.swap_ab else (-1, -2)
+
+    def bits_and_n_major(t, gated=False):
+        if not isinstance(t, torch.Tensor) or t.ndim < 2:
+            return None
+        fp4x2 = t.dtype == getattr(torch, "float4_e2m1fn_x2", None)
+        bits = t.element_size() * (4 if fp4x2 else 8) // (2 if gated else 1)
+        return bits, t.stride(n_dim) == 1 and t.stride(other_dim) != 1
+
+    output_ops = getattr(mod, "output_ops", {})
+    outs = [bits_and_n_major(operands.get("D"))]
+    outs += [bits_and_n_major(operands.get(name), op.gated) for name, op in output_ops.items()]
+    return dict(
+        b=bits_and_n_major(operands.get("A" if c.swap_ab else "B")),
+        outs=tuple(o for o in outs if o is not None),
+    )
+
+
 def config_valid(
     c: GemmConfig,
     *,
@@ -272,6 +297,17 @@ def config_valid(
         return False
     if blockscaled and (gather_A or not blockscaled_config_ok(c, device_capacity=device_capacity)):
         return False
+    if config_capacity(device_capacity) == 10:
+        if not sm100_tile_n_ok(
+            c.tile_m,
+            c.tile_n,
+            c.cluster_m,
+            blockscaled=blockscaled,
+            **_sm100_operand_layouts(c, operands or {}, mod),
+        ):
+            return False
+        if blockscaled and not sm100_blockscaled_extent_ok(c.tile_n, m if c.swap_ab else n):
+            return False
     if (sfd or sfd_col) and not sfd_config_valid(
         c,
         device_capacity=device_capacity,
@@ -328,7 +364,11 @@ def config_valid(
         if mod.mode == "acc_pair":
             if c.tile_n % 2 != 0:
                 return False
-            if device_capacity == 9 and any(op.gated for op in mod.output_ops.values()):
+            gated = any(op.gated for op in mod.output_ops.values())
+            # SM100 gated aux stores need one M row per epilogue thread: no 1-CTA tile_m=64.
+            if config_capacity(device_capacity) == 10 and c.tile_m == 64 and gated:
+                return False
+            if device_capacity == 9 and gated:
                 min_tile_n = 16
                 if operands:
                     for name, op in mod.output_ops.items():

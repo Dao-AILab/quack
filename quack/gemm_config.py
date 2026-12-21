@@ -151,10 +151,59 @@ def cta_tile_shape_m(
     return tile_m
 
 
+def sm100_tile_n_ok(
+    tile_m: int,
+    tile_n: int,
+    cluster_m: int,
+    *,
+    blockscaled: bool = False,
+    b: Optional[Tuple[int, bool]] = None,
+    outs: Tuple[Tuple[int, bool], ...] = (),
+    tmem_cols: int = 512,
+) -> bool:
+    """Does the SM100 tcgen05 GEMM build a correct kernel at this tile_n? Columns run along the
+    kernel's N (the problem's N, or M under swap_ab). A 2-CTA MMA loads half of B's per CTA but
+    accumulates all of them; the 2x2-warp epilogue of a 2-CTA tile_m=128 MMA gives each warp
+    half of the accumulator's. For the shape-dependent block-scale rule see
+    sm100_blockscaled_extent_ok.
+
+    - MMA: a multiple of 8 columns per CTA, at most 256 per instruction.
+    - Block scales: below tile_n 256 (where acc and SF overlap in one stage), two acc stages
+      and the SF share ``tmem_cols`` TMEM columns; the SF takes up to 48 (nvfp4 at the
+      default tile_k: 16 for SFA, 16 per 128-N SFB atom), so tile_n <= 232 with 512.
+    - ``b`` = (bits, MN-major) of the operand on the kernel's N side: MN-major smem needs
+      16-byte core-matrix rows per CTA, and tf32 the 128B swizzle with 32B atoms (any other
+      silently computes zeros), which needs 32 columns.
+    - ``outs`` = (bits per accumulator column, kernel-N-major) per output: each epilogue warp
+      stores rows of a multiple of 16 bytes.
+    """
+    two_cta = is_2cta_sm100(tile_m, cluster_m, blockscaled)
+    mma_n = tile_n if tile_n <= 256 else tile_n // 2
+    n_cta = mma_n // (2 if two_cta else 1)
+    n_warp = mma_n // (2 if two_cta and tile_m == 128 else 1)
+    return (
+        8 <= n_cta
+        and n_cta % 8 == 0
+        and mma_n <= 256
+        and (not blockscaled or tile_n == 256 or 2 * tile_n + 48 <= tmem_cols)
+        and (b is None or not b[1] or n_cta * b[0] % (1024 if b[0] == 32 else 128) == 0)
+        and all(n_warp * bits % 128 == 0 for bits, n_major in outs if n_major)
+    )
+
+
+def sm100_blockscaled_extent_ok(tile_n: int, kernel_n) -> bool:
+    """Can a block-scaled kernel with this tile_n run a problem with ``kernel_n`` columns along
+    kernel N (N, or M under swap_ab)? Each N tile's SFB must start on an even TMEM column (64
+    columns into the 128-column scale atom): widths other than multiples of 64 are only right
+    as the single tile, so they need a concrete ``kernel_n <= tile_n``."""
+    return tile_n % 64 == 0 or (isinstance(kernel_n, int) and kernel_n <= tile_n)
+
+
 def blockscaled_config_ok(c: GemmConfig, device_capacity: Optional[int] = None) -> bool:
     """Can this config run a blockscaled GEMM (SM100 tcgen05 MMA, or SM120
     warp MMA)? THE single statement of the constraint set — all autotune and
-    fallback paths call this."""
+    fallback paths call this. On SM100, tile_n other than multiples of 64 also
+    needs sm100_blockscaled_extent_ok for the problem (config_valid checks it)."""
     cap = c.device_capacity if device_capacity is None else device_capacity
     # Require whole scale atoms; validate_blockscaled_sf checks the actual vector size.
     min_k = 128 if cap == 12 else 64
@@ -175,9 +224,7 @@ def blockscaled_config_ok(c: GemmConfig, device_capacity: Optional[int] = None) 
         cap in (10, 11)
         and c.tile_m in (128, 256)
         and (c.tile_m != 256 or c.cluster_m % 2 == 0)
-        # SF tmem datapath is 64-N granular; tcgen05 MMA N is capped at 256
-        and c.tile_n % 64 == 0
-        and 64 <= c.tile_n <= 256
+        and sm100_tile_n_ok(c.tile_m, c.tile_n, c.cluster_m, blockscaled=True)
         # SF multicast is limited to 4 CTAs per cluster dim; cluster_k must be 1
         and c.cluster_m <= 4
         and c.cluster_n <= 4
