@@ -122,6 +122,10 @@ class GemmRegAccTmaBase(GemmTmaBase):
         """SFA+SFB smem bytes per AB pipeline stage; nonzero only for blockscaled."""
         return 0
 
+    def _min_epi_tile_n(self) -> Optional[int]:
+        """Minimum valid epilogue-tile N when shrinking for SMEM budget, or None to keep default."""
+        return None
+
     def _setup_attributes(self, epilogue_args: EpilogueArguments):
         """Resolve the MMA and epilogue tile before sizing the shared pipeline."""
         self._setup_tiled_mma()
@@ -134,34 +138,57 @@ class GemmRegAccTmaBase(GemmTmaBase):
             self.atom_layout_mnk,
             self.d_dtype,
         )
-        self.epi_tile_shape = cute.ceil_div(self.cta_tile_shape_mnk[:2], self.epi_tile)
 
         # Size stages using the storage dtypes chosen by _setup_tiled_mma.
         # TMA-unpacked FP4/FP6 operands occupy a byte per element in SMEM.
-        self.ab_stage, self.epi_stage, self.epi_c_stage = self._compute_stages(
-            self.cta_tile_shape_mnk,
-            self.epi_tile,
-            self.a_smem_dtype,
-            self.b_smem_dtype,
-            self.d_dtype,
-            epilogue_args,
-            self.smem_capacity,
-            self.occupancy,
-            self.epi_smem_warp_shape_mnk(),
-            # layout-owning transform_a: A's smem bytes come from the
-            # transform, not the (tile_M, tile_K) shape
-            a_bytes_per_stage_override=(
-                self.transform_a.a_bytes_per_stage()
-                if self.transform_a is not None and self.transform_a.owns_a_layout
-                else None
-            ),
-            # aux A-side operand (e.g. a scale strip) and blockscaled SFA/SFB
-            # both ride the AB stages
-            ab_extra_bytes_per_stage=(
-                (self.aux_a.bytes_per_stage() if self.aux_a is not None else 0)
-                + self._sf_smem_bytes_per_stage()
-            ),
+        a_bytes_override = (
+            self.transform_a.a_bytes_per_stage()
+            if self.transform_a is not None and self.transform_a.owns_a_layout
+            else None
         )
+        ab_extra_bytes = (
+            self.aux_a.bytes_per_stage() if self.aux_a is not None else 0
+        ) + self._sf_smem_bytes_per_stage()
+
+        def _try_stages(epi_tile):
+            return self._compute_stages(
+                self.cta_tile_shape_mnk,
+                epi_tile,
+                self.a_smem_dtype,
+                self.b_smem_dtype,
+                self.d_dtype,
+                epilogue_args,
+                self.smem_capacity,
+                self.occupancy,
+                self.epi_smem_warp_shape_mnk(),
+                a_bytes_per_stage_override=a_bytes_override,
+                ab_extra_bytes_per_stage=ab_extra_bytes,
+            )
+
+        # If a wide performance-target epi_tile_n leaves < 2 AB stages (or runs
+        # out of SMEM), shrink epi_tile_n down toward _min_epi_tile_n() and keep
+        # the narrowest step that strictly increases ab_stage.
+        n_min = self._min_epi_tile_n()
+        best_tile, best_stages = self.epi_tile, None
+        cand = self.epi_tile
+        while True:
+            try:
+                cand_stages = _try_stages(cand)
+            except ValueError:
+                cand_stages = None
+            if cand_stages is not None and (best_stages is None or cand_stages[0] > best_stages[0]):
+                best_tile, best_stages = cand, cand_stages
+            if best_stages is not None and best_stages[0] >= 2:
+                break
+            next_n = cand[1] // 2
+            if n_min is None or next_n < n_min or self.cta_tile_shape_mnk[1] % next_n != 0:
+                break
+            cand = (cand[0], next_n)
+        if best_stages is None:
+            best_stages = _try_stages(self.epi_tile)
+        self.epi_tile = best_tile
+        self.epi_tile_shape = cute.ceil_div(self.cta_tile_shape_mnk[:2], self.epi_tile)
+        self.ab_stage, self.epi_stage, self.epi_c_stage = best_stages
         self.sched_stage = 2 if self.pingpong else 1
 
         (
@@ -1242,10 +1269,10 @@ class GemmRegAccTmaBase(GemmTmaBase):
         if d_layout is None:
             d_layout = LayoutEnum.ROW_MAJOR
         tiled_copy_C_atom = self.epilog_smem_copy_atom(tiled_mma)
-        # Doesn't work with tile_N % 8 == 0 but tile_n % 16 != since this always
-        # get st.matrix with num_matrices=4
-        copy_atom_r2s = sm90_utils.sm90_get_smem_store_op(
-            d_layout, elem_ty_d=dtype, elem_ty_acc=self.acc_dtype
+        copy_atom_r2s = copy_utils.get_smem_store_atom(
+            dtype,
+            transpose=d_layout.is_m_major_c(),
+            major_mode_size=self.epi_tile[1] // self.atom_layout_mnk[1],
         )
         tiled_copy_r2s = cute.make_tiled_copy_S(copy_atom_r2s, tiled_copy_C_atom)
         # (R2S, R2S_M, R2S_N, PIPE_D)

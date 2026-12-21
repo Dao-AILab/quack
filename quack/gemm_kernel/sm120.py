@@ -1123,6 +1123,13 @@ class GemmSm120(GemmRegAccTmaBase):
 
         return ab_read_state
 
+    def _min_epi_tile_n(self) -> int:
+        # Minimum epi_tile_n that covers both the tiled MMA's warp N span and
+        # any active row SFD vector / TMA granule requirement.
+        return max(
+            self.mma_n_warp_run * self.atom_layout_mnk[1], getattr(self, "_sfd_epi_n_min", 0)
+        )
+
     def _compute_tile_shape_or_override(
         self,
         cta_tile_shape_mnk: Tuple[int, int, int],
@@ -1144,16 +1151,13 @@ class GemmSm120(GemmRegAccTmaBase):
         """
         if epi_tile_override is not None:
             return epi_tile_override
-        # Target a 64 B (SW64) TMA store box: 64 cols for 8-bit D or for a
-        # halved gated postact (which writes half the columns; skip when D is
-        # 32-bit so sD stays within the 101 KB SMEM budget for AB stages).
+        # Target a 64 B (SW64) TMA store box: 64 cols for 8-bit D or a halved
+        # gated postact. _setup_attributes shrinks epi_tile_n down toward
+        # _min_epi_tile_n() automatically if epilogue SMEM leaves < 2 AB stages.
         n_perf = (
             64
             if (element_type is not None and element_type.width == 8)
-            or (
-                getattr(self, "_has_half_width_store", False)
-                and (element_type is None or element_type.width <= 16)
-            )
+            or getattr(self, "_has_half_width_store", False)
             else 32
         )
         # The epilogue tile must cover the tiled MMA's warp spans, or the r2s
@@ -1166,7 +1170,7 @@ class GemmSm120(GemmRegAccTmaBase):
         # SFD additionally needs the subtile to cover whole SF vectors
         # (_sfd_epi_n_min, up to 64 acc columns for a gated postact vector).
         m_span = atom_layout_mnk[0] * 16
-        n_span = max(self.mma_n_warp_run * atom_layout_mnk[1], getattr(self, "_sfd_epi_n_min", 0))
+        n_span = self._min_epi_tile_n()
         tile_m = max(math.gcd(64, cute.size(cta_tile_shape_mnk, mode=[0])), m_span)
         tile_n = max(math.gcd(n_perf, cute.size(cta_tile_shape_mnk, mode=[1])), n_span)
         return (tile_m, tile_n)
