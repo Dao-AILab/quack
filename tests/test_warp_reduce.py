@@ -2,6 +2,7 @@
 """Edge-case tests for warp_reduce (REDUX / CREDUX and sub-warp butterfly)."""
 
 import math
+import operator
 import struct
 
 import pytest
@@ -9,7 +10,7 @@ import torch
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32
+from cutlass import Float32, Int32
 
 from quack.reduce import warp_reduce
 
@@ -34,6 +35,8 @@ _CASES = [
     ("neg_only", [-100.0 + i for i in range(32)]),
     ("signed_zeros", [-0.0] * 16 + [0.0] * 16),
     ("subnormals", [-_SUBNORM] * 16 + [_SUBNORM] * 16),
+    ("half0_nan_half1_fin", [_POS_QNAN] * 16 + [-3.0] * 16),
+    ("half0_fin_half1_nan", [-3.0] * 16 + [_NEG_QNAN] * 16),
 ]
 
 _OP_MAP = {
@@ -112,3 +115,45 @@ def test_warp_reduce_f32_minmax_edge_cases(op_kind, use_abs, g, use_nan):
                     assert not math.isnan(gv) and gv == exp, (
                         f"{op_kind} g={g} abs={use_abs} nan={use_nan} {cname}: exp {exp}, got {gv}"
                     )
+
+
+@pytest.mark.parametrize("op_kind", ["add", "max", "min"])
+@pytest.mark.parametrize("g", [8, 16, 32])
+def test_warp_reduce_i32_edge_cases(op_kind, g):
+    op = {"add": operator.add, "max": cutlass.max, "min": cutlass.min}[op_kind]
+
+    @cute.kernel
+    def k(mIn: cute.Tensor, mOut: cute.Tensor):
+        tid = cute.arch.thread_idx()[0]
+        mOut[tid] = warp_reduce(mIn[tid], op, threads_in_group=g, dtype=Int32)
+
+    @cute.jit
+    def launch(mIn: cute.Tensor, mOut: cute.Tensor):
+        k(mIn, mOut).launch(grid=[1, 1, 1], block=[32, 1, 1])
+
+    inp = torch.empty(32, dtype=torch.int32, device="cuda")
+    out = torch.empty(32, dtype=torch.int32, device="cuda")
+    compiled = cute.compile(launch, cute.runtime.from_dlpack(inp), cute.runtime.from_dlpack(out))
+
+    i32_min, i32_max = -(1 << 31), (1 << 31) - 1
+    cases = [
+        ("range", [i - 16 for i in range(32)]),
+        ("extremes", [i32_min] * 16 + [i32_max] * 16),
+        ("mixed_extremes", [i32_min if i == 0 else (i32_max if i == 31 else i) for i in range(32)]),
+    ]
+    for cname, vals in cases:
+        if op_kind == "add" and cname != "range":
+            continue
+        inp.copy_(torch.tensor(vals, dtype=torch.int32))
+        compiled(cute.runtime.from_dlpack(inp), cute.runtime.from_dlpack(out))
+        torch.cuda.synchronize()
+        got = out.cpu().tolist()
+        for seg in range(0, 32, g):
+            seg_vals = vals[seg : seg + g]
+            exp = (
+                sum(seg_vals)
+                if op_kind == "add"
+                else (max(seg_vals) if op_kind == "max" else min(seg_vals))
+            )
+            for lane in range(seg, seg + g):
+                assert got[lane] == exp, f"{op_kind} g={g} {cname}: exp {exp}, got {got[lane]}"

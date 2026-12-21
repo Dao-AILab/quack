@@ -44,9 +44,13 @@ def warp_reduce(
         so both ``nan=False`` (ignore mixed NaNs, all-NaN -> NaN) and
         ``nan=True`` (propagate any NaN) match ``fmax``/``fmin``.
 
-    Sub-warp groups (``threads_in_group < 32``) always use a butterfly shuffle
-    tree: hardware ``REDUX``/``CREDUX`` writes a single warp-uniform register,
-    so per-subgroup masks serialize all ``32 / G`` subgroups via
+    Half-warp native reductions (``threads_in_group == 16`` for ``Int32``
+    add/min/max on SM80+ and ``Float32`` min/max on SM100f) use two full-warp
+    ``REDUX``/``CREDUX`` ops, masking the opposite half with the op's identity
+    element (avoiding per-subgroup ``WARPSYNC.EXCLUSIVE``). Smaller sub-warp
+    groups (and pre-SM100 bitcast fp32 at ``G == 16``, where encode/decode
+    makes 2x ``REDUX`` slower than butterfly on H100) use a butterfly shuffle
+    tree; per-subgroup masks serialize all ``32 / G`` subgroups via
     ``WARPSYNC.EXCLUSIVE`` (1.4x-137x slower than butterfly on H100 & B200,
     and subject to a ptxas dynamic-mask miscompilation hazard).
 
@@ -65,10 +69,11 @@ def warp_reduce(
     is_fmax = const_expr(is_max or op is cute.arch.fmax)
     is_fmin = const_expr(is_min or op is cute.arch.fmin)
     full_warp = const_expr(threads_in_group == cute.arch.WARP_SIZE)
+    half_warp = const_expr(threads_in_group == cute.arch.WARP_SIZE // 2)
 
-    if const_expr(full_warp):
+    if const_expr(full_warp or half_warp):
         kind = None
-        bitcast_mode = None  # "amax" or "signed"
+        bitcast_mode = None  # "amax" or "signed" (full-warp only; slower at half-warp on H100)
         if const_expr(val_dtype == Int32):
             if const_expr(op is operator.add):
                 kind = "add"
@@ -81,7 +86,7 @@ def warp_reduce(
                 kind = "fmax"
             elif const_expr(is_fmin):
                 kind = "fmin"
-        elif const_expr(val_dtype == Float32):
+        elif const_expr(full_warp and val_dtype == Float32):
             if const_expr(abs and is_fmax):
                 # Non-negative IEEE-754 f32 (sign bit 0) is strictly
                 # order-preserving as Int32: [0 (+0.0), 0x7F800000 (+inf)],
@@ -147,7 +152,31 @@ def warp_reduce(
             # cute.arch.warp_redux_sync routes f32 through effectful inline asm.
             # Clean up once QuACK requires >= 4.9.0, where warp_redux_sync emits
             # the same pure nvvm.redux.sync op for Float32.
-            return prims.redux_sync(val, redux_kind, mask, **kwargs)
+            if const_expr(full_warp):
+                return prims.redux_sync(val, redux_kind, mask, **kwargs)
+            # Half-warp via two full-warp REDUX/CREDUX: masking the opposite half
+            # with the op's identity avoids per-subgroup WARPSYNC.EXCLUSIVE.
+            if const_expr(val_dtype == Int32):
+                ident = {
+                    "add": Int32(0),
+                    "max": Int32(-0x80000000),
+                    "min": Int32(0x7FFFFFFF),
+                }[kind]
+            elif const_expr(not nan):
+                # For IEEE minNum/maxNum (nan=False), qNaN is the exact identity:
+                # returns any non-NaN lane, and NaN when all 16 lanes are NaN.
+                ident = prims.mov_b32(pos_nan_key, target_type=Float32)
+            elif const_expr(is_fmax and abs):
+                ident = Float32(0.0)
+            elif const_expr(is_fmax):
+                ident = Float32(-math.inf)
+            else:
+                ident = Float32(math.inf)
+            first_half = cute.arch.lane_idx() < 16
+            x = Int32(val) if const_expr(val_dtype == Int32) else Float32(val)
+            v0 = prims.redux_sync(cutlass.select_(first_half, x, ident), redux_kind, mask, **kwargs)
+            v1 = prims.redux_sync(cutlass.select_(first_half, ident, x), redux_kind, mask, **kwargs)
+            return cutlass.select_(first_half, v0, v1)
 
     if const_expr(abs):
         val = cute.math.absf(val)
