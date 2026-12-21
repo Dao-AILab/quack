@@ -52,12 +52,22 @@ from quack.epilogue.rotary import (
     rotary_cos_sin_load,
     xpos_posfreq_epi,
 )
-from quack.activation import dswiglu, dswiglu_oai_tanh, swiglu
+from quack.activation import (
+    dsituglu,
+    dsituglu_tanh,
+    dswiglu,
+    dswiglu_dsv4_tanh,
+    dswiglu_oai_tanh,
+    swiglu,
+    swiglu_dsv4,
+    swiglu_dsv4_tanh,
+)
 from quack.epilogue.library import (
     amax_epi,
     dgelu_dbias_mod,
     dgelu_mod,
     dswiglu_dpreact_mod,
+    dswiglu_dsv4_moe_mod,
     dswiglu_mod,
     dswiglu_moe_mod,
     dswiglu_norm_mod,
@@ -523,7 +533,7 @@ def test_semantic_key_graph_invariants():
         (_TempClosureFactor(2), _TempClosureFactor(3)), set()
     ) != semantic_value_key((_TempClosureFactor(2), _TempClosureFactor(7)), set())
 
-    # Recursive helpers (like pexp2) work cleanly, mutually recursive dicts are
+    # Recursive helpers (like exp2) work cleanly, mutually recursive dicts are
     # insertion-order invariant, and same-qualname recursive graphs don't alias.
     def _mut_f(x):
         return _mut_g(x)
@@ -1398,6 +1408,13 @@ def _dgated_moe_torch_ref(x, y, dout_scaled, activation):
     yg = y.detach().requires_grad_()
     if activation == "swiglu":
         out = torch.nn.functional.silu(xg) * yg
+    elif activation in ("swiglu_dsv4", "swiglu_dsv4-tanh"):
+        # DeepSeek-V4 (limit=10): gate clamped above, up two-sided, zero grad at equality.
+        xc = torch.where(xg >= 10.0, 10.0, xg)
+        yc = torch.where(yg <= -10.0, -10.0, torch.where(yg >= 10.0, 10.0, yg))
+        out = torch.nn.functional.silu(xc) * yc
+    elif activation in ("situglu", "situglu-tanh"):
+        out = (4.0 * torch.tanh(xg / 4.0) * torch.sigmoid(xg)) * (25.0 * torch.tanh(yg / 25.0))
     else:  # swiglu_oai (gpt-oss, limit=7): gate clamped above, up two-sided
         # Zero gradient at equality, matching scalar clamp in PyTorch 2.14+.
         # Spell it explicitly so the reference also works on older PyTorch.
@@ -1408,22 +1425,72 @@ def _dgated_moe_torch_ref(x, y, dout_scaled, activation):
     return xg.grad, yg.grad, out.detach()
 
 
-# Clamped tanh-twin coverage: minted here, not in the library (the tanh
-# variants exist for SASS/accuracy comparison only).
+# Clamped tanh-twin and situglu coverage: minted here, not in the library.
 _dswiglu_oai_tanh_moe_mod = make_dgated_moe_mod(
     lambda x, y, dout: dswiglu_oai_tanh(x, y, dout, limit=7.0)
 )
+_dswiglu_dsv4_tanh_moe_mod = make_dgated_moe_mod(dswiglu_dsv4_tanh)
+_dsituglu_moe_mod = make_dgated_moe_mod(dsituglu)
+_dsituglu_tanh_moe_mod = make_dgated_moe_mod(dsituglu_tanh)
 
 
-@pytest.mark.parametrize("activation", ["swiglu", "swiglu_oai", "swiglu_oai-tanh"])
+@gemm_epilogue(outputs=(TileStore("postact", elems_per_acc=0.5),), mode="acc_pair")
+def _swiglu_dsv4_fwd_mod(acc):
+    gate, up = unpack(acc)
+    return {"postact": swiglu_dsv4(gate, up)}
+
+
+@gemm_epilogue(outputs=(TileStore("postact", elems_per_acc=0.5),), mode="acc_pair")
+def _swiglu_dsv4_tanh_fwd_mod(acc):
+    gate, up = unpack(acc)
+    return {"postact": swiglu_dsv4_tanh(gate, up)}
+
+
+@pytest.mark.parametrize("activation", ["swiglu_dsv4", "swiglu_dsv4-tanh"])
+def test_epi_mod_swiglu_dsv4_fwd(activation):
+    """DeepSeek-V4 clamped SwiGLU forward epilogue (limit=10.0)."""
+    mod = _swiglu_dsv4_fwd_mod if activation == "swiglu_dsv4" else _swiglu_dsv4_tanh_fwd_mod
+    device = "cuda"
+    torch.random.manual_seed(11)
+    l, m, pairs, k = 2, 384, 512, 512
+    n = 2 * pairs
+    # Scale inputs so gate/up frequently exceed limit=10.0 (std ~12).
+    A = torch.randn((l, m, k), device=device, dtype=torch.bfloat16)
+    B = torch.randn((l, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 12.0
+    postact = torch.empty((l, m, pairs), device=device, dtype=torch.bfloat16)
+    mod(A, B.mT, out={"postact": postact}, config=_tile(tile_m=128, tile_n=256))
+    acc = torch.einsum("lmk,lnk->lmn", A.float(), B.float())
+    gate, up = acc[..., 0::2], acc[..., 1::2]
+    assert (gate > 10.0).float().mean() > 0.05
+    assert (up.abs() > 10.0).float().mean() > 0.05
+    ref = torch.nn.functional.silu(gate.clamp(max=10.0)) * up.clamp(min=-10.0, max=10.0)
+    _rel_check(postact, ref, f"{activation} postact")
+
+
+@pytest.mark.parametrize(
+    "activation",
+    [
+        "swiglu",
+        "swiglu_dsv4",
+        "swiglu_dsv4-tanh",
+        "swiglu_oai",
+        "swiglu_oai-tanh",
+        "situglu",
+        "situglu-tanh",
+    ],
+)
 @pytest.mark.parametrize("tile_N", [192, 256])
 def test_epi_mod_dgated_moe(tile_N, activation):
     """MoE-expert fc2-dgrad: score-folded dpreact + scaled postact + dscore
     colvec partials (router score grad) + the fc1 bias grad rowvec pair."""
     mod = {
         "swiglu": dswiglu_moe_mod,
+        "swiglu_dsv4": dswiglu_dsv4_moe_mod,
+        "swiglu_dsv4-tanh": _dswiglu_dsv4_tanh_moe_mod,
         "swiglu_oai": dswiglu_oai_moe_mod,
         "swiglu_oai-tanh": _dswiglu_oai_tanh_moe_mod,
+        "situglu": _dsituglu_moe_mod,
+        "situglu-tanh": _dsituglu_tanh_moe_mod,
     }[activation]
     device = "cuda"
     torch.random.manual_seed(9)
@@ -1431,15 +1498,20 @@ def test_epi_mod_dgated_moe(tile_N, activation):
     tile_M = 128
     dout_in = torch.randn((l, m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
     W = torch.randn((l, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
-    # sigma 5 for the oai cases so the limit=7 clamp actually saturates (~16%).
-    preact_scale = 1.0 if activation == "swiglu" else 5.0
+    # Larger preact scale for clamped/soft-capped cases so limits & tanh saturation trigger.
+    is_clamped_oai = activation in ("swiglu_oai", "swiglu_oai-tanh")
+    is_clamped_dsv4 = activation in ("swiglu_dsv4", "swiglu_dsv4-tanh")
+    is_situ = activation in ("situglu", "situglu-tanh")
+    preact_scale = 7.0 if is_clamped_dsv4 else (5.0 if (is_clamped_oai or is_situ) else 1.0)
     preact = torch.randn((l, m, 2 * n), device=device, dtype=torch.bfloat16) * preact_scale
-    if activation != "swiglu":
-        assert (preact.abs() > 7.0).float().mean() > 0.05
+    if is_clamped_oai or is_clamped_dsv4:
+        lim = 10.0 if is_clamped_dsv4 else 7.0
+        assert (preact.abs() > lim).float().mean() > 0.05
         # Exact clamp bounds and their adjacent BF16 values, with a nonzero
         # partner so both boundary gradients are exercised deterministically.
+        step = 0.0625 if is_clamped_dsv4 else 0.03125
         bounds = torch.tensor(
-            [-7.03125, -7.0, -6.96875, 6.96875, 7.0, 7.03125],
+            [-lim - step, -lim, -lim + step, lim - step, lim, lim + step],
             device=device,
             dtype=preact.dtype,
         )
@@ -1737,7 +1809,11 @@ class RopeOp(TileLoad):
     @cute.jit
     def fn_apply(self, gemm, pstate, i, v):
         x1, x2 = unpack(v)
-        cos, sin = pstate[0][i], pstate[1][i]
+        if cutlass.const_expr(isinstance(x1, tuple)):
+            cos = F2(pstate[0][2 * i], pstate[0][2 * i + 1])
+            sin = F2(pstate[1][2 * i], pstate[1][2 * i + 1])
+        else:
+            cos, sin = pstate[0][i], pstate[1][i]
         return pack(x1 * cos - x2 * sin, x1 * sin + x2 * cos)
 
 
@@ -4270,6 +4346,16 @@ def _raw_c_passthrough_epi(acc, c=TileLoad(convert_dtype=False)):
 )
 def _raw_dswiglu_packed_epi(acc, preact):
     x, y = unpack(preact)
+    if cutlass.const_expr(isinstance(x, tuple)):
+        assert x[0].dtype.width == 16 and y[0].dtype.width == 16
+        dst_dt = x[0].dtype
+        x_f32 = F2(x[0].to(cutlass.Float32), x[1].to(cutlass.Float32))
+        y_f32 = F2(y[0].to(cutlass.Float32), y[1].to(cutlass.Float32))
+        dx, dy, out = dswiglu(x_f32, y_f32, acc)
+        return {
+            "D": pack((dx[0].to(dst_dt), dx[1].to(dst_dt)), (dy[0].to(dst_dt), dy[1].to(dst_dt))),
+            "postact": (out[0].to(dst_dt), out[1].to(dst_dt)),
+        }
     assert x.dtype.width == 16 and y.dtype.width == 16
     dst_dt = x.dtype
     dx, dy, out = dswiglu(x.to(cutlass.Float32), y.to(cutlass.Float32), acc)

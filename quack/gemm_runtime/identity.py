@@ -98,7 +98,7 @@ Design rationale — WHY fingerprinting works this way
 
 3. **Cycles, bounded DAG representation & determinism:**
    Legitimate polymorphic trace-time helpers can be self-recursive (e.g.
-   ``quack.epilogue.math.pexp2`` recursing over tuple lanes). Active-stack
+   ``quack.epilogue.math.exp2`` recursing over tuple lanes). Active-stack
    back-references carry relative stack distance (``len(seen) - seen[marker]``)
    so same-qualname recursive graphs (``A -> B -> A`` vs ``A -> B -> B``)
    cannot alias. Function, dataclass, and ``__quack_semantic_key__`` nodes

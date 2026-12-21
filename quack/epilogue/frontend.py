@@ -24,7 +24,7 @@ Layer map
                               live in quack.epilogue.visit), so hand-written
                               mixins remain first-class and anything the fn
                               form can't express (e.g. symmetric's scheduler)
-                              stays a mixin. Value vocabulary (Pair/F2/pexp):
+                              stays a mixin. Value vocabulary (Pair/F2 and scalar-polymorphic math):
                               quack.epilogue.math.
 * quack.epilogue.library    — the library of ready mods and reusable ops.
 
@@ -94,9 +94,10 @@ Speed-of-light rules (bugs otherwise; all were hit once)
 --------------------------------------------------------
 * Inside cutlass.range bodies, python-static branches must be
   ``const_expr(...)`` (dict comprehensions dodge the AST rewriting).
-* vectorize=True demands plain loop-index addressing (no 2*i — use
-  flat_divide pair views) and nonzero strides (densify broadcast fragments
-  with an unrolled scalar copy first; see the _dense helpers).
+* SM100 feeds explicit packed ``F2`` lane pairs (and ``Pair(F2, F2)`` in
+  paired/double-elem modes) rather than relying on the MLIR loop vectorizer;
+  epilogue math should use ``quack.epilogue.math`` helpers (``fma``, ``exp2``,
+  ``sin``, ``cos``, ...) so both scalar and ``F2`` paths emit packed ops.
 * Sinks fold at fragment level: per-element accumulation into the zero-stride
   aliased accumulator slice double-counts on the SM100 packed path.
 * Ragged last tile along the reduce dim: OOB accumulator lanes are ZERO —
@@ -425,7 +426,6 @@ class EpiMod(GemmMod):
         prepass=None,
         prepass_outs=(),
         extra_ops=(),
-        vectorize=None,
     ):
         self.fn = fn
         self.mode = "element" if mode is None else mode
@@ -479,13 +479,6 @@ class EpiMod(GemmMod):
         self.optional_sinks = frozenset(
             name for name, op in self.sinks.items() if getattr(op, "optional", False)
         )
-        # None = vectorize the fn loop where supported (SM100). False = escape
-        # hatch for DSL vectorizer bugs (fused sincos, arith values reused
-        # across pack lanes); free when mainloop-hidden, ~20pp when epilogue-
-        # exposed (see gemm_epilogue docstring).
-        if vectorize not in (None, False):
-            raise ValueError("vectorize= accepts None (auto) or False (escape hatch)")
-        self.vectorize = vectorize
         self.prepass = prepass
         self.prepass_outs = tuple(prepass_outs)
         if (prepass is None) != (not self.prepass_outs):
@@ -601,7 +594,6 @@ class EpiMod(GemmMod):
                 tuple(op.cache_key() for _, op in sorted(self.output_ops.items())),
                 self.d_store_op.cache_key(),
                 tuple(op.cache_key() for op in self.extra_ops),
-                ("vectorize", self.vectorize),
                 *(
                     (("optional_operands", tuple(sorted(self.optional_operands))),)
                     if self.optional_operands
@@ -747,7 +739,6 @@ class EpiMod(GemmMod):
                 "_epi_mod_prepass_inactive_defaults": prepass_inactive_defaults,
                 "_epi_mod_prepass_outs": self.prepass_outs,
                 "_epi_mod_rounding": rounding,
-                "_epi_mod_vectorize": self.vectorize,
                 "_epi_mod_d_store": self.d_store_op,
                 "_extra_param_fields": (
                     ("split_k_semaphore", Optional[cute.Tensor], None),
@@ -2041,8 +2032,7 @@ class EpiMod(GemmMod):
 
 
 # fn_port values a pinned OPERAND may declare. "value": the op's begin_loop
-# fragment must be elementwise congruent with tRS_rD and DENSE (the
-# vectorizer rejects zero-stride loop loads); it is indexed like a tile
+# fragment must be elementwise congruent with tRS_rD; it is indexed like a tile
 # fragment in every mode. "sink" ports are fn RETURNS, never operands.
 _OPERAND_PORTS = {"apply", "col", "row", "scalar", "tile", "value"}
 
@@ -2068,7 +2058,6 @@ def gemm_epilogue(
     prepass=None,
     prepass_outs=(),
     extra_ops=(),
-    vectorize=None,
 ):
     """Decorator: turn an elementwise fn into a fused GEMM epilogue. See module
     docstring for the contract. ``ops`` pins operand names to explicit EpiOp
@@ -2088,19 +2077,7 @@ def gemm_epilogue(
     * ``elems_per_acc=2`` (``mode='element'``): 2-element-per-acc tile
       (``(M, 2*N)`` N-major or ``(2*M, N)`` M-major; currently ``bf16``/``fp16``)
       or 2-lane ``ScalarReduce``; crosses the fn boundary as a ``Pair`` per
-      accumulator element (e.g. dgated).
-
-    ``vectorize=False`` keeps the SM100 fn-loop vectorizer off for this
-    epilogue (no effect on other archs — only SM100 vectorizes this loop).
-    Escape hatch for the upstream DSL vectorizer's crash bugs on 4.8.1 (fused
-    two-result ``cute.math.sincos``; an arith-computed value reused in both
-    ``pack()`` lanes — nondeterministic segfault/double-free/compile hang;
-    both fixed in 4.9.0, re-evaluate removing once QuACK requires >= 4.9.0).
-    It disables f32x2 packing of the fn math: free while the epilogue hides
-    under the mainloop (rope_posfreq B300 K=4096: novec +0.01% vs vectorized
-    +0.46% over bias-only), expensive once exposed (K=512: +72% vs +51% — the
-    unpacked stream goes issue-bound). Escape hatch, not a tuning knob.
-    Changing it changes the kernel cache key."""
+      accumulator element (e.g. dgated)."""
 
     def wrap(fn):
         return EpiMod(
@@ -2113,7 +2090,6 @@ def gemm_epilogue(
             prepass=prepass,
             prepass_outs=prepass_outs,
             extra_ops=extra_ops,
-            vectorize=vectorize,
         )
 
     return wrap

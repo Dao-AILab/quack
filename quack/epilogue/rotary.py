@@ -6,8 +6,10 @@ from __future__ import annotations
 import cutlass
 import cutlass.cute as cute
 from cutlass import Boolean, Int32, Uint32, const_expr
+from cutlass.cutlass_dsl import target_version
 
 import quack.copy_utils as copy_utils
+from quack.epilogue.math import exp2, fma, sincos, sincos_2pi
 from quack.epilogue.ops import ColVecLoad, EpiOp, RowVecLoad, TileLoad
 from quack.epilogue.frontend import gemm_epilogue, pack, unpack
 
@@ -333,13 +335,18 @@ def rotary_cos_sin_load(name, tma=True):
     return RotaryCosSinTMALoad(name) if tma else RotaryCosSinLoadHost(name)
 
 
+def _rotate(x1, x2, c, s):
+    """Apply 2D rotation ``(x1*c - x2*s, x1*s + x2*c)`` with explicit FMAs for FFMA2."""
+    return pack(fma(-x2, s, x1 * c), fma(x1, s, x2 * c))
+
+
 @gemm_epilogue(ops={"cs": rotary_cos_sin_load("cs")}, mode="acc_pair")
 def rope_table_epi(acc, cs, bias):
     """RoPE from the real (seqlen, head_dim) table op, composed with a rowvec
     bias in fn math — the op is a value port; rotation order is explicit."""
     x1, x2 = unpack(acc + bias)
     c, s = unpack(cs)
-    return {"D": pack(x1 * c - x2 * s, x1 * s + x2 * c)}
+    return {"D": _rotate(x1, x2, c, s)}
 
 
 @gemm_epilogue(ops={"cs": rotary_cos_sin_load("cs", tma=False)}, mode="acc_pair")
@@ -348,7 +355,7 @@ def rope_table_ldg_epi(acc, cs, bias):
     and marginally faster at large non-pingpong tiles (see rotary_cos_sin_load)."""
     x1, x2 = unpack(acc + bias)
     c, s = unpack(cs)
-    return {"D": pack(x1 * c - x2 * s, x1 * s + x2 * c)}
+    return {"D": _rotate(x1, x2, c, s)}
 
 
 @gemm_epilogue(ops={"pos": ColVecLoad("pos"), "freq": RowVecLoad("freq")}, mode="acc_pair")
@@ -404,7 +411,7 @@ def rope_posfreq_epi(acc, pos, freq):
     # rounding) — see _angle_turns / _sincos_turns for the derivations.
     x1, x2 = unpack(acc)
     s, c = _sincos_turns(*_angle_turns(pos, freq))
-    return {"D": pack(x1 * c - x2 * s, x1 * s + x2 * c)}
+    return {"D": _rotate(x1, x2, c, s)}
 
 
 @gemm_epilogue(ops={"pos": ColVecLoad("pos"), "freq": RowVecLoad("freq")}, mode="acc_pair")
@@ -414,7 +421,7 @@ def rope_posfreq_bias_epi(acc, pos, freq, bias):
     from the signature to compile the term out)."""
     x1, x2 = unpack(acc + bias)
     s, c = _sincos_turns(*_angle_turns(pos, freq))
-    return {"D": pack(x1 * c - x2 * s, x1 * s + x2 * c)}
+    return {"D": _rotate(x1, x2, c, s)}
 
 
 @gemm_epilogue(
@@ -431,7 +438,7 @@ def rstd_rope_posfreq_epi(acc, pos, freq, rstd):
     scaling before unpack is exact)."""
     x1, x2 = unpack(acc * rstd)
     s, c = _sincos_turns(*_angle_turns(pos, freq))
-    return {"D": pack(x1 * c - x2 * s, x1 * s + x2 * c)}
+    return {"D": _rotate(x1, x2, c, s)}
 
 
 def _angle_turns(pos, freq):
@@ -445,8 +452,8 @@ def _angle_turns(pos, freq):
     when the angle is small again (_sincos_turns)."""
     fh, fl = unpack(freq)  # float-float inv_freq/2pi: fh + fl to ~2^-49 rel
     t = pos * fh  # angle in turns, rounded to f32
-    terr = cute.math.fma(pos, fh, -t)  # bits the product rounded away (exact)
-    lo = cute.math.fma(pos, fl, terr)  # + the angle bits below fh's precision
+    terr = fma(pos, fh, -t)  # bits the product rounded away (exact)
+    lo = fma(pos, fl, terr)  # + the angle bits below fh's precision
     return t, lo
 
 
@@ -463,28 +470,15 @@ def _sincos_turns(t, lo):
     # Round-to-nearest-even via the magic bias: exact for |t| < 2^22 (here
     # t < 2^24/2pi), because adding 1.5*2^23 shifts the integer part onto the
     # mantissa boundary. t - q is then exact (both are multiples of ulp(t)).
-    # The biasing add is written as a math-dialect fma (t*1.0 + M, bitwise
-    # identical to t + M; ptxas strength-reduces it back to FADD) so the
-    # SM100 loop vectorizer scalarizes it: written as arith `(t + M) - M`,
-    # t gets two vectorized-arith consumers, the dataflow shape that
-    # heap-corrupts the closed vectorizer pass on cutlass-dsl 4.8.1
-    # (segfault/double-free/compile hang; minimal repro `pack(x1 + t, x2 + t)`;
-    # fixed in 4.9.0, where the fma form still saves ~8 SASS instructions).
-    # Same reason the sin/cos below are separate calls, not the fused
-    # two-result cute.math.sincos.
-    q = cute.math.fma(t, 1.0, 12582912.0) - 12582912.0
+    q = (t + 12582912.0) - 12582912.0
     r = (t - q) + lo  # theta mod 1, plus the compensation term
-    # sin.approx wants radians and ptxas rescales by 1/2pi for MUFU; the
-    # cancelling multiply pair is PTX's toll — there is no turns-domain PTX.
-    # Separate sin/cos calls, NOT cute.math.sincos: the SM100 loop vectorizer
-    # (the vectorize=True pair loop in gemm_epilogue) segfaults the MLIR
-    # compiler on the fused two-result op (4.8.1; fixed in 4.9.0). Identical
-    # SASS either way — ptxas shares the FMUL.RZ between the MUFU.SIN/MUFU.COS
-    # pair of one argument.
+    if const_expr(target_version(min_version="13.5")):
+        # PTX 9.5 (CUDA 13.5+) natively accepts turns -> MUFU.SIN/COS directly
+        # without the cancelling r*2pi and ptxas-prepended FMUL.RZ(1/2pi) pair.
+        return sincos_2pi(r)
+    # Pre-PTX 9.5: sin.approx wants radians and ptxas rescales by 1/2pi for MUFU.
     r_rad = r * 6.283185307179586
-    s = cute.math.sin(r_rad, fastmath=True)
-    c = cute.math.cos(r_rad, fastmath=True)
-    return s, c
+    return sincos(r_rad, fastmath=True)
 
 
 @gemm_epilogue(ops={"pos": ColVecLoad("pos"), "freq": RowVecLoad("freq")}, mode="acc_pair")
@@ -499,7 +493,7 @@ def rope_posfreq_scaled_epi(acc, pos, freq, bias, scale):
     x1, x2 = unpack(acc + bias)
     s, c = _sincos_turns(*_angle_turns(pos, freq))
     x1, x2 = x1 * scale, x2 * scale
-    return {"D": pack(x1 * c - x2 * s, x1 * s + x2 * c)}
+    return {"D": _rotate(x1, x2, c, s)}
 
 
 @gemm_epilogue(
@@ -530,15 +524,8 @@ def mrope_posfreq_epi(acc, pos_t, pos_h, pos_w, freq_t, freq_h, freq_w, bias):
     t1, lo1 = _angle_turns(pos_t, freq_t)
     t2, lo2 = _angle_turns(pos_h, freq_h)
     t3, lo3 = _angle_turns(pos_w, freq_w)
-    # The t sums are math-dialect fmas (bitwise == the adds), NOT arith `+`:
-    # each t_i already feeds its Dekker negf, and a second vectorized-arith
-    # consumer is the SM100 vectorizer's crash shape (see _sincos_turns).
-    # The lo_i are math.fma results — their arith sums are single-consumer
-    # and pack fine.
-    t12 = cute.math.fma(t1, 1.0, t2)
-    t = cute.math.fma(t3, 1.0, t12)
-    s, c = _sincos_turns(t, (lo1 + lo2) + lo3)
-    return {"D": pack(x1 * c - x2 * s, x1 * s + x2 * c)}
+    s, c = _sincos_turns((t1 + t2) + t3, (lo1 + lo2) + lo3)
+    return {"D": _rotate(x1, x2, c, s)}
 
 
 @gemm_epilogue(
@@ -568,9 +555,9 @@ def xpos_posfreq_epi(acc, pos, dpos, freq, logz, bias):
     x1, x2 = unpack(acc + bias)
     s, c = _sincos_turns(*_angle_turns(pos, freq))
     z, _ = unpack(logz)  # both lanes of a pair share the decay
-    zeta = cute.math.exp2(dpos * z, fastmath=True)
+    zeta = exp2(dpos * z, fastmath=True)
     x1, x2 = x1 * zeta, x2 * zeta
-    return {"D": pack(x1 * c - x2 * s, x1 * s + x2 * c)}
+    return {"D": _rotate(x1, x2, c, s)}
 
 
 def _ff_turns_head(inv_freq):

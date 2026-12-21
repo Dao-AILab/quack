@@ -152,6 +152,24 @@ def _swiglu_oai_tanh(gate: Tensor, up: Tensor, alpha: float = 1.702) -> Tensor:
     return (gate_half * torch.tanh(alpha * gate_half) + gate_half) * (up + 1)
 
 
+def _swiglu_dsv4(gate: Tensor, up: Tensor, limit: float = 10.0) -> Tensor:
+    gate = gate.clamp(max=limit)
+    up = up.clamp(min=-limit, max=limit)
+    return F.silu(gate) * up
+
+
+def _swiglu_dsv4_tanh(gate: Tensor, up: Tensor, limit: float = 10.0) -> Tensor:
+    gate = gate.clamp(max=limit)
+    up = up.clamp(min=-limit, max=limit)
+    return _silu_tanh(gate) * up
+
+
+def _situglu(gate: Tensor, up: Tensor, beta1: float = 4.0, beta2: float = 25.0) -> Tensor:
+    return (beta1 * torch.tanh(gate / beta1) * torch.sigmoid(gate)) * (
+        beta2 * torch.tanh(up / beta2)
+    )
+
+
 # Dictionary mapping activation names to PyTorch functions
 act_to_pytorch_fn_map = {
     None: lambda x: x,
@@ -169,8 +187,12 @@ act_to_pytorch_fn_map = {
 gated_to_pytorch_fn_map = {
     "swiglu": lambda gate, up: F.silu(gate) * up,
     "swiglu-tanh": lambda gate, up: _silu_tanh(gate) * up,
+    "swiglu_dsv4": _swiglu_dsv4,
+    "swiglu_dsv4-tanh": _swiglu_dsv4_tanh,
     "swiglu_oai": lambda gate, up: gate * torch.sigmoid(1.702 * gate) * (up + 1),
     "swiglu_oai-tanh": _swiglu_oai_tanh,
+    "situglu": _situglu,
+    "situglu-tanh": _situglu,
     "reglu": lambda gate, up: F.relu(gate) * up,
     "geglu": lambda gate, up: F.gelu(gate, approximate="tanh") * up,
     "glu": lambda gate, up: torch.sigmoid(gate) * up,
@@ -181,8 +203,12 @@ ActActivation = Literal[None, "silu", "silu-tanh", "relu", "relu_sq", "gelu_tanh
 GatedActivation = Literal[
     "swiglu",
     "swiglu-tanh",
+    "swiglu_dsv4",
+    "swiglu_dsv4-tanh",
     "swiglu_oai",
     "swiglu_oai-tanh",
+    "situglu",
+    "situglu-tanh",
     "reglu",
     "geglu",
     "glu",

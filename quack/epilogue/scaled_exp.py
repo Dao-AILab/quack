@@ -35,7 +35,7 @@ from quack.epilogue.ops import (
     ColVecSelect,
     GroupedColStatsBase,
 )
-from quack.epilogue.math import pexp2
+from quack.epilogue.math import exp2
 from quack.epilogue.frontend import gemm_epilogue
 
 LOG2E = 1.4426950408889634
@@ -128,7 +128,7 @@ _max_log2_op = MaxLog2("max_log2")
 def scaled_exp_epi(acc, max_log2):
     # sum_exp folds e (POST-exp); max_log2 is the finalized k from the
     # phase-1 prepass (PRE-exp, log2 units), written out via max_log2_out.
-    e = pexp2(acc * LOG2E - max_log2)
+    e = exp2(acc * LOG2E - max_log2)
     return {"D": e, "sum_exp": e}
 
 
@@ -149,7 +149,7 @@ def _make_target_epi(*, exclude_target, check_oob=True):
         extra_ops=(stats.out("max_log2_out"), target),
     )
     def scaled_exp_target_epi(acc, max_log2):
-        e = pexp2(acc * LOG2E - max_log2)
+        e = exp2(acc * LOG2E - max_log2)
         return {"D": e, "sum_exp": e, "target_logit": acc}
 
     return scaled_exp_target_epi

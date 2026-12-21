@@ -7,7 +7,7 @@ kernels are minted/cached per (fn source, op config, tensor metadata). Pass
 tensors via ``mod(A, B, c=C, out={"D": D}, config=cfg, **operands)``.
 
 Sections:
-  * packed-polymorphic math helpers (pexp) — raw cute.math fns are not
+  * packed-polymorphic math helpers (exp) — raw cute.math fns are not
     F2/Pair-aware; wrap transcendentals like this does.
   * reusable domain resources live in ``quack.epilogue``: rotary table loads
     in ``rotary`` and per-head RMSNorm statistics in ``head_rmsnorm``.
@@ -32,6 +32,7 @@ from quack.activation import (
     dgate_fn_map,
     dgelu_tanh_approx,
     dswiglu,
+    dswiglu_dsv4,
     dswiglu_oai,
     gate_fn_map,
     gelu_tanh_approx,
@@ -58,7 +59,7 @@ from quack.epilogue.ops import (
 from quack.epilogue.head_rmsnorm import HeadRstd
 from quack.epilogue.quantize_out import BlockScaleFactorStore
 from quack.epilogue.rotary import rotary_cos_sin_load
-from quack.epilogue.math import pack, pexp, unpack
+from quack.epilogue.math import exp, fma, pack, unpack
 from quack.epilogue.frontend import gemm_epilogue
 from quack.gemm_default_epi import linear_value
 
@@ -185,6 +186,14 @@ dswiglu_moe_mod = make_dgated_moe_mod(dswiglu)
 # zeroed where the clamp saturates).
 dswiglu_oai_moe_mod = make_dgated_moe_mod(lambda x, y, dout: dswiglu_oai(x, y, dout, limit=7.0))
 
+# DeepSeek-V4 exact MoE expert fc2-dgrad: this factory is intentionally named
+# ``*_moe_mod`` because it also consumes the router score and emits dscore plus
+# fc1-bias partials. It is not varlen-specific; dense dgrad uses dswiglu_dsv4
+# through the regular dgated path above.
+# The activation has swiglu_limit=10.0 (gate clamped above, up two-sided;
+# grads zeroed where the clamp saturates).
+dswiglu_dsv4_moe_mod = make_dgated_moe_mod(dswiglu_dsv4)
+
 
 @gemm_epilogue(
     ops={"preact": TileLoad("preact", elems_per_acc=2)},
@@ -198,7 +207,7 @@ def dswiglu_dpreact_mod(acc, preact):
     two-product sum, so the scaled (val, scale) fma fold does not apply."""
     x, y = unpack(preact)
     dx, dy, out = dswiglu(x, y, acc)
-    return {"D": pack(dx, dy), "postact": out, "dsum": dx * x + dy * y}
+    return {"D": pack(dx, dy), "postact": out, "dsum": fma(dx, x, dy * y)}
 
 
 @gemm_epilogue(
@@ -315,7 +324,7 @@ def rope_epi(acc, table):
     ((..., 2j) = cos, (..., 2j+1) = sin), congruent with the D tile."""
     x1, x2 = unpack(acc)
     cos, sin = unpack(table)
-    return {"D": pack(x1 * cos - x2 * sin, x1 * sin + x2 * cos)}
+    return {"D": pack(fma(-x2, sin, x1 * cos), fma(x1, sin, x2 * cos))}
 
 
 @gemm_epilogue(reduces={"sexp": ColVecReduce("sexp")})
@@ -323,7 +332,7 @@ def lse_partial_epi(acc, scale):
     """Coda LSE, per-tile flavor: sexp[m, tile] = sum_n exp(acc * scale);
     the host finalizes log(sum(partials)). NOTE: no online max — needs a
     max-combine reduce for large-logit stability (Coda's LSEReduce is online)."""
-    return {"D": acc, "sexp": pexp(acc * scale)}
+    return {"D": acc, "sexp": exp(acc, scale=scale)}
 
 
 @gemm_epilogue(outs={"lse": OnlineLSEReduce("lse")})
@@ -524,7 +533,7 @@ def qk_rope_epi(acc, cs, qk, w):
     table's register cost is what tips this composition into spills."""
     x1, x2 = unpack(acc * qk * w)
     c, s = unpack(cs)
-    return {"D": pack(x1 * c - x2 * s, x1 * s + x2 * c), "preact": acc}
+    return {"D": pack(fma(-x2, s, x1 * c), fma(x1, s, x2 * c)), "preact": acc}
 
 
 @gemm_epilogue(
@@ -541,7 +550,7 @@ def qk_rope_ldg_epi(acc, cs, qk, w):
     """qk_rope_epi on the gmem->rmem table op (see rope_table_ldg_epi)."""
     x1, x2 = unpack(acc * qk * w)
     c, s = unpack(cs)
-    return {"D": pack(x1 * c - x2 * s, x1 * s + x2 * c)}
+    return {"D": pack(fma(-x2, s, x1 * c), fma(x1, s, x2 * c))}
 
 
 @gemm_epilogue(
@@ -841,7 +850,7 @@ def _make_dgated_rstd_preact_mod(activation):
         g, u = unpack(preact)
         gs, us = g * rstd, u * rstd
         dgs, dus, s = dgate(gs, us, acc)
-        return {"D": pack(dgs * rstd, dus * rstd), "postact": s, "dsum": dgs * g + dus * u}
+        return {"D": pack(dgs * rstd, dus * rstd), "postact": s, "dsum": fma(dgs, g, dus * u)}
 
     return dgated_rstd_preact_epi
 

@@ -11,7 +11,7 @@ Layer map (see AI/epilogue_transform_reorg.md):
 * :mod:`quack.epilogue.frontend` — ``@gemm_epilogue``: author an epilogue as
   a plain fn over the accumulator; EpiMod mints kernel classes and owns the
   torch-facing call surfaces. :mod:`quack.epilogue.visit` is its device half.
-* :mod:`quack.epilogue.math` — the value vocabulary (Pair/F2/pexp...).
+* :mod:`quack.epilogue.math` — the value vocabulary (Pair/F2 and scalar-polymorphic math).
 * :mod:`quack.epilogue.library` — the library of ready mods; domain content
   lives in sibling modules (rotary, scaled_exp, head_rmsnorm).
 
@@ -25,9 +25,24 @@ from quack.epilogue.math import (  # noqa: F401
     F2,
     F16Lanes,
     Pair,
+    absf,
+    copysign,
+    cos,
+    erf,
+    exp,
+    exp2,
+    fma,
+    log,
+    log2,
+    map_lanes,
     pack,
-    pexp,
-    pexp2,
+    rcp,
+    rsqrt,
+    sin,
+    sincos,
+    sincos_2pi,
+    sqrt,
+    tanh,
     unpack,
 )
 
@@ -46,7 +61,31 @@ _FRONTEND = (
     "gemm_epilogue",
 )
 
-__all__ = [*_FRONTEND, "F2", "F16Lanes", "Pair", "pack", "pexp", "pexp2", "unpack"]
+__all__ = [
+    *_FRONTEND,
+    "F2",
+    "F16Lanes",
+    "Pair",
+    "absf",
+    "copysign",
+    "cos",
+    "erf",
+    "exp",
+    "exp2",
+    "fma",
+    "log",
+    "log2",
+    "map_lanes",
+    "pack",
+    "rcp",
+    "rsqrt",
+    "sin",
+    "sincos",
+    "sincos_2pi",
+    "sqrt",
+    "tanh",
+    "unpack",
+]
 
 
 def __getattr__(name):

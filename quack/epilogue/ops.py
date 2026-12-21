@@ -92,7 +92,10 @@ def setup_epi_tensor(gemm, tensor, epi_tile=None, op_type="store", stage=None):
         stage = gemm.epi_stage
     dtype = tensor.element_type
     layout = LayoutEnum.from_tensor(tensor)
-    utils_cls = blackwell_helpers if gemm.arch >= 100 else sm90_utils
+    # SM120 shares GemmRegAccTmaBase's SM90-style epilogue (sm90_utils swizzles);
+    # only SM100 (TMEM) uses blackwell_helpers (which emits tcgen05 MN_SW128_32B
+    # for M-major f32, incompatible with reg_acc position-independent copy).
+    utils_cls = blackwell_helpers if gemm.arch == 100 else sm90_utils
     smem_layout_staged = utils_cls.make_smem_layout_epi(dtype, layout, epi_tile, stage)
     tma_atom, tma_tensor = gemm._make_tma_epi_atoms_and_tensors(
         tensor,
@@ -308,12 +311,11 @@ class EpiOp:
     #            the frontend's standard shape checks and swap-relabeling.
     #   "value": custom value-source op: the fn receives op.name per element;
     #            begin_loop's fragment must be elementwise congruent with the
-    #            accumulator tile and DENSE (fn_prepare may densify).
+    #            accumulator tile (fn_prepare may build it from begin_loop state).
     #   "apply": the fn receives op.name as a CALLABLE — `y = rope(acc)` — so the
     #            op's math slots into the fn's dataflow at a user-chosen point.
-    #            fn_apply runs inside the (possibly vectorized) loop: index only
-    #            dense per-loop-index state prepared in fn_prepare, and speak the
-    #            scalar/F2/Pair value vocabulary.
+    #            fn_apply runs inside the fn loop (with loop index i, scalar or
+    #            F2-pair index matching v) and speaks the scalar/F2/Pair vocabulary.
     #   "sink":  the fn returns op.name; the frontend collects the values into a
     #            dense fragment and hands it to fn_sink_flush once per subtile
     #            (fragment-level, so sinks can do numerically smart things like
