@@ -420,8 +420,10 @@ class GemmSm120(GemmRegAccTmaBase):
         # does not divide falls back to the sExch exchange, correct for any
         # layout.
         ops = getattr(type(self), "_epi_ops", ())
-        self._has_gated_store = any(
-            op.is_tile_store() and op.gated and getattr(epilogue_args, op.name, None) is not None
+        self._has_half_width_store = any(
+            op.is_tile_store()
+            and op.elems_per_acc == 0.5
+            and getattr(epilogue_args, op.name, None) is not None
             for op in ops
         )
         sfd_vec_acc, sfd_epi_n_min = active_row_sfd_reqs(ops, epilogue_args)
@@ -1149,7 +1151,7 @@ class GemmSm120(GemmRegAccTmaBase):
             64
             if (element_type is not None and element_type.width == 8)
             or (
-                getattr(self, "_has_gated_store", False)
+                getattr(self, "_has_half_width_store", False)
                 and (element_type is None or element_type.width <= 16)
             )
             else 32
