@@ -363,16 +363,31 @@ def _get_sm100_configs(
     tile_mn_cluster_vals_clc_only = [(256, tile_n, (4, 2)) for tile_n in tile_n_vals] + [
         (256, tile_n, (2, 4)) for tile_n in tile_n_vals
     ]
+    # After the tuned set (fallbacks take the first valid config), CLC only and without TMA
+    # gather: PyTorch FlexGEMM's 1-CTA M64 and 2-CTA M256 4x1 tiles, then every other tcgen05
+    # dense width once, at the plainest cluster.
+    tile_mn_cluster_vals_added = (
+        [(64, tile_n, (1, cn)) for tile_n in tile_n_vals for cn in (1, 2, 4)]
+        + [(64, tile_n, (4, cn)) for tile_n in (16, 32) for cn in (1, 2)]
+        + [(256, tile_n, (4, 1)) for tile_n in (224, 256)]
+        + [
+            (m, n, cluster)
+            for m, cluster in ((64, (1, 1)), (128, (1, 1)), (128, (2, 1)), (256, (2, 1)))
+            for n in range(8, 257, 8)
+            if n not in tile_n_vals and sm100_tile_n_ok(m, n, cluster[0])
+        ]
+    )
     swap_ab_vals = [False, True]
     if epilogue in ["lse", "gated"]:
         swap_ab_vals = [False]
     GemmConfigCls = partial(
         GemmConfig, pingpong=False, device_capacity=10
     )  # There's no pingpong on Sm100
-    use_tma_gather_vals = [True, False]
-    tile_mn_cluster_clc_vals = [
-        (tmc, use_clc) for tmc in tile_mn_cluster_vals for use_clc in (True, False)
-    ] + [(tmc, True) for tmc in tile_mn_cluster_vals_clc_only]
+    tile_mn_cluster_clc_gather_vals = (
+        [(tmc, use_clc, (True, False)) for tmc in tile_mn_cluster_vals for use_clc in (True, False)]
+        + [(tmc, True, (True, False)) for tmc in tile_mn_cluster_vals_clc_only]
+        + [(tmc, True, (False,)) for tmc in tile_mn_cluster_vals_added]
+    )
     return [
         GemmConfigCls(
             tile_m=m,
@@ -384,9 +399,9 @@ def _get_sm100_configs(
             is_dynamic_persistent=use_clc,
             use_tma_gather=use_tma_gather,
         )
-        for ((m, n, (cm, cn)), use_clc), sab, use_tma_gather in itertools.product(
-            tile_mn_cluster_clc_vals, swap_ab_vals, use_tma_gather_vals
-        )
+        for (m, n, (cm, cn)), use_clc, use_tma_gather_vals in tile_mn_cluster_clc_gather_vals
+        for sab in swap_ab_vals
+        for use_tma_gather in use_tma_gather_vals
     ]
 
 

@@ -1,5 +1,5 @@
 # Copyright (c) 2026, QuACK team.
-"""SM100 GEMMs at every tcgen05 MMA width: gemm_config.sm100_tile_n_ok, correctness.
+"""SM100 GEMMs at every tcgen05 MMA width: config space, gemm_config.sm100_tile_n_ok, correctness.
 
 tcgen05 dense MMAs take N = 8..256 step 8 (1-CTA, M 64 / 128) and 16..256 step 16 (2-CTA,
 M 128 / 256), i.e. a multiple of 8 B columns per CTA; operand / output layouts and block scales
@@ -20,6 +20,8 @@ from quack.blockscaled.utils import blockscaled_quantize
 from quack.gemm import GemmDefaultSm100
 from quack.gemm_config import (
     GemmConfig,
+    _get_sm100_configs,
+    is_2cta_sm100,
     sm100_blockscaled_extent_ok,
     sm100_tile_n_ok,
 )
@@ -45,6 +47,26 @@ def _config(tile_m, tile_n, cluster_m, swap_ab=False, cap=10):
         is_dynamic_persistent=True,
         device_capacity=cap,
     )
+
+
+def test_config_space():
+    configs = _get_sm100_configs()
+    assert len(configs) == len(set(configs))
+    shapes = {
+        (2 if is_2cta_sm100(c.tile_m, c.cluster_m) else 1, c.tile_m, min(c.tile_n, 256))
+        for c in configs
+    }
+    assert shapes == {(1, m, n) for m in (64, 128) for n in range(8, 257, 8)} | {
+        (2, m, n) for m in (128, 256) for n in range(16, 257, 16)
+    }
+    # The additions (M64, 4x1 clusters, the other widths) follow the tuned set, without TMA gather.
+    tuned_n = (16, 32, 64, 128, 160, 192, 224, 256, 512)
+    added = [
+        c.tile_m == 64 or (c.cluster_m, c.cluster_n) == (4, 1) or c.tile_n not in tuned_n
+        for c in configs
+    ]
+    assert added == sorted(added)
+    assert not any(c.use_tma_gather for c, a in zip(configs, added) if a)
 
 
 @pytest.mark.parametrize("tile_m,cluster_m", KINDS)
