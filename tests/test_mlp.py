@@ -293,11 +293,12 @@ def test_mlp_concat_layout_bias_fwd(dtype, activation, has_bias1, has_bias2, bia
     assert (out.float() - out_ref).abs().max() < 2 * (out_pt.float() - out_ref).abs().max() + 1e-5
 
 
+@pytest.mark.parametrize("concat_layout", [False, True])
 @pytest.mark.parametrize("recompute", [False, True])
 @pytest.mark.parametrize("activation", ["swiglu"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
-def test_mlp_concat_layout_fuse_grad_accum(dtype, activation, recompute):
-    """Test MLP concat layout with fused gradient accumulation (in-place dweight)."""
+def test_mlp_fuse_grad_accum(dtype, activation, recompute, concat_layout):
+    """Test MLP with fused gradient accumulation (in-place dweight), with and without concat layout."""
     device = "cuda"
     torch.random.manual_seed(0)
     batch, dim, hidden = 256, 512, 512
@@ -309,7 +310,7 @@ def test_mlp_concat_layout_fuse_grad_accum(dtype, activation, recompute):
         dtype=dtype,
         tuned=False,
         recompute=recompute,
-        concat_layout=True,
+        concat_layout=concat_layout,
         fuse_grad_accum=True,
     )
     # Pre-initialize grads with random values to test accumulation into existing grads
@@ -326,7 +327,7 @@ def test_mlp_concat_layout_fuse_grad_accum(dtype, activation, recompute):
         dtype=dtype,
         tuned=False,
         recompute=recompute,
-        concat_layout=True,
+        concat_layout=concat_layout,
         fuse_grad_accum=False,
     )
     mlp_ref.fc1.weight.data.copy_(mlp.fc1.weight.data)

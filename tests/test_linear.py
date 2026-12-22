@@ -1,5 +1,6 @@
 # Copyright (C) 2025, Tri Dao.
 from dataclasses import replace
+import functools
 import math
 import pytest
 import torch
@@ -7,6 +8,7 @@ import torch.nn.functional as F
 
 from quack.linear import linear_func, linear_act_func, act_linear_func, gated_linear_func
 from quack.linear import linear_gated_func
+import quack.linear as quack_linear
 from quack.mlp import mlp_func
 from quack.gemm_interface import (
     gemm,
@@ -1062,6 +1064,32 @@ def test_linear_act_partial_grad(input_dtype, freeze, activation):
     else:
         assert x.grad is not None
         assert w.grad is None
+
+
+def _ops_slot(ops, slot):
+    """Return (function, keywords) for one slot of a linear ops bundle."""
+    fn = getattr(ops, slot)
+    if isinstance(fn, functools.partial):
+        assert not fn.args
+        return fn.func, dict(fn.keywords)
+    return fn, {}
+
+
+_UNTUNED_OPS = sorted(n for n in dir(quack_linear) if n.endswith("UntunedOps"))
+
+
+@pytest.mark.parametrize("untuned_name", _UNTUNED_OPS)
+def test_untuned_ops_match_tuned_ops(untuned_name):
+    """Each *UntunedOps bundle is its tuned bundle with tuned=False on every matmul slot."""
+    untuned = getattr(quack_linear, untuned_name)
+    tuned = getattr(quack_linear, untuned_name.replace("Untuned", ""))
+    slots = sorted({a for ops in (tuned, untuned) for a in dir(ops) if a.startswith("matmul_")})
+    assert slots
+    for slot in slots:
+        t_fn, t_kw = _ops_slot(tuned, slot)
+        u_fn, u_kw = _ops_slot(untuned, slot)
+        assert u_kw.pop("tuned", None) is False, f"{untuned_name}.{slot} is not untuned"
+        assert (u_fn, u_kw) == (t_fn, t_kw), f"{untuned_name}.{slot} differs from the tuned bundle"
 
 
 @pytest.mark.parametrize("use_compile", [False, True])
