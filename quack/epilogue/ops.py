@@ -518,6 +518,16 @@ class EpiOp:
         """Whether this op is a tile-sized epilogue output on the aux store path."""
         return False
 
+    def supports_runtime_epi_idx(self) -> bool:
+        """Whether all subtile hooks accept a runtime ``epi_idx`` / ``epi_coord``.
+
+        Opting in means ``begin_loop``, ``end_loop_*``, and ``store_convert``
+        do not perform Python indexing or ``const_expr`` checks on
+        ``epi_idx`` / ``epi_coord``. Custom subclasses default to ``False``
+        and must opt in explicitly.
+        """
+        return False
+
     def load_g2s_copy_fn(
         self,
         gemm,
@@ -595,6 +605,9 @@ class Scalar(EpiOp):
     """Immediate or device scalar, resolved before the persistent tile loop. No smem."""
 
     fn_port = "scalar"
+
+    def supports_runtime_epi_idx(self) -> bool:
+        return type(self) is Scalar
 
     @property
     def swap_ab_invariant(self) -> bool:
@@ -706,6 +719,9 @@ class VecLoad(EpiOp):
     """
 
     dim = None  # 0 for col (M), 1 for row (N)
+
+    def supports_runtime_epi_idx(self) -> bool:
+        return type(self) in (RowVecLoad, ColVecLoad)
 
     def host_layout(self, key):
         # begin() issues 32-bit copies: a single fp32/int32 can be arbitrarily strided.
@@ -923,6 +939,9 @@ class _TileOpBase(EpiOp):
 
     _smem_stage_field = "d_stage"
     _gemm_attr_prefix = "_tile"
+
+    def supports_runtime_epi_idx(self) -> bool:
+        return type(self) in (TileLoad, TileStore)
 
     def _tma_atom_key(self):
         return f"tma_atom_{self.name}"
@@ -1334,6 +1353,9 @@ class DStore(EpiOp):
     """
 
     is_mutated = True
+
+    def supports_runtime_epi_idx(self) -> bool:
+        return type(self) is DStore
 
     def __init__(self, *, convert_dtype: bool = True, elems_per_acc: int = 1):
         super().__init__("D")

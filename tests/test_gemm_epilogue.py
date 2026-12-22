@@ -17,6 +17,7 @@ from quack.epilogue.ops import (
     ColVecReduceExclude,
     DStore,
     OnlineLSEReduce,
+    RowVecLoad,
     RowVecReduce,
     Scalar,
     ScalarReduce,
@@ -53,11 +54,13 @@ from quack.epilogue.rotary import (
     xpos_posfreq_epi,
 )
 from quack.activation import (
+    dgelu_tanh_approx,
     dsituglu,
     dsituglu_tanh,
     dswiglu,
     dswiglu_dsv4_tanh,
     dswiglu_oai_tanh,
+    gelu_tanh_approx,
     swiglu,
     swiglu_dsv4,
     swiglu_dsv4_tanh,
@@ -1605,6 +1608,365 @@ def test_epi_mod_residual_tileload():
 
     ref = torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + res.float()
     _rel_check(D, ref, "D")
+
+
+class _AssertLoopStore(TileStore):
+    """TileStore that checks rolled-vs-static loop lowering at trace time
+    (works both in-process and in --async-compile workers)."""
+
+    def supports_runtime_epi_idx(self) -> bool:
+        return True
+
+    def begin_loop(self, gemm, state, epi_coord):
+        assert cute.is_static(epi_coord[1]) != gemm.use_clc_persistence
+        return state
+
+
+class _CheckSubtileStore(_AssertLoopStore):
+    @cute.jit
+    def begin(self, gemm, param, smem_tensor, ctx):
+        subtiles = gemm.cta_tile_shape_mnk[1] // cute.size(ctx.epi_tile[1])
+        assert 0 < gemm.epi_c_stage < subtiles and subtiles % gemm.epi_c_stage != 0
+        return super().begin(gemm, param, smem_tensor, ctx)
+
+
+@gemm_epilogue(outputs=(_CheckSubtileStore("preact"),))
+def _wrapping_residual(acc, c):
+    return {"D": acc + c, "preact": acc}
+
+
+@gemm_epilogue(
+    outputs=(_AssertLoopStore("postact"),),
+    ops={
+        "alpha": Scalar("alpha"),
+        "c": TileLoad("c"),
+        "row": RowVecLoad("row"),
+        "col": ColVecLoad("col"),
+    },
+)
+def _clc_combo_gelu(acc, alpha, c, row, col):
+    x = acc * alpha + c + row + col
+    return {"D": x, "postact": gelu_tanh_approx(x)}
+
+
+@gemm_epilogue(
+    outputs=(_AssertLoopStore("postact", elems_per_acc=0.5),),
+    ops={"bias": RowVecLoad("bias")},
+    mode="acc_pair",
+)
+def _clc_gated_d_swiglu(acc, bias):
+    x = acc + bias
+    g, u = unpack(x)
+    return {"D": pack(g, u), "postact": swiglu(g, u)}
+
+
+@gemm_epilogue(
+    outputs=(_AssertLoopStore("postact"),),
+    ops={"preact": TileLoad("preact")},
+)
+def _clc_dgelu_mod(acc, preact):
+    dx, out = dgelu_tanh_approx(preact, acc)
+    return {"D": dx, "postact": out}
+
+
+@pytest.mark.parametrize(
+    "case,tile_m,cluster_m",
+    [
+        ("combo_1cta", 128, 1),
+        ("combo_2cta", 256, 2),
+        ("gated_d", 128, 1),
+        ("dgelu", 128, 1),
+    ],
+)
+def test_epi_mod_clc_static_byte_identical(case, tile_m, cluster_m):
+    """Rolled CLC epilogues match static (unrolled) outputs byte-for-byte across
+    Scalar+C+RowVec+ColVec+D+aux (1-CTA & 2-CTA), gated SwiGLU+D, and dgelu."""
+    if _quack_capability() not in (10, 11) or get_compile_target_capacity()[0] not in (10, 11):
+        pytest.skip("SM100/SM110 CLC epilogue")
+    device = "cuda"
+    torch.manual_seed(110)
+    l, m, n, k = 2, 640, 1536, 384
+    A = torch.randn((l, m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
+    B = torch.randn((l, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
+
+    def run_pair(call_fn):
+        out_static = call_fn(
+            _tile(tile_m=tile_m, tile_n=256, cluster_m=cluster_m, is_dynamic_persistent=False)
+        )
+        out_clc = call_fn(
+            _tile(tile_m=tile_m, tile_n=256, cluster_m=cluster_m, is_dynamic_persistent=True)
+        )
+        for name in out_static:
+            assert not torch.isnan(out_static[name].float()).any(), name
+            assert torch.equal(
+                out_static[name].view(torch.uint8), out_clc[name].view(torch.uint8)
+            ), f"{case}.{name}: CLC differs from static"
+        return out_clc
+
+    if case in ("combo_1cta", "combo_2cta"):
+        C = torch.randn((l, m, n), device=device, dtype=torch.bfloat16)
+        row = torch.randn((l, n), device=device, dtype=torch.float32)
+        col = torch.randn((l, m), device=device, dtype=torch.float32)
+        alpha = 1.5
+
+        def call(cfg):
+            D = torch.full((l, m, n), float("nan"), device=device, dtype=torch.bfloat16)
+            P = torch.full_like(D, float("nan"))
+            _clc_combo_gelu(
+                A, B.mT, out={"D": D, "postact": P}, config=cfg, alpha=alpha, c=C, row=row, col=col
+            )
+            return {"D": D, "postact": P}
+
+        out = run_pair(call)
+        x = alpha * torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + C.float()
+        x = x + row.unsqueeze(-2) + col.unsqueeze(-1)
+        _rel_check(out["D"], x, f"{case} D")
+        _rel_check(
+            out["postact"], torch.nn.functional.gelu(x, approximate="tanh"), f"{case} postact"
+        )
+    elif case == "gated_d":
+        bias = torch.randn((l, n), device=device, dtype=torch.float32)
+
+        def call(cfg):
+            D = torch.full((l, m, n), float("nan"), device=device, dtype=torch.bfloat16)
+            P = torch.full((l, m, n // 2), float("nan"), device=device, dtype=torch.bfloat16)
+            _clc_gated_d_swiglu(A, B.mT, out={"D": D, "postact": P}, config=cfg, bias=bias)
+            return {"D": D, "postact": P}
+
+        out = run_pair(call)
+        x = torch.einsum("lmk,lnk->lmn", A.float(), B.float()) + bias.unsqueeze(-2)
+        _rel_check(out["D"], x, "gated_d D")
+        _rel_check(
+            out["postact"], torch.nn.functional.silu(x[..., 0::2]) * x[..., 1::2], "gated_d postact"
+        )
+    else:
+        preact = torch.randn((l, m, n), device=device, dtype=torch.bfloat16)
+
+        def call(cfg):
+            D = torch.full((l, m, n), float("nan"), device=device, dtype=torch.bfloat16)
+            P = torch.full_like(D, float("nan"))
+            _clc_dgelu_mod(A, B.mT, out={"D": D, "postact": P}, config=cfg, preact=preact)
+            return {"D": D, "postact": P}
+
+        out = run_pair(call)
+        z = preact.float().requires_grad_()
+        y = torch.nn.functional.gelu(z, approximate="tanh")
+        y.backward(torch.einsum("lmk,lnk->lmn", A.float(), B.float()))
+        _rel_check(out["D"], z.grad, "dgelu dx")
+        _rel_check(out["postact"], y.detach(), "dgelu postact")
+
+
+@pytest.mark.parametrize("clc", [False, True])
+def test_epi_mod_clc_tileload_wraparound(clc):
+    """Seven subtiles reuse two C stages and start the next tile on a different stage."""
+    if _quack_capability() not in (10, 11) or get_compile_target_capacity()[0] not in (10, 11):
+        pytest.skip("SM100/SM110 CLC epilogue")
+    torch.manual_seed(10)
+    m, n, k = 2051, 4112, 128
+    # Both the dot products and residual sums are exactly representable in bf16.
+    a = torch.randint(-1, 2, (m, k), device="cuda", dtype=torch.bfloat16)
+    b = torch.randint(-1, 2, (n, k), device="cuda", dtype=torch.bfloat16)
+    res = torch.randint(-8, 9, (m, n), device="cuda", dtype=torch.bfloat16)
+    d = torch.full_like(res, float("nan"))
+    preact = torch.full_like(res, float("nan"))
+    cfg = _tile(tile_m=128, tile_n=224, is_dynamic_persistent=clc)
+    _wrapping_residual(a, b.T, c=res, out={"D": d, "preact": preact}, config=cfg)
+    ref = a.float() @ b.float().T
+    torch.testing.assert_close(preact.float(), ref, rtol=0, atol=0)
+    torch.testing.assert_close(d.float(), ref + res.float(), rtol=0, atol=0)
+
+
+@gemm_epilogue(outputs=(TileStore("postact"),), ops={"scale": ColVecLoad("scale")})
+def _clc_colvec_only_aux(acc, scale):
+    y = acc * scale
+    return {"D": y, "postact": y * 2.0}
+
+
+def test_epi_mod_clc_rolled_vecload_sr_varlen():
+    """Exercise rolled-loop branches that turn dynamic under CLC: ColVecLoad
+    with epi_m_major=False (should_load = epi_coord[1] == 0), RowVecLoad +
+    ColVecLoad with epi_m_major=True, stochastic rounding (RoundingMode.RS +
+    sr_seed), and varlen_m + TileStore with an empty sequence."""
+    if _quack_capability() not in (10, 11) or get_compile_target_capacity()[0] not in (10, 11):
+        pytest.skip("SM100/SM110 CLC epilogue")
+    from quack.rounding import RoundingMode
+
+    device = "cuda"
+    cfg = _tile(tile_m=128, tile_n=256, is_dynamic_persistent=True)
+    unrolled = (("_runtime_epi_min_tiles", None),)
+
+    # 1. ColVecLoad-only (epi_m_major=False): dynamic should_load retains tDrV_cvt across subtiles.
+    torch.manual_seed(111)
+    l, m, n, k = 2, 513, 1536, 256
+    A = torch.randn((l, m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
+    B = torch.randn((l, n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
+    scale = torch.rand((l, m), device=device, dtype=torch.float32) + 0.5
+    D_off, P_off = (
+        torch.empty((l, m, n), device=device, dtype=torch.bfloat16),
+        torch.empty((l, m, n), device=device, dtype=torch.bfloat16),
+    )
+    D_on, P_on = torch.empty_like(D_off), torch.empty_like(P_off)
+    _clc_colvec_only_aux._gemm(
+        A,
+        B.mT,
+        D_off,
+        config=cfg,
+        epi_args={"postact": P_off, "scale": scale},
+        post_init_attrs=unrolled,
+    )
+    _clc_colvec_only_aux._gemm(
+        A, B.mT, D_on, config=cfg, epi_args={"postact": P_on, "scale": scale}
+    )
+    ref = torch.einsum("lmk,lnk->lmn", A.float(), B.float()) * scale.unsqueeze(-1)
+    assert torch.equal(D_on, D_off) and torch.equal(P_on, P_off)
+    _rel_check(D_on, ref, "colvec D")
+    _rel_check(P_on, 2.0 * ref, "colvec postact")
+
+    # 2. RowVecLoad + ColVecLoad (epi_m_major=True, norm_swiglu_mod).
+    bias = torch.randn((l, n), device=device, dtype=torch.float32)
+    P_off_h = torch.empty((l, m, n // 2), device=device, dtype=torch.bfloat16)
+    P_on_h = torch.empty_like(P_off_h)
+    norm_swiglu_mod._gemm(
+        A,
+        B.mT,
+        D_off,
+        config=cfg,
+        epi_args={"postact": P_off_h, "rstd": scale, "bias": bias},
+        post_init_attrs=unrolled,
+    )
+    norm_swiglu_mod._gemm(
+        A, B.mT, D_on, config=cfg, epi_args={"postact": P_on_h, "rstd": scale, "bias": bias}
+    )
+    x = ref + bias.unsqueeze(-2)
+    assert torch.equal(D_on, D_off) and torch.equal(P_on_h, P_off_h)
+    _rel_check(D_on, x, "row+col D")
+    _rel_check(P_on_h, torch.nn.functional.silu(x[..., 0::2]) * x[..., 1::2], "row+col postact")
+
+    # 3. Stochastic rounding (RoundingMode.RS + sr_seed) on both D and aux TileStore.
+    sr_mod = linear_act_mod("swiglu", gated=True, sr=True)
+    A2, B2 = A[0], B[0]
+    D_sr1 = torch.empty((m, n), device=device, dtype=torch.bfloat16)
+    P_sr1 = torch.empty((m, n // 2), device=device, dtype=torch.bfloat16)
+    D_sr2, P_sr2 = torch.empty_like(D_sr1), torch.empty_like(P_sr1)
+    sr_mod._gemm(
+        A2,
+        B2.mT,
+        D_sr1,
+        config=cfg,
+        rounding_mode=RoundingMode.RS,
+        epi_args={
+            "mAuxOut": P_sr1,
+            "sr_seed": torch.tensor(12345, device=device, dtype=torch.int32),
+        },
+    )
+    sr_mod._gemm(
+        A2,
+        B2.mT,
+        D_sr2,
+        config=cfg,
+        rounding_mode=RoundingMode.RS,
+        epi_args={
+            "mAuxOut": P_sr2,
+            "sr_seed": torch.tensor(99999, device=device, dtype=torch.int32),
+        },
+    )
+    x2 = A2.float() @ B2.float().T
+    _rel_check(D_sr1, x2, "sr D", tol=3e-2)
+    _rel_check(P_sr1, torch.nn.functional.silu(x2[:, 0::2]) * x2[:, 1::2], "sr postact", tol=3e-2)
+    assert (P_sr1 != P_sr2).any(), "different sr_seed values should change stochastic rounding"
+
+    # 4. varlen_m + TileStore with an empty sequence.
+    seqlens = [260, 0, 315, 129]
+    total_m = sum(seqlens)
+    cu = torch.tensor(
+        [0] + [sum(seqlens[: i + 1]) for i in range(len(seqlens))], device=device, dtype=torch.int32
+    )
+    Av = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
+    Bv = torch.randn((len(seqlens), n, k), device=device, dtype=torch.bfloat16) / math.sqrt(k) * 4
+    Pv_off = torch.full((total_m, n // 2), float("nan"), device=device, dtype=torch.bfloat16)
+    Pv_on = torch.full_like(Pv_off, float("nan"))
+    swiglu_mod._gemm(
+        Av,
+        Bv.mT,
+        None,
+        config=cfg,
+        cu_seqlens_m=cu,
+        epi_args={"postact": Pv_off},
+        post_init_attrs=unrolled,
+    )
+    swiglu_mod._gemm(Av, Bv.mT, None, config=cfg, cu_seqlens_m=cu, epi_args={"postact": Pv_on})
+    assert torch.equal(Pv_on, Pv_off)
+    ref_v = torch.cat(
+        [
+            torch.nn.functional.silu((Av[s:e].float() @ Bv[i].float().T)[:, 0::2])
+            * (Av[s:e].float() @ Bv[i].float().T)[:, 1::2]
+            for i, (s, e) in enumerate(zip(cu[:-1].tolist(), cu[1:].tolist()))
+            if e > s
+        ]
+    )
+    _rel_check(Pv_on, ref_v, "varlen swiglu postact")
+
+
+@pytest.mark.parametrize("has_c", [False, True])
+def test_epi_mod_clc_rolled_symmetric(has_c):
+    """GemmSymmetricSm100 under CLC exercises store_pred + mirrored TileStore (+ TileLoad C)."""
+    if _quack_capability() not in (10, 11) or get_compile_target_capacity()[0] not in (10, 11):
+        pytest.skip("SM100/SM110 CLC epilogue")
+    import quack.gemm_symmetric as sym_mod
+
+    device = "cuda"
+    torch.manual_seed(112 + int(has_c))
+    l, m, k = 2, 1024, 512
+    A = torch.empty_strided((l, m, k), (m * k, 1, m), dtype=torch.bfloat16, device=device).uniform_(
+        -2, 2
+    )
+    C = None
+    if has_c:
+        C = torch.randn(l, m, m, dtype=torch.bfloat16, device=device)
+        for b in range(l):
+            C[b] = (C[b] + C[b].T) / 2
+    D_off = torch.full((l, m, m), float("nan"), dtype=torch.bfloat16, device=device)
+    D_on = torch.full_like(D_off, float("nan"))
+    epi_vals = {"alpha": 1.5, "beta": 0.5 if has_c else 1.0}
+    if has_c:
+        epi_vals["c"] = C
+    for dst, attrs in ((D_off, (("_runtime_epi_min_tiles", None),)), (D_on, ())):
+        plan = sym_mod.build_gemm_epi_plan(
+            sym_mod.GemmSymmetricSm100,
+            get_device_capacity(A.device),
+            A,
+            A,
+            dst,
+            epi_values=epi_vals,
+            tile_M=128,
+            tile_N=128,
+            cluster_M=1,
+            cluster_N=1,
+            pingpong=False,
+            persistent=True,
+            is_dynamic_persistent=True,
+            max_swizzle_size=8,
+            b_kn=False,
+            post_init_attrs=attrs,
+        )
+        sym_mod.run_gemm_epi_plan(plan, A, A, dst, epi_vals)
+    assert torch.equal(D_on, D_off)
+    torch.testing.assert_close(D_on, D_on.mT, rtol=0, atol=0)
+    ref = torch.baddbmm(
+        C.float() if has_c else torch.zeros(l, m, m, dtype=torch.float32, device=device),
+        A.float(),
+        A.float().transpose(-2, -1),
+        beta=0.5 if has_c else 0.0,
+        alpha=1.5,
+    )
+    pt = torch.baddbmm(
+        C if has_c else torch.zeros(l, m, m, dtype=torch.bfloat16, device=device),
+        A,
+        A.transpose(-2, -1),
+        beta=0.5 if has_c else 0.0,
+        alpha=1.5,
+    )
+    assert (D_on.float() - ref).abs().max() < 2 * (pt.float() - ref).abs().max() + 1e-5
 
 
 def test_epi_mod_rope():

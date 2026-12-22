@@ -209,3 +209,115 @@ def test_convert_layout_zero_stride():
             )
 
     run_traced(check)
+
+
+def test_runtime_epi_loop_selection():
+    """Host-only check of EpiOp.supports_runtime_epi_idx and GemmBase._use_runtime_epi_loop."""
+    from quack.epilogue.ops import ColVecLoad, RowVecReduce, Scalar
+    from quack.epilogue.quantize_out import BlockScaleFactorStore
+    from quack.epilogue.rotary import RotaryCosSinTMALoad
+    from quack.gemm_kernel.base import GemmBase
+    from quack.gemm_kernel.sm100 import GemmSm100
+
+    class _CustomTileLoad(TileLoad):
+        pass
+
+    class _CustomTileStore(TileStore):
+        pass
+
+    class _CustomDStore(DStore):
+        pass
+
+    for op in (
+        Scalar("alpha"),
+        RowVecLoad("bias"),
+        ColVecLoad("rstd"),
+        TileLoad("c"),
+        TileStore("postact"),
+        DStore(),
+    ):
+        assert op.supports_runtime_epi_idx() is True
+
+    for op in (
+        _CustomTileLoad("c"),
+        _CustomTileStore("aux"),
+        _CustomDStore(),
+        RotaryCosSinTMALoad("cs"),
+        ColVecReduce("sqsum"),
+        RowVecReduce("dbias"),
+        BlockScaleFactorStore("sfd"),
+    ):
+        assert op.supports_runtime_epi_idx() is False
+
+    class _StubGemm(GemmBase):
+        _runtime_epi_min_tiles = GemmSm100._runtime_epi_min_tiles
+
+        def __init__(self, ops, *, d_store=None, **kw):
+            self._epi_ops = tuple(ops)
+            self._d_store = DStore() if d_store is None else d_store
+            self.is_persistent = kw.get("is_persistent", True)
+            self.use_clc_persistence = kw.get("use_clc_persistence", True)
+            self.epi_needs_acc_prepass = kw.get("epi_needs_acc_prepass", False)
+            self.split_k = kw.get("split_k", 1)
+
+        def _epi_d_store(self):
+            return self._d_store
+
+    ok_ops = (TileLoad("c"), ColVecLoad("rstd"), RowVecLoad("bias"), TileStore("postact"))
+    g = _StubGemm(ok_ops)
+    assert GemmBase._runtime_epi_min_tiles is None
+    assert GemmSm100._runtime_epi_min_tiles == 4
+    assert g._use_runtime_epi_loop(4, has_D=True, inline_epi_load=False) is True
+    assert g._use_runtime_epi_loop(8, has_D=False, inline_epi_load=False) is True
+    assert g._use_runtime_epi_loop(3, has_D=True, inline_epi_load=False) is False
+    assert g._use_runtime_epi_loop(4, has_D=True, inline_epi_load=True) is False
+    assert (
+        _StubGemm((TileLoad("c"),))._use_runtime_epi_loop(4, has_D=True, inline_epi_load=False)
+        is False
+    )
+    assert (
+        _StubGemm(ok_ops, is_persistent=False)._use_runtime_epi_loop(
+            4, has_D=True, inline_epi_load=False
+        )
+        is False
+    )
+    assert (
+        _StubGemm(ok_ops, use_clc_persistence=False)._use_runtime_epi_loop(
+            4, has_D=True, inline_epi_load=False
+        )
+        is False
+    )
+    assert (
+        _StubGemm(ok_ops, epi_needs_acc_prepass=True)._use_runtime_epi_loop(
+            4, has_D=True, inline_epi_load=False
+        )
+        is False
+    )
+    assert (
+        _StubGemm(ok_ops, split_k=2)._use_runtime_epi_loop(4, has_D=True, inline_epi_load=False)
+        is False
+    )
+    assert (
+        _StubGemm((TileStore("postact"), BlockScaleFactorStore("sf")))._use_runtime_epi_loop(
+            4, has_D=False, inline_epi_load=False
+        )
+        is False
+    )
+    assert (
+        _StubGemm((_CustomTileStore("aux"),))._use_runtime_epi_loop(
+            4, has_D=False, inline_epi_load=False
+        )
+        is False
+    )
+    assert (
+        _StubGemm((TileStore("postact"),), d_store=_CustomDStore())._use_runtime_epi_loop(
+            4, has_D=True, inline_epi_load=False
+        )
+        is False
+    )
+    assert (
+        _StubGemm((TileStore("postact"),), d_store=_CustomDStore())._use_runtime_epi_loop(
+            4, has_D=False, inline_epi_load=False
+        )
+        is True
+    )

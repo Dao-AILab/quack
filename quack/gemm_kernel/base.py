@@ -56,6 +56,10 @@ class GemmBase:
     # prepass over all epi subtiles, then re-reads the register or TMEM
     # accumulator for the store pass. Don't release TMEM during the prepass.
     epi_needs_acc_prepass = False
+    # Minimum subtile count to keep the epilogue loop rolled (cutlass.range(..., unroll=1))
+    # under CLC persistence; None disables rolling (GemmSm100 sets 4; overridable via
+    # post_init_attrs).
+    _runtime_epi_min_tiles: Optional[int] = None
     # Split-K along the contraction dim. Constexpr (lives on self): split_k == 1 compiles to
     # exactly the non-split kernel. The epilogue (the full epi mixin: alpha, beta*C, bias,
     # activations, aux outputs) runs exactly ONCE per output tile, on the entity that owns
@@ -264,6 +268,48 @@ class GemmBase:
                     "block-scaled split_k does not support SEPARATE yet; use SERIAL or PARALLEL"
                 )
 
+    def _use_runtime_epi_loop(self, epi_tile_num: int, has_D: bool, inline_epi_load: bool) -> bool:
+        if (
+            self._runtime_epi_min_tiles is None
+            or epi_tile_num < self._runtime_epi_min_tiles
+            or not self.is_persistent
+            or not self.use_clc_persistence
+            or inline_epi_load  # inline C prefetch checks epi_idx inside const_expr
+            or self.epi_needs_acc_prepass
+            or self.split_k != 1
+        ):
+            return False
+        # Keep plain D-only GEMMs (including residual adds) on the original path.
+        ops = getattr(self, "_epi_ops", ())
+        return (
+            any(op.is_tile_store() for op in ops)
+            and all(op.supports_runtime_epi_idx() for op in ops)
+            and (not has_D or self._epi_d_store().supports_runtime_epi_idx())
+        )
+
+    @cute.jit
+    def _epilogue_loop(
+        self,
+        subtile,
+        epi_tile_num,
+        has_D,
+        inline_epi_load,
+        epi_read_state,
+        epi_producer_state,
+    ):
+        # CuTe needs an explicit loop-carried value for TileLoad's read index and phase.
+        if const_expr(self._use_runtime_epi_loop(epi_tile_num, has_D, inline_epi_load)):
+            for epi_idx in cutlass.range(epi_tile_num, unroll=1):
+                epi_read_state, epi_producer_state = subtile(
+                    epi_idx, epi_read_state, epi_producer_state
+                )
+        else:
+            for epi_idx in cutlass.range_constexpr(epi_tile_num):
+                epi_read_state, epi_producer_state = subtile(
+                    epi_idx, epi_read_state, epi_producer_state
+                )
+        return epi_read_state, epi_producer_state
+
     @cute.jit
     def epilogue(
         self,
@@ -380,7 +426,7 @@ class GemmBase:
                 epi_producer_state.advance()
             epilogue_barrier.arrive_and_wait()
 
-        for epi_idx in cutlass.range_constexpr(epi_tile_num):
+        def subtile(epi_idx, epi_read_state, epi_producer_state):
             epi_coord = epi_tile_layout.get_hier_coord(epi_idx)  # (epi_m, epi_n)
             # Copy from acc to D registers. Under split-K this callable is the
             # folding wrapper built in epilogue_split_k, so tRS_rD holds the
@@ -497,6 +543,11 @@ class GemmBase:
                         if store_pred:
                             copy_out(src_idx=epi_buffer, dst_idx=epi_coord)
                 epilogue_barrier.arrive_and_wait()
+            return epi_read_state, epi_producer_state
+
+        epi_read_state, epi_producer_state = self._epilogue_loop(
+            subtile, epi_tile_num, has_D, inline_epi_load, epi_read_state, epi_producer_state
+        )
 
         self.epi_end(
             params,

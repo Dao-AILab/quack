@@ -160,6 +160,9 @@ class GemmSm100(GemmTmaBase):
     # Family discriminator for epilogues. Instruction and resource choices
     # within this family depend on the full compile target, not this number.
     arch = 100
+    # Keep 4+ subtile CLC epilogues rolled on SM100+: cuts .text size and
+    # MUFU stalls, speeding up short-K NVFP4 SwiGLU and BF16 dGELU epilogues on GB300.
+    _runtime_epi_min_tiles = 4
 
     EpilogueArguments = GemmTmaBase.EpilogueArguments
     EpilogueParams = GemmTmaBase.EpilogueParams
@@ -603,6 +606,8 @@ class GemmSm100(GemmTmaBase):
         # forward epilogue order for composable epilogues and the C-load warp.)
         self.overlap_accum_sf = self.blockscaled and self.num_acc_stage == 1
         self.num_acc_tmem_stage = 2 if self.overlap_accum_sf else self.num_acc_stage
+        # epi_load_acc_subtile schedules the accumulator release by N alone.
+        assert cute.size(self.epi_tile[0]) == self.cta_tile_shape_mnk[0]
         epi_tile_num = cute.size(
             cute.zipped_divide(cute.make_layout(self.cta_tile_shape_mnk[:2]), self.epi_tile),
             mode=[1],
@@ -617,7 +622,6 @@ class GemmSm100(GemmTmaBase):
             ) + tcgen05.find_tmem_tensor_col_offset(cute.make_tensor(tmem_null, sfb_tmem_layout))
             if const_expr(self.overlap_accum_sf):
                 # Early release assumes one full-M subtile sweeping contiguous N columns left-to-right.
-                assert cute.size(self.epi_tile[0]) == self.cta_tile_shape_mnk[0]
                 assert self.epi_tile[1].stride == 1
                 assert num_sf_tmem_cols <= 256, (
                     f"Blockscaled overlap TMEM overflow: SF needs {num_sf_tmem_cols} > 256 cols "
@@ -2464,7 +2468,7 @@ class GemmSm100(GemmTmaBase):
         tTR_tAcc: cute.Tensor,
         tTR_rAcc: cute.Tensor,
         tRS_rD: cute.Tensor,
-        epi_coord: [int, int],
+        epi_coord: cute.Coord,
         acc_pipeline: pipeline.PipelineAsync,
         acc_consumer_state: pipeline.PipelineState,
         clear_acc: Boolean = False,
@@ -2477,7 +2481,6 @@ class GemmSm100(GemmTmaBase):
             tRS_rD.store(tRS_rAcc.load())
         else:
             tRS_rD.fill(0.0)
-        assert epi_coord[0] == 0  # For Sm100, we assume epi_M = 1
         # no_release: the epilogue prepass (epi_needs_acc_prepass) re-reads the
         # accumulator in the store pass, so it must stay valid.
         if const_expr(not no_release):
