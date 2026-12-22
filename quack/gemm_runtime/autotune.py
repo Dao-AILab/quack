@@ -81,6 +81,14 @@ _SMALL_M_SWAP_DENSE_DTYPES = (
     torch.float16,
 )
 _NK_BINS = (128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384)
+# Archs with an A-operand transform mainloop (W4A16 / W4A8 decode, dropout, ...).
+_TRANSFORM_A_CAPS = (9, 12)
+
+
+def _check_transform_a_arch(transform_a, cap) -> None:
+    if transform_a is not None and cap not in _TRANSFORM_A_CAPS:
+        archs = " or ".join(f"SM{c * 10}" for c in _TRANSFORM_A_CAPS)
+        raise ValueError(f"transform_a requires {archs} (got SM{cap * 10})")
 
 
 def _sm_count_or_none(dev: torch.device) -> Optional[int]:
@@ -285,7 +293,7 @@ def config_valid(
     ):
         return False
     if transform_a is not None:
-        if device_capacity not in (9, 12):
+        if device_capacity not in _TRANSFORM_A_CAPS:
             return False
         if not transform_a.config_ok(c, device_capacity=device_capacity):
             return False
@@ -501,7 +509,7 @@ def _config_space(mod, device, transform_a=None):
     if (
         transform_a is not None
         and getattr(transform_a, "owned_fmt", None) is not None
-        and cap in (9, 12)
+        and cap in _TRANSFORM_A_CAPS
     ):
         # W4 packed weights have 64-row mma blocks (n_full % 64 == 0) and require
         # pingpong=False; SM90 dense sweeps start at tile_m=128 and would prune empty at n_full=64.
@@ -556,6 +564,7 @@ def select_valid_config(
     """Pick the default ``GemmConfig`` for ``(mod, dev, dims)``, falling back to
     the first candidate in ``_config_space`` that satisfies ``config_valid``."""
     cap = _get_device_capacity_const(dev)[0] if device_capacity is None else device_capacity
+    _check_transform_a_arch(transform_a, cap)
     n_full = n_chk if (transform_a is not None and transform_a.owned_fmt is not None) else None
 
     def _ok(c: GemmConfig, exact_sinks: bool, *, allow_swap: bool = False) -> bool:
@@ -812,9 +821,7 @@ def resolve_mod_config(mod, config, A, B, D, epi_args, active_sinks, **kwargs):
         return config
     if config.swap_ab and (mod.mode != "element" or active_sinks or mod.prepass is not None):
         raise ValueError("swap_ab supports prepass-less element-mode sink-less epilogues only")
-    cap = constraints["device_capacity"]
-    if transform_a is not None and cap not in (9, 12):
-        raise ValueError(f"transform_a requires SM90 or SM120 (got SM{cap * 10})")
+    _check_transform_a_arch(transform_a, constraints["device_capacity"])
     raise ValueError(f"Invalid GemmConfig for {mod.fn.__name__}: {config}")
 
 

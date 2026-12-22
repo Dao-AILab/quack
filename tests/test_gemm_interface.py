@@ -3615,3 +3615,24 @@ def test_per_cta_smem_capacity_and_stage_floor():
             )
 
     run_traced(_check_stages)
+
+
+@pytest.mark.skipif(
+    get_device_capacity(torch.device("cuda"))[0] in (9, 12),
+    reason="checks the error on archs without A-operand transforms",
+)
+@pytest.mark.parametrize("tiles", [None, (128, 64)])
+@pytest.mark.parametrize("op", ["w4a16", "w4a8"])
+def test_w4_gemm_on_unsupported_arch_names_the_archs(op, tiles):
+    from quack.gemm_w4 import gemm_w4a8
+    from quack.operand_transform.formats import W4_FORMATS
+
+    wformat = "int4awq" if op == "w4a16" else "int4sm"
+    fmt = W4_FORMATS[wformat]
+    q, sf = fmt.quantize_reference(torch.randn(128, 256, device="cuda"))
+    blob, sf_blob = fmt.prepare(q, sf)
+    act = torch.randn(16, 256, device="cuda", dtype=torch.bfloat16)
+    tile_m, tile_n = tiles or (None, None)
+    w4 = gemm_w4a16 if op == "w4a16" else gemm_w4a8
+    with pytest.raises(ValueError, match=r"requires SM90 or SM120 \(got SM\d+\)"):
+        w4(act, blob, sf_blob, wformat=wformat, tile_m=tile_m, tile_n=tile_n)
