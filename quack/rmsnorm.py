@@ -2173,7 +2173,16 @@ class QuackRMSNorm(torch.nn.RMSNorm):
         Returns:
             Tensor: Normalized tensor
         """
-        return rmsnorm(x, self.weight, eps=self.eps)
+        if len(self.normalized_shape) == 1:
+            return rmsnorm(x, self.weight, eps=self.eps)
+        # torch.nn.RMSNorm accepts a multi-axis normalized_shape; normalize the
+        # flattened trailing block with the 1-D quack kernel instead of silently
+        # treating the last axis as a per-head dimension.
+        normalized_shape = tuple(self.normalized_shape)
+        n = math.prod(normalized_shape)
+        weight = None if self.weight is None else self.weight.reshape(n)
+        out = rmsnorm(x.reshape(-1, n), weight, eps=self.eps)
+        return out.reshape(x.shape)
 
 
 def layernorm_fwd(
