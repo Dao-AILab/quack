@@ -114,11 +114,8 @@ class _LinearGatedOps(_LinearOps):
     matmul_fwd_fn = gemm_gated
 
 
-class _LinearGatedUntunedOps:
+class _LinearGatedUntunedOps(_LinearUntunedOps):
     matmul_fwd_fn = partial(gemm_gated, tuned=False)
-    matmul_bwd_dx = partial(gemm, dynamic_scheduler=True, tuned=False)
-    matmul_bwd_dw = partial(gemm, dynamic_scheduler=True, tuned=False)
-    matmul_bwd_dw_inplace = partial(gemm_add_inplace, dynamic_scheduler=True, tuned=False)
 
 
 class _LinearGatedConcatOps(_LinearGatedOps):
