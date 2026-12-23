@@ -2890,6 +2890,152 @@ def _varlen_ref_x(A, B, cu):
     return torch.cat(xs, dim=0)
 
 
+def test_sm100_epi_tile_n_selection():
+    from types import SimpleNamespace
+
+    from quack.gemm_kernel.sm100 import _select_epi_tile_n
+    from quack.rounding import RoundingMode
+
+    gated = TileStore("postact", elems_per_acc=0.5)
+    fp8 = SimpleNamespace(element_type=cutlass.Float8E4M3FN)
+    bf16 = SimpleNamespace(element_type=cutlass.BFloat16)
+
+    def select(**changes):
+        options = dict(
+            default_n=32,
+            cta_n=256,
+            override=None,
+            contiguous=True,
+            sfd_min_n=0,
+            d_dtype=None,
+            ops=(gated, TileLoad("c")),
+            args=SimpleNamespace(postact=fp8, c=None),
+            rounding=RoundingMode.RN,
+        )
+        return _select_epi_tile_n(**(options | changes))
+
+    assert select() == 64
+    assert select(override=32) == 32
+    assert select(ops=(TileStore("postact"),)) == 32
+    assert select(args=SimpleNamespace(postact=bf16)) == 32
+    assert select(d_dtype=cutlass.BFloat16) == 32
+    assert select(args=SimpleNamespace(postact=fp8, c=bf16)) == 32
+    assert select(sfd_min_n=32) == 32
+    assert select(contiguous=False) == 32
+    assert select(cta_n=160) == 32
+    assert select(rounding=RoundingMode.RS) == 32
+
+
+@pytest.mark.parametrize("clc", [False, True])
+def test_sm100_epi_tile_n_fp8_postact(clc):
+    if _quack_capability() != 10 or get_compile_target_capacity()[0] != 10:
+        pytest.skip("SM100 epilogue")
+    from quack.blockscaled import BlockScaledOperand
+
+    torch.manual_seed(7)
+    m, n, k = 512, 768, 256
+    a, b = [
+        BlockScaledOperand.quantize(
+            torch.randn(rows, k, device="cuda", dtype=torch.bfloat16) * k**-0.25, "nvfp4"
+        )
+        for rows in (m, n)
+    ]
+    cfg = _tile(tile_m=256, tile_n=256, cluster_m=2, is_dynamic_persistent=clc)
+
+    def run(attrs):
+        out = torch.empty(m, n // 2, device="cuda", dtype=torch.float8_e4m3fn)
+        out.view(torch.uint8).fill_(0x7F if attrs else 0xFF)
+        swiglu_mod._gemm(
+            a.qdata,
+            b.qdata.T,
+            None,
+            SFA=a.scale,
+            SFB=b.scale,
+            bs_format_a="nvfp4",
+            bs_format_b="nvfp4",
+            config=cfg,
+            epi_args={"postact": out},
+            post_init_attrs=attrs,
+        )
+        return out
+
+    result = run(())
+    x = a.dequantize(torch.float32) @ b.dequantize(torch.float32).T
+    ref = torch.nn.functional.silu(x[:, ::2]) * x[:, 1::2]
+    torch.testing.assert_close(result.float(), ref, rtol=1 / 16, atol=1e-3)
+    narrow = run((("_epi_tile_n_override", 32),))
+    assert torch.equal(result.view(torch.uint8), narrow.view(torch.uint8))
+
+
+class _CheckEpiWidth(TileStore):
+    @cute.jit
+    def begin(self, gemm, param, smem_tensor, ctx):
+        if cutlass.const_expr(gemm._epi_tile_n_override is not None):
+            assert cute.size(ctx.epi_tile[1]) == gemm._epi_tile_n_override
+        return super().begin(gemm, param, smem_tensor, ctx)
+
+
+@gemm_epilogue(
+    outputs=(_CheckEpiWidth("postact", elems_per_acc=0.5),),
+    ops={"c": TileLoad("c")},
+    mode="acc_pair",
+)
+def _gated_residual(acc, c):
+    g, u = unpack(acc + c)
+    return {"D": pack(g, u), "postact": swiglu(g, u)}
+
+
+@pytest.mark.parametrize("clc", [False, True])
+def test_sm100_epi_tile_n_override(clc):
+    if _quack_capability() not in (10, 11) or get_compile_target_capacity()[0] not in (10, 11):
+        pytest.skip("SM100 epilogue")
+    n = 768
+    m, cu, a, b = _varlen_setup([141, 0, 191], 256, n, "cuda", 73)
+    c = torch.randn(m, n, device=a.device, dtype=a.dtype)
+    cfg = _tile(tile_m=256, tile_n=256, cluster_m=2, is_dynamic_persistent=clc)
+
+    def run(attrs):
+        d = torch.full_like(c, float("nan"))
+        aux = torch.full((m, n // 2), float("nan"), device=a.device, dtype=a.dtype)
+        _gated_residual._gemm(
+            a,
+            b.mT,
+            d,
+            config=cfg,
+            cu_seqlens_m=cu,
+            epi_args={"c": c, "postact": aux},
+            post_init_attrs=attrs,
+        )
+        return d, aux
+
+    d, aux = run(())
+    x = _varlen_ref_x(a, b, cu) + c.float()
+    _rel_check(d, x, "D")
+    _rel_check(aux, torch.nn.functional.silu(x[:, ::2]) * x[:, 1::2], "postact")
+    wide = run((("_epi_tile_n_override", 64),))
+    for actual, expected in zip(wide, (d, aux), strict=True):
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    "cluster_m, width, message",
+    [(2, 64, "4x1 warp layout"), (1, 0, "must be 32"), (1, 128, "must divide CTA")],
+)
+def test_sm100_epi_tile_n_override_invalid(cluster_m, width, message):
+    if _quack_capability() not in (10, 11) or get_compile_target_capacity()[0] not in (10, 11):
+        pytest.skip("SM100 epilogue")
+    from quack.cache import async_compile
+
+    a = torch.empty(128, 128, device="cuda", dtype=torch.bfloat16)
+    b = torch.empty(192, 128, device="cuda", dtype=a.dtype)
+    d = torch.empty(128, 192, device="cuda", dtype=a.dtype)
+    cfg = _tile(tile_m=128, tile_n=192, cluster_m=cluster_m)
+    with async_compile.suppress_pool(), pytest.raises(ValueError, match=message):
+        linear._gemm(
+            a, b.T, d, config=cfg, epi_args={}, post_init_attrs=(("_epi_tile_n_override", width),)
+        )
+
+
 def test_epi_mod_varlen_norm_gelu():
     """Varlen: rank-1 colvec (total_m,), per-segment rowvec, aux TileStore."""
     device = "cuda"
