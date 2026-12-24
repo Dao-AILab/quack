@@ -221,9 +221,26 @@ def config_supports(
     return True
 
 
+def sm90_fp8_fits(config: GemmConfig) -> bool:
+    """Whether the two accumulators of an SM90 fp8 tile (GemmSm90.fp8_slow_accum) fit in registers.
+    If they do not, the main loop spills on every K tile, which is 2-18x slower."""
+    tile_m, tile_n = config.tile_m, config.tile_n
+    # The warp groups that share a tile, and the registers each MMA thread gets, as in GemmSm90
+    if config.pingpong:
+        warp_groups = 1
+    elif tile_m == 320 or (tile_m == 192 and tile_n > 128):
+        warp_groups = 2
+    else:
+        warp_groups = tile_m // 64 if tile_m < 256 else 2
+    regs = 160 if warp_groups == 3 else 232
+    # Leave 40 for everything else: 192x128 takes 128 of 160 and spills with gather_A
+    return 2 * tile_m * tile_n // (128 * warp_groups) <= regs - 40
+
+
 def _get_sm90_configs(
     epilogue: Optional[str] = None,
     tune_coop: bool = True,
+    fp8: bool = False,
 ) -> List[GemmConfig]:
     tile_n_vals = [128, 160, 192, 208]
     tile_mn_vals_coop = [(256, tile_n) for tile_n in tile_n_vals] + [
@@ -232,6 +249,10 @@ def _get_sm90_configs(
         # (192, 256),  # Getting IOT instruction (core dumped) in the bwd
     ]
     tile_mn_vals_pingpong = [(128, tile_n) for tile_n in tile_n_vals] + [(192, 128)]
+    if fp8:
+        # Every tile above fails sm90_fp8_fits
+        tile_mn_vals_coop = [(128, 128), (128, 192), (256, 64), (256, 96)]
+        tile_mn_vals_pingpong = [(128, 64), (128, 96)]
     if epilogue in ["lse"]:
         tile_mn_vals_coop = [(m, n) for m, n in tile_mn_vals_coop if m != 192]
     tile_mn_vals = []
