@@ -123,9 +123,11 @@ class VarlenManager:
         batch_idx: Int32,
         ragged_dim: int,
     ) -> cute.Tensor:
-        """Select a sequence from the two-extra-dimension view built by GemmTmaBase."""
-        assert const_expr(cute.rank(mT) == 4), "expected a ragged TMA matrix"
+        """Select a sequence from a plain 2D (ragged_dim=0) or ragged 4D TMA matrix."""
         offset = cu_seqlens[batch_idx]
+        if const_expr(cute.rank(mT) == 2 and ragged_dim == 0):
+            return cute.domain_offset((offset, None), mT)
+        assert const_expr(cute.rank(mT) == 4), "expected a ragged TMA matrix"
         length = cu_seqlens[batch_idx + 1] - offset
         return copy_utils.offset_ragged_tensor(
             mT, offset, length, ragged_dim=ragged_dim, ptr_shift=False

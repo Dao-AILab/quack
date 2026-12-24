@@ -324,7 +324,11 @@ class GemmRegAccTmaBase(GemmTmaBase):
             tma_atom_a, tma_tensor_a = None, mA
             if const_expr(not self.gather_A):
                 tma_atom_a, tma_tensor_a = self._make_tma_atoms_and_tensors(
-                    self._tma_view(mA, "mk"),
+                    self._tma_view(
+                        mA,
+                        "mk",
+                        zero_fill=self.arch != 90 or self._varlen_m_zero_fill_a(epilogue_args),
+                    ),
                     a_smem_layout,
                     (self.cta_tile_shape_mnk[0], self.cta_tile_shape_mnk[2]),
                     self.cluster_shape_mnk[1],

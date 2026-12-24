@@ -197,11 +197,13 @@ offset from the GPU to determine a shape would require a host synchronization an
 wouldn't work during fake execution.
 
 For ragged M, A must be K-major and C, D and supplemental epilogue matrices
-must be N-major. Pass `c.contiguous()` for a transposed residual. Each packed
-matrix uses a ragged TMA descriptor: loads past the sequence end read zeros and
-stores drop those rows, regardless of which reductions the epilogue requests.
-Gathered A is indexed separately. For ragged K, the bounds apply to A and B
-instead; C and D are batched normally.
+must be N-major. Pass `c.contiguous()` for a transposed residual. Epilogue
+matrices use ragged TMA descriptors so loads past the sequence end read zeros
+and stores drop those rows; for `@gemm_epilogue` kernels, A uses a ragged TMA
+descriptor on SM100+ and on SM90 when an active reduction folds across M (and
+for hand-written epilogue classes unless `_epi_ops_complete = True`), and a
+plain 2D descriptor on SM90 otherwise. Gathered A is indexed separately. For
+ragged K, the bounds apply to A and B instead; C and D are batched normally.
 
 ### Layout changes and aliasing
 
