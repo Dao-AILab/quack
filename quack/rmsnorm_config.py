@@ -621,7 +621,11 @@ def _select_sm90_plus_bwd_config(
       matches or edges out TMA on B300, and for clustered tiles on SM110/SM12x:
       there ``cp.async`` was 1.06x faster on average on the RTX 5090 (up to
       1.24x at bf16 64K-128K) and 1.03x on Thor (up to 1.44x, but 5-15% slower
-      at bf16 32K LayerNorm), and for wide 256-thread 16-bit clustered tiles
+      at bf16 32K LayerNorm), for single-CTA 16-bit tiles with ``row_bytes > 16 KB``
+      (bf16/fp16 8K < N <= 12K) on SM120 (where TMA drops from 267 to 176-194 GB/s
+      past N=8192 on RTX 5070 Laptop: 1.38-1.51x slower at M=4096, 1.63-1.68x at
+      M=512, even with zero spills and <255 regs), and for wide 256-thread 16-bit
+      clustered tiles
       (``>= 96 B``/thread, e.g. bf16 192K-256K RMSNorm and LayerNorm), where
       TMA address math triggers register spills on both SM90 (1.4-1.6x RMSNorm
       256K, 7.3-7.6x LayerNorm 256K, 1.16-1.25x LayerNorm 192K on H100) and
@@ -712,7 +716,12 @@ def _select_sm90_plus_bwd_config(
             )
             use_tma = not (cp_async_clusters or wide_16bit_tile)
         else:
-            use_tma = (
+            # Single-CTA 16-bit tiles with row_bytes > 16 KB (N=8200..12288) on SM120
+            # drop from ~267 to 176-194 GB/s under TMA on RTX 5070 Laptop even without
+            # register spills (N=9216..12288 emit 144-192 UTMALDG.2D per row pair vs
+            # 128 at N=8192); fp32 and N <= 8192 keep TMA.
+            sm120_wide_single_16bit = arch_major == 12 and max_bytes == 2 and row_bytes > 16 * 1024
+            use_tma = not sm120_wide_single_16bit and (
                 (max_bytes >= 4 and row_bytes >= 16 * 1024) or num_acc >= 2 or row_bytes <= 8 * 1024
             )
         reload_wdy = "smem" if cn >= 2 or bytes_per_thread_frag >= 64 else None
