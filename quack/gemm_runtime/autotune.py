@@ -614,7 +614,7 @@ def select_valid_config(
     if (
         allow_small_m_swap
         and transform_a is None
-        and cap in (10, 11)
+        and (cap in (10, 11) or (cap == 12 and not blockscaled))
         and A is not None
         and not (varlen_m or varlen_k or gather_A or sfd or sfd_col or packed_out or active_sinks)
         and (split_k == 1 or mod is None or getattr(mod, "is_linear", False))
@@ -628,7 +628,7 @@ def select_valid_config(
             n_i = int(to_static(n_sw))
             l_i = int(to_static(l_sw))
             if 0 < m_i <= 128 and n_i > 0:
-                min_tile_n = 64 if blockscaled else 16
+                min_tile_n = 64 if blockscaled else (32 if cap == 12 else 16)
                 sm_count = _sm_count_or_none_const(dev) if m_i > min_tile_n else None
                 swap_cfg = small_m_swap_config(
                     m_i,

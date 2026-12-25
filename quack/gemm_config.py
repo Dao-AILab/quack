@@ -450,6 +450,20 @@ _SM100_SWAP_CONFIGS = {
     for tile_n in (16, 32, 64, 128)
 }
 
+_SM120_SWAP_CONFIGS = {
+    tile_n: GemmConfig(
+        tile_m=128,
+        tile_n=tile_n,
+        cluster_m=1,
+        cluster_n=1,
+        pingpong=True,
+        is_dynamic_persistent=True,
+        swap_ab=True,
+        device_capacity=12,
+    )
+    for tile_n in (32, 64)
+}
+
 
 def small_m_swap_config(
     m: int,
@@ -465,27 +479,41 @@ def small_m_swap_config(
     On SM100/SM110 (0 < M <= 128), swaps weights onto kernel M and tokens onto
     the narrowest legal token tile ((64, 128) for blockscaled, since the SF
     TMEM datapath is 64-N granular; (16, 32, 64, 128) for dense; tiles >= 64
-    use 2-CTA MMA). Splits into a smaller tile when total CTAs fit within 3/4
-    of an SM wave, avoiding extra weight reads once weight tiles already fill
-    over half the GPU.
+    use 2-CTA MMA).
+
+    On SM120 (dense only, 0 < M <= 128), keeps tile_m=128 (so FP8 stays on the
+    2x-rate kind::mxf8f6f4 path) with pingpong=True and token tiles (32, 64);
+    returns None when blockscaled or when neither tile fits the wave budget
+    (at M=96..128 with large N, swapped 128x128 ties or trails the unswapped
+    default).
+
+    Both arches split into a smaller tile when total CTAs fit within 3/4 of an
+    SM wave, avoiding extra weight reads once weight tiles already fill over
+    half the GPU.
     """
     if device_capacity in (10, 11):
-        if m <= 0 or m > 128 or n <= 0:
-            return None
         token_tiles = (64, 128) if blockscaled else (16, 32, 64, 128)
-        weight_tiles = ((n + 127) // 128) * l * split_k
-        wave_budget = (3 * sm_count) // 4 if sm_count is not None else 0
-        tile_n = next(
-            (
-                t
-                for t in token_tiles
-                if t >= m
-                or (sm_count is not None and weight_tiles * ((m + t - 1) // t) <= wave_budget)
-            ),
-            token_tiles[-1],
-        )
-        return _SM100_SWAP_CONFIGS[tile_n]
-    return None
+        table = _SM100_SWAP_CONFIGS
+        fallback = token_tiles[-1]
+    elif device_capacity == 12 and not blockscaled:
+        token_tiles = (32, 64)
+        table = _SM120_SWAP_CONFIGS
+        fallback = None
+    else:
+        return None
+    if m <= 0 or m > 128 or n <= 0:
+        return None
+    weight_tiles = ((n + 127) // 128) * l * split_k
+    wave_budget = (3 * sm_count) // 4 if sm_count is not None else 0
+    tile_n = next(
+        (
+            t
+            for t in token_tiles
+            if t >= m or (sm_count is not None and weight_tiles * ((m + t - 1) // t) <= wave_budget)
+        ),
+        fallback,
+    )
+    return table[tile_n] if tile_n is not None else None
 
 
 @lru_cache(maxsize=None)
