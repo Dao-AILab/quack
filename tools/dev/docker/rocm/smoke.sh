@@ -10,8 +10,8 @@
 #
 # Pick an idle N (`amd-smi metric -m` shows free VRAM). Checks: device visibility, hipcc
 # for every target, rocprofv3, rocgdb, amd-smi, torch (hipBLASLt GEMM, SDPA, MIOpen conv),
-# Triton, FlyDSL, AITER (incl. the CK modules that need the torch-ABI shim), TileLang, and
-# `pip check`. Exits non-zero if any check fails.
+# Triton, FlyDSL, AITER (incl. FlyDSL-backed ops and the CK modules that need the torch-ABI
+# shim), TileLang, and `pip check`. Exits non-zero if any check fails.
 set -u
 fails=0
 pass() { echo "[ok]   $*"; }
@@ -135,6 +135,16 @@ def aiter_rmsnorm():
     err = (aiter.rms_norm(x, w, 1e-6).float() - ref).abs().max().item(); assert err < 0.1, err
     return f"maxerr {err:.2g}"
 check("AITER rms_norm", aiter_rmsnorm)
+
+def aiter_layernorm():  # AITER on FlyDSL: compiles through AITER's launcher and kernel cache
+    import sys, aiter
+    x = torch.randn(256, 4096, device="cuda", dtype=torch.bfloat16)
+    w, b = (torch.randn(4096, device="cuda", dtype=torch.bfloat16) for _ in range(2))
+    ref = F.layer_norm(x.float(), (4096,), w.float(), b.float(), 1e-5)
+    err = (aiter.layer_norm(x, w, b, 1e-5).float() - ref).abs().max().item(); assert err < 0.1, err
+    assert "aiter.ops.flydsl.layernorm" in sys.modules, "not served by FlyDSL"
+    return f"maxerr {err:.2g}"
+check("AITER layer_norm (FlyDSL)", aiter_layernorm)
 
 def aiter_fa():  # CK module: loads through the torch-ABI shim
     import aiter

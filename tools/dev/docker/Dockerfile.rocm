@@ -22,16 +22,17 @@
 #   rocm[device-all,libraries]. The METADATA pin is rewritten to our device extras so
 #   `pip check` stays clean. Only the gfx942/gfx950 AOTriton (SDPA) images are kept.
 # - AITER is the prebuilt release wheel (gfx942+gfx950 modules; built for ROCm 10.1
-#   against torch < 2.13), not a source build (~1 h). Against torch 2.16 its modules miss
-#   exactly one symbol, the pre-2.13 c10_cuda_check_implementation overload;
+#   against torch 2.13), not a source build (~1 h). Against torch 2.16 its modules miss
+#   exactly one symbol, the pre-2.14 c10_cuda_check_implementation overload;
 #   rocm/aiter_torch_compat.cpp defines it and patchelf adds it to the modules that
 #   need it.
 #   aiter/jit is world-writable so a non-root container user can JIT modules that were
 #   not prebuilt; otherwise AITER copies its whole jit/ dir (GBs) into ~/.aiter on first
 #   import.
-# - FlyDSL stays at AITER's exact pin: AITER ships FlyDSL kernels precompiled by that
-#   version and runs them in FLYDSL_RUNTIME_RUN_ONLY mode, so with any other FlyDSL its
-#   MoE GEMMs fail ("no usable AOT cache"). Bump FLYDSL_VERSION together with AITER.
+# - FlyDSL stays at AITER's exact pin (`pip check` enforces it): bump FLYDSL_VERSION
+#   together with AITER_VERSION. Since v0.1.33 the AITER wheel no longer ships precompiled
+#   FlyDSL kernels; the first call of a GEMM/MoE shape compiles them into FlyDSL's cache
+#   (FLYDSL_RUNTIME_CACHE_DIR, default ~/.flydsl/cache): mount it to reuse them.
 # - Keep this image Apptainer-friendly: no baked-in non-root user; writable workspaces are
 #   bind-mounted at runtime. Run with the GPU device nodes and the host's render/video GIDs:
 #     docker run --device /dev/kfd --device /dev/dri \
@@ -258,11 +259,11 @@ BASH
 ENV PATH=${PATH}:/opt/rocm/bin:/opt/rocm/lib/llvm/bin
 
 # ---- AITER, FlyDSL, TileLang, dev tooling -----------------------------------
-ARG AITER_VERSION=0.1.32
+ARG AITER_VERSION=0.1.33
 # Newest ROCm line AITER publishes wheels for; its modules need only libamdhip64.so.7.
 ARG AITER_ROCM=10.1
 # Must equal AITER_VERSION's own flydsl pin (see the design notes).
-ARG FLYDSL_VERSION=0.5.5
+ARG FLYDSL_VERSION=0.6.0
 ARG TILELANG_VERSION=0.1.16
 # Match .pre-commit-config.yaml and CI to keep local formatting consistent.
 ARG RUFF_VERSION=0.17.6
