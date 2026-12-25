@@ -187,13 +187,20 @@ assert count == 1, f"expected one rocm[device-all,...] requirement in torch, fou
 meta.write_text(text)
 PY
 
-# Size (3.3 GB), all in this layer so the space is really gone. ROCm's pip packages
+# Size (4 GB), all in this layer so the space is really gone. ROCm's pip packages
 # hardlink files between _rocm_sdk_core/_libraries/_devel, so each pattern is applied to
 # all three, and strip-elf rewrites files in place to keep those links (it also falls
 # back to llvm-strip for the kpack-split libraries GNU strip breaks; see
 # tools/docker/strip-elf.sh). check-needed then fails the build if anything still links
 # a library removed here (clinfo's OpenCL ICD loader was never part of the SDK).
-# - device code for other GPUs: AOTriton images, rocSHMEM device bitcode;
+# - device code for other GPUs: AOTriton images; hipBLASLt's gfx942 kernels tuned for one
+#   CU count (`*_CU<N>_gfx942*`, 0.3 GB that doesn't compress). Its master library loads
+#   those only when the GPU has exactly N CUs, so keep MI300X/MI325X's 304 and their
+#   DPX/QPX/CPX partitions (152/76/38), and drop the others (228: MI300A; 80, 64, 20);
+# - rocSHMEM (a 168 MB static library; nothing here uses it), rocjitsu (gfx1250 binary
+#   translation), hipify-clang (hipify-perl stays), the unused ILP64 OpenBLAS. Remove a
+#   library's CMake package with it: torch's LoadHIP.cmake probes rocSHMEM, and a package
+#   whose library is gone is a hard error in every find_package(Torch);
 # - MIOpen's grouped-conv CK kernels and tuning/find/kernel databases (1.2 GB): torch
 #   links libMIOpen, so it stays; convolutions still work, through untuned solvers
 #   (and JIT-compiled kernels on first use);
@@ -209,7 +216,6 @@ find "$packages"/torch/lib/aotriton.images -mindepth 1 -maxdepth 1 "${keep[@]}" 
 # Triton discovers backends by entry point: keep nvidia's Python, drop its ptxas/CUPTI payload.
 rm -rf "$packages"/triton/backends/nvidia/{bin,lib} "$packages"/triton/backends/amd/llvm
 rm -f "$packages"/triton/backends/amd/lib/lib{amdhip64,hsa-runtime64,amd_comgr,drm,drm_amdgpu,elf,numa,tinfo,rocprofiler-register}.so
-keep=(); for a in "${archs[@]}"; do keep+=(! -name "librocshmem_device_$a.bc"); done
 for sdk in "$packages"/_rocm_sdk_*/; do
     llvm=${sdk}lib/llvm
     rm -f "$llvm"/lib/*.a "$llvm"/lib/libMLIR*.so* "$llvm"/lib/libmlir_*.so* "$llvm"/lib/libclang.so*
@@ -220,12 +226,19 @@ for sdk in "$packages"/_rocm_sdk_*/; do
         "$llvm"/bin/{clang-reorder-fields,clang-change-namespace} \
         "$llvm"/include/{flang,mlir,mlir-c,llvm,llvm-c,clang,clang-c,clang-tidy} \
         "$llvm"/lib/libflang* "$sdk"bin/amdflang
+    find "$llvm"/lib -name 'libflang_rt*' -delete 2>/dev/null || true
     rm -rf "$sdk"lib/librpp* "$sdk"include/rpp
-    rm -f "$sdk"lib/libMIOpenCKGroupedConv_*.so* "$sdk"bin/rocshmem_info
+    rm -rf "$sdk"lib/librocshmem* "$sdk"lib/cmake/rocshmem "$sdk"include/rocshmem "$sdk"bin/rocshmem_info
+    rm -rf "$sdk"lib/*rocjitsu* "$sdk"lib/cmake/*rocjitsu* "$sdk"include/rocjitsu "$sdk"share/rocjitsu \
+        "$sdk"bin/{rj_*,*rocjitsu*}
+    rm -rf "$sdk"lib/host-math/lib/{librocm-openblas64.*,cmake/OpenBLAS64,pkgconfig/openblas64.pc}
+    rm -rf "$sdk"bin/hipify-clang "$sdk"share/{rocprofiler-sdk,amd_smi,roctracer}/{test,tests}
+    find "$sdk"lib/hipblaslt/library -regextype posix-extended -regex '.*_CU[0-9]+_gfx942.*' \
+        ! -regex '.*_CU(304|152|76|38)_gfx942.*' -delete 2>/dev/null || true
+    rm -f "$sdk"lib/libMIOpenCKGroupedConv_*.so*
     # Keep the small (63 MB) TunaNet/LGBM solver-selection models; drop the perf/find dbs
     # and precompiled kernel dbs (500 MB).
     rm -f "$sdk"share/miopen/db/*.db.txt "$sdk"share/miopen/db/*.fdb.txt "$sdk"share/miopen/db/*.kdb
-    find "$sdk"lib -maxdepth 1 -name 'librocshmem_device_gfx*.bc' "${keep[@]}" -delete
     find "$sdk"lib -maxdepth 1 -name 'python3.*' ! -name "python${PYTHON_VERSION}" -exec rm -rf {} +
     find "$sdk"bin -maxdepth 1 \( -name 'rocgdb-py*' -o -name 'rocgcore-py*' \) \
         ! -name "*-py${PYTHON_VERSION}" -delete 2>/dev/null || true
@@ -243,6 +256,13 @@ printf '%s\n' '#include <hip/hip_runtime.h>' \
     > /tmp/t.hip
 hipcc "${archs[@]/#/--offload-arch=}" -O2 /tmp/t.hip -o /tmp/t
 rm /tmp/t /tmp/t.hip
+# CMake must still configure against torch and the ROCm packages it pulls in.
+mkdir /tmp/cm
+printf '%s\n' 'cmake_minimum_required(VERSION 3.18)' 'project(t CXX)' 'find_package(Torch REQUIRED)' \
+    > /tmp/cm/CMakeLists.txt
+cmake -S /tmp/cm -B /tmp/cm/build -DCMAKE_PREFIX_PATH="$packages/torch" > /tmp/cm/log 2>&1 ||
+    { cat /tmp/cm/log >&2; exit 1; }
+rm -r /tmp/cm
 python${PYTHON_VERSION} - <<'PY'
 import os, torch, triton
 from pathlib import Path
@@ -292,11 +312,13 @@ whl=amd_aiter-${AITER_VERSION}+rocm${AITER_ROCM}.manylinux.2.28-cp${PYTHON_VERSI
 curl -fsSL -o "/tmp/$whl" "https://github.com/ROCm/aiter/releases/download/v${AITER_VERSION}/${whl//+/%2B}"
 uv pip install --system --no-deps "/tmp/$whl"
 rm "/tmp/$whl"
-# Code for GPUs we don't target, and CUDA-only DLPack add-ons (tilelang's torch-c-dlpack-ext).
+# Code for GPUs we don't target, CUDA-only DLPack add-ons (tilelang's torch-c-dlpack-ext), and
+# the ML models of CK's dispatcher (90 MB, already compressed), which AITER doesn't use.
 IFS=';' read -ra archs <<< "$GFX_ARCHS"
 keep=(); for a in "${archs[@]}"; do keep+=(! -name "$a"); done
 find "$packages"/aiter_meta/hsa -mindepth 1 -maxdepth 1 -name 'gfx*' "${keep[@]}" -exec rm -rf {} +
 rm -f "$packages"/aiter/jit/*gfx1250*.so "$packages"/torch_c_dlpack_ext/*-cuda.so
+rm -rf "$packages"/aiter_meta/3rdparty/composable_kernel/dispatcher/heuristics/models
 # Strip before patchelf below: strip can mangle a patchelf-edited ELF.
 strip-elf "$packages"/aiter "$packages"/flydsl "$packages"/tilelang /usr/local/bin/py-spy
 
