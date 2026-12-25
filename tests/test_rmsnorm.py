@@ -1365,6 +1365,41 @@ def test_rmsnorm_bwd_config_wide_16bit_cp_async():
             assert cfg(N, 16, dout_width=32, arch_major=arch_major).use_tma
 
 
+def test_rmsnorm_bwd_config_sm120_single_cta_16bit_cp_async():
+    """SM120 single-CTA 16-bit rows past 16 KB (N=8200..12288) use cp.async;
+    narrower rows, fp32/mixed rows, and SM90/SM100 keep their prior use_tma choices."""
+
+    def cfg(N, width, num_acc=2, arch_major=12, dout_width=None):
+        return RmsNormBwdConfig.from_analytical_heuristic(
+            N,
+            width,
+            width if dout_width is None else dout_width,
+            arch_major=arch_major,
+            num_acc=num_acc,
+            is_layernorm=num_acc >= 2,
+        )
+
+    for N in (8200, 9216, 10240, 11264, 12288):
+        for num_acc in (1, 2):
+            c = cfg(N, 16, num_acc=num_acc, arch_major=12)
+            assert c.cluster_n == 1 and c.threads_per_row == 256 and not c.use_tma, (
+                N,
+                num_acc,
+                c,
+            )
+    # Boundary and non-target SM120 single-CTA shapes keep TMA when num_acc >= 2.
+    for N in (4096, 6144, 8192):
+        assert cfg(N, 16, num_acc=2, arch_major=12).use_tma, N
+    for N in (4096, 5120, 6144):
+        assert cfg(N, 32, num_acc=2, arch_major=12).use_tma, N
+    for N in (6144, 8192):
+        assert cfg(N, 16, dout_width=32, num_acc=2, arch_major=12).use_tma, N
+    # SM90/SM100 behavior is unchanged for N=8200..12288.
+    for arch_major in (9, 10):
+        for N in (9216, 12288):
+            assert cfg(N, 16, num_acc=2, arch_major=arch_major).use_tma, (arch_major, N)
+
+
 def test_rmsnorm_bwd_config_wide_cluster_tiles():
     """Clustered bwd tiles with > 8K elems/CTA must use 256 threads across all SM90+ archs
     (128 threads spill fp32 dw accumulators: up to 23x on H100, 22x on B200, 10.6x on Thor,
