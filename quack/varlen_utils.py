@@ -8,7 +8,7 @@ import cutlass.cute as cute
 from cutlass import Int32, const_expr
 
 from quack import copy_utils
-from quack.cute_dsl_utils import mlir_namedtuple
+from quack.cute_dsl_utils import ParamsBase, mlir_namedtuple
 
 
 # Grouping arguments together that should be passed to __call__
@@ -19,7 +19,8 @@ class VarlenArguments(NamedTuple):
     mAIdx: Optional[cute.Tensor] = None
 
 
-class VarlenManager:
+@dataclass
+class VarlenManager(ParamsBase):
     @dataclass
     class Params:
         cu_seqlens_m: Optional[cute.Tensor] = None
@@ -35,25 +36,18 @@ class VarlenManager:
                 mAIdx=args.mAIdx,
             )
 
-    def __init__(
-        self,
-        params: Params,
-        len_m_static: Int32,
-        len_k_static: Int32,
-        len_n_static: Int32,
-        *,
-        loc=None,
-        ip=None,
-    ):
-        self.params = params
-        self._len_m_static = len_m_static
-        self._len_k_static = len_k_static
-        self._len_n_static = len_n_static
-        self.varlen_m = const_expr(params.cu_seqlens_m is not None)
-        self.varlen_k = const_expr(params.cu_seqlens_k is not None)
-        self.gather_A = const_expr(params.mAIdx is not None)
-        self._loc = loc
-        self._ip = ip
+    params: Params
+    dense_len_m: Int32  # M and K where they aren't variable-length
+    dense_len_k: Int32
+    len_n: Int32  # never variable-length
+
+    @property
+    def varlen_m(self) -> bool:
+        return self.params.cu_seqlens_m is not None
+
+    @property
+    def varlen_k(self) -> bool:
+        return self.params.cu_seqlens_k is not None
 
     @staticmethod
     def to_underlying_arguments(args: VarlenArguments, *, loc=None, ip=None) -> Params:
@@ -62,29 +56,11 @@ class VarlenManager:
         )
         return VarlenManager.Params.create(args, loc=loc, ip=ip)
 
-    @staticmethod
-    @cute.jit
-    def create(
-        params: Params,
-        len_m_static: Int32,
-        len_k_static: Int32,
-        len_n_static: Int32,
-        *,
-        loc=None,
-        ip=None,
-    ) -> "VarlenManager":
-        return VarlenManager(
-            params,
-            len_m_static=len_m_static,
-            len_k_static=len_k_static,
-            len_n_static=len_n_static,
-        )
-
     def len_m(self, batch_idx: Int32) -> Int32:
         if const_expr(self.varlen_m):
             return self.params.cu_seqlens_m[batch_idx + 1] - self.params.cu_seqlens_m[batch_idx]
         else:
-            return self._len_m_static
+            return self.dense_len_m
 
     @property
     def len_k_reads_gmem(self) -> bool:
@@ -95,12 +71,7 @@ class VarlenManager:
         if const_expr(self.varlen_k):
             return self.params.cu_seqlens_k[batch_idx + 1] - self.params.cu_seqlens_k[batch_idx]
         else:
-            return self._len_k_static
-
-    def len_n(self) -> Int32:
-        # N is never variable-length (no varlen_n), so this is always the
-        # static problem N (from mB) the kernel passed at construction.
-        return self._len_n_static
+            return self.dense_len_k
 
     def tile_m_offset(self, batch_idx: Int32, tile_m: cutlass.Constexpr[int]) -> Int32:
         """This sequence's first row in a per-M-tile buffer:
@@ -194,31 +165,3 @@ class VarlenManager:
             return self._offset_varlen_2d(mD_mnl, params.cu_seqlens_m, batch_idx, ragged_dim=0)
         else:
             return mD_mnl[None, None, batch_idx]
-
-    def __extract_mlir_values__(self):
-        values, self._values_pos = [], []
-        for obj in [
-            self.params,
-            self._len_m_static,
-            self._len_k_static,
-            self._len_n_static,
-        ]:
-            obj_values = cutlass.extract_mlir_values(obj)
-            values += obj_values
-            self._values_pos.append(len(obj_values))
-        return values
-
-    def __new_from_mlir_values__(self, values):
-        obj_list = []
-        for obj, n_items in zip(
-            [
-                self.params,
-                self._len_m_static,
-                self._len_k_static,
-                self._len_n_static,
-            ],
-            self._values_pos,
-        ):
-            obj_list.append(cutlass.new_from_mlir_values(obj, values[:n_items]))
-            values = values[n_items:]
-        return self.__class__(*(tuple(obj_list)), loc=self._loc)

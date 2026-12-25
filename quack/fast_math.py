@@ -5,6 +5,8 @@ from cutlass import Int32, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.base_dsl.typing import Integer
 
+from quack.cute_dsl_utils import MlirFieldsMixin
+
 
 def ceil_log2(x: Integer) -> Int32:
     """ceil(log2(x)) for 1 <= x < 2^31, as 32 - ctlz(x - 1). The llvm.intr.ctlz
@@ -14,7 +16,7 @@ def ceil_log2(x: Integer) -> Int32:
     return Int32(32) - Int32(llvm.intr_ctlz(xm1, False))
 
 
-class FastDivmod:
+class FastDivmod(MlirFieldsMixin):
     """Magic-number unsigned divmod: q = (n * magic) >> shift (64-bit product), r = n + q * -d.
 
     Magic, shift and -d are computed on the host (kernel params), so a divmod on device is
@@ -36,32 +38,34 @@ class FastDivmod:
     divmods back to back when fetching the next tile, so we keep the < 2^31 contract.
     """
 
+    _mlir_fields = ("_magic", "_shift", "divisor", "_neg_divisor")
+
     def __init__(self, divisor: Integer):
         if isinstance(divisor, int):
             assert 0 < divisor < 1 << 31
             divisor = Int32(divisor)  # constants fold through the arithmetic below
         self.divisor = divisor
         # Runs on the CPU at launch prep (host-side jit); the udiv is once per launch.
-        self.shift = Uint32(31 + ceil_log2(divisor))
+        self._shift = Uint32(31 + ceil_log2(divisor))
         d = Uint64(Uint32(divisor))
-        self.magic = Uint32((((Uint64(1) << Uint64(self.shift)) + d - 1) // d) & 0xFFFFFFFF)
+        self._magic = Uint32((((Uint64(1) << Uint64(self._shift)) + d - 1) // d) & 0xFFFFFFFF)
         # IMAD can't negate a multiplicand, so n - q * d would take an extra instruction.
-        self.neg_divisor = -Int32(divisor)
+        self._neg_divisor = -Int32(divisor)
 
     @staticmethod
     def select(cond, lhs: "FastDivmod", rhs: "FastDivmod") -> "FastDivmod":
         """lhs if cond else rhs, as register selects: one divmod instead of one per branch."""
         out = object.__new__(FastDivmod)
-        for name in FastDivmod._FIELDS:
+        for name in FastDivmod._mlir_fields:
             setattr(out, name, cutlass.select_(cond, getattr(lhs, name), getattr(rhs, name)))
         return out
 
     def __rdivmod__(self, dividend: Integer):
         # 32x32 -> 64 widening multiply + funnel shift: one instruction each, no 64-bit arithmetic.
         # Not mul_hi: that fixes the shift at >= 32, and d == 1 needs 31.
-        product = Uint64(Uint32(dividend)) * Uint64(self.magic)
-        q = Int32(Uint32((product >> Uint64(self.shift)) & 0xFFFFFFFF))
-        r = Int32(dividend) + q * self.neg_divisor
+        product = Uint64(Uint32(dividend)) * Uint64(self._magic)
+        q = Int32(Uint32((product >> Uint64(self._shift)) & 0xFFFFFFFF))
+        r = Int32(dividend) + q * self._neg_divisor
         return q, r
 
     def __rfloordiv__(self, dividend: Integer) -> Int32:
@@ -71,24 +75,3 @@ class FastDivmod:
     def __rmod__(self, dividend: Integer) -> Int32:
         _, r = self.__rdivmod__(dividend)
         return r
-
-    _FIELDS = ("magic", "shift", "divisor", "neg_divisor")
-
-    def __extract_mlir_values__(self):
-        values = []
-        self._values_pos = []
-        for name in self._FIELDS:
-            obj_values = cutlass.extract_mlir_values(getattr(self, name))
-            values += obj_values
-            self._values_pos.append(len(obj_values))
-        return values
-
-    def __new_from_mlir_values__(self, values):
-        new_obj = object.__new__(FastDivmod)
-        for name, n_items in zip(self._FIELDS, self._values_pos):
-            setattr(
-                new_obj, name, cutlass.new_from_mlir_values(getattr(self, name), values[:n_items])
-            )
-            values = values[n_items:]
-        new_obj._values_pos = self._values_pos
-        return new_obj

@@ -4,6 +4,7 @@ from typing import Tuple, get_origin
 from functools import lru_cache, wraps
 from dataclasses import dataclass, fields
 
+import copy
 import os
 import re
 
@@ -208,6 +209,36 @@ def get_compile_target_capacity() -> Tuple[int, int]:
     from quack.cache.jit import _compile_target
 
     return _parse_arch_str(_compile_target())
+
+
+class MlirFieldsMixin:
+    """Carry a Python object through kernel and control-flow regions.
+
+    ``_mlir_fields`` names the attributes that hold runtime values: a CuTe value, a tuple,
+    or another object the DSL can carry. None and plain numbers take no MLIR value and stay
+    as they are, also inside a tuple; a dtype must not be listed. A rebuilt object is a
+    shallow copy with those attributes replaced, so every other attribute is a compile-time
+    constant shared with the original.
+    """
+
+    _mlir_fields: Tuple[str, ...] = ()
+
+    def __extract_mlir_values__(self):
+        values = [cutlass.extract_mlir_values(getattr(self, name)) for name in self._mlir_fields]
+        self._mlir_counts = [len(v) for v in values]
+        return [v for field_values in values for v in field_values]
+
+    def __new_from_mlir_values__(self, values):
+        # The DSL extracts before it rebuilds. Reuse those counts: extracting again can emit
+        # IR, e.g. a constant for an Int32 that holds a Python number.
+        if not hasattr(self, "_mlir_counts"):
+            self.__extract_mlir_values__()
+        assert len(values) == sum(self._mlir_counts), "fields changed since extraction"
+        new = copy.copy(self)
+        for name, n in zip(self._mlir_fields, self._mlir_counts):
+            setattr(new, name, cutlass.new_from_mlir_values(getattr(self, name), values[:n]))
+            values = values[n:]
+        return new
 
 
 def _partition_fields(obj):

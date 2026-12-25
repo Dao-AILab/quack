@@ -1222,16 +1222,16 @@ class GemmSm100(GemmTmaBase):
         # (MMA, MMA_M, MMA_N, STAGE)
         tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, self.num_acc_tmem_stage))
 
-        varlen_manager = VarlenManager.create(
+        varlen_manager = VarlenManager(
             varlen_params,
             # Only used if not varlen_m
-            len_m_static=Int32(
+            dense_len_m=Int32(
                 cute.size(mA_mkl, mode=[0])
                 if varlen_k or varlen_params.mAIdx is None
                 else varlen_params.mAIdx.shape[0]
             ),
-            len_k_static=Int32(cute.size(mA_mkl, mode=[1])),
-            len_n_static=Int32(cute.size(mB_nkl, mode=[0])),
+            dense_len_k=Int32(cute.size(mA_mkl, mode=[1])),
+            len_n=Int32(cute.size(mB_nkl, mode=[0])),
         )
 
         TileSchedulerCls = partial(

@@ -17,7 +17,7 @@ from cutlass.experimental import primitives as prims
 
 import quack.utils as utils
 from quack.fast_math import FastDivmod
-from quack.cute_dsl_utils import mlir_namedtuple
+from quack.cute_dsl_utils import ParamsBase, mlir_namedtuple
 from quack.sync import mbarrier_arrive_and_expect_tx_cluster
 
 
@@ -197,40 +197,14 @@ def get_raster_order_from_option(
     return raster_order
 
 
-class WorkTileInfo:
-    """Work tile: tile_idx is (pid_m, pid_n, split_idx, batch_idx), with split_idx a
-    dynamic value only when num_split_k > 1 (a static None otherwise).
+@dataclass
+class WorkTileInfo(ParamsBase):
+    """One CTA's tile of work. cutlass.utils' WorkTileInfo (>= 4.8.1) emits identical code, but
+    lives in a module the wheel marks for removal."""
 
-    Stateless: __new_from_mlir_values__ re-derives the tile_idx value count from the
-    template, so any instance can rebuild. cutlass.utils' WorkTileInfo (>= 4.8.1) emits
-    identical code but records the count in __extract_mlir_values__ (a rebuild needs
-    that call on the same object first), and lives in a module the wheel marks for
-    removal.
-    """
-
-    def __init__(self, tile_idx: cute.Coord, is_valid_tile: Boolean):
-        self._tile_idx = tile_idx
-        self._is_valid_tile = Boolean(is_valid_tile)
-
-    @property
-    def tile_idx(self) -> cute.Coord:
-        return self._tile_idx
-
-    @property
-    def is_valid_tile(self) -> Boolean:
-        return self._is_valid_tile
-
-    def __extract_mlir_values__(self):
-        values = cutlass.extract_mlir_values(self._tile_idx)
-        values.extend(cutlass.extract_mlir_values(self._is_valid_tile))
-        return values
-
-    def __new_from_mlir_values__(self, values):
-        num_tile_idx_values = len(cutlass.extract_mlir_values(self._tile_idx))
-        return WorkTileInfo(
-            cutlass.new_from_mlir_values(self._tile_idx, values[:num_tile_idx_values]),
-            cutlass.new_from_mlir_values(self._is_valid_tile, values[num_tile_idx_values:]),
-        )
+    # (pid_m, pid_n, split_idx, batch_idx); split_idx is None unless num_split_k > 1
+    tile_idx: cute.Coord
+    is_valid_tile: Boolean
 
 
 @cute.jit
@@ -378,11 +352,12 @@ class TileSchedulerArguments:
     cta_tile_shape_mn: cutlass.Constexpr[Optional[Tuple[int, int]]] = None
 
 
-class TileScheduler:
+@dataclass
+class TileScheduler(ParamsBase):
     # Whether the launched grid can exceed the real work (padding work indices
     # exist). Only the varlen scheduler over-provisions and overrides this;
     # for exact-grid schedulers the retirement drain is dead code.
-    grid_may_exceed_work: bool = False
+    grid_may_exceed_work = False
 
     @dataclass
     class Params:
@@ -482,44 +457,23 @@ class TileScheduler:
                 ag_params,
             )
 
-    def __init__(
-        self,
-        current_work_idx: Int32,
-        num_tiles_executed: Int32,
-        current_batch_idx: Int32,
-        num_work_idx_before_cur_batch: Int32,
-        cur_batch_num_clusters: Int32,
-        cur_num_clusters_m: Int32,
-        cur_group_inv: Uint32,
-        phantom_retire: Int32,
-        sched_smem: Optional[cute.Tensor],
-        scheduler_pipeline: Optional[cutlass.pipeline.PipelineAsync],
-        pipeline_state: cutlass.pipeline.PipelineState,
-        throttle_barrier: Optional[cutlass.pipeline.NamedBarrier],
-        params: Params,
-        *,
-        loc=None,
-        ip=None,
-    ):
-        self._current_work_idx = current_work_idx
-        self.num_tiles_executed = num_tiles_executed
-        self._current_batch_idx = current_batch_idx
-        self._num_work_idx_before_cur_batch = num_work_idx_before_cur_batch
-        # Varlen fast-path cache for the batch resolved by the previous delinearize: its cluster
-        # count, M-cluster count, and the reciprocal of its raster group size. A steal landing
-        # in the same batch skips the warp-cooperative cu_seqlens window scan and the division
-        # entirely. Unused (constant 0) for dense schedulers.
-        self._cur_batch_num_clusters = cur_batch_num_clusters
-        self._cur_num_clusters_m = cur_num_clusters_m
-        self._cur_group_inv = cur_group_inv
-        self._phantom_retire = phantom_retire
-        self._sched_smem = sched_smem
-        self._scheduler_pipeline = scheduler_pipeline
-        self._pipeline_state = pipeline_state
-        self._throttle_barrier = throttle_barrier
-        self.params = params
-        self._loc = loc
-        self._ip = ip
+    _current_work_idx: Int32
+    num_tiles_executed: Int32
+    _current_batch_idx: Int32
+    _num_work_idx_before_cur_batch: Int32
+    # Varlen fast-path cache for the batch resolved by the previous delinearize: its cluster
+    # count, M-cluster count, and the reciprocal of its raster group size. A steal landing
+    # in the same batch skips the warp-cooperative cu_seqlens window scan and the division
+    # entirely. Unused (constant 0) for dense schedulers.
+    _cur_batch_num_clusters: Int32
+    _cur_num_clusters_m: Int32
+    _cur_group_inv: Uint32
+    _phantom_retire: Int32
+    _sched_smem: Optional[cute.Tensor]
+    _scheduler_pipeline: Optional[cutlass.pipeline.PipelineAsync]
+    _pipeline_state: cutlass.pipeline.PipelineState
+    _throttle_barrier: Optional[cutlass.pipeline.NamedBarrier]
+    params: Params
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
@@ -589,8 +543,6 @@ class TileScheduler:
             cutlass.pipeline.PipelineState(stages, Int32(0), Int32(0), Int32(0)),
             throttle_barrier,
             params,
-            loc=loc,
-            ip=ip,
         )
 
     # called by host
@@ -1170,39 +1122,6 @@ class TileScheduler:
         if const_expr(self._scheduler_pipeline is not None):
             self._scheduler_pipeline.producer_tail(self._producer_state())
 
-    def _fields(self) -> list:
-        """The constructor's positional arguments."""
-        return [
-            self._current_work_idx,
-            self.num_tiles_executed,
-            self._current_batch_idx,
-            self._num_work_idx_before_cur_batch,
-            self._cur_batch_num_clusters,
-            self._cur_num_clusters_m,
-            self._cur_group_inv,
-            self._phantom_retire,
-            self._sched_smem,
-            self._scheduler_pipeline,
-            self._pipeline_state,
-            self._throttle_barrier,
-            self.params,
-        ]
-
-    def __extract_mlir_values__(self):
-        values, self._values_pos = [], []
-        for obj in self._fields():
-            obj_values = cutlass.extract_mlir_values(obj)
-            values += obj_values
-            self._values_pos.append(len(obj_values))
-        return values
-
-    def __new_from_mlir_values__(self, values):
-        obj_list = []
-        for obj, n_items in zip(self._fields(), self._values_pos):
-            obj_list.append(cutlass.new_from_mlir_values(obj, values[:n_items]))
-            values = values[n_items:]
-        return self.__class__(*obj_list, loc=self._loc)
-
 
 class TriangularTileScheduler(TileScheduler):
     """The lower triangle of a square problem, diagonal included, for clusters of FM x FN elements.
@@ -1361,7 +1280,7 @@ class VarlenMTileSchedulerArguments:
 
 
 class VarlenMTileScheduler(TileScheduler):
-    grid_may_exceed_work: bool = True
+    grid_may_exceed_work = True
 
     @dataclass
     class Params:

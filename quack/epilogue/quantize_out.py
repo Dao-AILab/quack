@@ -653,7 +653,7 @@ class BlockScaleFactorStore(EpiOp):
                 ctx.varlen_manager.len_m(ctx.batch_idx) - ctx.tile_coord_mnkl[0] * tile_M
             )
         elif const_expr(mask_n):
-            vector_limit = Int32(ctx.varlen_manager.len_n() - ctx.tile_coord_mnkl[1] * tile_N)
+            vector_limit = Int32(ctx.varlen_manager.len_n - ctx.tile_coord_mnkl[1] * tile_N)
         # Per-subtile fp32 scratch (amax, then dequantized-scale); all subtiles
         # share the same sliced layout so one buffer is reused across the loop.
         sub_layout = tDrSFD_sub0.layout

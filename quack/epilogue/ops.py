@@ -2033,7 +2033,7 @@ class VecReduce(EpiOp):
                 cute.make_identity_tensor((ctx.tile_M, ctx.tile_N))
             )
             if const_expr(self._reduce_dim() == 1):
-                limit = ctx.varlen_manager.len_n() - ctx.tile_coord_mnkl[1] * ctx.tile_N
+                limit = ctx.varlen_manager.len_n - ctx.tile_coord_mnkl[1] * ctx.tile_N
             else:
                 limit = (
                     ctx.varlen_manager.len_m(ctx.tile_coord_mnkl[3])
@@ -2885,7 +2885,7 @@ class ScalarReduce(EpiOp):
                 ctx.varlen_manager.len_m(ctx.tile_coord_mnkl[3])
                 - ctx.tile_coord_mnkl[0] * ctx.tile_M
             )
-            limit_n = ctx.varlen_manager.len_n() - ctx.tile_coord_mnkl[1] * ctx.tile_N
+            limit_n = ctx.varlen_manager.len_n - ctx.tile_coord_mnkl[1] * ctx.tile_N
             state = (rAcc, smem_tensor, tDcD, limit_m, limit_n)
         return state
 
@@ -3578,7 +3578,7 @@ class OnlineLSEReduce(ColVecReduce):
             tDcD = ctx.partition_for_epilogue_fn(
                 cute.make_identity_tensor((ctx.tile_M, ctx.tile_N))
             )
-            limit_n = ctx.varlen_manager.len_n() - ctx.tile_coord_mnkl[1] * ctx.tile_N
+            limit_n = ctx.varlen_manager.len_n - ctx.tile_coord_mnkl[1] * ctx.tile_N
             state = (tDrMax, tDrSum, smem_tensor, tDcD, limit_n)
         return state
 
@@ -3834,7 +3834,7 @@ class ColVecSelect(EpiOp):
             ctx.varlen_manager.len_m(ctx.batch_idx) - ctx.tile_coord_mnkl[0] * ctx.tile_M,
             ctx.tile_M,
         )
-        n_total = ctx.varlen_manager.len_n()
+        n_total = ctx.varlen_manager.len_n
         n_off = ctx.tile_coord_mnkl[1] * ctx.tile_N
         epi_shape = cute.zipped_divide(
             cute.make_layout((ctx.tile_M, ctx.tile_N)), ctx.epi_tile

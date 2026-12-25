@@ -72,7 +72,7 @@ class MaxLog2(GroupedColStatsBase):
     def begin(self, gemm, param, smem_tensor, ctx):
         group_cols = const_expr(self._group_cols(param))
         assert ctx.tile_N == group_cols, "MaxLog2 groups the whole tile_N"
-        limit = ctx.varlen_manager.len_n() - ctx.tile_coord_mnkl[1] * ctx.tile_N
+        limit = ctx.varlen_manager.len_n - ctx.tile_coord_mnkl[1] * ctx.tile_N
         return self.stats_begin(gemm, smem_tensor, ctx, group_cols), limit
 
     @cute.jit

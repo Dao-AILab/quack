@@ -606,12 +606,12 @@ class GemmRegAccTmaBase(GemmTmaBase):
         epi_smem_tensors = self.epi_get_smem_tensors(epilogue_params, storage)
 
         # B carries logical K even when an A transform owns a packed storage layout.
-        len_k_static = Int32(cute.size(mB_nkl, mode=[1]))
-        varlen_manager = VarlenManager.create(
+        dense_len_k = Int32(cute.size(mB_nkl, mode=[1]))
+        varlen_manager = VarlenManager(
             varlen_params,
             # Only used if not varlen_m; a layout-owning transform's mA is a
             # storage blob, so kernel-M comes from D instead.
-            len_m_static=Int32(
+            dense_len_m=Int32(
                 (
                     cute.size(mA_mkl, mode=[0])
                     if const_expr(not a_owned)
@@ -620,8 +620,8 @@ class GemmRegAccTmaBase(GemmTmaBase):
                 if varlen_k or varlen_params.mAIdx is None
                 else varlen_params.mAIdx.shape[0]
             ),
-            len_k_static=len_k_static,
-            len_n_static=Int32(cute.size(mB_nkl, mode=[0])),
+            dense_len_k=dense_len_k,
+            len_n=Int32(cute.size(mB_nkl, mode=[0])),
         )
 
         TileSchedulerCls = partial(
@@ -856,7 +856,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
                     self.pingpong_barrier_arrive(warp_group_idx=0, stage="mma")
                     self.pingpong_barrier_arrive(warp_group_idx=0, stage="epi")
 
-            k_tile_cnt_static = cute.ceil_div(len_k_static, self.cta_tile_shape_mnk[2])
+            k_tile_cnt_static = cute.ceil_div(dense_len_k, self.cta_tile_shape_mnk[2])
             c_tile_cnt = cute.size(self.epi_tile_shape)
 
             ab_read_state = pipeline.make_pipeline_state(
