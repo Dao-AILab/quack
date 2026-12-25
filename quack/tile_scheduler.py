@@ -7,7 +7,7 @@ from enum import IntEnum
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Int128, Uint32, Float32, Boolean, const_expr
+from cutlass import Arch, Int32, Int64, Int128, Uint32, Float32, Boolean, const_expr
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
@@ -30,6 +30,25 @@ class RasterOrderOption(IntEnum):
 class RasterOrder(IntEnum):
     AlongM = 0
     AlongN = 1
+
+
+@dsl_user_op
+def _swizzle_product(group_id: Int32, group_size: Int32, *, loc=None, ip=None) -> Int32:
+    # On sm_103a, ptxas 13.2.86, 13.4.59 and 13.5.37 at -O3 scheduled long stalls
+    # before MUFU.EX2 in unrolled SwiGLU when the CLC swizzle used mad.lo.s32.
+    # Keep the multiply separate in PTX only; ptxas can still emit IMAD in SASS.
+    # The same split doesn't clear the stalls on sm_100a. Remove once fixed in ptxas.
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [x.ir_value(loc=loc, ip=ip) for x in (group_id, group_size)],
+            "mul.lo.s32 $0, $1, $2;",
+            "=r,r,r",
+            has_side_effects=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
@@ -606,7 +625,13 @@ class TileScheduler:
                 )
             )
             cid_slow = ncluster_slow - 1 - cid_slow
-        cid_fast = group_id * params.group_size_fdd.divisor + cid_fast_in_group
+        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+        group_size = params.group_size_fdd.divisor
+        if const_expr(params.persistence_mode == PersistenceMode.CLC and arch == Arch.sm_103a):
+            group_start = _swizzle_product(group_id, group_size)
+        else:
+            group_start = group_id * group_size
+        cid_fast = group_start + cid_fast_in_group
         cid_m, cid_n = cid_fast, cid_slow
         if params.raster_order == RasterOrder.AlongN:
             cid_m, cid_n = cid_slow, cid_fast
