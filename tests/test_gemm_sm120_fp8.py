@@ -162,3 +162,99 @@ def test_fp8_cluster_rejected(cluster_mn):
             ),
             epi_args={},
         )
+
+
+def _spy_select(monkeypatch):
+    import quack.gemm_runtime.autotune as rt_autotune
+
+    seen = []
+    orig = rt_autotune.select_valid_config
+
+    def spy(*args, **kwargs):
+        cfg = orig(*args, **kwargs)
+        seen.append(cfg)
+        return cfg
+
+    monkeypatch.setattr(rt_autotune, "select_valid_config", spy)
+    monkeypatch.setattr("quack.gemm_runtime.torch_op.select_valid_config", spy)
+    return seen
+
+
+@requires_sm120_silicon
+@pytest.mark.parametrize(
+    "m,a_dtype,b_dtype,out_dtype",
+    [
+        (1, torch.bfloat16, torch.bfloat16, torch.bfloat16),
+        (17, torch.bfloat16, torch.bfloat16, torch.bfloat16),
+        (32, torch.bfloat16, torch.bfloat16, torch.bfloat16),
+        (1, torch.float8_e4m3fn, torch.float8_e4m3fn, torch.bfloat16),
+        (17, torch.float8_e4m3fn, torch.float8_e4m3fn, torch.bfloat16),
+        (32, torch.float8_e4m3fn, torch.float8_e4m3fn, torch.bfloat16),
+        (17, torch.float16, torch.float16, torch.float16),
+        (17, torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float8_e4m3fn),
+        (17, torch.float8_e4m3fn, torch.float8_e5m2, torch.bfloat16),
+    ],
+)
+def test_sm120_small_m_swap_runtime(m, a_dtype, b_dtype, out_dtype, monkeypatch):
+    """Untuned SM120 decode GEMM dispatches 128x32 swap_ab and matches fp32 ref."""
+    seen = _spy_select(monkeypatch)
+    torch.manual_seed(0)
+    n, k = 4096, 512
+    A = (torch.randn(m, k, device="cuda") / math.sqrt(k)).to(a_dtype)
+    B = (torch.randn(n, k, device="cuda") / math.sqrt(k)).to(b_dtype)
+    out = gemm(A, B.mT, out_dtype=out_dtype, tuned=False)
+    torch.cuda.synchronize()
+    assert seen and seen[-1].swap_ab and seen[-1].pingpong
+    assert (seen[-1].tile_m, seen[-1].tile_n) == (128, 32)
+    ref = A.float() @ B.float().mT
+    if out_dtype.itemsize == 2:
+        atol = ref.abs().max().item() * 2**-7 + 1e-6
+        torch.testing.assert_close(out.float(), ref, atol=atol, rtol=1e-2)
+    else:
+        rel = ((out.float() - ref).norm() / (ref.norm() + 1e-8)).item()
+        assert torch.isfinite(out.float()).all() and rel <= 1.5e-1, rel
+
+
+@requires_sm120_silicon
+def test_sm120_small_m_swap_batched_64_and_epilogues(monkeypatch):
+    """Verify batched M=64 picks 128x64 regardless of SM count, plus bias/split_k/swiglu."""
+    from quack.gemm_interface import gemm_act
+
+    seen = _spy_select(monkeypatch)
+
+    torch.manual_seed(0)
+    # l=4, n=4096 -> weight_tiles=128, so 128*2=256 exceeds 3/4 of even 170+ SMs.
+    a3 = (torch.randn(4, 64, 512, device="cuda") / math.sqrt(512)).to(torch.bfloat16)
+    b3 = (torch.randn(4, 4096, 512, device="cuda") / math.sqrt(512)).to(torch.bfloat16)
+    out3 = gemm(a3, b3.mT, tuned=False)
+    assert seen and seen[-1].swap_ab and (seen[-1].tile_m, seen[-1].tile_n) == (128, 64)
+    ref3 = a3.float() @ b3.float().mT
+    torch.testing.assert_close(
+        out3.float(), ref3, atol=ref3.abs().max().item() * 2**-7 + 1e-6, rtol=1e-2
+    )
+
+    m, n, k = 17, 4096, 512
+    A = (torch.randn(m, k, device="cuda") / math.sqrt(k)).to(torch.bfloat16)
+    B = (torch.randn(n, k, device="cuda") / math.sqrt(k)).to(torch.bfloat16)
+    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16) * 0.1
+    ref = A.float() @ B.float().mT
+    atol = ref.abs().max().item() * 2**-7 + 1e-6
+
+    seen.clear()
+    out_b = gemm(A, B.mT, bias=bias, tuned=False)
+    assert seen and seen[-1].swap_ab and (seen[-1].tile_m, seen[-1].tile_n) == (128, 32)
+    torch.testing.assert_close(out_b.float(), ref + bias.float(), atol=atol, rtol=1e-2)
+
+    seen.clear()
+    out_sk = gemm(A, B.mT, split_k=2, tuned=False)
+    assert seen and seen[-1].swap_ab and (seen[-1].tile_m, seen[-1].tile_n) == (128, 32)
+    torch.testing.assert_close(out_sk.float(), ref, atol=atol, rtol=1e-2)
+
+    seen.clear()
+    _, post = gemm_act(A, B.mT, activation="swiglu", store_preact=False, tuned=False)
+    assert seen and not seen[-1].swap_ab
+    g, u = ref[..., ::2], ref[..., 1::2]
+    ref_g = torch.nn.functional.silu(g) * u
+    torch.testing.assert_close(
+        post.float(), ref_g, atol=ref_g.abs().max().item() * 2**-7 + 1e-6, rtol=1e-2
+    )
