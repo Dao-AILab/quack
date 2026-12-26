@@ -1461,14 +1461,9 @@ class GemmSm100(GemmTmaBase):
                     # burst spray caused the July 2026 varlen corruption; see
                     # cancel_pending_tail and
                     # AI/clc_spurious_invalid_investigation.md.
-                    # PREFERRED clusters only: the phantom gate rests on grant
-                    # monotonicity in the work id, which holds when the cluster
-                    # grid is one row (pure launches, and preferred clusters of
-                    # a mixed launch) but NOT for fallback-shaped clusters
-                    # (pn/fn rows; ids regress at row crossings) — a fallback
-                    # drain could cancel REAL pending clusters. Fallback
-                    # retirees skip the drain; excess phantoms just launch as
-                    # cheap empty waves.
+                    # PREFERRED clusters only: parts of REAL blocks can still be
+                    # pending when padding is granted, and fallback clusters are
+                    # the ones that can be granted those parts.
                     if const_expr(not mixed):
                         tile_scheduler.cancel_pending_tail()
                     else:

@@ -11,7 +11,11 @@ fired blind cancels at exactly these false retirements and killed **real**
 pending tiles, whose output rows silently kept stale allocator memory.
 Fixed by gating the drain on a *decoded phantom* (a valid grant whose work
 index delinearizes to padding) — never on an invalid response. Standalone
-reproducer: `AI/repro_clc_spurious_invalid.py`.
+reproducer: `microbenchmarks/clc_try_cancel.py --contend`.
+
+The July probes, `repro_clc_spurious_invalid.py` and `repro_clc_grant_monotonicity.py`, were
+merged into `microbenchmarks/clc_try_cancel.py` in December 2026. The flags and numbers quoted
+below are theirs; both are in git history (last in `4e501d77`).
 
 ## Symptom
 
@@ -118,10 +122,7 @@ self-proving: on an invalid response the probe retries; a grant on the retry
 proves the pool was non-empty. Run it:
 
 ```bash
-# terminal 1: any contender, e.g. a matmul loop 3s-on/2s-off
-# terminal 2:
-python AI/repro_clc_spurious_invalid.py --trials 3000 --stream-depth 300
-# -> RESULT streaming grid=1344 depth=300 launches=3000: 73 RETRY-PROVEN spurious invalids
+python microbenchmarks/clc_try_cancel.py --contend  # the `spurious` column
 ```
 
 Bug-report one-liner: *with several `clusterlaunchcontrol` grids queued
@@ -136,9 +137,10 @@ Three invariants, replacing the fire-and-forget spray:
 1. **Phantom gate** (the correctness linchpin). `_current_work_idx` updates
    only from *valid* responses, and the drain gets a non-zero budget only
    when the cluster retired on a **decoded phantom** — a valid grant whose
-   work index delinearized to padding. Grant monotonicity (576M-sample
-   validated) then guarantees no real work remains in the pool. An invalid
-   response proves nothing and drains nothing.
+   work index delinearized to padding. Without fallback clusters, grants are
+   in order (576M samples), so no real work remains in the pool. With them,
+   see "Mixed launches" below. An invalid response proves nothing and drains
+   nothing.
 2. **Serial-observed cancels.** Issue → wait → decode, one at a time, so no
    CLC state is ever in flight at CTA exit (fire-and-forget exit fail-stops
    with Xid 43), and a below-baseline grant aborts the drain with a loud
@@ -161,25 +163,53 @@ Controls from the same campaign (all still corrupt, confirming the gate is
 the load-bearing piece): unconditional serial-observed drain, burst-waited
 drain, 300 µs-delayed drain. Delay-only (no cancels): clean.
 
+## Mixed launches: real work can be pending after padding (December 2026)
+
+The July validation had no fallback clusters. With them, "padding was granted, so
+no real work is left" is false: a fallback cluster takes part of a block, and the
+rest stays pending while preferred clusters move on to padding. The drain is
+still safe, because a preferred cluster is only ever granted whole blocks, and
+only preferred clusters drain. NVIDIA documents none of this, so rerun
+`clc_try_cancel.py` and `clc_varlen_drain_stress.py` (both in `microbenchmarks/`)
+on a new architecture or driver.
+
+Half of the setups below ran idle and half with a co-tenant process:
+
+| | GB300 | B200 |
+|---|---|---|
+| Probe launches with the production drain | 606,160 | 597,880 |
+| ... real clusters canceled by a drain | 0 | 0 |
+| ... real CTAs granted after padding, all to fallback clusters | 540 | 379,546 |
+| Leftover parts pending while a preferred cluster was refused ("refuse") | 19,369 | 59,745 |
+| Blocks of which a preferred cluster was granted only a part | 0 | 0 |
+| Production varlen GEMM launches | 1,458,792 | 1,409,796 |
+| ... with a lost tile | 0 | 0 |
+
+The control, which drains while real work is pending, canceled real clusters in
+every setup, so the probe does see the failure it looks for.
+
+Spurious refusals are not specific to B300. With a co-tenant process, the merged
+probe saw 1,477 in 56,580 "refuse" launches on GB300 and 487 in 56,040 on B200.
+
 ## Guidance for any CLC scheduler
 
 - **Never infer pool-empty from an invalid `try_cancel` response.** Retire on
   it if you like (the un-granted clusters simply launch later — correct for
   exact grids), but do not take any action premised on "no work remains".
-  The only sound emptiness proof available is a granted index that decodes
-  beyond the real work range, combined with grant monotonicity.
+  The best evidence available is a granted index that decodes beyond the
+  real work range, and in a mixed launch it only covers whole preferred
+  blocks (see "Mixed launches").
 - Do not leave CLC responses in flight at CTA exit (Xid 43 fail-stop class).
 - `bidx` of an invalid response is garbage; never fold it into scheduler
   state.
 
 ## Artifacts
 
-- `AI/repro_clc_spurious_invalid.py` — the minimal reproducer + full
-  ingredient/exoneration matrix in its docstring (`--stream-depth`,
-  `--multicast`, `--pdl-attr`, `--xgrid`, `--tmem`, `--traffic`,
-  `--tma-traffic`, `--pipelined` modes).
-- `AI/repro_clc_grant_monotonicity.py` — grant-order validation (576M
-  cancels, monotone) and the Xid-43 fire-and-forget-exit fail-stop repro.
+- `microbenchmarks/clc_try_cancel.py` — grant order, mixed launches and spurious refusals, on a
+  standalone kernel (no quack import).
+- `microbenchmarks/clc_varlen_drain_stress.py` — looks for lost tiles in the
+  production varlen GEMM.
+- `benchmarks/benchmark_clc_varlen_drain.py` — what the drain costs and saves.
 - `quack/tile_scheduler.py::cancel_pending_tail` — the fixed drain, with the
   invariants documented in its docstring.
 - Test-level repro: `pytest tests/test_linear_varlen_m.py -k

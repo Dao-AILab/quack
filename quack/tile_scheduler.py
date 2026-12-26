@@ -841,9 +841,9 @@ class TileScheduler:
             self._current_work_idx = work_idx
             if not ret.is_valid_tile:
                 # A DECODED phantom: a real grant whose work idx is padding.
-                # Only this retirement type may drain the tail — grant
-                # monotonicity then guarantees no real work is pending. An
-                # INVALID response does NOT: try_cancel fails spuriously
+                # Only this retirement type may drain the tail: no whole block
+                # of real work is pending then (see cancel_pending_tail). An
+                # INVALID response does NOT say so: try_cancel fails spuriously
                 # under contention long before the pool is empty.
                 self._phantom_retire = Int32(1)
         return ret
@@ -900,12 +900,12 @@ class TileScheduler:
 
         1. PHANTOM GATE (the correctness linchpin). Drain ONLY when this
            cluster retired on a DECODED phantom — a *valid* CLC grant whose
-           work index delinearized to padding. Grant order is monotone
-           (validated over 576M observed cancels), so a decoded phantom
-           proves every real work index has left the pool. An INVALID
+           work index delinearized to padding. Whole preferred blocks are
+           granted in order (see GRANT ORDER), so a decoded phantom proves
+           every whole block of real work has left the pool. An INVALID
            response proves nothing: clusterlaunchcontrol.try_cancel fails
            SPURIOUSLY under GPU contention long before the pool is empty
-           (standalone repro: AI/repro_clc_spurious_invalid.py), and the
+           (standalone repro: microbenchmarks/clc_try_cancel.py --contend), and the
            original drain — triggered on such retirements, with a
            budget/baseline read from the invalid response's garbage bidx —
            canceled hundreds of REAL pending clusters (whole trailing
@@ -918,6 +918,19 @@ class TileScheduler:
         3. PRIVATE MAILBOX. Responses land in a dedicated slot + mbarrier
            right after the response ring (sched_smem_size in GemmSm100), so
            live ring slots and their barriers are never touched.
+
+        GRANT ORDER is not documented; this is what sampling shows. Without
+        fallback clusters, grants are monotone (B300, 576M cancels). With
+        them, real work CAN still be pending after a phantom: a fallback
+        cluster takes part of a block, and the rest stays behind while
+        preferred clusters move on to padding (5% of launches on GB300 and
+        66% on B200 with 8-CTA clusters). The drain is still safe because it
+        cannot reach those leftovers: a preferred cluster was only ever
+        granted whole blocks, even when it kept asking while nothing but
+        leftovers was pending. In 3M mixed launches (GB300 and B200, idle
+        and with a co-tenant process, December 2026) no drain canceled real
+        work. Repeat this on a new architecture or driver: microbenchmarks/clc_try_cancel.py
+        for the hardware, microbenchmarks/clc_varlen_drain_stress.py for the GEMM.
 
         WHY SERIAL, NOT A WAITED BURST (B300, 2026-07-09). BF16 benchmarks
         used tile=(128,256), cluster=(2,1), a quiet GPU, fresh compilation,
@@ -946,9 +959,8 @@ class TileScheduler:
         first-phantom baseline as a monotonicity anomaly (printf + abort the
         drain); dropping that check measured 120.79/119.87/142.27 us on the
         first three shapes, 2.4-2.9% faster than the unsafe spray, and is
-        sound iff grant monotonicity holds (576M-sample validated). If
-        monotonicity is ever in doubt, restore that diagnostic first (git
-        history of this function).
+        sound iff whole blocks are granted in order. If that is ever in
+        doubt, restore that diagnostic first (git history of this function).
 
         Reproduce with ``python benchmarks/benchmark_clc_varlen_drain.py
         --warmup 50 --rep 500``. See AI/clc_spurious_invalid_investigation.md
@@ -961,10 +973,9 @@ class TileScheduler:
             grid_total = Int32(Uint32(cute.arch.grid_dim()[0]) // cluster_size)
             # Budget is in PREFERRED-cluster work-id units. Only preferred-shaped
             # clusters drain: GemmSm100 compiles this call out of the fallback
-            # branch, because a fallback grid with several rows breaks the
-            # monotonicity argument below (ids regress at row crossings) and a
-            # drain there could cancel REAL pending clusters. Fallback retirees
-            # skip the drain; excess phantoms launch as cheap empty waves.
+            # branch. Fallback clusters are the ones that can be granted leftover
+            # parts of REAL blocks (see GRANT ORDER), and the preferred ones clear
+            # the tail anyway.
             # Remaining tail <= total work indices - the phantom index we drew.
             # Zero budget unless this cluster retired on a DECODED phantom:
             # retiring on an invalid response says NOTHING about the pool
