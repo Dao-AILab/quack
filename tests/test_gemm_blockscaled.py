@@ -585,13 +585,20 @@ def _quantized_symmetric_operand(fmt, m, k, batched=False):
 
 @pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "mxfp4", "nvfp4"])
 @pytest.mark.parametrize("batched", [False, True])
-def test_blockscaled_gemm_symmetric(fmt, batched):
+# None: the default, a square cluster footprint. 128 x 256: tiles straddle the diagonal.
+@pytest.mark.parametrize("tile_mn", [None, (128, 256)])
+def test_blockscaled_gemm_symmetric(fmt, batched, tile_mn):
     """gemm_symmetric with a blockscaled pair (B = A.mT of the same quantized
     tensor): the mirror store must keep the output exactly symmetric, and the
     values must track the dequant reference."""
     m, k = 512, 512
     A = _quantized_symmetric_operand(fmt, m, k, batched=batched)
-    out = gemm_symmetric(A, A.mT)
+    config = None
+    if tile_mn is not None:
+        config = GemmConfig(
+            tile_m=tile_mn[0], tile_n=tile_mn[1], cluster_m=1, cluster_n=1, pingpong=False
+        )
+    out = gemm_symmetric(A, A.mT, config=config)
     ref = gemm_blockscaled_ref(A, A.mT, out_dtype=torch.float32)
     assert out.dtype == torch.bfloat16
     assert torch.equal(out, out.mT), f"{fmt}: mirror output is not exactly symmetric"

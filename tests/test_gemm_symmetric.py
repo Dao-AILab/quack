@@ -6,6 +6,8 @@ import cutlass.cute as cute
 from cutlass import Int32
 from cutlass.cute.runtime import from_dlpack
 
+from quack.cute_dsl_utils import get_device_capacity
+from quack.gemm_config import GemmConfig
 from quack.gemm_interface import gemm_symmetric
 from quack.tile_scheduler import (
     RasterOrderOption,
@@ -144,7 +146,6 @@ def test_gemm_symmetric_tensor_scalar_k0(scalar_kind):
 
 def test_gemm_symmetric_dynamic_semaphore_reuse():
     """TriangularTileScheduler DYNAMIC atomic_inc wraps on triangular tile count M*(M+1)/2 * L."""
-    from quack.cute_dsl_utils import get_device_capacity
     import quack.gemm_symmetric as sym_mod
 
     device = "cuda"
@@ -258,3 +259,87 @@ def test_triangular_decode_covers_the_triangle_once(tile_mn):
             assert ((m >= 0) & (m < size)).all(), (width, size)
             assert ((c >= 0) & (c < row_len[m])).all(), (width, size)
             assert (torch.bincount(row_start[m] + c, minlength=n) == 1).all(), (width, size)
+
+
+def _footprint_cases():
+    """(tile_m, tile_n, cluster_m, cluster_n, pingpong, dynamic, expected diagonal block)"""
+    sm = get_device_capacity(torch.device("cuda"))[0] if torch.cuda.is_available() else 0
+    if sm == 9:
+        return [
+            (128, 192, 2, 1, True, False, 256),
+            (128, 192, 2, 1, True, True, 256),
+            (128, 192, 1, 2, True, False, 384),
+            (128, 208, 2, 1, True, False, 256),
+            (128, 160, 1, 1, True, False, 128),
+            (128, 256, 1, 1, False, False, 256),
+            (256, 192, 1, 1, False, False, 256),
+            (256, 128, 1, 1, False, False, 256),
+            (128, 128, 2, 2, True, False, 256),  # square
+        ]
+    if sm in (10, 11):
+        return [
+            (256, 192, 2, 1, False, True, 256),
+            (256, 128, 2, 1, False, False, 128),
+            (256, 256, 2, 2, False, True, 512),
+            (128, 192, 1, 1, False, True, 128),
+            (128, 256, 1, 1, False, True, 256),
+            (256, 128, 2, 2, False, True, 256),  # square
+            # 64 rows per CTA: tile_n must divide the block
+            (128, 128, 2, 2, False, True, 256),
+            (128, 128, 4, 1, False, True, 128),
+            (128, 192, 2, 1, False, True, 192),
+            (128, 256, 2, 1, False, True, 256),
+            (128, 192, 4, 1, False, True, 192),
+            (128, 192, 2, 2, False, True, 384),
+            (128, 160, 2, 2, False, True, 320),
+        ]
+    if sm == 12:
+        return [(128, 192, 1, 1, False, True, 128), (128, 256, 1, 1, False, True, 256)]
+    return []
+
+
+@pytest.mark.parametrize("case", _footprint_cases(), ids=lambda c: "x".join(map(str, c[:6])))
+def test_symmetric_footprint(case):
+    """Clusters can straddle the diagonal: each element must be written once, by the right tile."""
+    tile_m, tile_n, cluster_m, cluster_n, pingpong, dynamic, diag_block = case
+    config = GemmConfig(
+        tile_m=tile_m,
+        tile_n=tile_n,
+        cluster_m=cluster_m,
+        cluster_n=cluster_n,
+        pingpong=pingpong,
+        is_dynamic_persistent=dynamic,
+    )
+    K = 256
+    # One tile, partial last rows and columns, odd and even cluster rows, many swizzle groups.
+    for L, M in [(1, 64), (1, 256), (1, 704), (2, 1000), (3, 1536), (1, 2064), (1, 5200)]:
+        torch.manual_seed(M)
+        a = torch.randn(L, M, K, device="cuda", dtype=torch.bfloat16) / K**0.5
+        c = torch.randn(L, M, M, device="cuda", dtype=torch.bfloat16)
+        c = c + c.mT
+        ref = torch.baddbmm(c.float(), a.float(), a.float().mT)
+        tol = 2 * (torch.baddbmm(c, a, a.mT) - ref).abs().max() + 1e-6
+
+        out = torch.full_like(c, float("nan"))
+        gemm_symmetric(a, a.mT, C=c, out=out, config=config)
+        assert (out - ref).abs().max() < tol, (L, M)
+        assert torch.equal(out, out.mT)
+
+        # D aliasing C: a tile must not read C where another tile's mirror already wrote D
+        # and then store the result.
+        gemm_symmetric(a, a.mT, C=c, out=c, config=config)
+        assert torch.equal(c, out), (L, M)
+
+        # An asymmetric product distinguishes direct stores (including the entire diagonal
+        # block) from mirrors, even one element across a block boundary.
+        b = torch.randn(L, K, M, device="cuda", dtype=torch.bfloat16) / K**0.5
+        out.fill_(float("nan"))
+        gemm_symmetric(a, b, out=out, config=config)
+        block = torch.arange(M, device=a.device) // diag_block
+        direct = block[:, None] >= block[None, :]
+        full = a.float() @ b.float()
+        ref = torch.where(direct, full, full.mT)
+        pt = a @ b
+        tol = 2 * (torch.where(direct, pt, pt.mT) - ref).abs().max() + 1e-6
+        assert (out - ref).abs().max() < tol, (L, M)
+        assert torch.equal(out, torch.where(direct, out, out.mT)), (L, M)

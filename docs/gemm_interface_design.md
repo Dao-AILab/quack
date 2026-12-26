@@ -475,8 +475,11 @@ that a winning configuration can also be pinned and replayed.
   output scales also requires 128 rows per CTA on these GPUs. In the example above,
   only the blockscaled case satisfies the row requirement.
 - **Clusters.** SM120 requires a 1×1 cluster. Gathering A requires `cluster_n=1`
-  and forbids swapping. A symmetric launch needs a square *cluster footprint*,
-  `cta_tile_m * cluster_m == tile_n * cluster_n`, not necessarily a square tile.
+  and forbids swapping. A symmetric launch takes any square *cluster footprint*
+  (`cta_tile_m * cluster_m == tile_n * cluster_n`). Others need SM90 or later,
+  `tile_n` a multiple of 16, and a reduced footprint ratio M:N with N at most 16. With 64
+  rows per CTA (SM100/110), `tile_n * cluster_n` must also be a multiple of 64, or `tile_n`
+  a divisor of `cta_tile_m * cluster_m`.
 - **Ports.** A paired visitor needs an even N tile. A port can impose a stronger
   requirement through `tile_n_valid`, for example one tile per reduction group.
   `swap_ab` requires `element` mode with no active sinks or prepass.

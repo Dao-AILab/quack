@@ -1,5 +1,6 @@
 # Copyright (C) 2025, Tri Dao.
 import itertools
+import math
 import operator
 import os
 from enum import IntEnum
@@ -159,6 +160,32 @@ def symmetric_diag_block(cta_tile_m: int, footprint_m: int, footprint_n: int) ->
     is better if it allows that, because then no block boundary cuts through a tile's columns.
     """
     return footprint_n if footprint_n % cta_tile_m == 0 else footprint_m
+
+
+def symmetric_footprint_ok(
+    tile_m: int,
+    tile_n: int,
+    cluster_m: int,
+    cluster_n: int,
+    device_capacity: int,
+    blockscaled: bool = False,
+) -> bool:
+    """Can symmetric GEMM run clusters of this footprint, cta_tile_m * cluster_m by
+    tile_n * cluster_n? Any square works. Otherwise tiles straddle the diagonal, and stores are
+    masked per epilogue subtile."""
+    cta_tile_m = cta_tile_shape_m(tile_m, cluster_m, device_capacity, blockscaled)
+    footprint_m, footprint_n = cta_tile_m * cluster_m, tile_n * cluster_n
+    if footprint_m == footprint_n:
+        return True
+    if device_capacity < 9 or tile_n % 16:
+        return False
+    # 2-CTA MMA with 64 rows per CTA: an epilogue subtile is two separate strips of columns, one in
+    # each half of the tile. The mask can't split them, so no block may end inside a tile.
+    diag_block = symmetric_diag_block(cta_tile_m, footprint_m, footprint_n)
+    if device_capacity in (10, 11) and cta_tile_m != 128 and diag_block % tile_n:
+        return False
+    # TriangularTileScheduler packs a period of its leftover rows into 64 bits.
+    return footprint_n // math.gcd(footprint_m, footprint_n) <= 16
 
 
 def blockscaled_config_ok(c: GemmConfig, device_capacity: Optional[int] = None) -> bool:

@@ -8,7 +8,7 @@ from cutlass import Float32, Int32, const_expr
 import quack.layout_utils as layout_utils
 from quack.cute_dsl_utils import get_device_capacity, mlir_namedtuple
 from quack.epilogue.ops import Scalar, TileLoad, TileStore
-from quack.gemm_config import cta_tile_shape_m, symmetric_diag_block
+from quack.gemm_config import symmetric_diag_block, symmetric_footprint_ok
 from quack.epilogue.mixin import ComposableEpiMixin
 from quack.gemm_default_epi import apply_linear_epilogue
 from quack.gemm_runtime.host import (
@@ -316,10 +316,11 @@ def _build_gemm_symmetric_plan(
             "Dynamic persistent tile scheduler on SM8x/SM90 requires a semaphore in GMEM"
         )
 
-    cta_tm = cta_tile_shape_m(tile_M, cluster_M, device_capacity[0], SFA is not None)
-    assert cta_tm * cluster_M == tile_N * cluster_N, (
-        f"gemm_symmetric requires a square cluster footprint (cta_tile_m * cluster_m == "
-        f"tile_n * cluster_n), got {cta_tm * cluster_M} vs {tile_N * cluster_N}"
+    assert symmetric_footprint_ok(
+        tile_M, tile_N, cluster_M, cluster_N, device_capacity[0], blockscaled=SFA is not None
+    ), (
+        f"gemm_symmetric does not support the cluster footprint of tile {(tile_M, tile_N)}, "
+        f"cluster {(cluster_M, cluster_N)}"
     )
     return build_gemm_epi_plan(
         _SM_TO_SYMMETRIC_CLS[device_capacity[0]],

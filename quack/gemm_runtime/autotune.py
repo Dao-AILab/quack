@@ -54,6 +54,7 @@ from quack.gemm_config import (
     default_config,
     get_all_configs,
     small_m_swap_config,
+    symmetric_footprint_ok,
 )
 
 __all__ = [
@@ -207,7 +208,7 @@ def sfd_config_valid(
 def symmetric_config_valid(
     c: GemmConfig, *, device_capacity: Optional[int] = None, blockscaled: bool = False
 ) -> bool:
-    """Can ``c`` run ``GemmSymmetricMixin`` (square cluster footprint, no swap/split-K)?"""
+    """Can ``c`` run ``GemmSymmetricMixin`` (supported cluster footprint, no swap/split-K)?"""
     if c.swap_ab or c.split_k not in (None, 1) or c.cluster_k != 1:
         return False
     cap = c.device_capacity if device_capacity is None else device_capacity
@@ -215,8 +216,9 @@ def symmetric_config_valid(
         return False
     if blockscaled and not blockscaled_config_ok(c, device_capacity=cap):
         return False
-    cta_tm = cta_tile_shape_m(c.tile_m, c.cluster_m, cap, blockscaled)
-    return cta_tm * c.cluster_m == c.tile_n * c.cluster_n
+    return symmetric_footprint_ok(
+        c.tile_m, c.tile_n, c.cluster_m, c.cluster_n, cap, blockscaled=blockscaled
+    )
 
 
 def has_packed_fp4_out(tensors) -> bool:

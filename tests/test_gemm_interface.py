@@ -348,9 +348,9 @@ def test_explicit_config_across_public_entrypoints(use_compile):
 
     if not use_compile:
         bad_sym_cfg = GemmConfig(
-            tile_m=128, tile_n=192, cluster_m=1, cluster_n=1, device_capacity=cap
+            tile_m=128, tile_n=200, cluster_m=1, cluster_n=1, device_capacity=cap
         )
-        with pytest.raises(ValueError, match="square cluster footprint"):
+        with pytest.raises(ValueError, match="supported cluster footprint"):
             gemm_symmetric(A, A.mT, C=C_sym, config=bad_sym_cfg)
 
     out_sym_buf = torch.full((M, M), float("nan"), device=dev, dtype=dtype)
@@ -2374,10 +2374,15 @@ def test_config_valid_and_unified_gemm_mods():
         GemmConfig(tile_m=128, tile_n=256, cluster_m=2, cluster_n=1),
         device_capacity=9,
     )
-    assert not symmetric_config_valid(
-        GemmConfig(tile_m=128, tile_n=256, cluster_m=2, cluster_n=1),
-        device_capacity=10,  # 2-CTA halves cta_tile_m -> 64*2=128 != 256
-    )
+    # 2-CTA MMA with 64 rows per CTA: the diagonal blocks must not cut through a tile.
+    for tile_n, cluster_n, valid in (
+        (32, 1, True),
+        (256, 1, True),
+        (160, 1, False),
+        (160, 2, True),
+    ):
+        config = GemmConfig(tile_m=128, tile_n=tile_n, cluster_m=2, cluster_n=cluster_n)
+        assert symmetric_config_valid(config, device_capacity=10) == valid
 
     # 2. K=0 gemm_add(out=C, bias=bias), varlen_m bias (incl. fp32 C non-mutation), and concat_layout
     C_k0 = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
@@ -2518,8 +2523,8 @@ def test_config_valid_and_unified_gemm_mods():
     _assert_close_vs_fp32(out_sym, ref_sym_fp32, ref_sym_bf16, eps=1e-3)
     torch.testing.assert_close(out_sym, out_sym.mT, atol=0, rtol=0)
 
-    bad_sym_cfg = GemmConfig(tile_m=128, tile_n=192, cluster_m=1, cluster_n=1)
-    with pytest.raises(Exception, match="square cluster footprint"):
+    bad_sym_cfg = GemmConfig(tile_m=128, tile_n=200, cluster_m=1, cluster_n=1)
+    with pytest.raises(Exception, match="supported cluster footprint"):
         torch.compile(lambda a: gemm_symmetric(a, a.mT, config=bad_sym_cfg), fullgraph=True)(A_sym)
 
     # 4. Positional argument compatibility, _module_locator resolution, split_k<=0 guard, and 64-row W4

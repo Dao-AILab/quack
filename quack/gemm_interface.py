@@ -1305,8 +1305,8 @@ def _validate_symmetric_config(config: GemmConfig, capacity: int, blockscaled: b
         )
     if not symmetric_config_valid(config, device_capacity=capacity, blockscaled=blockscaled):
         raise ValueError(
-            f"gemm_symmetric requires a valid SM{capacity}0 config with a square cluster footprint "
-            f"(cta_tile_m * cluster_m == tile_n * cluster_n): {desc}"
+            f"gemm_symmetric requires a valid SM{capacity}0 config with a supported cluster "
+            f"footprint (see symmetric_footprint_ok): {desc}"
         )
 
 
