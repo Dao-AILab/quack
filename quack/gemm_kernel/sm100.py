@@ -21,7 +21,7 @@ from cutlass.cute.nvgpu.warp import (
     StMatrix8x8x16bOp,
     StMatrix16x8x8bOp,
 )
-from cutlass import Int32, Uint32, Float32, Boolean, const_expr
+from cutlass import Arch, Int32, Uint32, Float32, Boolean, const_expr
 from cutlass.cutlass_dsl import if_generate, select_
 from cutlass.tensor_utils import LayoutEnum
 from cutlass.cute.experimental import iket, is_preferred_cluster
@@ -50,7 +50,9 @@ from quack import pipeline_checks
 import quack.copy_utils as copy_utils
 import quack.sm100_utils as quack_sm100_utils
 from quack.sm100_utils import MmaKind
+from quack.epilogue.ops import Scalar, TileStore, _half_n_epi_tile_fn
 from quack.epilogue.quantize_out import active_row_sfd_reqs
+from quack.rounding import RoundingMode
 
 # TOMBSTONE — AllGather+GEMM arrival-gate placement experiment (2026-07-15,
 # MEASURED NEGATIVE, code removed; do not retry). Tried: the SCHEDULER warp
@@ -78,6 +80,43 @@ from quack.epilogue.quantize_out import active_row_sfd_reqs
 
 
 _UNSET = object()
+
+
+def _select_epi_tile_n(
+    default_n, cta_n, *, override, contiguous, sfd_min_n, d_dtype, ops, args, rounding
+):
+    """Select a legal width before budgeting SMEM. Only widen a plain gated FP8 store."""
+    if override is not None:
+        if not contiguous:
+            raise ValueError("epi tile N override requires a contiguous 4x1 warp layout")
+        if type(override) is not int or override not in (32, 64, 128, 256):
+            raise ValueError("epi tile N override must be 32, 64, 128 or 256")
+        if cta_n % override:
+            raise ValueError("epi tile N override must divide CTA tile N")
+        if override < sfd_min_n:
+            raise ValueError(f"epi tile N override must be at least {sfd_min_n} for row SFD")
+        return override
+
+    if not contiguous or default_n != 32 or cta_n % 64 or cta_n < 128 or sfd_min_n:
+        return default_n
+    if d_dtype is not None or rounding != RoundingMode.RN:
+        return default_n
+    # The active op list isn't filtered until epi_to_underlying_arguments.
+    found = False
+    for op in ops:
+        tensor = getattr(args, op.name, None)
+        if tensor is None or type(op) is Scalar:
+            continue
+        if (
+            found
+            or type(op) is not TileStore
+            or op.epi_tile_fn is not _half_n_epi_tile_fn
+            or op.rounding not in (None, RoundingMode.RN)
+            or tensor.element_type not in (cutlass.Float8E4M3FN, cutlass.Float8E5M2)
+        ):
+            return default_n
+        found = True
+    return 64 if found else default_n
 
 
 @dataclass(frozen=True)
@@ -160,6 +199,7 @@ class GemmSm100(GemmTmaBase):
     # Family discriminator for epilogues. Instruction and resource choices
     # within this family depend on the full compile target, not this number.
     arch = 100
+    _epi_tile_n_override: Optional[int] = None
 
     EpilogueArguments = GemmTmaBase.EpilogueArguments
     EpilogueParams = GemmTmaBase.EpilogueParams
@@ -498,6 +538,22 @@ class GemmSm100(GemmTmaBase):
             ):
                 self.epi_tile = (self.epi_tile[0], cute.make_layout(sfd_min_n))
 
+        default_n = cute.size(self.epi_tile[1])
+        warp_shape = self.epi_smem_warp_shape_mnk()
+        epi_n = _select_epi_tile_n(
+            default_n,
+            self.cta_tile_shape_mnk[1],
+            override=self._epi_tile_n_override,
+            contiguous=warp_shape[1] == 1 and self.epi_tile[1].stride == 1,
+            sfd_min_n=sfd_min_n,
+            d_dtype=self.d_dtype,
+            ops=getattr(self, "_epi_ops", ()),
+            args=epilogue_args,
+            rounding=getattr(self, "_epi_mod_rounding", self.rounding_mode),
+        )
+        if self._epi_tile_n_override is not None:
+            self.epi_tile = (self.epi_tile[0], cute.make_layout(epi_n))
+
         # Setup A/B/C stage count in shared memory and ACC stage count in tensor memory
         prefetch_A_idx = (
             None if not self.gather_A else ("varlen_m" if self.varlen_m else "varlen_k")
@@ -522,8 +578,15 @@ class GemmSm100(GemmTmaBase):
             prefetch_A_idx,
             cutlass.memory.get_smem_capacity_in_bytes(f"sm_{self.arch}"),  # smem_capacity
             self.occupancy,
-            self.epi_smem_warp_shape_mnk(),
+            warp_shape,
         )
+        if self._epi_tile_n_override is None and epi_n != default_n:
+            # The sole store doubles in size. Pair existing stages without taking
+            # any AB space or dropping buffered columns; retain double buffering.
+            arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+            if arch.is_family_of(Arch.sm_100f) and self.epi_stage >= 4 and self.epi_stage % 2 == 0:
+                self.epi_tile = (self.epi_tile[0], cute.make_layout(epi_n))
+                self.epi_stage //= 2
         # With CLC the try_cancel response lands directly in the consumer slot, so
         # the next query can only be issued once all consumers (cluster-wide)
         # release that slot. >=2 stages keep a query in flight while the previous

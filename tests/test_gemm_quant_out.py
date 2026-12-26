@@ -258,6 +258,26 @@ def test_quant_out_blockscaled_input():
     assert ((deq - ref).abs() <= bound).all()
 
 
+@pytest.mark.skipif(IS_SM120, reason="SM100 epilogue")
+def test_epi_tile_n_override_rejects_multiple_nvfp4_atoms():
+    from quack.cache import async_compile
+    from quack.gemm_interface import _alloc_blockscaled_out
+
+    a = torch.empty(128, 256, dtype=torch.bfloat16, device="cuda")
+    b = torch.empty(256, 256, dtype=a.dtype, device=a.device)
+    d, sf = _alloc_blockscaled_out((128, 256), BlockScaledFormat.from_name("nvfp4"), a.device)
+    cfg = GemmConfig(tile_m=128, tile_n=256, cluster_m=1, pingpong=False)
+    with async_compile.suppress_pool(), pytest.raises(ValueError, match="row SFD atom width"):
+        linear._gemm(
+            a,
+            b.T,
+            d,
+            config=cfg,
+            epi_args={"mSFD": sf.unsqueeze(0)},
+            post_init_attrs=(("_epi_tile_n_override", 128),),
+        )
+
+
 def test_quant_out_blockscaled_input_mx():
     """mxfp8 blockscaled inputs (real e8m0 SFA/SFB) with mxfp8 quantized
     output. On SM120 this exercises the widened 32-column warp run together
@@ -701,6 +721,22 @@ def test_quant_postact_gated(fmt, activation):
         f"max err {(deq - post_ref[0]).abs().max().item()}"
     )
     assert_scales_match(sf_2d[0], post_ref[0], fmt)
+
+    if not IS_SM120 and fmt == "nvfp4":
+        wide = torch.empty_like(postact)
+        wide_sf = torch.empty_like(sf)
+        wide.view(torch.uint8).fill_(0xFF)
+        wide_sf.view(torch.uint8).fill_(0xFF)
+        mod._gemm(
+            A,
+            B.mT,
+            None,
+            config=cfg,
+            epi_args={"postact": wide, "postact_sf": wide_sf},
+            post_init_attrs=(("_epi_tile_n_override", 128),),
+        )
+        assert torch.equal(wide.view(torch.uint8), postact.view(torch.uint8))
+        assert torch.equal(wide_sf.view(torch.uint8), sf.view(torch.uint8))
 
 
 def test_quant_postact_nvfp4_norm_const():
