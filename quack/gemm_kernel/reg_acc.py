@@ -2,7 +2,7 @@
 """Warp-specialized TMA GEMM with register accumulators (SM90 and SM120)."""
 
 from functools import partial
-from typing import Callable, Optional, Tuple, Type, Union
+from typing import Callable, Optional, Sequence, Tuple, Type, Union
 
 import cuda.bindings.driver as cuda
 
@@ -24,7 +24,7 @@ from quack.gemm_config import SplitKMode
 from quack.gemm_kernel.base import NamedBarrierGemm
 from quack.gemm_kernel.tma import GemmTmaBase
 from quack.operand_transform.transform import TransformAOperand
-from quack.pipeline import PipelineTmaCpAsync
+from quack.pipeline import PipelineTmaAsync, PipelineTmaCpAsync
 from quack.tile_scheduler import TileSchedulerOptions, ag_wait_m_tile
 from quack.varlen_utils import VarlenArguments, VarlenManager
 
@@ -316,6 +316,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
 
         # A is either a transform-owned blob, a gather source, or a TMA matrix.
         # B always follows the ordinary TMA path.
+        self.split_A = False
         if const_expr(a_owned):
             a_smem_layout = cute.slice_(self.a_smem_layout_staged, (None, None, None, 0))
             tma_atom_a, tma_tensor_a = self.transform_a.make_a_tma(mA)
@@ -323,10 +324,19 @@ class GemmRegAccTmaBase(GemmTmaBase):
             a_smem_layout = cute.slice_(self.a_smem_layout_staged, (None, None, 0))
             tma_atom_a, tma_tensor_a = None, mA
             if const_expr(not self.gather_A):
+                a_box, a_box_layout = cute.select(self.cta_tile_shape_mnk, [0, 2]), a_smem_layout
+                # SM90 TMA slows down when many CTAs zero-fill rows past the end of a sequence.
+                # Load ragged-M A in 64-row boxes, so load_AB_split_A can skip those rows.
+                self.split_A = self.arch == 90 and self.varlen_m
+                if const_expr(self.split_A):
+                    a_box = (64, self.cta_tile_shape_mnk[2])
+                    a_box_layout = quack_sm90_utils.make_smem_layout(
+                        self.a_smem_dtype, self.a_layout, a_box
+                    )
                 tma_atom_a, tma_tensor_a = self._make_tma_atoms_and_tensors(
                     self._tma_view(mA, "mk"),
-                    a_smem_layout,
-                    (self.cta_tile_shape_mnk[0], self.cta_tile_shape_mnk[2]),
+                    a_box_layout,
+                    a_box,
                     self.cluster_shape_mnk[1],
                     internal_type=self.a_tma_internal_dtype,
                 )
@@ -341,7 +351,8 @@ class GemmRegAccTmaBase(GemmTmaBase):
 
         self.num_tma_load_bytes = cute.size_in_bytes(self.b_dtype, b_smem_layout)
         if const_expr(not self.gather_A):
-            self.num_tma_load_bytes += cute.size_in_bytes(self.a_dtype, a_smem_layout)
+            self.num_a_load_bytes = cute.size_in_bytes(self.a_dtype, a_smem_layout)
+            self.num_tma_load_bytes += self.num_a_load_bytes
 
         tma_atom_aux_a, tma_tensor_aux_a = None, None
         if const_expr(self.aux_a is not None):
@@ -695,6 +706,16 @@ class GemmRegAccTmaBase(GemmTmaBase):
                             dst_tensor=sA,
                             mcast_mask=a_mcast_mask,
                         )
+                    elif const_expr(self.split_A):
+                        copy_A = self._make_split_A_copies(
+                            tma_atom_a,
+                            varlen_manager.offset_batch_A(mA_mkl, batch_idx),
+                            sA,
+                            tile_coord_mnkl[0],
+                            cta_coord=block_in_cluster_coord_mnk[1],
+                            cta_layout=a_cta_layout,
+                            mcast_mask=a_mcast_mask,
+                        )
                     elif const_expr(not self.gather_A):
                         mA_mk = varlen_manager.offset_batch_A(mA_mkl, batch_idx)
                         # (bM, bK, RestK)
@@ -792,7 +813,18 @@ class GemmRegAccTmaBase(GemmTmaBase):
                     k_tile_start, k_tile_cnt = tile_scheduler.get_split_k_tile_range(
                         k_tile_total, split_idx
                     )
-                    if const_expr(not self.gather_A):
+                    if const_expr(self.split_A):
+                        tile_m = self.cta_tile_shape_mnk[0]
+                        ab_producer_state = self.load_AB_split_A(
+                            ab_pipeline,
+                            ab_producer_state,
+                            copy_A,
+                            [copy_B, copy_AuxA, copy_SFA, copy_SFB],
+                            varlen_manager.len_m(batch_idx) - tile_coord_mnkl[0] * tile_m,
+                            k_tile_cnt,
+                            k_tile_start,
+                        )
+                    elif const_expr(not self.gather_A):
                         ab_producer_state = self.load_tma(
                             ab_pipeline,
                             ab_producer_state,
@@ -1111,6 +1143,63 @@ class GemmRegAccTmaBase(GemmTmaBase):
                 if is_tma_warp:
                     epi_store_pipeline.producer_tail()
 
+    def _make_split_A_copies(self, atom, mA_mk, sA, tile_m, **kwargs):
+        """One TMA copy per 64 rows of the A tile, in row order."""
+        num_boxes = self.cta_tile_shape_mnk[0] // 64
+        a_box = (64, self.cta_tile_shape_mnk[2])
+        return [
+            copy_utils.tma_get_copy_fn(
+                atom,
+                src_tensor=cute.local_tile(mA_mk, a_box, (tile_m * num_boxes + i, None)),
+                dst_tensor=cute.local_tile(sA, (*a_box, self.ab_stage), (i, 0, 0)),
+                **kwargs,
+            )[0]
+            for i in range(num_boxes)
+        ]
+
+    @cute.jit
+    def load_AB_split_A(
+        self,
+        ab_pipeline: cutlass.pipeline.PipelineAsync,
+        ab_producer_state: cutlass.pipeline.PipelineState,
+        copy_A_boxes: Sequence[Callable],
+        copy_fns: Sequence[Optional[Callable]],
+        rows_left: Int32,
+        k_tile_cnt: Int32,
+        k_tile_start: Int32 | int,
+    ) -> cutlass.pipeline.PipelineState:
+        """load_tma, but load only the A boxes that hold one of the ``rows_left`` rows.
+
+        A box past the sequence end is all zeros for every K tile. The first lap of the A/B ring
+        writes them into every stage; nothing overwrites them until the next work tile.
+        """
+        num_boxes = len(copy_A_boxes)
+        num_valid_boxes = cutlass.max(0, cutlass.min(num_boxes, cute.ceil_div(rows_left, 64)))
+        skipped_bytes = (num_boxes - num_valid_boxes) * (self.num_a_load_bytes // num_boxes)
+        peek_empty_status = Boolean(True)
+        if 0 < k_tile_cnt:
+            peek_empty_status = ab_pipeline.producer_try_acquire(ab_producer_state)
+        for k_tile in cutlass.range(k_tile_cnt, unroll=1):
+            num_load_boxes, tx_bytes = Int32(num_boxes), Int32(self.num_tma_load_bytes)
+            if k_tile >= self.ab_stage:
+                num_load_boxes = num_valid_boxes
+                tx_bytes -= skipped_bytes
+            ab_pipeline.producer_acquire(ab_producer_state, peek_empty_status, expected_tx=tx_bytes)
+            tma_bar_ptr = ab_pipeline.producer_get_barrier(ab_producer_state)
+            smem_idx = ab_producer_state.index
+            for i, copy_fn in enumerate(copy_A_boxes):
+                if i < num_load_boxes:
+                    copy_fn(k_tile_start + k_tile, smem_idx, tma_bar_ptr=tma_bar_ptr)
+            for copy_fn in copy_fns:
+                if const_expr(copy_fn is not None):
+                    copy_fn(k_tile_start + k_tile, smem_idx, tma_bar_ptr=tma_bar_ptr)
+            ab_pipeline.producer_commit(ab_producer_state)
+            ab_producer_state.advance()
+            peek_empty_status = Boolean(True)
+            if k_tile + 1 < k_tile_cnt:
+                peek_empty_status = ab_pipeline.producer_try_acquire(ab_producer_state)
+        return ab_producer_state
+
     @cute.jit
     def load_AB_gather_A(
         self,
@@ -1364,7 +1453,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
         ab_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, consumer_arrive_cnt
         )
-        pipeline_cls = pipeline.PipelineTmaAsync if not self.gather_A else PipelineTmaCpAsync
+        pipeline_cls = PipelineTmaAsync if not self.gather_A else PipelineTmaCpAsync
         return pipeline_cls.create(
             num_stages=self.ab_stage,
             producer_group=ab_pipeline_producer_group,

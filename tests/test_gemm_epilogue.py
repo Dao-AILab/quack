@@ -3914,6 +3914,45 @@ def test_epi_mod_varlen_gather_rowvec_sink(use_tma_gather, cluster_M):
         _rel_check(seq[i], refD[s:e].sum(0), f"colsum seq{i}", tol=1e-3)
 
 
+@pytest.mark.parametrize("cluster_M", [1, 2])
+def test_epi_mod_varlen_rowvec_sink_long_k(cluster_M):
+    """Rows past a sequence end must read as zero for every K tile. SM90 zero-fills them on the
+    first lap of the A/B ring and then skips those loads, so K covers many laps. Sequences end in
+    either half of a tile, and with cluster_M=2 some CTAs lie wholly past the end. The sum over M
+    catches a stale row; every other sequence is NaN to catch a neighbour's."""
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cluster_M > 1 and cap not in (9, 10, 11):
+        pytest.skip("cluster_M > 1 requires SM90/SM100/SM110")
+    device = "cuda"
+    seqlens, k, n = [1, 100, 257, 64, 130, 0, 300, 640, 584], 4096, 384
+    total_m, cu, A, B = _varlen_setup(seqlens, k, n, device, 45)
+    tile_M, tile_N = 256 if (cluster_M == 2 and cap in (10, 11)) else 128, 128
+    seqs = list(zip(cu[:-1].tolist(), cu[1:].tolist()))
+    for start, end in seqs[1::2]:
+        A[start:end] = float("nan")
+    D = torch.empty((total_m, n), device=device, dtype=torch.bfloat16)
+    op = _colsum_mod.sinks["colsum"]
+    cta_m = cta_tile_shape_m(tile_M, cluster_M, cap)
+    colsum = torch.empty(
+        op.sink_alloc_shape((total_m,), n, cta_m, tile_N, num_seqs=len(seqlens)),
+        device=device,
+        dtype=torch.float32,
+    )
+    _colsum_mod(
+        A,
+        B.mT,
+        out={"D": D},
+        config=_tile(tile_m=tile_M, tile_n=tile_N, cluster_m=cluster_M),
+        cu_seqlens_m=cu,
+        colsum=colsum,
+    )
+    seq = op.host_finalize_varlen(colsum, cu, cta_m)
+    for i, (start, end) in enumerate(seqs[::2]):
+        ref = A[start:end].float() @ B[2 * i].float().mT
+        _rel_check(D[start:end], ref, f"D seq{2 * i}")
+        _rel_check(seq[2 * i], ref.sum(0), f"colsum seq{2 * i}", tol=1e-3)
+
+
 def _varlen_tile_load_fn(acc, extra):
     y = acc + extra
     return {"D": y, "colsum": y}
