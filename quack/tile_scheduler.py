@@ -2,12 +2,12 @@
 
 from contextlib import nullcontext
 from typing import NamedTuple, Tuple, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Int128, Uint32, Float32, Boolean, const_expr
+from cutlass import Int32, Int64, Int128, Uint32, Boolean, const_expr
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
@@ -1188,174 +1188,52 @@ class TileScheduler:
         return self.__class__(*obj_list, loc=self._loc)
 
 
-@cute.jit
-def triangular_idx_to_coord(idx: Int32) -> Tuple[Int32, Int32]:
-    """
-    Convert a triangular index to 2D coordinates.
-    This is used to convert the linear index to 2D coordinates for triangular matrices.
-    """
-    row = Int32(cute.math.ceil(cute.math.sqrt(2 * idx + 2.25, approx=True) - 0.5)) - 1
-    col = idx - (row * (row + 1)) // 2
-    return row, col
-
-
 class TriangularTileScheduler(TileScheduler):
-    """We assume the tile size per cluster is square (e.g., 128 x 256 per CTA, with cluster 2 x 1)"""
+    """The lower triangle (n <= m) of a square problem, for clusters with square tiles (e.g.
+    128 x 256 per CTA, with cluster 2 x 1).
 
-    @dataclass
-    class Params:
-        problem_shape_ncluster_mnl: cute.Shape
-        num_clusters_per_problem_fdd: FastDivmod
-        group_size_inv_f32: Float32
-        num_groups_regular: Int32
-        group_size_fdd: FastDivmod
-        group_size_tail_fdd: FastDivmod
-        group_size_mul_group_size_fdd: FastDivmod
-        group_size_tail_mul_group_size_fdd: FastDivmod
-        tile_count_semaphore: Optional[cute.Pointer]
-        cluster_shape_mnk: cutlass.Constexpr[cute.Shape]
-        persistence_mode: cutlass.Constexpr[PersistenceMode]
-        num_split_k: cutlass.Constexpr[int] = 1
+    M cluster rows of 1, 2, ..., M clusters fold into a dense rectangle: each of the longer rows
+    is completed by a shorter one, rotated by 180 degrees. That is (M + 1) // 2 rows of M | 1
+    clusters, for odd and even M. So everything but the unfolding is the dense scheduler.
 
-        @staticmethod
-        @cute.jit
-        def create(
-            args: TileSchedulerArguments, *, loc=None, ip=None
-        ) -> "TriangularTileScheduler.Params":
-            assert args.cluster_shape_mnk[2] == 1
-            assert args.num_split_k == 1, "split_k is not supported by TriangularTileScheduler"
-            problem_shape_ntile_mn = cute.select(args.problem_shape_ntile_mnl, mode=[0, 1])
-            problem_shape_ncluster_mn = (
-                cute.ceil_div(problem_shape_ntile_mn[0], args.cluster_shape_mnk[0]),
-                cute.ceil_div(problem_shape_ntile_mn[1], args.cluster_shape_mnk[1]),
-            )
-            problem_shape_ncluster_mnl = problem_shape_ncluster_mn + (
-                args.problem_shape_ntile_mnl[2],
-            )
-            cluster_m = problem_shape_ncluster_mn[0]
-            # Assume that each cluster is responsible for a square tile
-            num_clusters_per_problem = cluster_m * (cluster_m + 1) // 2
-            group_size = min(args.group_size, cluster_m)
-            group_size_tail = cluster_m % group_size
-            num_groups_regular = cluster_m // group_size
-            if const_expr(args.persistence_mode == PersistenceMode.DYNAMIC):
-                assert args.tile_count_semaphore is not None
-            return TriangularTileScheduler.Params(
-                problem_shape_ncluster_mnl,
-                FastDivmod(num_clusters_per_problem),
-                Float32(1.0 / group_size),
-                num_groups_regular,
-                FastDivmod(group_size),
-                # Don't divide by 0
-                FastDivmod(group_size_tail if group_size_tail > 0 else 1),
-                FastDivmod(group_size * group_size),
-                FastDivmod((group_size_tail if group_size_tail > 0 else 1) * group_size),
-                args.tile_count_semaphore
-                if const_expr(args.persistence_mode == PersistenceMode.DYNAMIC)
-                else None,
-                args.cluster_shape_mnk,
-                args.persistence_mode,
-            )
+    L2 reuse: a strip has one break, where its long rows end at the diagonal and its short rows
+    start. Tiles only share data along a row (A) or a column (B), so relabeling the short rows to
+    bring other tiles together there doesn't help. The rotation keeps the columns of a strip
+    aligned; starting the short rows at column 0 would shift each row by one.
+
+    In an LRU model of L2 (256 x 256 clusters, K = 4096), visiting the short triangle, the square
+    below it and the last triangle one after the other loads 12-27% fewer panels for M = 6144 to
+    16384. We don't: it needs a decode with three regions, and symmetric GEMMs are compute-bound.
+    The fold ran as fast as an order that loads about 20% fewer panels than it (GB300, B200)."""
 
     @classmethod
-    def work_decode_reads_gmem(cls, params: Params) -> bool:
+    def work_decode_reads_gmem(cls, params: TileScheduler.Params) -> bool:
         return False
 
-    # called by host
-    @staticmethod
-    def get_grid_shape(
-        params: Params,
-        max_active_clusters: Int32,
-        *,
-        loc=None,
-        ip=None,
-    ) -> Tuple[Int32, Int32, Int32]:
-        return cta_grid_shape(
-            params,
-            params.num_clusters_per_problem_fdd.divisor,
-            params.problem_shape_ncluster_mnl[2],
-            max_active_clusters,
-        )
+    @classmethod
+    def to_underlying_arguments(
+        cls, args: TileSchedulerArguments, *, loc=None, ip=None
+    ) -> TileScheduler.Params:
+        assert args.num_split_k == 1, "split_k is not supported by TriangularTileScheduler"
+        cluster_m, cluster_n, _ = args.cluster_shape_mnk
+        ntile_m, _, num_batch = args.problem_shape_ntile_mnl
+        ncluster_m = cute.ceil_div(ntile_m, cluster_m)
+        folded = ((ncluster_m + 1) // 2 * cluster_m, (ncluster_m | 1) * cluster_n, num_batch)
+        args = replace(args, problem_shape_ntile_mnl=folded, batch_idx_permute=None)
+        return TileScheduler.Params.create(args, loc=loc, ip=ip)
 
     @cute.jit
     def _swizzle_cta(
         self, cluster_id_in_problem: Int32, *, loc=None, ip=None
     ) -> Tuple[Int32, Int32]:
-        """CTA swizzle to promote L2 data reuse, on the lower triangle."""
-        params = self.params
-        group_size = params.group_size_fdd.divisor
-        group_id = (
-            Int32(
-                cute.math.ceil(
-                    (cute.math.sqrt(2 * cluster_id_in_problem + 2.25, approx=True) - 0.5)
-                    * params.group_size_inv_f32
-                )
-            )
-            - 1
+        row, col = TileScheduler._swizzle_cta(self, cluster_id_in_problem, loc=loc, ip=ip)
+        num_cols = self.params.problem_shape_ncluster_mnl[1]
+        cid_m = row + num_cols // 2
+        rotated = col > cid_m  # past the diagonal: part of a shorter row
+        return (
+            cutlass.select_(rotated, num_cols - 2 - cid_m, cid_m),
+            cutlass.select_(rotated, num_cols - 1 - col, col),
         )
-        cid_m_start = group_id * group_size
-        id_in_group = cluster_id_in_problem - (cid_m_start * (cid_m_start + 1)) // 2
-        is_regular = group_id < params.num_groups_regular  # else the narrower tail group
-        width_fdd = FastDivmod.select(is_regular, params.group_size_fdd, params.group_size_tail_fdd)
-        group_col, group_remainder = divmod(
-            id_in_group,
-            FastDivmod.select(
-                is_regular,
-                params.group_size_mul_group_size_fdd,
-                params.group_size_tail_mul_group_size_fdd,
-            ),
-        )
-        cid_m_in_group, cid_n_in_group = Int32(0), Int32(0)
-        if id_in_group >= width_fdd.divisor * group_size * group_id:  # triangular tail
-            cid_m_in_group, cid_n_in_group = triangular_idx_to_coord(group_remainder)
-        else:
-            cid_n_in_group, cid_m_in_group = divmod(group_remainder, width_fdd)
-        cid_m = cid_m_start + cid_m_in_group
-        cid_n = group_col * group_size + cid_n_in_group
-        return cid_m, cid_n
-
-    @cute.jit
-    def _delinearize_work_idx(
-        self,
-        work_idx: Int32,
-        bidz: Optional[Int32] = None,
-        is_valid: Optional[Boolean] = None,
-        offset_mn: Optional[Tuple[Int32, Int32]] = None,
-        *,
-        block_zero_only: bool = False,
-        is_dynamic_fetch: cutlass.Constexpr[bool] = False,
-        loc=None,
-        ip=None,
-    ) -> WorkTileInfo:
-        params = self.params
-        if const_expr(is_valid is None):
-            if const_expr(params.persistence_mode == PersistenceMode.NONE):
-                is_valid = self.num_tiles_executed == 0
-            else:
-                is_valid = (
-                    work_idx
-                    < params.num_clusters_per_problem_fdd.divisor
-                    * params.problem_shape_ncluster_mnl[2]
-                )
-        pid_m, pid_n, batch_idx = Int32(0), Int32(0), Int32(0)
-        if is_valid:
-            if const_expr(params.persistence_mode in [PersistenceMode.NONE, PersistenceMode.CLC]):
-                cluster_id_in_problem = work_idx
-                bidz_ = (
-                    bidz
-                    if const_expr(bidz is not None)
-                    else cluster_idx_from_block_idx(params.cluster_shape_mnk, loc=loc, ip=ip)[2]
-                )
-            else:
-                bidz_, cluster_id_in_problem = divmod(work_idx, params.num_clusters_per_problem_fdd)
-                cluster_id_in_problem = Int32(cluster_id_in_problem)  # divmod returns IntValue
-            cid_m, cid_n = self._swizzle_cta(cluster_id_in_problem, loc=loc, ip=ip)
-            pid_m, pid_n = self._cluster_id_to_cta_id(
-                cid_m, cid_n, offset_mn, block_zero_only=block_zero_only, loc=loc, ip=ip
-            )
-            batch_idx = bidz_
-        tile_coord_mnkl = (pid_m, pid_n, None, batch_idx)
-        return WorkTileInfo(tile_coord_mnkl, is_valid)
 
 
 @dataclass

@@ -1,7 +1,16 @@
 import torch
 import pytest
 
+import cutlass.cute as cute
+from cutlass import Int32
+from cutlass.cute.runtime import from_dlpack
+
 from quack.gemm_interface import gemm_symmetric
+from quack.tile_scheduler import (
+    RasterOrderOption,
+    TileSchedulerArguments,
+    TriangularTileScheduler,
+)
 
 
 def test_symmetric_sm80_caller_layout(monkeypatch):
@@ -175,3 +184,43 @@ def test_gemm_symmetric_dynamic_semaphore_reuse():
             pt = torch.bmm(A, A.transpose(-2, -1))
             assert torch.isfinite(D).all()
             assert (D - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4
+
+
+@cute.kernel
+def _decode_triangle(params, out: cute.Tensor, n: Int32):
+    sched = TriangularTileScheduler.create(params)
+    tidx, _, _ = cute.arch.thread_idx()
+    bidx, _, _ = cute.arch.block_idx()
+    i = bidx * 256 + tidx
+    if i < n:
+        cid_m, cid_n = sched._swizzle_cta(i)
+        out[i, 0] = cid_m
+        out[i, 1] = cid_n
+
+
+@cute.jit
+def _launch_decode_triangle(out: cute.Tensor, ncluster: Int32, width: Int32, n: Int32):
+    params = TriangularTileScheduler.to_underlying_arguments(
+        TileSchedulerArguments(
+            (ncluster, ncluster, Int32(1)), RasterOrderOption.Heuristic, width, (1, 1, 1)
+        )
+    )
+    grid = (cute.ceil_div(n, 256), 1, 1)
+    _decode_triangle(params, out, n).launch(grid=grid, block=(256, 1, 1))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_triangular_decode_covers_the_triangle_once():
+    """Every cluster of the lower triangle exactly once, for odd and even sizes and strip widths
+    that don't divide them. (A float sqrt decode used to repeat a tile at width 7, size 21.)"""
+    out = torch.zeros(1 << 19, 2, dtype=torch.int32, device="cuda")
+    mOut = from_dlpack(out)
+    fn = cute.compile(_launch_decode_triangle, mOut, Int32(8), Int32(8), Int32(36))
+    for width in (1, 2, 3, 7, 8, 64):
+        for size in (1, 2, 3, 7, 8, 9, 21, 22, 63, 64, 65, 333, 1000):
+            n = size * (size + 1) // 2
+            out.fill_(-1)
+            fn(mOut, Int32(size), Int32(width), Int32(n))
+            m, c = out[:n].long().unbind(1)
+            assert ((c >= 0) & (c <= m) & (m < size)).all(), (width, size)
+            assert (torch.bincount(m * (m + 1) // 2 + c, minlength=n) == 1).all(), (width, size)
