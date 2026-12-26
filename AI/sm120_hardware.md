@@ -16,6 +16,19 @@
 - Used for cross-CTA reduction in rmsnorm, softmax, cross_entropy
 - For fp32, tighter cluster thresholds are needed due to 99 KB SMEM limit
 
+### CLC (Cluster Launch Control)
+- `clusterlaunchcontrol.try_cancel` works on SM120, as on SM100. Running CTAs claim
+  pending ones from the grid, so no tile-count semaphore is needed.
+- `is_dynamic_persistent=True` selects CLC for persistent SM120 GEMMs; it is on in the
+  default config (128x128 pingpong)
+- Pingpong works with CLC: both warp groups read every response, so tiles are consumed
+  one at a time (`pingpong_sched_skip` is off)
+- The load warp doubles as the scheduler warp and paces itself, so SM120 doesn't need
+  SM100's CLC throttle barrier
+- CLC instructions need a compile target of sm_100 or later. With `QUACK_ARCH=120`
+  compiled for sm_90a (the H100 CI proxy), GEMM falls back to the static persistent
+  scheduler.
+
 ### Register count adjustment
 - `setmaxnreg.inc.sync` / `setmaxnreg.dec.sync` work
 - Used in GEMM to give MMA warps more registers and load warps fewer
@@ -54,10 +67,6 @@
 ### Stochastic Rounding
 - Hardware stochastic rounding is SM100-only
 - Tests skip on non-SM100
-
-### CLC (Cluster Launch Control)
-- SM100 persistent kernel scheduling via CLC is not available on SM120
-- SM120 uses the standard dynamic persistent tile scheduler
 
 ## SMEM Constraints
 
