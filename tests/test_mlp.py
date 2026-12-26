@@ -3,7 +3,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from quack.mlp import MLP
+from quack.mlp import MLP, mlp_func
 from quack.gemm_interface import act_to_pytorch_fn_map, gated_to_pytorch_fn_map
 
 
@@ -346,3 +346,128 @@ def test_mlp_concat_layout_fuse_grad_accum(dtype, activation, recompute):
     w2_atol = 1e-2 * w2_expected.abs().mean()
     assert (mlp.fc1.weight.grad - w1_expected).abs().max() < w1_atol
     assert (mlp.fc2.weight.grad - w2_expected).abs().max() < w2_atol
+
+
+@pytest.mark.parametrize("grad_ctx", [torch.no_grad, torch.inference_mode])
+@pytest.mark.parametrize("concat_layout", [False, True])
+@pytest.mark.parametrize("has_bias2", [False, True])
+@pytest.mark.parametrize("has_bias1", [False, True])
+@pytest.mark.parametrize("activation", ["relu", "swiglu"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16])
+def test_mlp_recompute_bias_no_grad(
+    dtype, activation, has_bias1, has_bias2, concat_layout, grad_ctx
+):
+    """MLP(recompute=True) under no_grad/inference_mode must preserve bias1 and bias2."""
+    if not has_bias1 and not has_bias2:
+        pytest.skip("covered by existing unbiased recompute tests")
+    gated = activation in gated_to_pytorch_fn_map
+    if concat_layout and not gated:
+        pytest.skip("concat_layout is only supported for gated MLP")
+    device = "cuda"
+    torch.random.manual_seed(0)
+    batch, dim, hidden = 128, 64, 128
+    mlp = MLP(
+        dim,
+        hidden,
+        dim,
+        bias1=has_bias1,
+        bias2=has_bias2,
+        activation=activation,
+        device=device,
+        dtype=dtype,
+        tuned=False,
+        recompute=False,
+        concat_layout=concat_layout,
+    )
+    x = torch.randn(batch, dim, device=device, dtype=dtype)
+    with grad_ctx():
+        mlp.recompute = False
+        ref = mlp(x)
+        mlp.recompute = True
+        out = mlp(x)
+    assert torch.equal(out, ref)
+
+
+def test_mlp_func_recompute_rejects_bias_with_grad_and_preserves_bias_no_grad(monkeypatch):
+    """Unit test verifying mlp_func recompute+bias dispatch without SM90+ GEMM hardware."""
+    import quack.linear as lin_mod
+
+    def pt_gemm(a, b, bias=None, **kw):
+        out = a @ b
+        if bias is not None:
+            out = out + bias.to(out.dtype)
+        return out
+
+    def pt_gemm_act(a, b, bias=None, activation="relu", store_preact=True, **kw):
+        pre = a @ b
+        if bias is not None:
+            pre = pre + bias.to(pre.dtype)
+        post = act_to_pytorch_fn_map[activation](pre)
+        return (pre if store_preact else None), post
+
+    def pt_gemm_gated(
+        a, b, bias=None, activation="swiglu", store_preact=True, concat_layout=None, **kw
+    ):
+        pre = a @ b
+        if bias is not None:
+            pre = pre + bias.to(pre.dtype)
+        g, u = pre.chunk(2, dim=-1) if concat_layout else (pre[..., ::2], pre[..., 1::2])
+        post = gated_to_pytorch_fn_map[activation](g, u)
+        return (pre if store_preact else None), post
+
+    for cls in (lin_mod._LinearActUntunedOps, lin_mod._LinearActOps):
+        monkeypatch.setattr(cls, "matmul_fwd_fn", staticmethod(pt_gemm_act))
+    for cls in (lin_mod._LinearGatedUntunedOps, lin_mod._LinearGatedOps):
+        monkeypatch.setattr(cls, "matmul_fwd_fn", staticmethod(pt_gemm_gated))
+    for cls in (lin_mod._LinearGatedConcatUntunedOps, lin_mod._LinearGatedConcatOps):
+        monkeypatch.setattr(
+            cls,
+            "matmul_fwd_fn",
+            staticmethod(lambda *a, **kw: pt_gemm_gated(*a, concat_layout=("B",), **kw)),
+        )
+    for cls in (
+        lin_mod._DActLinearUntunedOps,
+        lin_mod._DActLinearOps,
+        lin_mod._DGatedLinearUntunedOps,
+        lin_mod._DGatedLinearOps,
+    ):
+        monkeypatch.setattr(cls, "matmul_fwd_fn", staticmethod(pt_gemm))
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.manual_seed(0)
+    for activation, concat_layout in [("relu", False), ("swiglu", False), ("swiglu", True)]:
+        for b1, b2 in [(True, False), (False, True), (True, True)]:
+            mlp = MLP(
+                64,
+                128,
+                64,
+                bias1=b1,
+                bias2=b2,
+                activation=activation,
+                device=device,
+                dtype=torch.bfloat16,
+                tuned=False,
+                concat_layout=concat_layout,
+            )
+            x = torch.randn(128, 64, device=device, dtype=torch.bfloat16)
+            for ctx_fn in (torch.no_grad, torch.inference_mode):
+                with ctx_fn():
+                    mlp.recompute = False
+                    ref = mlp(x)
+                    mlp.recompute = True
+                    out = mlp(x)
+                assert torch.equal(out, ref)
+
+            x_grad = x.detach().clone().requires_grad_(True)
+            with pytest.raises(AssertionError, match="recompute does not support bias"):
+                mlp_func(
+                    x_grad,
+                    mlp.fc1.weight,
+                    mlp.fc2.weight,
+                    activation=activation,
+                    bias1=mlp.fc1.bias,
+                    bias2=mlp.fc2.bias,
+                    tuned=False,
+                    recompute=True,
+                    concat_layout=concat_layout,
+                )
