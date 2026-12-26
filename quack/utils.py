@@ -6,9 +6,11 @@ from typing import Optional, Tuple
 import cutlass
 import cutlass.cute as cute
 
-from cutlass import Float32, Int32, const_expr
+from cutlass import Boolean, Float32, Int32, const_expr
+from cutlass._mlir import ir
+from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.base_dsl.typing import Vector
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 
 @dsl_user_op
@@ -125,16 +127,58 @@ def i64_to_f32x2(c: cutlass.Int64, *, loc=None, ip=None) -> Tuple[Float32, Float
     return res0, res1
 
 
+@dsl_user_op
+def add_if(pred: Boolean, a: Int32, b: Int32, *, loc=None, ip=None) -> Int32:
+    """a + b if pred else a, as one predicated instruction: ``@P0 IADD a, a, b``.
+
+    Inline PTX because LLVM turns ``if pred: a += b`` and the like into SEL + IADD.
+    """
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(a).ir_value(loc=loc, ip=ip), Int32(b).ir_value(loc=loc, ip=ip), pred.ir_value()],
+            "@$3 add.s32 $0, $0, $2;",
+            "=r,0,r,b",  # the output shares a's register
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def shuffle_up(val: Int32, offset: int, *, loc=None, ip=None) -> Tuple[Int32, Boolean]:
+    """(val from ``offset`` lanes below, whether there is such a lane). The lowest ``offset`` lanes
+    get their own val back. SHFL sets the predicate for free; cute.arch.shuffle_sync_up drops it."""
+    res = nvvm.shfl_sync(
+        Int32(-1).ir_value(loc=loc, ip=ip),
+        val.ir_value(loc=loc, ip=ip),
+        Int32(offset).ir_value(loc=loc, ip=ip),
+        Int32(0).ir_value(loc=loc, ip=ip),  # mask_and_clamp must be 0: don't wrap or segment
+        nvvm.ShflKind.up,
+        return_value_and_is_valid=True,
+        results=[ir.Type.parse("!llvm.struct<(i32, i1)>")],
+        loc=loc,
+        ip=ip,
+    )
+    shuffled = Int32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip))
+    in_range = Boolean(llvm.extractvalue(T.bool(), res, [1], loc=loc, ip=ip))
+    return shuffled, in_range
+
+
 @cute.jit
-def warp_prefix_sum(val: Int32, lane: Optional[Int32] = None) -> Int32:
-    if const_expr(lane is None):
-        lane = cute.arch.lane_idx()
+def warp_prefix_sum(val: Int32) -> Int32:
+    """Inclusive prefix sum over the lanes of a full warp, by recursive doubling.
+
+    Before step i, a lane holds the sum of the 2^i lanes ending at itself (fewer near lane 0). The
+    lane 2^i below holds the sum of the 2^i lanes before those, so adding it doubles the window.
+    Without a lane 2^i below, the sum is complete, and the shuffle returned it unchanged.
+    """
     for i in cutlass.range_constexpr(int(math.log2(cute.arch.WARP_SIZE))):
-        offset = 1 << i
-        # Very important that we set mask_and_clamp to 0
-        partial_sum = cute.arch.shuffle_sync_up(val, offset=offset, mask_and_clamp=0)
-        if lane >= offset:
-            val += partial_sum
+        shuffled, in_range = shuffle_up(val, 1 << i)
+        val = add_if(in_range, shuffled, val)
     return val
 
 

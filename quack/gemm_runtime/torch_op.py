@@ -1055,8 +1055,8 @@ def _gemm_epi_n_resolve(k):
     if varlen:
         if (A.ndim, B.ndim, cu.ndim) != (2, 3, 1) or cu.dtype != torch.int32:
             return BODY
-        if cu.size(0) != B.size(0) + 1:
-            return BODY  # B is indexed by sequence: the body rejects a wrong count
+        if cu.size(0) != B.size(0) + 1 or not cu.fits(1, 0):
+            return BODY  # the body rejects a wrong count (B is indexed by sequence) or stride
         if lds[id(A)] != -1 or (D is not None and lds[id(D)] != -1):
             return BODY
     elif A.ndim not in (2, 3) or B.ndim != A.ndim or (batched and A.size(0) != B.size(0)):

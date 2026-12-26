@@ -318,11 +318,12 @@ def make_varlen_args(cu_seqlens_m, cu_seqlens_k, A_idx):
 def make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len):
     if not varlen_m and not varlen_k:
         return None
-    # Sequence offsets are scalar-indexed; the gather kernel reinterprets A_idx as dense.
+    # Sequence offsets are contiguous, at any 4-byte offset: a dynamic stride would cost a
+    # 64-bit multiply per access. The gather kernel reinterprets A_idx as dense.
     num_seqlens = cute.sym_int()
     return VarlenArguments(
-        mCuSeqlensM=fake_tensor(Int32, (num_seqlens,), leading_dim=None) if varlen_m else None,
-        mCuSeqlensK=fake_tensor(Int32, (num_seqlens,), leading_dim=None) if varlen_k else None,
+        mCuSeqlensM=fake_tensor(Int32, (num_seqlens,), leading_dim=0) if varlen_m else None,
+        mCuSeqlensK=fake_tensor(Int32, (num_seqlens,), leading_dim=0) if varlen_k else None,
         mAIdx=(
             fake_tensor(Int32, (aidx_len,), leading_dim=0, divisibility=4) if gather_A else None
         ),

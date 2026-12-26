@@ -307,8 +307,8 @@ def _gemm_wide_cases(M=192, N=512, K=384, L=3):
     bias3 = _g(L, N + 2)[:, 2:]
     sa = (torch.rand(1, 2 * M, device="cuda") + 0.5)[:, 1::2]
     sb = (torch.rand(1, 1, device="cuda") + 0.5).expand(1, N)
-    cu = torch.tensor([0, 50, 96, M], device="cuda", dtype=torch.int32)
-    cu = torch.stack((torch.zeros_like(cu), cu), dim=1)[:, 1]
+    # Contiguous, but only 4-byte aligned.
+    cu = torch.tensor([-1, 0, 50, 96, M], device="cuda", dtype=torch.int32)[1:]
     cfg = default_config(A.device)
     cap = get_device_capacity(A.device)[0]  # quack's arch (QUACK_ARCH-aware), not the GPU's
     swap = GemmConfig(

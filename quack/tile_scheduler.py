@@ -446,8 +446,9 @@ class TileScheduler:
         num_tiles_executed: Int32,
         current_batch_idx: Int32,
         num_work_idx_before_cur_batch: Int32,
-        cur_batch_end: Int32,
+        cur_batch_num_clusters: Int32,
         cur_num_clusters_m: Int32,
+        cur_group_inv: Uint32,
         phantom_retire: Int32,
         sched_smem: Optional[cute.Tensor],
         scheduler_pipeline: Optional[cutlass.pipeline.PipelineAsync],
@@ -462,12 +463,13 @@ class TileScheduler:
         self.num_tiles_executed = num_tiles_executed
         self._current_batch_idx = current_batch_idx
         self._num_work_idx_before_cur_batch = num_work_idx_before_cur_batch
-        # Varlen fast-path cache: work-idx end (exclusive) and M-cluster count of the
-        # batch resolved by the previous delinearize. A steal landing inside
-        # [_num_work_idx_before_cur_batch, _cur_batch_end) skips the warp-cooperative
-        # cu_seqlens window scan entirely. Unused (constant 0) for dense schedulers.
-        self._cur_batch_end = cur_batch_end
+        # Varlen fast-path cache for the batch resolved by the previous delinearize: its cluster
+        # count, M-cluster count, and the reciprocal of its raster group size. A steal landing
+        # in the same batch skips the warp-cooperative cu_seqlens window scan and the division
+        # entirely. Unused (constant 0) for dense schedulers.
+        self._cur_batch_num_clusters = cur_batch_num_clusters
         self._cur_num_clusters_m = cur_num_clusters_m
+        self._cur_group_inv = cur_group_inv
         self._phantom_retire = phantom_retire
         self._sched_smem = sched_smem
         self._scheduler_pipeline = scheduler_pipeline
@@ -550,8 +552,9 @@ class TileScheduler:
             Int32(0),  # num_tiles_executed
             Int32(0),  # current_batch_idx
             Int32(0),  # num_work_idx_before_cur_batch
-            Int32(0),  # cur_batch_end (empty window: first delinearize takes the scan)
+            Int32(0),  # cur_batch_num_clusters (empty window: first delinearize scans)
             Int32(0),  # cur_num_clusters_m
+            Uint32(0),  # cur_group_inv
             Int32(0),  # phantom_retire (set on a decoded-phantom steal)
             sched_smem,
             scheduler_pipeline,
@@ -1166,8 +1169,9 @@ class TileScheduler:
             self.num_tiles_executed,
             self._current_batch_idx,
             self._num_work_idx_before_cur_batch,
-            self._cur_batch_end,
+            self._cur_batch_num_clusters,
             self._cur_num_clusters_m,
+            self._cur_group_inv,
             self._phantom_retire,
             self._sched_smem,
             self._scheduler_pipeline,
@@ -1188,8 +1192,9 @@ class TileScheduler:
                 self.num_tiles_executed,
                 self._current_batch_idx,
                 self._num_work_idx_before_cur_batch,
-                self._cur_batch_end,
+                self._cur_batch_num_clusters,
                 self._cur_num_clusters_m,
+                self._cur_group_inv,
                 self._phantom_retire,
                 self._sched_smem,
                 self._scheduler_pipeline,
@@ -1419,6 +1424,7 @@ class VarlenMTileScheduler(TileScheduler):
         group_size: Int32
         group_size_fdd: Optional[FastDivmod]
         group_size_tail_fdd: Optional[FastDivmod]
+        num_groups_regular: Optional[Int32]  # None if the fast dimension is M (per batch)
         num_clusters_in_group_fdd: FastDivmod
         tile_shape_mn: cutlass.Constexpr[cute.Shape]
         tile_count_semaphore: Optional[cute.Pointer]
@@ -1475,6 +1481,7 @@ class VarlenMTileScheduler(TileScheduler):
                 FastDivmod(group_size_tail if group_size_tail > 0 else 1)
                 if group_size_tail is not None
                 else None,
+                ncluster_fast // group_size if ncluster_fast is not None else None,
                 FastDivmod(num_clusters_in_group) if num_clusters_in_group is not None else None,
                 args.tile_shape_mn,
                 args.tile_count_semaphore
@@ -1549,46 +1556,45 @@ class VarlenMTileScheduler(TileScheduler):
 
     @cute.jit
     def _swizzle_cta(
-        self, cluster_id_in_problem: Int32, num_clusters_m: Int32, *, loc=None, ip=None
+        self,
+        cluster_id_in_problem: Int32,
+        num_clusters_m: Int32,
+        group_inv: Uint32,
+        *,
+        loc=None,
+        ip=None,
     ) -> Tuple[Int32, Int32]:
+        """CTA swizzle to promote L2 data reuse. AlongN (the default) is straight-line."""
         params = self.params
-        # CTA Swizzle to promote L2 data reuse
-        if const_expr(params.num_clusters_in_group_fdd is not None):
-            group_id, id_in_group = divmod(cluster_id_in_problem, params.num_clusters_in_group_fdd)
-            num_clusters_in_group = params.num_clusters_in_group_fdd.divisor
-        else:
-            assert params.raster_order == RasterOrder.AlongN
+        if const_expr(params.raster_order == RasterOrder.AlongN):
+            # The divisor depends on the batch, so the scan caches its reciprocal
+            # inv = floor((2^32 - 1) / d). mulhi(n, inv) is q or q - 1 for any n < 2^32.
             num_clusters_in_group = params.group_size * num_clusters_m
-            group_id = cluster_id_in_problem // num_clusters_in_group
+            group_id = Int32(cute.arch.mul_hi(Uint32(cluster_id_in_problem), group_inv))
             id_in_group = cluster_id_in_problem - group_id * num_clusters_in_group
-        cid_fast_in_group, cid_slow = Int32(0), Int32(0)
-        if const_expr(params.group_size_fdd is not None and params.group_size_tail_fdd is not None):
-            num_clusters = num_clusters_m * params.problem_shape_ncluster_mnl[1]
-            width_fdd = FastDivmod.select(
-                (group_id + 1) * num_clusters_in_group <= num_clusters,
+            low = id_in_group >= num_clusters_in_group
+            group_id = utils.add_if(low, group_id, 1)
+            id_in_group = utils.add_if(low, id_in_group, -num_clusters_in_group)
+            width_fdd = FastDivmod.select(  # the last group may be narrower
+                group_id < params.num_groups_regular,
                 params.group_size_fdd,
                 params.group_size_tail_fdd,
             )
             cid_slow, cid_fast_in_group = divmod(id_in_group, width_fdd)
+            ncluster_slow = num_clusters_m
         else:
-            assert params.raster_order == RasterOrder.AlongM
-            group_size_actual = cutlass.min(
-                params.group_size, num_clusters_m - group_id * params.group_size
-            )
-            cid_slow = id_in_group // group_size_actual
-            cid_fast_in_group = id_in_group - cid_slow * group_size_actual
-        if (group_id & 1) == 1:  # serpentine order
-            ncluster_slow = (
-                params.problem_shape_ncluster_mnl[1]
-                if params.raster_order == RasterOrder.AlongM
-                else num_clusters_m
-            )
-            cid_slow = ncluster_slow - 1 - cid_slow
+            group_id, id_in_group = divmod(cluster_id_in_problem, params.num_clusters_in_group_fdd)
+            width = cutlass.min(params.group_size, num_clusters_m - group_id * params.group_size)
+            cid_slow = Int32(Uint32(id_in_group) // Uint32(width))
+            cid_fast_in_group = id_in_group - cid_slow * width
+            ncluster_slow = params.problem_shape_ncluster_mnl[1]
+        cid_slow = cutlass.select_(  # serpentine order
+            (group_id & 1) == 1, ncluster_slow - 1 - cid_slow, cid_slow
+        )
         cid_fast = group_id * params.group_size + cid_fast_in_group
-        cid_m, cid_n = cid_fast, cid_slow
-        if params.raster_order == RasterOrder.AlongN:
-            cid_m, cid_n = cid_slow, cid_fast
-        return cid_m, cid_n
+        if const_expr(params.raster_order == RasterOrder.AlongN):
+            return cid_slow, cid_fast
+        return cid_fast, cid_slow
 
     @cute.jit
     def _get_num_m_blocks(
@@ -1596,24 +1602,18 @@ class VarlenMTileScheduler(TileScheduler):
     ) -> Int32:
         num_batch = self.params.problem_shape_ncluster_mnl[2]
         if const_expr(self.params.batch_idx_permute is None):
-            batch_idx = lane + bidb_start
-            cur_cu_seqlen = Int32(0)
-            if batch_idx <= num_batch:
-                cur_cu_seqlen = self.params.cu_seqlens_m[batch_idx]
-            next_cu_seqlen = cute.arch.shuffle_sync_down(cur_cu_seqlen, offset=1)
-            seqlen = next_cu_seqlen - cur_cu_seqlen
-            return (
-                cute.ceil_div(seqlen, block_size)
-                if batch_idx < num_batch and lane < cute.arch.WARP_SIZE - 1
-                else Int32(0)
-            )
+            # Lanes past the end clamp to the last offset, and the last lane shuffles from
+            # itself, so both see seqlen == 0 without any predicate.
+            batch_idx = cutlass.min(lane + bidb_start, num_batch)
+            cur_cu_seqlen = self.params.cu_seqlens_m[batch_idx]
+            seqlen = cute.arch.shuffle_sync_down(cur_cu_seqlen, offset=1) - cur_cu_seqlen
         else:
             step_idx = lane + bidb_start
             seqlen = Int32(0)
             if step_idx < num_batch:
                 b = self.params.batch_idx_permute[step_idx]
                 seqlen = self.params.cu_seqlens_m[b + 1] - self.params.cu_seqlens_m[b]
-            return cute.ceil_div(seqlen, block_size) if step_idx < num_batch else Int32(0)
+        return Int32((Uint32(seqlen) + (block_size - 1)) // block_size)  # unsigned: a shift
 
     @cute.jit
     def _delinearize_work_idx(
@@ -1634,21 +1634,17 @@ class VarlenMTileScheduler(TileScheduler):
         num_batch = self.params.problem_shape_ncluster_mnl[2]
         block_size = params.tile_shape_mn[0] * params.cluster_shape_mnk[0]
         batch_idx = self._current_batch_idx
-        if const_expr(params.num_split_k == 1):
-            next_tile_idx = work_idx
-            split_idx = None
-        else:
-            # Split index is fastest-varying so sibling splits of an output tile are adjacent.
-            next_tile_idx = work_idx // params.num_split_k
-            split_idx = work_idx - next_tile_idx * params.num_split_k
-
+        # The split varies fastest, so sibling splits of an output tile are adjacent.
+        next_tile_idx, split_idx = self._unpack_split(work_idx)
         problems_end_tile = self._num_work_idx_before_cur_batch
         # Pre-init: assigned under a dynamic `if` below, but read outside it (DSL
         # scoping requires the outer definition).
         num_work_idx_before_cur_batch = self._num_work_idx_before_cur_batch
-        cur_batch_end = self._cur_batch_end
+        cur_batch_num_clusters = self._cur_batch_num_clusters
         num_clusters_m = self._cur_num_clusters_m
+        group_inv = self._cur_group_inv
         num_clusters_cumulative, clusters_in_problems = Int32(0), Int32(0)
+        num_clusters_before = Int32(0)
         is_valid = True if const_expr(is_valid_ is None) else is_valid_
         # Fast path: the work index lands in the batch resolved by the previous call
         # (cached window), so skip the warp-cooperative cu_seqlens window scan below.
@@ -1665,8 +1661,9 @@ class VarlenMTileScheduler(TileScheduler):
         # e2e on mainloop-bound varlen shapes. With the cache, a steal within the
         # current batch decodes as cheaply as the dense scheduler; the scan only
         # runs when the batch actually changes.
-        need_scan = (next_tile_idx < num_work_idx_before_cur_batch) | (
-            next_tile_idx >= cur_batch_end
+        # One unsigned compare: an index before the batch wraps to a huge offset.
+        need_scan = Uint32(next_tile_idx - num_work_idx_before_cur_batch) >= Uint32(
+            cur_batch_num_clusters
         )
         if is_valid:
             if need_scan:
@@ -1680,7 +1677,8 @@ class VarlenMTileScheduler(TileScheduler):
                         lane_idx, bidb_start=batch_idx, block_size=block_size
                     )
                     num_clusters = num_clusters_m * params.problem_shape_ncluster_mnl[1]
-                    num_clusters_cumulative = utils.warp_prefix_sum(num_clusters, lane_idx)
+                    num_clusters_cumulative = utils.warp_prefix_sum(num_clusters)
+                    num_clusters_before = num_clusters_cumulative - num_clusters
                     # Total number of blocks for the next 31 problems, same for all lanes
                     clusters_in_problems = cute.arch.shuffle_sync(
                         num_clusters_cumulative, cute.arch.WARP_SIZE - 1
@@ -1728,19 +1726,13 @@ class VarlenMTileScheduler(TileScheduler):
                         )
                     )
                     batch_idx += batch_idx_in_problems
-                    num_clusters_prev_lane = (
-                        0
-                        if batch_idx_in_problems == 0
-                        else cute.arch.shuffle_sync(
-                            num_clusters_cumulative, batch_idx_in_problems - 1
-                        )
-                    )
                     num_clusters_m = cute.arch.shuffle_sync(num_clusters_m, batch_idx_in_problems)
-                    num_work_idx_before_cur_batch = problems_start_tile + num_clusters_prev_lane
-                    cur_batch_end = (
-                        num_work_idx_before_cur_batch
-                        + num_clusters_m * params.problem_shape_ncluster_mnl[1]
+                    num_work_idx_before_cur_batch = problems_start_tile + cute.arch.shuffle_sync(
+                        num_clusters_before, batch_idx_in_problems
                     )
+                    cur_batch_num_clusters = num_clusters_m * params.problem_shape_ncluster_mnl[1]
+                    if const_expr(params.raster_order == RasterOrder.AlongN):
+                        group_inv = Uint32(0xFFFFFFFF) // Uint32(params.group_size * num_clusters_m)
         else:
             batch_idx = Int32(num_batch)
 
@@ -1748,9 +1740,13 @@ class VarlenMTileScheduler(TileScheduler):
         if const_expr(params.persistence_mode == PersistenceMode.NONE):
             is_valid &= self.num_tiles_executed == 0
         cid_m, cid_n = Int32(0), Int32(0)
-        if is_valid:
+        # Nobody uses the coordinates of an invalid tile, so pure arithmetic needs no branch.
+        # AlongM divides by a batch-dependent width, undefined for an invalid index.
+        if is_valid or const_expr(params.raster_order == RasterOrder.AlongN):
             cluster_id_in_problem = next_tile_idx - num_work_idx_before_cur_batch
-            cid_m, cid_n = self._swizzle_cta(cluster_id_in_problem, num_clusters_m, loc=loc, ip=ip)
+            cid_m, cid_n = self._swizzle_cta(
+                cluster_id_in_problem, num_clusters_m, group_inv, loc=loc, ip=ip
+            )
         pid_m, pid_n = self._cluster_id_to_cta_id(
             cid_m, cid_n, rem_mn, block_zero_only=block_zero_only, loc=loc, ip=ip
         )
@@ -1760,6 +1756,7 @@ class VarlenMTileScheduler(TileScheduler):
         tile_coord_mnkl = (pid_m, pid_n, split_idx, out_batch_idx)
         self._current_batch_idx = batch_idx
         self._num_work_idx_before_cur_batch = num_work_idx_before_cur_batch
-        self._cur_batch_end = cur_batch_end
+        self._cur_batch_num_clusters = cur_batch_num_clusters
         self._cur_num_clusters_m = num_clusters_m
+        self._cur_group_inv = group_inv
         return WorkTileInfo(tile_coord_mnkl, is_valid)
