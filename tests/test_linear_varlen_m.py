@@ -1485,3 +1485,140 @@ def test_gemm_varlen_m_dynamic_semaphore_reuse():
         pt = gemm_ref(A_g, B_g.mT, cu_seqlens_m=cu_g)
         assert torch.isfinite(D_g).all()
         assert (D_g - ref).abs().max() < 2 * (pt - ref).abs().max() + 1e-4
+
+
+def _overhang_colvec_fn(acc):
+    return {"D": acc, "rowsum": acc}
+
+
+def _overhang_mfold_fn(acc):
+    return {"D": acc, "colsum": acc, "totalsum": acc}
+
+
+@pytest.mark.parametrize("cluster_m", [1, 2])
+def test_gemm_varlen_m_tma_a_overhang_and_mfold_zero_fill(cluster_m):
+    """Plain 2D TMA A on SM90 must not leak next-sequence NaNs into D/ColVecReduce,
+    while active M-fold sinks (RowVecReduce / ScalarReduce) must still zero-fill OOB A rows."""
+    from quack.epilogue.frontend import gemm_epilogue
+    from quack.epilogue.ops import ColVecReduce, RowVecReduce, ScalarReduce
+
+    device = "cuda"
+    cap = get_device_capacity(torch.device(device))[0]
+    if cluster_m > 1 and cap not in (9, 10, 11):
+        pytest.skip("cluster_m > 1 requires SM90/SM100/SM110")
+
+    torch.manual_seed(414)
+    # seq 0 has 100 rows (< 128 partial tile, and odd tile count = 1 so cluster_m=2 CTA 1 is
+    # entirely past seq 0's end and reads rows [128, 256) inside seq 1). Seq 1 is poisoned with NaNs.
+    seqlens = [100, 180, 64]
+    total_m, k, n = sum(seqlens), 256, 384
+    cu = torch.tensor([0, 100, 280, 344], device=device, dtype=torch.int32)
+    a = torch.randn((total_m, k), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    a[100:280] = float("nan")
+    b = torch.randn((len(seqlens), k, n), device=device, dtype=torch.bfloat16) / math.sqrt(k)
+    c = torch.randn((total_m, n), device=device, dtype=torch.bfloat16) * 0.25
+    tile_m = 256 if (cluster_m == 2 and cap in (10, 11)) else 128
+    cfg = GemmConfig(tile_m=tile_m, tile_n=192, cluster_m=cluster_m, pingpong=False)
+
+    # 1. No M-fold sink: gemm and gemm_add on seq 0 and seq 2 must stay finite and accurate
+    # even when seq 0's TMA A load box overhangs into seq 1's NaN rows.
+    out = gemm(a, b, cu_seqlens_m=cu, config=cfg, tuned=False)
+    out_add = gemm_add(a, b, c, cu_seqlens_m=cu, config=cfg, tuned=False)
+    ref0 = a[:100].float() @ b[0].float()
+    pt0 = (a[:100] @ b[0]).float()
+    ref2 = a[280:].float() @ b[2].float()
+    pt2 = (a[280:] @ b[2]).float()
+    assert torch.isfinite(out[:100]).all() and torch.isfinite(out[280:]).all()
+    assert (out[:100].float() - ref0).abs().max() < 2 * (pt0 - ref0).abs().max() + 1e-5
+    assert (out[280:].float() - ref2).abs().max() < 2 * (pt2 - ref2).abs().max() + 1e-5
+    ref0_add = ref0 + c[:100].float()
+    pt0_add = (a[:100] @ b[0] + c[:100]).float()
+    assert torch.isfinite(out_add[:100]).all() and torch.isfinite(out_add[280:]).all()
+    assert (out_add[:100].float() - ref0_add).abs().max() < 2 * (
+        pt0_add - ref0_add
+    ).abs().max() + 1e-5
+
+    # 2. ColVecReduce (folds_n=True, folds_m=False) also stays uncorrupted on seq 0 / seq 2.
+    colvec_mod = gemm_epilogue(reduces={"rowsum": ColVecReduce("rowsum")})(_overhang_colvec_fn)
+    d_col = torch.empty((total_m, n), device=device, dtype=torch.bfloat16)
+    rowsum_op = colvec_mod.sinks["rowsum"]
+    cta_m = tile_m // 2 if (cluster_m == 2 and cap in (10, 11)) else tile_m
+    rowsum_buf = torch.empty(
+        rowsum_op.sink_alloc_shape((total_m,), n, cta_m, 192),
+        device=device,
+        dtype=torch.float32,
+    )
+    colvec_mod(a, b, out={"D": d_col}, config=cfg, cu_seqlens_m=cu, rowsum=rowsum_buf)
+    rowsum = rowsum_op.host_finalize(rowsum_buf)
+    assert torch.isfinite(rowsum[:100]).all() and torch.isfinite(rowsum[280:]).all()
+    torch.testing.assert_close(rowsum[:100], ref0.sum(-1), atol=2e-2, rtol=1e-2)
+
+    # 3. Active M-fold sinks (RowVecReduce & ScalarReduce) must zero-fill OOB A rows so seq 0's
+    # reduction is not poisoned by seq 1's NaNs.
+    mfold_mod = gemm_epilogue(
+        reduces={
+            "colsum": RowVecReduce("colsum"),
+            "totalsum": ScalarReduce("totalsum"),
+        }
+    )(_overhang_mfold_fn)
+    d_mf = torch.empty((total_m, n), device=device, dtype=torch.bfloat16)
+    colsum_op = mfold_mod.sinks["colsum"]
+    totalsum_op = mfold_mod.sinks["totalsum"]
+    colsum_buf = torch.empty(
+        colsum_op.sink_alloc_shape((total_m,), n, cta_m, 192, num_seqs=len(seqlens)),
+        device=device,
+        dtype=torch.float32,
+    )
+    totalsum_buf = torch.empty(
+        totalsum_op.sink_alloc_shape((total_m,), n, cta_m, 192, num_seqs=len(seqlens)),
+        device=device,
+        dtype=torch.float32,
+    )
+    mfold_mod(
+        a,
+        b,
+        out={"D": d_mf},
+        config=cfg,
+        cu_seqlens_m=cu,
+        colsum=colsum_buf,
+        totalsum=totalsum_buf,
+    )
+    colsum = colsum_op.host_finalize_varlen(colsum_buf, cu, cta_m)
+    totalsum = totalsum_op.host_finalize_varlen(totalsum_buf, cu, cta_m)
+    assert torch.isfinite(colsum[0]).all() and torch.isfinite(colsum[2]).all()
+    assert torch.isfinite(totalsum[0]) and torch.isfinite(totalsum[2])
+    torch.testing.assert_close(colsum[0], ref0.sum(0), atol=5e-2, rtol=1e-2)
+    torch.testing.assert_close(colsum[2], ref2.sum(0), atol=5e-2, rtol=1e-2)
+    torch.testing.assert_close(totalsum[0], ref0.sum(), atol=1.0, rtol=1e-2)
+    torch.testing.assert_close(totalsum[2], ref2.sum(), atol=1.0, rtol=1e-2)
+
+
+def test_sm90_varlen_m_tma_a_zero_fill_predicate():
+    """Generated @gemm_epilogue kernels enable zero_fill on A iff an active folds_m op is passed;
+    hand-written epilogue classes without _epi_ops_complete=True retain zero_fill=True."""
+    from types import SimpleNamespace
+    from quack.epilogue.frontend import gemm_epilogue
+    from quack.epilogue.ops import ColVecReduce, RowVecReduce, ScalarReduce
+    from quack.gemm_kernel.tma import GemmTmaBase
+
+    colvec_mod = gemm_epilogue(reduces={"rowsum": ColVecReduce("rowsum")})(_overhang_colvec_fn)
+    mfold_mod = gemm_epilogue(
+        reduces={"colsum": RowVecReduce("colsum"), "totalsum": ScalarReduce("totalsum")}
+    )(_overhang_mfold_fn)
+
+    lin_inst = object.__new__(linear._kernel_class(90))
+    col_inst = object.__new__(colvec_mod._kernel_class(90))
+    mf_inst = object.__new__(mfold_mod._kernel_class(90))
+
+    assert not lin_inst._varlen_m_zero_fill_a(SimpleNamespace(c=None))
+    assert not lin_inst._varlen_m_zero_fill_a(SimpleNamespace(c=object()))
+    assert not col_inst._varlen_m_zero_fill_a(SimpleNamespace(rowsum=object()))
+    assert not mf_inst._varlen_m_zero_fill_a(SimpleNamespace(colsum=None, totalsum=None))
+    assert mf_inst._varlen_m_zero_fill_a(SimpleNamespace(colsum=object(), totalsum=None))
+    assert mf_inst._varlen_m_zero_fill_a(SimpleNamespace(colsum=None, totalsum=object()))
+
+    class HandWrittenGemm(GemmTmaBase):
+        _epi_ops = ()
+
+    hw_inst = object.__new__(HandWrittenGemm)
+    assert hw_inst._varlen_m_zero_fill_a(SimpleNamespace())
