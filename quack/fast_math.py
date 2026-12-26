@@ -48,6 +48,14 @@ class FastDivmod:
         # IMAD can't negate a multiplicand, so n - q * d would take an extra instruction.
         self.neg_divisor = -Int32(divisor)
 
+    @staticmethod
+    def select(cond, lhs: "FastDivmod", rhs: "FastDivmod") -> "FastDivmod":
+        """lhs if cond else rhs, as register selects: one divmod instead of one per branch."""
+        out = object.__new__(FastDivmod)
+        for name in FastDivmod._FIELDS:
+            setattr(out, name, cutlass.select_(cond, getattr(lhs, name), getattr(rhs, name)))
+        return out
+
     def __rdivmod__(self, dividend: Integer):
         # 32x32 -> 64 widening multiply + funnel shift: one instruction each, no 64-bit arithmetic.
         # Not mul_hi: that fixes the shift at >= 32, and d == 1 needs 31.

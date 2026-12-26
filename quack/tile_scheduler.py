@@ -60,7 +60,8 @@ def _clc_response(
     when is_canceled is false. Stock cute.arch.clc_response executes it unconditionally,
     and LLVM speculates separate nvvm.clusterlaunchcontrol.query_cancel intrinsics out
     of an scf.if guard; predicating inside one inline PTX block keeps get_first_ctaid
-    strictly behind @p while emitting a single .v4 query.
+    strictly behind @p while emitting a single .v4 query. The coordinates are garbage
+    when the returned flag is 0; callers may compute on them but must not use the result.
     """
     with ip if ip is not None else nullcontext():
         clc_ptr_i64 = cute.recast_ptr(result_addr, dtype=Int64, loc=loc)
@@ -78,9 +79,6 @@ def _clc_response(
             "mov.b128 handle, {$4, $5};\n\t"
             "clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 p, handle;\n\t"
             "selp.u32 $3, 1, 0, p;\n\t"
-            "mov.b32 $0, 0;\n\t"
-            "mov.b32 $1, 0;\n\t"
-            "mov.b32 $2, 0;\n\t"
             "@p clusterlaunchcontrol.query_cancel.get_first_ctaid.v4.b32.b128 "
             "{$0, $1, $2, unused}, handle;\n\t"
             "}",
@@ -139,7 +137,22 @@ def cluster_idx_from_block_idx(
 def cluster_tile_offset(
     block_mn: cute.Coord, cluster_shape_mnk: cutlass.Constexpr[cute.Shape], *, loc=None, ip=None
 ) -> Tuple[Int32, Int32]:
-    """Offset of an initial or stolen CTA inside the *preferred* cluster footprint."""
+    """Offset of the CTA at grid position block_mn inside its preferred block.
+
+    A preferred block is a cluster_shape_mnk-sized piece of the CTA grid. One preferred cluster
+    runs it, or several fallback clusters do, each a part. Work ids (block_idx // shape) and
+    tile offsets (block_idx % shape) follow from the grid position and the preferred shape
+    alone, never from the shape that launched. This relies on:
+
+    - The grid is a multiple of the preferred shape, and the fallback shape divides the
+      preferred one along *each* axis. Clusters start at multiples of their own shape, so no
+      cluster straddles two preferred blocks.
+    - A CTA's grid position is its cluster's first CTA plus its rank in the cluster. A cluster
+      stolen through CLC has the thief's shape, so a thief adds its own rank to the first CTA
+      it was granted. If the thief is a fallback cluster, that CTA can be inside a preferred
+      block instead of at its start.
+    - Every grid position is either launched or stolen, exactly once.
+    """
     return tuple(Int32(Uint32(b) % s) for b, s in zip(block_mn, cluster_shape_mnk[:2]))
 
 
@@ -339,6 +352,7 @@ class TileScheduler:
         group_size_fdd: FastDivmod
         group_size_tail_fdd: FastDivmod
         num_clusters_in_group_fdd: FastDivmod
+        ncluster_slow_minus_1: Int32  # serpentine reflection, per shard under AllGather
         tile_count_semaphore: Optional[cute.Pointer]
         batch_idx_permute: Optional[cute.Tensor]
         cluster_shape_mnk: cutlass.Constexpr[cute.Shape]
@@ -415,6 +429,7 @@ class TileScheduler:
                 # Don't divide by 0
                 FastDivmod(group_size_tail if group_size_tail > 0 else 1),
                 FastDivmod(num_clusters_in_group),
+                ncluster_slow - 1,
                 args.tile_count_semaphore
                 if const_expr(args.persistence_mode == PersistenceMode.DYNAMIC)
                 else None,
@@ -585,32 +600,53 @@ class TileScheduler:
     def _swizzle_cta(
         self, cluster_id_in_problem: Int32, *, loc=None, ip=None
     ) -> Tuple[Int32, Int32]:
-        # CTA Swizzle to promote L2 data reuse
+        # CTA Swizzle to promote L2 data reuse. Straight-line: this runs per tile in every
+        # consumer warp, also on the garbage work index of an invalid CLC response.
         params = self.params
         group_id, id_in_group = divmod(cluster_id_in_problem, params.num_clusters_in_group_fdd)
-        cid_fast_in_group, cid_slow = Int32(0), Int32(0)
-        if group_id < params.num_groups_regular:
-            cid_slow, cid_fast_in_group = divmod(id_in_group, params.group_size_fdd)
-        else:  # tail part
-            cid_slow, cid_fast_in_group = divmod(id_in_group, params.group_size_tail_fdd)
-        if (group_id & 1) == 1:  # serpentine order
-            ncluster_slow = (
-                params.problem_shape_ncluster_mnl[1]
-                if params.raster_order == RasterOrder.AlongM
-                else (
-                    params.problem_shape_ncluster_mnl[0]
-                    if const_expr(params.ag is None)
-                    # AllGather: the swizzle runs inside one shard, so the
-                    # serpentine reflects over the shard's M extent.
-                    else params.ag.nclusters_m_per_shard
-                )
-            )
-            cid_slow = ncluster_slow - 1 - cid_slow
+        width_fdd = FastDivmod.select(  # the last group may be narrower
+            group_id < params.num_groups_regular, params.group_size_fdd, params.group_size_tail_fdd
+        )
+        cid_slow, cid_fast_in_group = divmod(id_in_group, width_fdd)
+        cid_slow = cutlass.select_(  # serpentine order
+            (group_id & 1) == 1, params.ncluster_slow_minus_1 - cid_slow, cid_slow
+        )
         cid_fast = group_id * params.group_size_fdd.divisor + cid_fast_in_group
-        cid_m, cid_n = cid_fast, cid_slow
-        if params.raster_order == RasterOrder.AlongN:
-            cid_m, cid_n = cid_slow, cid_fast
+        along_m = params.raster_order == RasterOrder.AlongM
+        cid_m = cutlass.select_(along_m, cid_fast, cid_slow)
+        cid_n = cutlass.select_(along_m, cid_slow, cid_fast)
         return cid_m, cid_n
+
+    @cute.jit
+    def _cluster_id_to_cluster_coord(
+        self, cluster_id_in_problem: Int32, *, loc=None, ip=None
+    ) -> Tuple[Int32, Int32]:
+        """Swizzled (m, n) cluster coordinate of a linear cluster id.
+
+        AllGather decodes shard-major: the id splits into (shard, id-in-shard) and the swizzle
+        runs on the shard's sub-problem. The shard is ring-rotated, so shard 0 of the *schedule*
+        is the local one (already resident), and shard j arrives from peer
+        (rank + j) % num_shards while shards < j compute.
+
+        NOTE(ag L2 traversal, tried July 2026): the shard-major decode costs ~13-20us at TP4
+        16384x4096 vs the plain raster (-3.6pp L2 hit) because every shard re-sweeps all of N
+        (B re-read once per shard, +192MB DRAM/iter — intrinsic to arrival-ordered
+        consumption). Fixes tried and REJECTED by measurement: cross-shard serpentine parity
+        continuation (no effect), max_swizzle_size retuning (8 already optimal), B evict_last
+        TMA cache hints (-3.5%, see GemmSm100 load-warp note), and TMA prefetch of B was ruled
+        out by NCU PM-sampling: the long-scoreboard stall timeline is FLAT through the mainloop
+        with no bursts at shard/panel transitions (829 samples @0.7us), i.e. the misses are
+        uniformly spread and already pipeline-hidden — prefetch has nothing to smooth. This
+        cost is fundamental to consuming shards in arrival order; spend effort elsewhere.
+        """
+        ag = self.params.ag
+        if const_expr(ag is None):
+            return self._swizzle_cta(cluster_id_in_problem, loc=loc, ip=ip)
+        shard, cluster_id_in_shard = divmod(cluster_id_in_problem, ag.clusters_per_shard_fdd)
+        shard = shard + ag.first_shard
+        shard = cutlass.select_(shard >= ag.num_shards, shard - ag.num_shards, shard)
+        cid_m, cid_n = self._swizzle_cta(cluster_id_in_shard, loc=loc, ip=ip)
+        return cid_m + shard * ag.nclusters_m_per_shard, cid_n
 
     @cute.jit
     def _cluster_id_to_cta_id(
@@ -626,15 +662,28 @@ class TileScheduler:
         if const_expr(
             block_zero_only or cute.size(self.params.cluster_shape_mnk, loc=loc, ip=ip) == 1
         ):
-            bidx_in_cluster = (Int32(0), Int32(0))
+            offset_mn = (Int32(0), Int32(0))
         elif const_expr(rem_mn is not None):
-            bidx_in_cluster = rem_mn
+            offset_mn = rem_mn
         else:
-            # Get the pid from cluster id
-            bidx_in_cluster = cute.arch.block_in_cluster_idx()
-        pid_m = cid_m * self.params.cluster_shape_mnk[0] + bidx_in_cluster[0]
-        pid_n = cid_n * self.params.cluster_shape_mnk[1] + bidx_in_cluster[1]
+            # This CTA's offset in its preferred block, not its cluster rank, which differs in a
+            # fallback cluster. Also cheaper: cute.arch.block_in_cluster_idx() divides by
+            # runtime dims.
+            offset_mn = cluster_tile_offset(
+                cute.arch.block_idx()[:2], self.params.cluster_shape_mnk, loc=loc, ip=ip
+            )
+        pid_m = cid_m * self.params.cluster_shape_mnk[0] + offset_mn[0]
+        pid_n = cid_n * self.params.cluster_shape_mnk[1] + offset_mn[1]
         return pid_m, pid_n
+
+    @cute.jit
+    def _unpack_split(self, packed: Int32) -> Tuple[Int32, Optional[Int32]]:
+        """packed = i * num_split_k + split -> (i, split), or (packed, None) without split-K."""
+        num_split_k = self.params.num_split_k
+        if const_expr(num_split_k == 1):
+            return packed, None
+        i = Int32(Uint32(packed) // num_split_k)
+        return i, packed - i * num_split_k
 
     @cute.jit
     def _delinearize_work_idx(
@@ -650,88 +699,41 @@ class TileScheduler:
         ip=None,
     ) -> WorkTileInfo:
         params = self.params
+        num_clusters_per_problem = params.num_clusters_per_problem_fdd.divisor
         if const_expr(is_valid is None):
             if const_expr(params.persistence_mode == PersistenceMode.NONE):
                 is_valid = self.num_tiles_executed == 0
             elif const_expr(params.persistence_mode == PersistenceMode.CLC):
-                is_valid = work_idx < cute.size(params.problem_shape_ncluster_mnl[:2])
+                is_valid = work_idx < num_clusters_per_problem
             else:
-                is_valid = (
-                    work_idx < cute.size(params.problem_shape_ncluster_mnl) * params.num_split_k
-                )
-        pid_m, pid_n, batch_idx = Int32(0), Int32(0), Int32(0)
-        split_idx = Int32(0) if const_expr(params.num_split_k != 1) else None
-        if is_valid:
-            if const_expr(params.persistence_mode in [PersistenceMode.NONE, PersistenceMode.CLC]):
-                cluster_id_in_problem = work_idx
-                bidz_ = (
-                    bidz
-                    if const_expr(bidz is not None)
-                    else cluster_idx_from_block_idx(params.cluster_shape_mnk, loc=loc, ip=ip)[2]
-                )
-            else:
-                if const_expr(params.num_split_k == 1):
-                    bidz_, cluster_id_in_problem = divmod(
-                        work_idx, params.num_clusters_per_problem_fdd
-                    )
-                else:
-                    # Split index is the fastest-varying component of the linear work id, so all
-                    # splits of one output tile are temporally adjacent (L2 + semaphore wait).
-                    work_idx_tile = work_idx // params.num_split_k
-                    split_idx = work_idx - work_idx_tile * params.num_split_k
-                    l_idx, cluster_id_in_problem = divmod(
-                        work_idx_tile, params.num_clusters_per_problem_fdd
-                    )
-                    # bidz_ carries the combined (l, split) index, like grid z in NONE/CLC modes.
-                    bidz_ = l_idx * params.num_split_k + split_idx
-            # AllGather: shard-major decode. The linear id splits into
-            # (shard, id-in-shard); the shard is ring-rotated so shard 0 of the
-            # *schedule* is the local shard (already resident), shard j arrives
-            # from peer (rank + j) % num_shards while shards < j compute. The
-            # swizzle below then runs on the shard's sub-problem.
-            # NOTE(ag L2 traversal, tried July 2026): the shard-major decode
-            # costs ~13-20us at TP4 16384x4096 vs the plain raster (-3.6pp L2
-            # hit) because every shard re-sweeps all of N (B re-read once per
-            # shard, +192MB DRAM/iter — intrinsic to arrival-ordered
-            # consumption). Fixes tried and REJECTED by measurement:
-            # cross-shard serpentine parity continuation (no effect),
-            # max_swizzle_size retuning (8 already optimal), B evict_last TMA
-            # cache hints (-3.5%, see GemmSm100 load-warp note), and TMA
-            # prefetch of B was ruled out by NCU PM-sampling: the
-            # long-scoreboard stall timeline is FLAT through the mainloop with
-            # no bursts at shard/panel transitions (829 samples @0.7us), i.e.
-            # the misses are uniformly spread and already pipeline-hidden —
-            # prefetch has nothing to smooth. This cost is fundamental to
-            # consuming shards in arrival order; spend effort elsewhere.
-            ag_shard = Int32(0)
-            if const_expr(params.ag is not None):
-                ag_shard, cluster_id_in_problem = divmod(
-                    cluster_id_in_problem, params.ag.clusters_per_shard_fdd
-                )
-                ag_shard = ag_shard + params.ag.first_shard
-                if ag_shard >= params.ag.num_shards:
-                    ag_shard = ag_shard - params.ag.num_shards
-            cid_m, cid_n = self._swizzle_cta(cluster_id_in_problem, loc=loc, ip=ip)
-            if const_expr(params.ag is not None):
-                cid_m = cid_m + ag_shard * params.ag.nclusters_m_per_shard
-            pid_m, pid_n = self._cluster_id_to_cta_id(
-                cid_m, cid_n, rem_mn, block_zero_only=block_zero_only, loc=loc, ip=ip
+                num_batch = params.problem_shape_ncluster_mnl[2]
+                is_valid = work_idx < num_clusters_per_problem * num_batch * params.num_split_k
+        # Decode invalid work indices too: nobody uses the coordinates of an invalid tile, so
+        # arithmetic needs no branch.
+        # The batch l and the split arrive packed as l * num_split_k + split in the grid's z
+        # (NONE/CLC), or with the cluster id in one linear counter (STATIC/DYNAMIC). There the
+        # split varies fastest, so the splits of a tile are adjacent in time (L2 reuse, short
+        # semaphore waits).
+        batch_in_grid_z = params.persistence_mode in [PersistenceMode.NONE, PersistenceMode.CLC]
+        packed = work_idx
+        if const_expr(batch_in_grid_z):
+            packed = (
+                bidz
+                if const_expr(bidz is not None)
+                else cluster_idx_from_block_idx(params.cluster_shape_mnk, loc=loc, ip=ip)[2]
             )
-            if const_expr(params.num_split_k == 1):
-                batch_idx = (
-                    bidz_
-                    if const_expr(params.batch_idx_permute is None)
-                    else params.batch_idx_permute[bidz_]
-                )
-            else:
-                # bidz_ is the combined l * num_split_k + split index; the scheduler hands
-                # back the DECODED coordinate (split in the k slot, the true batch in the
-                # l slot). Permute applies to l only.
-                l_idx = bidz_ // params.num_split_k
-                split_idx = bidz_ - l_idx * params.num_split_k
-                if const_expr(params.batch_idx_permute is not None):
-                    l_idx = params.batch_idx_permute[l_idx]
-                batch_idx = l_idx
+        unsplit, split_idx = self._unpack_split(packed)
+        if const_expr(batch_in_grid_z):
+            batch_idx, cluster_id_in_problem = unsplit, work_idx
+        else:
+            batch_idx, cluster_id_in_problem = divmod(unsplit, params.num_clusters_per_problem_fdd)
+        cid_m, cid_n = self._cluster_id_to_cluster_coord(cluster_id_in_problem, loc=loc, ip=ip)
+        pid_m, pid_n = self._cluster_id_to_cta_id(
+            cid_m, cid_n, rem_mn, block_zero_only=block_zero_only, loc=loc, ip=ip
+        )
+        if const_expr(params.batch_idx_permute is not None):
+            # The one gmem access: an invalid index could be out of bounds.
+            batch_idx = params.batch_idx_permute[batch_idx] if is_valid else Int32(0)
         tile_coord_mnkl = (pid_m, pid_n, split_idx, batch_idx)
         return WorkTileInfo(tile_coord_mnkl, is_valid)
 
@@ -762,8 +764,8 @@ class TileScheduler:
     def get_combined_batch_idx(
         self, batch_idx: Int32, split_idx: Optional[Int32], *, loc=None, ip=None
     ) -> Int32:
-        """Inverse of the work-tile (l, split) decode: the combined l * num_split_k +
-        split index. Staged split-K uses it as the partials-workspace batch coordinate."""
+        """Inverse of _unpack_split: the combined l * num_split_k + split index. Staged split-K
+        uses it as the partials-workspace batch coordinate."""
         if const_expr(self.params.num_split_k == 1):
             return batch_idx
         return batch_idx * self.params.num_split_k + split_idx
@@ -790,12 +792,8 @@ class TileScheduler:
             self._pipeline_state.advance()
             is_valid = Boolean(is_valid_i32)
             iket.range_pop()
-        split_idx = None
-        if const_expr(params.num_split_k != 1):
-            # The 4-int smem record carries the combined (l, split) index in the batch slot.
-            zc = batch_idx
-            batch_idx = zc // params.num_split_k
-            split_idx = zc - batch_idx * params.num_split_k
+        # The 4-int smem record carries the combined (l, split) index in the batch slot.
+        batch_idx, split_idx = self._unpack_split(batch_idx)
         tile_coord_mnkl = (pid_m, pid_n, split_idx, batch_idx)
         return WorkTileInfo(tile_coord_mnkl, Boolean(is_valid))
 
@@ -832,18 +830,18 @@ class TileScheduler:
     @cute.jit
     def _decode_clc_grant(self, bidx, bidy, bidz, valid, *, loc=None, ip=None) -> WorkTileInfo:
         params = self.params
-        # The grant names the *first* CTA of a runtime-sized cluster. All its CTAs
-        # lie in one preferred footprint, but the grant need not start at offset 0.
-        vx, vy = Int32(bidx), Int32(bidy)
+        rem_mn = None
         if const_expr(cute.size(params.cluster_shape_mnk) > 1):
+            # The grant names the first CTA of the stolen cluster, which need not be the first
+            # of its preferred block (see cluster_tile_offset).
             bidx_in_cluster = cute.arch.block_in_cluster_idx()
-            vx, vy = vx + bidx_in_cluster[0], vy + bidx_in_cluster[1]
+            vx, vy = Int32(bidx) + bidx_in_cluster[0], Int32(bidy) + bidx_in_cluster[1]
+            rem_mn = cluster_tile_offset((vx, vy), params.cluster_shape_mnk, loc=loc, ip=ip)
         cluster_idx = (
             Int32(Uint32(bidx) // params.cluster_shape_mnk[0]),
             Int32(Uint32(bidy) // params.cluster_shape_mnk[1]),
             Int32(Uint32(bidz) // params.cluster_shape_mnk[2]),
         )
-        rem_mn = cluster_tile_offset((vx, vy), params.cluster_shape_mnk, loc=loc, ip=ip)
         work_idx, batch_idx = self._cluster_idx_to_work_idx_batch(params, cluster_idx)
         ret = self._delinearize_work_idx(
             work_idx, batch_idx, Boolean(valid), rem_mn, loc=loc, ip=ip
@@ -1020,10 +1018,7 @@ class TileScheduler:
                     k = budget  # pool empty: done
 
     def initial_work_tile_info(self, *, loc=None, ip=None) -> WorkTileInfo:
-        rem_mn = None
-        if const_expr(self.params.persistence_mode == PersistenceMode.CLC):
-            rem_mn = cluster_tile_offset(cute.arch.block_idx()[:2], self.params.cluster_shape_mnk)
-        return self._delinearize_work_idx(self._current_work_idx, rem_mn=rem_mn, loc=loc, ip=ip)
+        return self._delinearize_work_idx(self._current_work_idx, loc=loc, ip=ip)
 
     @cute.jit
     def _fetch_next_work_idx(self, *, loc=None, ip=None) -> Int32:
@@ -1334,26 +1329,21 @@ class TriangularTileScheduler(TileScheduler):
         )
         cid_m_start = group_id * group_size
         id_in_group = cluster_id_in_problem - (cid_m_start * (cid_m_start + 1)) // 2
-        group_size_actual = (
-            group_size
-            if group_id < params.num_groups_regular
-            else params.group_size_tail_fdd.divisor
+        is_regular = group_id < params.num_groups_regular  # else the narrower tail group
+        width_fdd = FastDivmod.select(is_regular, params.group_size_fdd, params.group_size_tail_fdd)
+        group_col, group_remainder = divmod(
+            id_in_group,
+            FastDivmod.select(
+                is_regular,
+                params.group_size_mul_group_size_fdd,
+                params.group_size_tail_mul_group_size_fdd,
+            ),
         )
-        group_col, group_remainder = Int32(0), Int32(0)
-        if group_id < params.num_groups_regular:
-            group_col, group_remainder = divmod(id_in_group, params.group_size_mul_group_size_fdd)
-        else:  # tail part
-            group_col, group_remainder = divmod(
-                id_in_group, params.group_size_tail_mul_group_size_fdd
-            )
         cid_m_in_group, cid_n_in_group = Int32(0), Int32(0)
-        if id_in_group >= group_size_actual * group_size * group_id:  # triangular tail
+        if id_in_group >= width_fdd.divisor * group_size * group_id:  # triangular tail
             cid_m_in_group, cid_n_in_group = triangular_idx_to_coord(group_remainder)
         else:
-            if group_id < params.num_groups_regular:
-                cid_n_in_group, cid_m_in_group = divmod(group_remainder, params.group_size_fdd)
-            else:
-                cid_n_in_group, cid_m_in_group = divmod(group_remainder, params.group_size_tail_fdd)
+            cid_n_in_group, cid_m_in_group = divmod(group_remainder, width_fdd)
         cid_m = cid_m_start + cid_m_in_group
         cid_n = group_col * group_size + cid_n_in_group
         return cid_m, cid_n
@@ -1574,10 +1564,12 @@ class VarlenMTileScheduler(TileScheduler):
         cid_fast_in_group, cid_slow = Int32(0), Int32(0)
         if const_expr(params.group_size_fdd is not None and params.group_size_tail_fdd is not None):
             num_clusters = num_clusters_m * params.problem_shape_ncluster_mnl[1]
-            if (group_id + 1) * num_clusters_in_group <= num_clusters:
-                cid_slow, cid_fast_in_group = divmod(id_in_group, params.group_size_fdd)
-            else:  # tail part
-                cid_slow, cid_fast_in_group = divmod(id_in_group, params.group_size_tail_fdd)
+            width_fdd = FastDivmod.select(
+                (group_id + 1) * num_clusters_in_group <= num_clusters,
+                params.group_size_fdd,
+                params.group_size_tail_fdd,
+            )
+            cid_slow, cid_fast_in_group = divmod(id_in_group, width_fdd)
         else:
             assert params.raster_order == RasterOrder.AlongM
             group_size_actual = cutlass.min(

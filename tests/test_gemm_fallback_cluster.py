@@ -69,7 +69,7 @@ ATOL, RTOL = 2e-5, torch.finfo(DTYPE).eps
 
 # (tile_M, tile_N, cluster_M, cluster_N): upstream-healthy CLC cluster shapes
 # with a differing fallback. (1,2) exercises the N-remainder of the preferred
-# footprint, (2,1) with tile_M=64 (1-CTA MMA) the M-remainder.
+# block, (2,1) with tile_M=64 (1-CTA MMA) the M-remainder.
 CONFIGS = [
     (128, 256, 1, 2),  # 1-CTA MMA, fallback (1,1), rem_n path
     (64, 256, 2, 1),  # 1-CTA MMA, fallback (1,1), rem_m path
@@ -163,7 +163,7 @@ def _decode_grants(params: VarlenMTileScheduler.Params, out: cute.Tensor):
     sched = VarlenMTileScheduler.create(params)
     for i in cutlass.range_constexpr(2):
         # Two grants to a 2x1 cluster, both starting in the middle of a 4x2
-        # footprint. The second is behind the first in the varlen batch scan.
+        # preferred block. The second is behind the first in the varlen batch scan.
         x, y = ((22, 1), (6, 0))[i]
         tile = sched._decode_clc_grant(Int32(x), Int32(y), Int32(0), Int32(1))
         m, n, _, batch = tile.tile_idx
@@ -177,7 +177,7 @@ def _decode_grants(params: VarlenMTileScheduler.Params, out: cute.Tensor):
 
 @cute.jit
 def _launch_decode_grants(cu: cute.Tensor, out: cute.Tensor):
-    # NONE builds the same preferred-footprint decode without a CLC response ring.
+    # NONE builds the same preferred-block decode without a CLC response ring.
     params = VarlenMTileScheduler.to_underlying_arguments(
         VarlenMTileSchedulerArguments(
             (None, 2, 3), Int32(23), cu, RasterOrderOption.AlongN, Int32(1), (1, 1), (4, 2, 1)
@@ -271,7 +271,7 @@ def test_gemm_forced_fallback_branch(force_fallback, tile_M, tile_N, cluster_M, 
     CLC scheduler's preferred-unit remainder decode: reverting it (adding the
     runtime block_in_cluster_idx instead of the CTA remainder modulo the
     preferred shape) makes fallback clusters at non-zero offsets inside a
-    preferred footprint compute duplicate tiles and skip others — caught here
+    preferred block compute duplicate tiles and skip others — caught here
     as a numerical mismatch. has_C additionally routes the epi-load warp
     through the runtime-selected sched-pipeline arrive counts.
     """
