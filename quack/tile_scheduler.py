@@ -133,27 +133,39 @@ def cluster_idx_from_block_idx(
     )
 
 
+def flat_cluster_shape(cluster_shape_mnk: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    """The shape CLC kernels launch a logical (m, n, k) cluster with: one row of m * n CTAs, m
+    fastest. Rank r is still CTA (r % m, r // m), so multicast layouts and masks, which are
+    built from ranks, don't change."""
+    m, n, k = cluster_shape_mnk
+    return (m * n, 1, k)
+
+
 @cute.jit
-def cluster_tile_offset(
-    block_mn: cute.Coord, cluster_shape_mnk: cutlass.Constexpr[cute.Shape], *, loc=None, ip=None
-) -> Tuple[Int32, Int32]:
-    """Offset of the CTA at grid position block_mn inside its preferred block.
+def decode_flat_x(
+    x: Int32, cluster_shape_mnk: cutlass.Constexpr[cute.Shape], *, loc=None, ip=None
+) -> Tuple[Int32, Tuple[Int32, Int32]]:
+    """Grid x of a CTA in a CLC launch -> (work index, (m, n) tile offset).
 
-    A preferred block is a cluster_shape_mnk-sized piece of the CTA grid. One preferred cluster
-    runs it, or several fallback clusters do, each a part. Work ids (block_idx // shape) and
-    tile offsets (block_idx % shape) follow from the grid position and the preferred shape
-    alone, never from the shape that launched. This relies on:
+    The grid is one row of preferred blocks, m * n CTAs each. One preferred cluster runs a
+    block, or several fallback clusters do, each a part. The mapping depends on x and the
+    preferred shape alone, never on the shape that launched. This relies on:
 
-    - The grid is a multiple of the preferred shape, and the fallback shape divides the
-      preferred one along *each* axis. Clusters start at multiples of their own shape, so no
-      cluster straddles two preferred blocks.
-    - A CTA's grid position is its cluster's first CTA plus its rank in the cluster. A cluster
-      stolen through CLC has the thief's shape, so a thief adds its own rank to the first CTA
-      it was granted. If the thief is a fallback cluster, that CTA can be inside a preferred
-      block instead of at its start.
-    - Every grid position is either launched or stolen, exactly once.
+    - The fallback cluster is flat too and its size divides the preferred one's. Clusters start
+      at multiples of their own size, so none straddles two blocks.
+    - With 2-CTA MMA the fallback is one MMA pair. A pair is two consecutive ranks, so it is
+      tile offsets (0, n) and (1, n) of its block.
+    - A CTA's x is its cluster's first x plus its rank. A cluster stolen through CLC has the
+      thief's size, so a thief adds its own rank to the first x it was granted.
+    - Every x is either launched or stolen, exactly once.
+
+    The parts of a block are neighbors in the grid, so fallback clusters visit the tiles in
+    about the same order as preferred ones. With (m, n) clusters on an n-row grid they would
+    run all of row 0 first and then sweep the whole problem again.
     """
-    return tuple(Int32(Uint32(b) % s) for b, s in zip(block_mn, cluster_shape_mnk[:2]))
+    m, n, _ = cluster_shape_mnk
+    offset = Int32(Uint32(x) % (m * n))
+    return Int32(Uint32(x) // (m * n)), (Int32(Uint32(offset) % m), Int32(Uint32(offset) // m))
 
 
 def cta_grid_shape(
@@ -161,6 +173,8 @@ def cta_grid_shape(
 ) -> Tuple[Int32, Int32, Int32]:
     """Host: the CTA grid for num_batch problems of num_clusters clusters each."""
     m, n, k = params.cluster_shape_mnk
+    if const_expr(params.persistence_mode == PersistenceMode.CLC):
+        m, n, k = flat_cluster_shape(params.cluster_shape_mnk)
     if const_expr(params.persistence_mode in [PersistenceMode.NONE, PersistenceMode.CLC]):
         return (m * num_clusters, n, k * num_batch)
     return (m, n, k * cutlass.min(max_active_clusters, num_clusters * num_batch))
@@ -338,7 +352,7 @@ class TileSchedulerArguments:
     # The *preferred* (m, n, k) cluster. All scheduling is in its units: a work index is one
     # cluster's worth of tiles, and "ncluster" and "group" count preferred clusters. A CLC
     # launch may also contain smaller fallback clusters. They don't change which tiles exist or
-    # their order: each does part of a work index (see cluster_tile_offset).
+    # their order: each does part of a work index (see decode_flat_x).
     cluster_shape_mnk: cutlass.Constexpr[cute.Shape]
     tile_count_semaphore: Optional[cute.Pointer] = None
     batch_idx_permute: Optional[cute.Tensor] = None
@@ -535,9 +549,11 @@ class TileScheduler:
     ) -> "TileScheduler":
         """Shared by all scheduler subclasses. is_scheduler_warp should only be true for one
         warp in the whole cluster."""
-        in_grid_x = params.persistence_mode in [PersistenceMode.NONE, PersistenceMode.CLC]
-        axis = 0 if const_expr(in_grid_x) else 2
-        current_work_idx = cluster_idx_from_block_idx(params.cluster_shape_mnk)[axis]
+        if const_expr(params.persistence_mode == PersistenceMode.CLC):
+            current_work_idx, _ = decode_flat_x(cute.arch.block_idx()[0], params.cluster_shape_mnk)
+        else:
+            axis = 0 if const_expr(params.persistence_mode == PersistenceMode.NONE) else 2
+            current_work_idx = cluster_idx_from_block_idx(params.cluster_shape_mnk)[axis]
         stages = 0
         if const_expr(params.persistence_mode != PersistenceMode.NONE):
             assert sched_smem is not None
@@ -646,8 +662,12 @@ class TileScheduler:
         if const_expr(block_zero_only or cute.size(shape, loc=loc, ip=ip) == 1):
             offset_mn = (Int32(0), Int32(0))
         elif const_expr(offset_mn is None):
-            # Not cute.arch.block_in_cluster_idx(), which divides by the runtime dims.
-            offset_mn = cluster_tile_offset(cute.arch.block_idx()[:2], shape, loc=loc, ip=ip)
+            block_idx = cute.arch.block_idx()
+            if const_expr(self.params.persistence_mode == PersistenceMode.CLC):
+                _, offset_mn = decode_flat_x(block_idx[0], shape, loc=loc, ip=ip)
+            else:
+                # Not cute.arch.block_in_cluster_idx(), which divides by the runtime dims.
+                offset_mn = tuple(Int32(Uint32(b) % s) for b, s in zip(block_idx[:2], shape[:2]))
         return cid_m * shape[0] + offset_mn[0], cid_n * shape[1] + offset_mn[1]
 
     @cute.jit
@@ -786,7 +806,7 @@ class TileScheduler:
         iket.range_pop()
         iket.range_push("fetch_decode")
         clc_response_ptr = self._sched_smem[None, self._pipeline_state.index].iterator
-        bidx, bidy, bidz, valid = _clc_response(clc_response_ptr, loc=loc, ip=ip)
+        bidx, _, bidz, valid = _clc_response(clc_response_ptr, loc=loc, ip=ip)
         # The CLC response is written by the async proxy; order our generic-proxy read
         # before the producer's next CLC query overwrites the slot. For cluster_size > 1,
         # _scheduler_pipeline (PipelineClusterAsync, proxy="async") emits the directed
@@ -800,22 +820,17 @@ class TileScheduler:
         # needs the slot; freeing it here lets the scheduler warp recycle the stage
         # for the next query while this warp runs the (possibly expensive, e.g.
         # varlen scan) delinearization.
-        ret = self._decode_clc_grant(bidx, bidy, bidz, valid, loc=loc, ip=ip)
+        ret = self._decode_clc_grant(bidx, bidz, valid, loc=loc, ip=ip)
         iket.range_pop()
         return ret
 
     @cute.jit
-    def _decode_clc_grant(self, bidx, bidy, bidz, valid, *, loc=None, ip=None) -> WorkTileInfo:
+    def _decode_clc_grant(self, bidx, bidz, valid, *, loc=None, ip=None) -> WorkTileInfo:
         params = self.params
-        offset_mn = None
+        x = Int32(bidx)  # of the first CTA of the stolen cluster
         if const_expr(cute.size(params.cluster_shape_mnk) > 1):
-            # The grant names the first CTA of the stolen cluster, which need not be the first
-            # of its preferred block (see cluster_tile_offset).
-            rank_m, rank_n = cute.arch.block_in_cluster_idx()[:2]
-            offset_mn = cluster_tile_offset(
-                (Int32(bidx) + rank_m, Int32(bidy) + rank_n), params.cluster_shape_mnk
-            )
-        work_idx = Int32(Uint32(bidx) // params.cluster_shape_mnk[0])
+            x = x + cute.arch.block_idx_in_cluster()
+        work_idx, offset_mn = decode_flat_x(x, params.cluster_shape_mnk, loc=loc, ip=ip)
         bidz = Int32(Uint32(bidz) // params.cluster_shape_mnk[2])
         ret = self._delinearize_work_idx(work_idx, bidz, Boolean(valid), offset_mn, loc=loc, ip=ip)
         if Boolean(valid):
@@ -942,7 +957,8 @@ class TileScheduler:
             self.params.persistence_mode == PersistenceMode.CLC and self.grid_may_exceed_work
         ):
             params = self.params
-            grid_total = Int32(Uint32(cute.arch.grid_dim()[0]) // params.cluster_shape_mnk[0])
+            cluster_size = params.cluster_shape_mnk[0] * params.cluster_shape_mnk[1]
+            grid_total = Int32(Uint32(cute.arch.grid_dim()[0]) // cluster_size)
             # Budget is in PREFERRED-cluster work-id units. Only preferred-shaped
             # clusters drain: GemmSm100 compiles this call out of the fallback
             # branch, because a fallback grid with several rows breaks the
@@ -1574,8 +1590,8 @@ class VarlenMTileScheduler(TileScheduler):
         )
         if is_valid:
             if need_scan:
-                # Fallback grants can cross a raster row and go backwards. Don't
-                # resume a forward-only batch scan past the requested work id.
+                # CLC does not document its grant order, so a work id can go backwards.
+                # Don't resume a forward-only batch scan past it.
                 if next_tile_idx < problems_end_tile:
                     batch_idx = Int32(0)
                     problems_end_tile = Int32(0)

@@ -132,8 +132,10 @@ def test_fallback_cluster_defaults():
     assert mk((128, 128), (2, 2, 1)).fallback_cluster_shape_mnk == (2, 1, 1)  # 2cta (tile_m 128)
     assert mk((128, 128), (1, 2, 1)).fallback_cluster_shape_mnk == (1, 1, 1)  # 1cta
     assert mk((128, 128), (1, 1, 1)).fallback_cluster_shape_mnk is None  # equal
+    assert mk((256, 128), (4, 2, 1)).launch_cluster_shape_mnk == (8, 1, 1)  # flat
     clc_off = mk((256, 128), (4, 2, 1), use_clc_persistence=False)
     assert clc_off.fallback_cluster_shape_mnk is None
+    assert clc_off.launch_cluster_shape_mnk == clc_off.cluster_shape_mnk
     # post_init_attrs setattr's use_clc_persistence after construction; the
     # fallback and CLC throttle must follow the final value (the scheduler
     # mode does), or a static-scheduler kernel launches with a fallback
@@ -162,10 +164,10 @@ def test_fallback_cluster_defaults():
 def _decode_grants(params: VarlenMTileScheduler.Params, out: cute.Tensor):
     sched = VarlenMTileScheduler.create(params)
     for i in cutlass.range_constexpr(2):
-        # Two grants to a 2x1 cluster, both starting in the middle of a 4x2
+        # Two grants to a 2x1 cluster, both starting inside an 8-CTA (logically 4x2)
         # preferred block. The second is behind the first in the varlen batch scan.
-        x, y = ((22, 1), (6, 0))[i]
-        tile = sched._decode_clc_grant(Int32(x), Int32(y), Int32(0), Int32(1))
+        x = (5 * 8 + 6, 1 * 8 + 2)[i]
+        tile = sched._decode_clc_grant(Int32(x), Int32(0), Int32(1))
         m, n, _, batch = tile.tile_idx
         if cute.arch.lane_idx() == 0:
             rank = cute.arch.block_idx_in_cluster()
@@ -242,7 +244,7 @@ def test_varlen_m_grid_no_int32_overflow(total_m, num_batch):
     out = torch.zeros(1, dtype=torch.int32, device="cuda")
     _launch_varlen_grid(from_dlpack(cu), from_dlpack(out), Int32(total_m), Int32(num_batch))
     block = 512
-    expect = 4 * ((total_m + num_batch * (block - 1)) // block)
+    expect = 8 * ((total_m + num_batch * (block - 1)) // block)  # CTAs per 4x2 cluster
     assert out.item() == expect
 
 
@@ -268,10 +270,10 @@ def test_gemm_mixed_cluster_launch(tile_M, tile_N, cluster_M, cluster_N):
 def test_gemm_forced_fallback_branch(force_fallback, tile_M, tile_N, cluster_M, cluster_N, has_C):
     """Deterministically execute the FALLBACK path of the production kernel
     with CLC steals active. This is the regression test for the
-    CLC scheduler's preferred-unit remainder decode: reverting it (adding the
-    runtime block_in_cluster_idx instead of the CTA remainder modulo the
-    preferred shape) makes fallback clusters at non-zero offsets inside a
-    preferred block compute duplicate tiles and skip others — caught here
+    CLC scheduler's decode (decode_flat_x): taking a CTA's rank in its own
+    cluster as its tile offset, instead of its position in the preferred
+    block, makes fallback clusters that start inside a block compute
+    duplicate tiles and skip others — caught here
     as a numerical mismatch. has_C additionally routes the epi-load warp
     through the runtime-selected sched-pipeline arrive counts.
     """
@@ -309,7 +311,7 @@ def test_gemm_forced_fallback_split_k(force_fallback):
 def test_gemm_forced_fallback_varlen_m(force_fallback):
     """Forced fallback path on the varlen_m scheduler: exercises the
     remainder decode in VarlenMTileScheduler and the forward-window scan reset
-    when a stolen work id regresses (fallback grids raster across rows)."""
+    when a stolen work id regresses."""
     torch.manual_seed(2)
     num_groups, n, k = 16, 1024, 512
     lens = [350, 1000, 100, 850, 610, 490, 730, 220] * 2  # ragged, not tile-aligned

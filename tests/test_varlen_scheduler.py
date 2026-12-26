@@ -23,7 +23,7 @@ def _decode(params: VarlenMTileScheduler.Params, ids: cute.Tensor, out: cute.Ten
     sched = VarlenMTileScheduler.create(params)
     i = Int32(0)
     while i < n:
-        tile = sched._decode_clc_grant(ids[i], Int32(0), Int32(0), Int32(1))
+        tile = sched._decode_clc_grant(ids[i], Int32(0), Int32(1))
         pid_m, pid_n, _, batch = tile.tile_idx
         if cute.arch.lane_idx() == 0:
             out[i, 0] = pid_m

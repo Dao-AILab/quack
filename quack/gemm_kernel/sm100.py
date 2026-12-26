@@ -39,6 +39,7 @@ from quack.dsl.smem_struct import Reserved, partitioned_struct
 from quack.tile_scheduler import (
     TileSchedulerOptions,
     ag_wait_m_tile,
+    flat_cluster_shape,
 )
 from quack.varlen_utils import VarlenArguments, VarlenManager
 from quack.cute_dsl_utils import per_cta_smem_capacity
@@ -279,8 +280,8 @@ class GemmSm100(GemmTmaBase):
     @property
     def fallback_cluster_shape_mnk(self) -> Optional[Tuple[int, int, int]]:
         # If a full cluster doesn't fit, CLC may launch the smallest cluster
-        # that keeps the MMA intact. It divides the preferred shape along
-        # each axis.
+        # that keeps the MMA intact. Its size divides the preferred size (see
+        # decode_flat_x).
         fallback_mnk = (2 if self.use_2cta_instrs else 1, 1, 1)
         if (
             self.is_persistent
@@ -289,6 +290,13 @@ class GemmSm100(GemmTmaBase):
         ):
             return fallback_mnk
         return None
+
+    @property
+    def launch_cluster_shape_mnk(self) -> Tuple[int, int, int]:
+        """The cluster shape of the CUDA launch. cluster_shape_mnk is the logical one."""
+        if self.is_persistent and self.use_clc_persistence:
+            return flat_cluster_shape(self.cluster_shape_mnk)
+        return self.cluster_shape_mnk
 
     @property
     def clc_throttle_barrier(self) -> Optional[pipeline.NamedBarrier]:
@@ -1002,7 +1010,7 @@ class GemmSm100(GemmTmaBase):
         # Launch the kernel synchronously. Mixed preferred/fallback launch: the
         # DSL lowers cluster= to CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION
         # and fallback_cluster= to the plain cluster dimension when both are set.
-        launch_cluster = self.cluster_shape_mnk
+        launch_cluster = self.launch_cluster_shape_mnk
         fallback_cluster = self.fallback_cluster_shape_mnk
         if const_expr(self._force_fallback_branch):
             assert fallback_cluster is not None
@@ -1089,7 +1097,7 @@ class GemmSm100(GemmTmaBase):
         fb_tma_atom_a, fb_mA_mkl, fb_tma_atom_b, fb_mB_nkl = None, None, None, None
         fb_tma_atom_sfa, fb_mSFA_mkl, fb_tma_atom_sfb, fb_mSFB_nkl = None, None, None, None
         if const_expr(mixed):
-            is_pref = is_preferred_cluster(self.cluster_shape_mnk)
+            is_pref = is_preferred_cluster(self.launch_cluster_shape_mnk)
             (
                 fb_tma_atom_a,
                 fb_mA_mkl,
