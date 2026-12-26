@@ -1412,11 +1412,16 @@ class EpiMod(GemmMod):
         bs_format_a=None,
         bs_format_b=None,
     ):
-        from quack.gemm_runtime.autotune import sink_arg_shapes, tuned_mod_gemm
+        from quack.gemm_runtime.autotune import is_sm90_fp8, sink_arg_shapes, tuned_mod_gemm
 
         if active_sinks:
             shapes = sink_arg_shapes(
-                self, m_b, n_b, l=l_b if l_b > 0 else None, device=A_syn.device
+                self,
+                m_b,
+                n_b,
+                l=l_b if l_b > 0 else None,
+                device=A_syn.device,
+                sm90_fp8=is_sm90_fp8(get_device_capacity(A_syn.device)[0], A_syn),
             )
             for sname in active_sinks:
                 if sname in shapes:
@@ -1925,12 +1930,13 @@ class EpiMod(GemmMod):
         for name in active_outputs:
             epi_args[name] = out[name]
         if tuned and config is None and epi_key_overrides is None:
-            from quack.gemm_runtime.autotune import sink_arg_shapes, tuned_mod_gemm
+            from quack.gemm_runtime.autotune import is_sm90_fp8, sink_arg_shapes, tuned_mod_gemm
 
             owned_sinks = {}
             if active_sinks:
                 l = lead[0] if len(lead) == 2 else None
                 num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
+                sm90_fp8 = is_sm90_fp8(get_device_capacity(A.device)[0], A, transform_a)
                 shape_key = (
                     lead[-1],
                     n,
@@ -1939,6 +1945,7 @@ class EpiMod(GemmMod):
                     num_seqs,
                     active_sinks,
                     transform_key,
+                    sm90_fp8,
                 )
                 cache = self._sink_shape_cache
                 shapes = cache.get(shape_key)
@@ -1951,6 +1958,7 @@ class EpiMod(GemmMod):
                         device=A.device,
                         num_seqs=num_seqs,
                         transform_a=transform_a,
+                        sm90_fp8=sm90_fp8,
                     )
                     shapes = {k: v for k, v in all_shapes.items() if k in active_sinks}
                     cache[shape_key] = shapes

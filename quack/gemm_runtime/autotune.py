@@ -45,6 +45,7 @@ from quack.gemm_config import (
     SplitKMode,
     GemmConfig,
     _default_config_for_cap,
+    _get_sm90_configs,
     blockscaled_config_ok,
     blockscaled_default_config,
     bucket_dim,
@@ -53,6 +54,7 @@ from quack.gemm_config import (
     cta_tile_shape_m,
     default_config,
     get_all_configs,
+    sm90_fp8_fits,
     small_m_swap_config,
 )
 
@@ -74,9 +76,9 @@ _default_config_for_cap_const = torch._dynamo.assume_constant_result(
 )
 _bs_default_config_const = torch._dynamo.assume_constant_result(blockscaled_default_config)
 _get_device_capacity_const = torch._dynamo.assume_constant_result(get_device_capacity)
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _SMALL_M_SWAP_DENSE_DTYPES = (
-    torch.float8_e4m3fn,
-    torch.float8_e5m2,
+    *_FP8_DTYPES,
     torch.bfloat16,
     torch.float16,
 )
@@ -443,15 +445,19 @@ def expand_split_k_configs(
     return expanded
 
 
-def _config_space_for(mod, device, transform_a=None):
-    return (
-        _config_space(mod, device)
-        if transform_a is None
-        else _config_space(mod, device, transform_a=transform_a)
-    )
+def is_sm90_fp8(cap, A, transform_a=None):
+    """Whether this call runs GemmSm90 with two fp8 accumulators, see sm90_fp8_fits."""
+    return cap == 9 and transform_a is None and A is not None and A.dtype in _FP8_DTYPES
 
 
-def _config_space(mod, device, transform_a=None):
+def _config_space_for(mod, device, transform_a=None, sm90_fp8=False):
+    kwargs = {} if transform_a is None else {"transform_a": transform_a}
+    if sm90_fp8:
+        kwargs["sm90_fp8"] = True
+    return _config_space(mod, device, **kwargs)
+
+
+def _config_space(mod, device, transform_a=None, sm90_fp8=False):
     """Coarse per-arch config list for this mod (before per-call pruning)."""
     cap = _get_device_capacity_const(device)[0]
     cfg_cap = config_capacity(cap)
@@ -463,7 +469,8 @@ def _config_space(mod, device, transform_a=None):
     swap_at_trace = getattr(mod, "swap_at_trace", True) if mod is not None else False
     cfgs = [
         c
-        for c in get_all_configs(epilogue=hint)
+        for c in (_get_sm90_configs(hint, fp8=True) if sm90_fp8 else [])
+        + get_all_configs(epilogue=hint)
         if config_capacity(c.device_capacity) == cfg_cap
         and not (
             swap_at_trace
@@ -556,6 +563,7 @@ def select_valid_config(
     """Pick the default ``GemmConfig`` for ``(mod, dev, dims)``, falling back to
     the first candidate in ``_config_space`` that satisfies ``config_valid``."""
     cap = _get_device_capacity_const(dev)[0] if device_capacity is None else device_capacity
+    sm90_fp8 = is_sm90_fp8(cap, A, transform_a)
     n_full = n_chk if (transform_a is not None and transform_a.owned_fmt is not None) else None
 
     def _ok(c: GemmConfig, exact_sinks: bool, *, allow_swap: bool = False) -> bool:
@@ -659,12 +667,14 @@ def select_valid_config(
             if device_capacity is not None
             else _default_config_const(dev)
         )
+        if sm90_fp8:
+            cfg = replace(cfg, pingpong=False)  # 128x192 needs two warp groups, see sm90_fp8_fits
     cands = None
     for exact_sinks in exact_modes:
         if _ok(cfg, exact_sinks):
             return cfg
         if cands is None:
-            cands = list(_config_space_for(mod, dev, transform_a))
+            cands = list(_config_space_for(mod, dev, transform_a, sm90_fp8))
             if cap == 9:
                 cands.append(
                     GemmConfig(
@@ -677,6 +687,8 @@ def select_valid_config(
                         device_capacity=9,
                     )
                 )
+            if sm90_fp8:
+                cands.sort(key=sm90_fp8_fits, reverse=True)
         for cand in cands:
             if _ok(cand, exact_sinks):
                 return cand
@@ -690,12 +702,15 @@ def _sink_slice(buf, shape):
     return buf[tuple(slice(0, s) for s in shape)]
 
 
-def sink_arg_shapes(mod, m, n_gemm, l=None, device="cuda", num_seqs=None, transform_a=None):
+def sink_arg_shapes(
+    mod, m, n_gemm, l=None, device="cuda", num_seqs=None, transform_a=None, sm90_fp8=False
+):
     """Worst-case (over the tuning sweep) buffer shapes for the mod's reduce
     sinks, keyed by sink name. Allocate these f32 and pass them in epi_args;
     the tuner slices per config and TunedModGemm.sinks returns the live view.
-    ``num_seqs`` (varlen_m): dim==1 sinks size per-sequence tile-prefix rows."""
-    cfgs = _config_space_for(mod, torch.device(device), transform_a)
+    ``num_seqs`` (varlen_m): dim==1 sinks size per-sequence tile-prefix rows.
+    ``sm90_fp8`` (``is_sm90_fp8`` of the call): the fp8 sweep has narrower tiles."""
+    cfgs = _config_space_for(mod, torch.device(device), transform_a, sm90_fp8)
     min_tile_n = min(c.tile_n for c in cfgs)
     # blockscaled=False halves whenever the config could run 2-CTA — the
     # smallest possible per-CTA tile, so the buffer upper-bounds both modes.
@@ -837,6 +852,9 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
             **constraints,
         )
     ]
+    if is_sm90_fp8(constraints["device_capacity"], kwargs["A"], transform_a):
+        # The other tiles are only for shapes and epilogues that need them.
+        configs = [c for c in configs if sm90_fp8_fits(c.kwargs["config"])] or configs
     configs = dedup_scheduler_configs(configs, kwargs.get("dynamic_scheduler", False))
     if (
         kwargs.get("split_k", 1) is None
@@ -964,7 +982,7 @@ def _mod_fallback(mod, transform_a, ta_names, /, **kwargs):
     return AutotuneConfig(config=replace(cfg, split_k=1))
 
 
-def _get_tuner(mod, epi_names, device, transform_a=None, ta_names=()):
+def _get_tuner(mod, epi_names, device, transform_a=None, ta_names=(), sm90_fp8=False):
     # Key only the generated trial function and candidate space. The tuner
     # itself keys epi tensor metadata and epi_host_key per call.
     key = (
@@ -973,6 +991,7 @@ def _get_tuner(mod, epi_names, device, transform_a=None, ta_names=()):
         get_device_capacity(device)[0],
         getattr(transform_a, "semantic_digest", None),
         ta_names,
+        sm90_fp8,
     )
     tuner = _MOD_TUNERS.get(key)
     if tuner is None:
@@ -991,7 +1010,10 @@ def _get_tuner(mod, epi_names, device, transform_a=None, ta_names=()):
                 "transform_digest",
                 "epi_host_key",
             ],
-            configs=[AutotuneConfig(config=c) for c in _config_space_for(mod, device, transform_a)],
+            configs=[
+                AutotuneConfig(config=c)
+                for c in _config_space_for(mod, device, transform_a, sm90_fp8)
+            ],
             prune_configs_by={"early_config_prune": partial(_prune_for_mod, mod, transform_a)},
             fallback=partial(_mod_fallback, mod, transform_a, ta_names),
             cache_results=True,
@@ -1049,7 +1071,8 @@ def tuned_mod_gemm(
         for k in epi_names
         if k in all_ops and not isinstance(epi_args[k], torch.Tensor)
     )
-    tuner = _get_tuner(mod, epi_names, A.device, transform_a, ta_names)
+    sm90_fp8 = is_sm90_fp8(get_device_capacity(A.device)[0], A, transform_a)
+    tuner = _get_tuner(mod, epi_names, A.device, transform_a, ta_names, sm90_fp8)
     kwargs = dict(
         A=A,
         B=B,

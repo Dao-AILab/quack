@@ -14,6 +14,7 @@
    streams on ``gemm_w4a16(split_k=2)``, and SM100 blockscaled ``cluster_m=2`` split-K.
 """
 
+import itertools
 import math
 import pytest
 import torch
@@ -32,6 +33,7 @@ from quack.epilogue.ops import (
     ColVecSelect,
     OnlineLSEReduce,
     RowVecReduce,
+    ScalarReduce,
     TileStore,
 )
 from quack.epilogue.scaled_exp import scaled_exp_target_epi
@@ -489,7 +491,7 @@ def test_m_bins_configurability_and_dynamic_compile(monkeypatch, tmp_path):
         ),
     ]
     monkeypatch.setattr(
-        epi_autotune, "_config_space", lambda mod, device, transform_a=None: small_cfgs
+        epi_autotune, "_config_space", lambda mod, device, transform_a=None, **_: small_cfgs
     )
     monkeypatch.setattr(epi_autotune, "_MOD_TUNERS", {})
     torch._dynamo.reset()
@@ -1869,6 +1871,128 @@ def test_epi_swap_at_trace():
 
 
 # ── Functional custom-op facades & FakeTensorMode ────────────────────────────
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2])
+def test_sm90_fp8_tiles_fit_in_registers(dtype):
+    """SM90 keeps two accumulators for fp8, so tiles sized for one spill on every K tile."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from quack.gemm_config import sm90_fp8_fits
+    from quack.gemm_runtime import autotune
+
+    fp8 = dtype != torch.bfloat16
+    with FakeTensorMode():
+        A = torch.empty(2048, 4096, device="cuda", dtype=dtype)
+        B = torch.empty(4096, 4096, device="cuda", dtype=dtype).mT
+        cfg = autotune.select_valid_config(None, A.device, 2048, 4096, A=A, B=B, device_capacity=9)
+    assert (cfg.tile_m, cfg.tile_n, cfg.pingpong) == (128, 192, not fp8)
+    assert not fp8 or sm90_fp8_fits(cfg)
+
+    if get_device_capacity(torch.device("cuda"))[0] != 9:
+        return
+    # The sweep keeps the bf16 tiles for bf16, and only tries tiles that fit for fp8
+    named = dict(A=A, B=B, D=None)
+    configs = autotune._get_tuner(linear, (), torch.device("cuda"), sm90_fp8=fp8).configs
+    kept = [c.kwargs["config"] for c in autotune._prune_for_mod(linear, None, configs, named)]
+    assert kept and all(sm90_fp8_fits(c) == fp8 for c in kept)
+    # If a shape or epilogue rules out every tile that fits, the others stay available
+    wide = [c for c in configs if c.kwargs["config"].tile_n == 160]
+    assert len(autotune._prune_for_mod(linear, None, wide, named)) == len(wide)
+
+
+def test_sm90_fp8_fits_uses_the_warp_groups_of_the_kernel():
+    import cutlass
+
+    from quack.gemm_config import sm90_fp8_fits
+    from quack.gemm_kernel.sm90 import GemmSm90
+
+    fits = {}
+    for tile_m, tile_n, pp in itertools.product(
+        (64, 128, 192, 256, 320), range(16, 257, 16), (False, True)
+    ):
+        try:
+            gemm = GemmSm90(
+                cutlass.Float32, cutlass.Float8E4M3FN, (tile_m, tile_n), (1, 1, 1), pingpong=pp
+            )
+        except ValueError:
+            continue  # not a legal tile
+        fits[tile_m, tile_n, pp] = sm90_fp8_fits(
+            GemmConfig(tile_m=tile_m, tile_n=tile_n, pingpong=pp)
+        )
+        three = not pp and gemm.mma_warp_groups == 3
+        assert fits[tile_m, tile_n, pp] == (2 * gemm.acc_regs <= (120 if three else 192))
+    assert fits[128, 192, False] and fits[256, 96, False] and fits[128, 96, True]
+    # 192x160 and 320x128 have two warp groups; 192x128 has three, with fewer registers each
+    assert not (fits[192, 160, False] or fits[320, 128, False] or fits[192, 128, False])
+
+
+@gemm_epilogue(
+    reduces={
+        "rowsum": ColVecReduce("rowsum"),
+        "colsum": RowVecReduce("colsum"),
+        "sqsum": ScalarReduce("sqsum", transform="sq"),
+    }
+)
+def _all_reduces(acc):
+    return {"D": acc, "rowsum": acc, "colsum": acc, "sqsum": acc}
+
+
+@pytest.mark.parametrize("use_compile", [False, True])
+def test_sm90_fp8_tuned_reduce_sinks(monkeypatch, tmp_path, use_compile):
+    """The fp8 sweep has narrower tiles than the bf16 one, so it needs more partials per row."""
+    from quack.gemm_runtime import autotune
+
+    if get_device_capacity(torch.device("cuda"))[0] != 9:
+        pytest.skip("SM90 fp8 tiles")
+
+    def cfg(tile_n):
+        return GemmConfig(
+            tile_m=128,
+            tile_n=tile_n,
+            is_dynamic_persistent=False,
+            device_capacity=9,
+        )
+
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        autotune, "get_all_configs", lambda epilogue=None: [cfg(tile_n) for tile_n in (128, 160)]
+    )
+    monkeypatch.setattr(
+        autotune, "_get_sm90_configs", lambda hint, fp8: [cfg(tile_n) for tile_n in (64, 96)]
+    )
+    monkeypatch.setattr(autotune, "_MOD_TUNERS", {})
+    for cache in ("_sink_shape_cache", "_call_cache"):
+        monkeypatch.setattr(_all_reduces, cache, {})
+    torch._dynamo.reset()
+    _COMPILE_TUNE_CACHE.clear()
+
+    torch.manual_seed(0)
+    m, n, k = 384, 1536, 512
+    A = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) / 2
+    B = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) / 2
+
+    def fn(A, B):
+        return _all_reduces(A, B.mT, out_dtype=torch.bfloat16, tuned=True)
+
+    run = torch.compile(fn, fullgraph=True) if use_compile else fn
+    # bf16 first: its sink shapes must not be reused for fp8
+    for dtype, tiles in ((torch.bfloat16, (128, 160)), (torch.float8_e4m3fn, (64, 96))):
+        a, b = A.to(dtype), B.to(dtype)
+        res = run(a, b)
+        *_, tuner = autotune._MOD_TUNERS.values()
+        (choice,) = tuner.cache.values()
+        assert choice.kwargs["config"].tile_n in tiles
+        ref = a.float() @ b.float().mT
+        want = {
+            "D": (ref, 5e-3),
+            "rowsum": (ref.sum(-1), 1e-3),
+            "colsum": (ref.sum(-2), 1e-3),
+            "sqsum": (ref.square().sum(), 1e-3),
+        }
+        for name, (x, tol) in want.items():
+            assert res[name].shape == x.shape
+            assert (res[name].float() - x).norm() < tol * x.norm(), name
 
 
 def test_functional_custom_ops_and_fakes(monkeypatch):
