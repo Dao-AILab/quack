@@ -869,6 +869,7 @@ class GemmBase:
                 persistence_mode=persistence_mode,
                 num_split_k=self.split_k,
                 ag=getattr(scheduler_args, "ag", None),
+                cta_tile_shape_mn=tuple(self.cta_tile_shape_mnk[:2]),
             )
         else:
             assert getattr(scheduler_args, "ag", None) is None, (

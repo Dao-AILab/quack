@@ -1,6 +1,7 @@
 import torch
 import pytest
 
+import cutlass
 import cutlass.cute as cute
 from cutlass import Int32
 from cutlass.cute.runtime import from_dlpack
@@ -196,13 +197,25 @@ def _decode_triangle(params, out: cute.Tensor, n: Int32):
         cid_m, cid_n = sched._swizzle_cta(i)
         out[i, 0] = cid_m
         out[i, 1] = cid_n
+    if i == 0:
+        out[n, 0] = params.num_clusters_per_problem_fdd.divisor
 
 
 @cute.jit
-def _launch_decode_triangle(out: cute.Tensor, ncluster: Int32, width: Int32, n: Int32):
+def _launch_decode_triangle(
+    out: cute.Tensor,
+    ncluster: Int32,
+    width: Int32,
+    n: Int32,
+    tile_mn: cutlass.Constexpr[tuple],
+):
     params = TriangularTileScheduler.to_underlying_arguments(
         TileSchedulerArguments(
-            (ncluster, ncluster, Int32(1)), RasterOrderOption.Heuristic, width, (1, 1, 1)
+            (ncluster, ncluster, Int32(1)),
+            RasterOrderOption.Heuristic,
+            width,
+            (1, 1, 1),
+            cta_tile_shape_mn=tile_mn,
         )
     )
     grid = (cute.ceil_div(n, 256), 1, 1)
@@ -210,17 +223,38 @@ def _launch_decode_triangle(out: cute.Tensor, ncluster: Int32, width: Int32, n: 
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_triangular_decode_covers_the_triangle_once():
+@pytest.mark.parametrize(
+    "tile_mn",
+    [
+        (256, 256),
+        (256, 128),
+        (128, 256),
+        (256, 192),
+        (256, 160),
+        (256, 208),
+        (128, 192),
+        (64, 512),
+        (64, 1024),
+        (192, 1024),  # the longest period, 16
+    ],
+)
+def test_triangular_decode_covers_the_triangle_once(tile_mn):
     """Every cluster of the lower triangle exactly once, for odd and even sizes and strip widths
     that don't divide them. (A float sqrt decode used to repeat a tile at width 7, size 21.)"""
-    out = torch.zeros(1 << 19, 2, dtype=torch.int32, device="cuda")
+    tile_m, tile_n = tile_mn
+    out = torch.zeros(1 << 20, 2, dtype=torch.int32, device="cuda")
     mOut = from_dlpack(out)
-    fn = cute.compile(_launch_decode_triangle, mOut, Int32(8), Int32(8), Int32(36))
-    for width in (1, 2, 3, 7, 8, 64):
-        for size in (1, 2, 3, 7, 8, 9, 21, 22, 63, 64, 65, 333, 1000):
-            n = size * (size + 1) // 2
+    fn = cute.compile(_launch_decode_triangle, mOut, Int32(8), Int32(8), Int32(36), tile_mn)
+    for size in (1, 2, 3, 7, 8, 9, 21, 22, 63, 64, 65, 333, 1000):
+        rows = torch.arange(size, device="cuda")
+        row_len = -(-(rows + 1) * tile_m // tile_n)
+        n = int(row_len.sum())
+        row_start = row_len.cumsum(0) - row_len
+        for width in (1, 2, 3, 7, 8, 64):
             out.fill_(-1)
             fn(mOut, Int32(size), Int32(width), Int32(n))
+            assert out[n, 0] == n, (width, size)  # the number of clusters it schedules
             m, c = out[:n].long().unbind(1)
-            assert ((c >= 0) & (c <= m) & (m < size)).all(), (width, size)
-            assert (torch.bincount(m * (m + 1) // 2 + c, minlength=n) == 1).all(), (width, size)
+            assert ((m >= 0) & (m < size)).all(), (width, size)
+            assert ((c >= 0) & (c < row_len[m])).all(), (width, size)
+            assert (torch.bincount(row_start[m] + c, minlength=n) == 1).all(), (width, size)

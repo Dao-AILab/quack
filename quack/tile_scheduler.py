@@ -1,5 +1,6 @@
 # Copyright (c) 2025, Tri Dao.
 
+import math
 from contextlib import nullcontext
 from typing import NamedTuple, Tuple, Optional
 from dataclasses import dataclass, replace
@@ -7,7 +8,7 @@ from enum import IntEnum
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64, Int128, Uint32, Boolean, const_expr
+from cutlass import Int32, Int64, Int128, Uint32, Uint64, Boolean, const_expr
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
@@ -333,6 +334,18 @@ class AgParams(NamedTuple):
     nclusters_m_per_chunk: Int32
 
 
+@mlir_namedtuple
+class FoldParams(NamedTuple):
+    """How TriangularTileScheduler folds its triangle into a rectangle (see there)."""
+
+    slope: cutlass.Constexpr[Tuple[int, int]]  # of the diagonal: n / m clusters, reduced
+    pair_sum: Int32  # row numbers of a pair add up to this
+    # The leftover clusters: how many per slope[1] short rows, and in which of them, 4 bits each.
+    # None if there can't be any.
+    leftover_fdd: Optional[FastDivmod] = None
+    leftover_rows: Optional[Uint64] = None
+
+
 # Grouping arguments together that should be passed to __call__
 @mlir_namedtuple
 class TileSchedulerOptions(NamedTuple):
@@ -361,6 +374,8 @@ class TileSchedulerArguments:
     # split index as the fastest-varying component. problem_shape_ntile_mnl[2] stays the true L.
     num_split_k: cutlass.Constexpr[int] = 1
     ag: Optional[AgSchedulerArguments] = None
+    # Per-CTA (M, N) tile. Only TriangularTileScheduler needs it, for the slope of the diagonal.
+    cta_tile_shape_mn: cutlass.Constexpr[Optional[Tuple[int, int]]] = None
 
 
 class TileScheduler:
@@ -385,6 +400,7 @@ class TileScheduler:
         persistence_mode: cutlass.Constexpr[PersistenceMode]
         num_split_k: cutlass.Constexpr[int] = 1
         ag: Optional[AgParams] = None
+        fold: Optional[FoldParams] = None  # TriangularTileScheduler only
 
         @staticmethod
         @cute.jit
@@ -588,7 +604,7 @@ class TileScheduler:
     ) -> Tuple[Int32, Int32, Int32]:
         return cta_grid_shape(
             params,
-            cute.size(params.problem_shape_ncluster_mnl[:2]),
+            params.num_clusters_per_problem_fdd.divisor,
             params.problem_shape_ncluster_mnl[2] * params.num_split_k,
             max_active_clusters,
         )
@@ -1189,12 +1205,31 @@ class TileScheduler:
 
 
 class TriangularTileScheduler(TileScheduler):
-    """The lower triangle (n <= m) of a square problem, for clusters with square tiles (e.g.
-    128 x 256 per CTA, with cluster 2 x 1).
+    """The lower triangle of a square problem, diagonal included, for clusters of FM x FN elements.
 
-    M cluster rows of 1, 2, ..., M clusters fold into a dense rectangle: each of the longer rows
-    is completed by a shorter one, rotated by 180 degrees. That is (M + 1) // 2 rows of M | 1
-    clusters, for odd and even M. So everything but the unfolding is the dense scheduler.
+    M cluster rows of 1, 2, ..., M clusters (FM == FN, e.g. 128 x 256 per CTA with cluster 2 x 1)
+    fold into a dense rectangle: each of the longer rows is completed by a shorter one, rotated
+    by 180 degrees. That is (M + 1) // 2 rows of M | 1 clusters, for odd and even M. So
+    everything but the unfolding is the dense scheduler.
+
+    In general, row r = 1, 2, ..., M has L(r) = ceil(r * FM / FN) clusters, and some straddle the
+    diagonal: the epilogue must drop some of their stores (see gemm_symmetric.py). With
+    S = M | 1, rows S - m and m are a pair. Rounding their lengths up separately instead of
+    rounding up their sum costs at most one cluster: L(S - m) + L(m) is W = L(S) or W + 1.
+
+    Example: 128 x 192 per CTA, cluster 2 x 1, so FM / FN = 256 / 192 = 4/3. With M = S = 5,
+    W = ceil(5 * 4/3) = 7. Letters label cluster rows, digits label columns:
+
+        Lower triangle          Folded rectangle       Leftovers
+        A0 A1                   C0 C1 C2 C3 B2 B1 B0   A1
+        B0 B1 B2                D0 D1 D2 D3 D4 D5 A0
+        C0 C1 C2 C3             E0 E1 E2 E3 E4 E5 E6
+        D0 D1 D2 D3 D4 D5
+        E0 E1 E2 E3 E4 E5 E6
+
+    D and A need 6 + 2 = 8 slots, so the last cluster of the short row (A1) goes after the
+    rectangle. This keeps work IDs dense without padding every pair to W + 1. (If the last
+    row is partial, its last cluster or two can lie entirely past the last column.)
 
     L2 reuse: a strip has one break, where its long rows end at the diagonal and its short rows
     start. Tiles only share data along a row (A) or a column (B), so relabeling the short rows to
@@ -1217,21 +1252,95 @@ class TriangularTileScheduler(TileScheduler):
         assert args.num_split_k == 1, "split_k is not supported by TriangularTileScheduler"
         cluster_m, cluster_n, _ = args.cluster_shape_mnk
         ntile_m, _, num_batch = args.problem_shape_ntile_mnl
-        ncluster_m = cute.ceil_div(ntile_m, cluster_m)
-        folded = ((ncluster_m + 1) // 2 * cluster_m, (ncluster_m | 1) * cluster_n, num_batch)
+        footprint_m = args.cta_tile_shape_mn[0] * cluster_m
+        footprint_n = args.cta_tile_shape_mn[1] * cluster_n
+        gcd = math.gcd(footprint_m, footprint_n)
+        slope = p, q = footprint_m // gcd, footprint_n // gcd
+        ncluster_m = Int32(cute.ceil_div(ntile_m, cluster_m))
+        # Rows are numbered 1..M, with a fictitious empty row 0 (L(0) = 0).
+        # S = M | 1 is M rounded up to odd. Pair rows m and S - m:
+        #   M = 5, S = 5: (0, 5), (1, 4), (2, 3)
+        #   M = 6, S = 7: (1, 6), (2, 5), (3, 4)
+        # _swizzle_cta converts back to 0-based cluster rows only at the end.
+        pair_sum = ncluster_m | 1
+        num_rows, num_cols = (ncluster_m + 1) // 2, cls._row_len(pair_sum, slope)
+        folded = (num_rows * cluster_m, num_cols * cluster_n, num_batch)
         args = replace(args, problem_shape_ntile_mnl=folded, batch_idx_permute=None)
-        return TileScheduler.Params.create(args, loc=loc, ip=ip)
+        params = TileScheduler.Params.create(args, loc=loc, ip=ip)
+        # For q = 1 both lengths are integral. For q = 2, S is odd, so one of m and S - m
+        # is even and its length is integral. Either way, rounding separately gives exactly W,
+        # so no leftovers.
+        if const_expr(q <= 2):
+            return replace(params, fold=FoldParams(slope, pair_sum))
+
+        # Let a = m*p % q and b = S*p % q. The two unrounded row lengths have fractional
+        # parts a/q and ((b - a) % q)/q. Rounding separately costs one extra cluster iff both
+        # are nonzero and sum to <= 1: 0 < a < b, or any a > 0 if b == 0 (sum exactly 1).
+        # Thus 1 <= a <= (S*p - 1) % q. Since p and q are coprime, each a occurs once per
+        # q short rows, so the upper bound also counts the leftovers per period.
+        leftover_per_period = Int32(Uint32(pair_sum * p - 1) % q)
+
+        # Count complete periods now and the tail while packing one period below.
+        # Example: p/q = 8/5, S = 13. Only the first offset repeats in the tail:
+        #   short row     1  2  3  4  5 | 6
+        #   m*p % q       3  1  4  2  0 | 3
+        #   leftover      Y  Y  -  Y  - | Y    (3 per period + 1 in the tail = 4)
+        num_short_rows = pair_sum // 2
+        full_periods, tail = num_short_rows // q, Int32(Uint32(num_short_rows) % q)
+        num_leftover = full_periods * leftover_per_period
+
+        # Offset 0 never qualifies (integral length). The remaining offsets 1..q-1 fit in
+        # 4 bits each in a uint64 if q = FN / gcd(FM, FN) <= 16, with no limit on p.
+        # Insert largest first so the GPU reads offsets [1, 2, 4] from 0x421 low bits first.
+        assert q <= 16, "leftover_rows holds a period of at most 16 rows"
+        leftover_rows = Uint64(0)
+        for m in range(q - 1, 0, -1):
+            has_leftover = m * p % q <= leftover_per_period
+            packed = (leftover_rows << Uint64(4)) | Uint64(m)
+            leftover_rows = cutlass.select_(has_leftover, packed, leftover_rows)
+            # Only offsets 1..tail occur in the final partial period.
+            num_leftover += Int32(has_leftover & (m <= tail))
+        return replace(
+            params,
+            num_clusters_per_problem_fdd=FastDivmod(num_rows * num_cols + num_leftover),
+            fold=FoldParams(
+                slope,
+                pair_sum,
+                FastDivmod(cutlass.max(leftover_per_period, Int32(1))),  # don't divide by 0
+                leftover_rows,
+            ),
+        )
+
+    @staticmethod
+    def _row_len(r: Int32, slope: Tuple[int, int]) -> Int32:
+        """L(r): number of clusters in row r of the triangle, counting from 1."""
+        return Int32(Uint32(r * slope[0] + slope[1] - 1) // slope[1])
 
     @cute.jit
     def _swizzle_cta(
         self, cluster_id_in_problem: Int32, *, loc=None, ip=None
     ) -> Tuple[Int32, Int32]:
+        fold = self.params.fold
+        slope = const_expr(fold.slope)
+        num_rows, num_cols, _ = self.params.problem_shape_ncluster_mnl
         row, col = TileScheduler._swizzle_cta(self, cluster_id_in_problem, loc=loc, ip=ip)
-        num_cols = self.params.problem_shape_ncluster_mnl[1]
-        cid_m = row + num_cols // 2
-        rotated = col > cid_m  # past the diagonal: part of a shorter row
+        r = row + fold.pair_sum // 2 + 1  # the longer row of the pair
+        if const_expr(fold.leftover_rows is not None):
+            leftover_id = cluster_id_in_problem - num_rows * num_cols
+            is_leftover = leftover_id >= 0
+            # Divide by leftovers per period, then look up the i-th offset within that period.
+            # In the 0x421 example, leftover ID 3 gives (period, i) = (1, 0): row 1*5 + 1 = 6.
+            period, i = divmod(leftover_id, fold.leftover_fdd)
+            # & 15: i is garbage if this isn't a leftover cluster
+            m = Int32((fold.leftover_rows >> Uint64(4 * (i & 15))) & 15)
+            r = cutlass.select_(is_leftover, period * slope[1] + m, r)
+        row_len = self._row_len(r, slope)
+        if const_expr(fold.leftover_rows is not None):
+            # A leftover is always the last cluster of its short row, so it never rotates.
+            col = cutlass.select_(is_leftover, row_len - 1, col)
+        rotated = col >= row_len  # past the diagonal: part of the shorter row
         return (
-            cutlass.select_(rotated, num_cols - 2 - cid_m, cid_m),
+            cutlass.select_(rotated, fold.pair_sum - r, r) - 1,
             cutlass.select_(rotated, num_cols - 1 - col, col),
         )
 
