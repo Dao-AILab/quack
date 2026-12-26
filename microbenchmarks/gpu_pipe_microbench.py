@@ -58,7 +58,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, const_expr
 from cutlass.base_dsl.arch import Arch
-from cutlass._mlir.dialects import llvm, nvvm
+from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from quack.compile_utils import make_fake_tensor as fake_tensor
@@ -78,11 +78,6 @@ F32_REDUX_OP_SET = frozenset(F32_REDUX_OPS)
 # ---------------------------------------------------------------------------
 # Device-side primitive wrappers
 # ---------------------------------------------------------------------------
-
-
-@dsl_user_op
-def clock64(*, loc=None, ip=None) -> Int64:
-    return Int64(nvvm.read_ptx_sreg_clock64(T.i64(), loc=loc, ip=ip))
 
 
 @dsl_user_op
@@ -336,7 +331,7 @@ class PipeBench:
                 )
 
         cute.arch.barrier()
-        start = clock64()
+        start = cute.arch.clock64()
 
         # Keep the timed loop body comparable to the CUDA microbench.  With a
         # compile-time trip count, CuTe currently software-unrolls this loop.
@@ -415,7 +410,7 @@ class PipeBench:
                                 x7 = redux_i32(x7, self.redux_op)
 
         cute.arch.barrier()
-        stop = clock64()
+        stop = cute.arch.clock64()
 
         if tidx == 0:
             mCycles[bidx] = stop - start

@@ -16,8 +16,6 @@ import cutlass.cute as cute
 import pytest
 import torch
 from cutlass import Float32, Int32, Int64
-from cutlass._mlir.dialects import nvvm
-from cutlass.cutlass_dsl import T, dsl_user_op
 
 from quack.epilogue.library import linear
 from quack.gemm_config import GemmConfig
@@ -32,11 +30,6 @@ SPIN_CYCLES = 4_000_000
 ITERS = 5
 
 
-@dsl_user_op
-def _clock64(*, loc=None, ip=None) -> Int64:
-    return Int64(nvvm.read_ptx_sreg_clock64(T.i64(), loc=loc, ip=ip))
-
-
 class _LateI32Producer:
     @cute.jit
     def __call__(self, mDst: cute.Tensor, mSrc: cute.Tensor, spin: Int64, stream: cuda.CUstream):
@@ -49,8 +42,8 @@ class _LateI32Producer:
         tidx, _, _ = cute.arch.thread_idx()
         cute.arch.griddepcontrol_launch_dependents()
         if tidx == 0:
-            start = _clock64()
-            while _clock64() - start < spin:
+            start = cute.arch.clock64()
+            while cute.arch.clock64() - start < spin:
                 pass
             for i in cutlass.range(cute.size(mDst), unroll=1):
                 mDst[i] = mSrc[i]
@@ -84,8 +77,8 @@ class _LateTwoI32Producer:
         tidx, _, _ = cute.arch.thread_idx()
         cute.arch.griddepcontrol_launch_dependents()
         if tidx == 0:
-            start = _clock64()
-            while _clock64() - start < spin:
+            start = cute.arch.clock64()
+            while cute.arch.clock64() - start < spin:
                 pass
             for i in cutlass.range(cute.size(mDst1), unroll=1):
                 mDst1[i] = mSrc1[i]
@@ -108,8 +101,8 @@ class _LateF32Reader:
         tidx, _, _ = cute.arch.thread_idx()
         cute.arch.griddepcontrol_launch_dependents()
         if tidx == 0:
-            start = _clock64()
-            while _clock64() - start < spin:
+            start = cute.arch.clock64()
+            while cute.arch.clock64() - start < spin:
                 pass
             mObserved[0] = mWatch[0]
             cute.arch.fence_acq_rel_gpu()
@@ -127,8 +120,8 @@ class _LateI64Producer:
         tidx, _, _ = cute.arch.thread_idx()
         cute.arch.griddepcontrol_launch_dependents()
         if tidx == 0:
-            start = _clock64()
-            while _clock64() - start < spin:
+            start = cute.arch.clock64()
+            while cute.arch.clock64() - start < spin:
                 pass
             for i in cutlass.range(cute.size(mDst), unroll=1):
                 mDst[i] = mSrc[i]
