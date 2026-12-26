@@ -164,6 +164,7 @@ def test_fp8_cluster_rejected(cluster_mn):
         )
 
 
+@requires_sm120
 @pytest.mark.parametrize(
     "dtype,tile_k",
     [
@@ -176,8 +177,6 @@ def test_fp8_cluster_rejected(cluster_mn):
 def test_sm120_single_mma_tile_k_rejected(dtype, tile_k):
     """SM120's register-pipelined mainloop preloads k_next before issuing MMA on k, so single-MMA
     tile_k (num_k_blocks == 1) must be rejected on dense as well as blockscaled paths."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA tensor required for linear._gemm")
     A = torch.zeros((64, 64), device="cuda", dtype=dtype)
     B = torch.zeros((128, 64), device="cuda", dtype=dtype)
     D = torch.empty((64, 128), device="cuda", dtype=torch.bfloat16)
@@ -191,7 +190,6 @@ def test_sm120_single_mma_tile_k_rejected(dtype, tile_k):
                 tile_n=128,
                 tile_k=tile_k,
                 cluster_m=1,
-                device_capacity=12,
                 pingpong=False,
                 is_dynamic_persistent=False,
             ),
