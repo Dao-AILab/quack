@@ -640,11 +640,10 @@ class GemmSm120(GemmRegAccTmaBase):
         assert tile_k % self.mma_inst_mnk[2] == 0, (
             f"CTA tile K ({tile_k}) must be divisible by MMA instruction K ({self.mma_inst_mnk[2]})"
         )
-        if const_expr(self.blockscaled):
-            assert tile_k >= 2 * self.mma_inst_mnk[2], (
-                f"Blockscaled SM120 CTA tile K ({tile_k}) must cover at least 2 MMA "
-                f"k-blocks ({2 * self.mma_inst_mnk[2]}) for register-pipelined preload"
-            )
+        assert tile_k >= 2 * self.mma_inst_mnk[2], (
+            f"SM120 CTA tile K ({tile_k}) must cover at least 2 MMA "
+            f"k-blocks ({2 * self.mma_inst_mnk[2]}) for register-pipelined preload"
+        )
         if self.transform_a is not None and self.transform_a.tile_k is not None:
             assert tile_k == self.transform_a.tile_k, (
                 f"transform_a requires tile_K == {self.transform_a.tile_k}, got {tile_k}"
