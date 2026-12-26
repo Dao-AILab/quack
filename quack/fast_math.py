@@ -1,7 +1,6 @@
 # Copyright (c) 2025, Tri Dao.
 
 import cutlass
-import cutlass.cute as cute
 from cutlass import Int32, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.base_dsl.typing import Integer
@@ -16,27 +15,25 @@ def ceil_log2(x: Integer) -> Int32:
 
 
 class FastDivmod:
-    """Magic-number unsigned divmod: q = umulhi(n, magic) >> shift, r = n - q * divisor.
+    """Magic-number unsigned divmod: q = (n * magic) >> shift (64-bit product), r = n + q * -d.
 
-    The multiplier and shift are precomputed on the host (kernel params), so the
-    device-side divmod is 3 uniform-datapath ops (IMAD.WIDE.U32 + USHF + IMAD) plus
-    a select handling divisor == 1 (magic == 0 sentinel, like nvjet). This is the
-    lean form without the add-back correction the stock cute FastDivmodDivisor
-    emits: with shift = max(ceil_log2(d) - 1, 0) the multiplier ceil(2^(32+s)/d)
-    fits 32 bits (worst case d = 2^(c-1)+1 gives m <= 2^32 - 1) and the result is
-    exact for all dividends < 2^31, i.e. any non-negative Int32. Same contract and
-    algorithm as C++ cutlass::FastDivmod. Negative dividends are OUT of contract
-    (they reinterpret through Uint32 to values >= 2^31 and silently divide wrong);
-    use cute.FastDivmodDivisorV2 if signed or full-u32 dividends are ever needed.
+    Magic, shift and -d are computed on the host (kernel params), so a divmod on device is
+    3 ops: IMAD.WIDE.U32, SHF.R.U64, IMAD. With c = ceil_log2(d), magic = ceil(2^(31+c) / d)
+    and shift = 31 + c:
 
-    Why we keep this instead of cute.FastDivmodDivisorV2 (DSL >= 4.6.1): V2 must be
-    exact for the full u32 dividend range, so it lowers to the two-shift add-back
-    form q = (hi + ((n - hi) >> s1)) >> s2 -- measured on sm_90a with DSL 4.6.1 that
-    is 7 SASS ops per divmod with a 5-op dependency chain to the quotient
-    (IMAD.HI -> IADD3 -> SHF -> IADD3 -> SHF). Ours is 6 ops with a 3-op chain
-    (IMAD.HI -> SHF -> SEL; the ISETP feeding the SEL is off the critical path and
-    amortizes per divisor). Tile schedulers chain divmods back-to-back on the
-    next-work-tile latency path, so we keep the < 2^31 contract and the shorter form.
+    - Exact for 0 <= n < 2^31: magic * d = 2^(31+c) + e with e < d <= 2^c, so n * e < 2^(31+c)
+      and the rounding error never reaches the next multiple of 1/d.
+    - magic < 2^32 for every d in [1, 2^31) (worst case d = 2^(c-1) + 1), including d == 1
+      (magic = 2^31, shift = 31). The classic umulhi form needs 2^32 there, hence a compare and
+      select on every divmod.
+
+    Negative dividends are OUT of contract: they reinterpret through Uint32 to values >= 2^31
+    and silently divide wrong. Use cute.FastDivmodDivisorV2 for signed or full-u32 dividends.
+
+    Why not V2 everywhere: to be exact for all of u32 it lowers to the two-shift add-back form
+    q = (hi + ((n - hi) >> s1)) >> s2, measured on sm_90a with DSL 4.6.1 as 7 SASS ops per
+    divmod with a 5-op chain to the quotient, against 3 and 2 here. Tile schedulers chain
+    divmods back to back when fetching the next tile, so we keep the < 2^31 contract.
     """
 
     def __init__(self, divisor: Integer):
@@ -45,19 +42,18 @@ class FastDivmod:
             divisor = Int32(divisor)  # constants fold through the arithmetic below
         self.divisor = divisor
         # Runs on the CPU at launch prep (host-side jit); the udiv is once per launch.
-        s = cutlass.max(ceil_log2(divisor) - 1, Int32(0))
-        pow_s = Uint64(Uint32(1) << Uint32(s))
-        numer = Uint64(0x100000000) * pow_s
-        magic = (numer + Uint64(Uint32(divisor)) - 1) // Uint64(Uint32(divisor))
-        self.magic = Uint32(magic & 0xFFFFFFFF)  # 0 when divisor == 1
-        self.shift = Uint32(s)
+        self.shift = Uint32(31 + ceil_log2(divisor))
+        d = Uint64(Uint32(divisor))
+        self.magic = Uint32((((Uint64(1) << Uint64(self.shift)) + d - 1) // d) & 0xFFFFFFFF)
+        # IMAD can't negate a multiplicand, so n - q * d would take an extra instruction.
+        self.neg_divisor = -Int32(divisor)
 
     def __rdivmod__(self, dividend: Integer):
-        q = Uint32(cute.arch.mul_hi(Uint32(dividend), self.magic)) >> self.shift
-        # divisor == 1 sentinel: magic wrapped to 0, so q is 0; select the dividend
-        # instead. The remainder then self-corrects: r = n - n * 1 = 0.
-        q = Int32(cutlass.select_(self.magic == Uint32(0), Int32(dividend), Int32(q)))
-        r = Int32(dividend) - q * Int32(self.divisor)
+        # 32x32 -> 64 widening multiply + funnel shift: one instruction each, no 64-bit arithmetic.
+        # Not mul_hi: that fixes the shift at >= 32, and d == 1 needs 31.
+        product = Uint64(Uint32(dividend)) * Uint64(self.magic)
+        q = Int32(Uint32((product >> Uint64(self.shift)) & 0xFFFFFFFF))
+        r = Int32(dividend) + q * self.neg_divisor
         return q, r
 
     def __rfloordiv__(self, dividend: Integer) -> Int32:
@@ -68,18 +64,20 @@ class FastDivmod:
         _, r = self.__rdivmod__(dividend)
         return r
 
+    _FIELDS = ("magic", "shift", "divisor", "neg_divisor")
+
     def __extract_mlir_values__(self):
         values = []
         self._values_pos = []
-        for obj in [self.magic, self.shift, self.divisor]:
-            obj_values = cutlass.extract_mlir_values(obj)
+        for name in self._FIELDS:
+            obj_values = cutlass.extract_mlir_values(getattr(self, name))
             values += obj_values
             self._values_pos.append(len(obj_values))
         return values
 
     def __new_from_mlir_values__(self, values):
         new_obj = object.__new__(FastDivmod)
-        for name, n_items in zip(["magic", "shift", "divisor"], self._values_pos):
+        for name, n_items in zip(self._FIELDS, self._values_pos):
             setattr(
                 new_obj, name, cutlass.new_from_mlir_values(getattr(self, name), values[:n_items])
             )

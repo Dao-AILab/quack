@@ -2,7 +2,7 @@
 """Tests for quack.fast_math.FastDivmod (magic-number divmod).
 
 Contract under test: exact quotient/remainder for any non-negative Int32 dividend
-(n < 2^31) and any divisor 1 <= d < 2^31, with the divisor-1 magic-wrap sentinel.
+(n < 2^31) and any divisor 1 <= d < 2^31, including 1.
 The failure mode of magic division is q off by one, which first appears at
 dividends of the form k*d - 1 (maximal remainder) with large n, and at divisors
 that maximize the magic (2^(c-1)+1) or the rounding error (2^c - 1) — so the
@@ -28,17 +28,15 @@ def edge_divisors():
         for d in [(1 << c), (1 << c) - 1, (1 << c) + 1, (1 << max(c - 1, 0)) + 1]:
             if 1 <= d < LIM:
                 divs.add(d)
-    # d=1 (sentinel), classic hard divisors, max divisor, magic-sensitive values
+    # d=1, classic hard divisors, max divisor, magic-sensitive values
     divs |= {1, 3, 5, 7, 641, 6700417, LIM - 1, LIM - 2, 715827883, 1431655765}
     return sorted(divs)
 
 
 def reference_magic(d):
-    """Host model of FastDivmod's magic selection (mirrors both init paths)."""
-    c = (d - 1).bit_length()
-    s = max(c - 1, 0)
-    m = ((1 << (32 + s)) + d - 1) // d
-    return m & 0xFFFFFFFF, s, m
+    """Host model of FastDivmod's (magic, shift)."""
+    s = 31 + (d - 1).bit_length()
+    return ((1 << s) + d - 1) // d, s
 
 
 def adversarial_dividends(d, gen):
@@ -54,26 +52,20 @@ def adversarial_dividends(d, gen):
 
 
 def test_magic_fits_32_bits():
-    """The round-up magic must fit in u32 for every divisor (2^32 only for d=1,
-    which wraps to the 0 sentinel). Worst case is d = 2^(c-1) + 1."""
+    """The round-up magic must fit in u32 for every divisor. Worst case is d = 2^(c-1) + 1."""
     for d in edge_divisors():
-        _, _, m_full = reference_magic(d)
-        if d == 1:
-            assert m_full == 1 << 32  # wraps to sentinel 0
-        else:
-            assert m_full < 1 << 32, f"magic overflow for d={d}"
+        assert reference_magic(d)[0] < 1 << 32, f"magic overflow for d={d}"
 
 
 def test_host_model_exact_below_2_31():
     for d in edge_divisors():
-        m, s, _ = reference_magic(d)
+        m, s = reference_magic(d)
         kmax = (LIM - 1) // d
         ns = {0, 1, 2, d - 1, d, LIM - 1, LIM - 2, kmax * d - 1, kmax * d}
         for n in ns:
             if not (0 <= n < LIM):
                 continue
-            q = n if m == 0 else ((n * m) >> 32) >> s
-            assert q == n // d, f"d={d} n={n}"
+            assert (n * m) >> s == n // d, f"d={d} n={n}"
 
 
 def test_bound_is_tight_above_2_31():
@@ -83,17 +75,16 @@ def test_bound_is_tight_above_2_31():
     for d in edge_divisors():
         if d < 3 or (d & (d - 1)) == 0:
             continue  # powers of two are exact everywhere
-        m, s, m_full = reference_magic(d)
-        r0 = m_full * d - (1 << (32 + s))
+        m, s = reference_magic(d)
+        r0 = m * d - (1 << s)
         if r0 == 0:
             continue
-        k = ((1 << (32 + s)) // r0) // d + 1
+        k = ((1 << s) // r0) // d + 1
         for kk in range(max(k - 2, 1), k + 200):
             n = kk * d - 1
             if n >= (1 << 32):
                 break
-            q = ((n * m) >> 32) >> s
-            if q != n // d:
+            if (n * m) >> s != n // d:
                 assert n >= LIM, f"failure INSIDE contract: d={d} n={n}"
                 shown += 1
                 break
