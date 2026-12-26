@@ -1297,7 +1297,7 @@ def test_epi_op_swap_ab_properties():
         TileStore("aux", elems_per_acc=0.5),
         TileStore("aux", elems_per_acc=2),
         TileLoad("t", elems_per_acc=2),
-        TileStore("aux", store_pred_fn=lambda _g, _c: True),
+        TileStore("aux", store_cols_fn=lambda _g, _c: 1),
         rotary_cos_sin_load("cs", tma=False),
         rotary_cos_sin_load("cs", tma=True),
         BlockScaleFactorStore("mSFD"),

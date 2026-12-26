@@ -8,7 +8,7 @@ from cutlass import Float32, Int32, const_expr
 import quack.layout_utils as layout_utils
 from quack.cute_dsl_utils import get_device_capacity, mlir_namedtuple
 from quack.epilogue.ops import Scalar, TileLoad, TileStore
-from quack.gemm_config import cta_tile_shape_m
+from quack.gemm_config import cta_tile_shape_m, symmetric_diag_block
 from quack.epilogue.mixin import ComposableEpiMixin
 from quack.gemm_default_epi import apply_linear_epilogue
 from quack.gemm_runtime.host import (
@@ -30,18 +30,27 @@ from quack.gemm_tvm_ffi_utils import (
 from quack.tile_scheduler import TriangularTileScheduler
 
 
-def _symmetric_offdiag_pred(gemm, tile_coord_mnkl):
-    """Skip the mirrored aux write on diagonal tiles — the aux output is D.mT,
-    so the diagonal tile would write the same gmem twice."""
-    square_tile_m = tile_coord_mnkl[0] // gemm.cluster_shape_mnk[0]
-    square_tile_n = tile_coord_mnkl[1] // gemm.cluster_shape_mnk[1]
-    return square_tile_m != square_tile_n
+def _store_cols(gemm, tile_coord_mnkl, include_diag):
+    """Number of leading epi subtile columns of this CTA tile to store, to D or to the mirror.
+
+    D is split into square blocks of gemm.diag_block. A CTA stores its row of blocks up to the
+    diagonal block to D, and mirrors all but that one. So each element is written exactly once.
+    If the footprint isn't square, epi subtiles can be past the diagonal block, and are dropped.
+    They may load C while another tile overwrites it (D can alias C), but no stored value depends
+    on that.
+    """
+    tile_m, tile_n = gemm.cta_tile_shape_mnk[:2]
+    num_blocks = tile_coord_mnkl[0] * tile_m // gemm.diag_block + include_diag
+    return (num_blocks * gemm.diag_block - tile_coord_mnkl[1] * tile_n) // gemm.epi_tile_n
+
+
+def _mirror_cols(gemm, tile_coord_mnkl):
+    return _store_cols(gemm, tile_coord_mnkl, include_diag=0)
 
 
 class GemmSymmetricMixin(ComposableEpiMixin):
     """The default (linear) epilogue plus an aux output that is the transposed
-    mirror of D (PostAct = D.mT) on a triangular tile schedule; the store
-    predicate on the TileStore op skips the mirrored write on diagonal tiles.
+    mirror of D (PostAct = D.mT) on a triangular tile schedule (see _store_cols).
     ``rotate_batch_last`` derives the mirror from D at trace time, so it
     needs no separate host tensor or launch argument."""
 
@@ -50,7 +59,7 @@ class GemmSymmetricMixin(ComposableEpiMixin):
         Scalar("alpha", neutral=1.0),
         Scalar("beta", neutral=1.0),
         Scalar("sr_seed", dtype=Int32),
-        TileStore("mAuxOut", store_pred_fn=_symmetric_offdiag_pred),
+        TileStore("mAuxOut", store_cols_fn=_mirror_cols),
     )
 
     @mlir_namedtuple
@@ -62,10 +71,26 @@ class GemmSymmetricMixin(ComposableEpiMixin):
         sr_seed: Optional[Int32 | cute.Tensor] = None
 
     def epi_to_underlying_arguments(self, args, *, loc=None, ip=None):
+        # Resolved here because SM100's epi_tile is a host-side layout the kernel can't query.
+        self.epi_tile_n = cute.size(self.epi_tile[1])
+        self.footprint_m, self.footprint_n = (
+            t * c for t, c in zip(self.cta_tile_shape_mnk[:2], self.cluster_shape_mnk[:2])
+        )
+        self.diag_block = symmetric_diag_block(
+            self.cta_tile_shape_mnk[0], self.footprint_m, self.footprint_n
+        )
+        assert self.diag_block % self.epi_tile_n == 0, (
+            f"epilogue tile N={self.epi_tile_n} must divide the diagonal block {self.diag_block}"
+        )
         return self.EpilogueParams(**self._epi_ops_to_params_dict(args))
 
     def get_scheduler_class(self, varlen_m: bool = False):
         return TriangularTileScheduler
+
+    def epi_d_store_cols(self, tile_coord_mnkl):
+        if const_expr(self.footprint_m == self.footprint_n):
+            return None  # no cluster reaches past its diagonal block
+        return _store_cols(self, tile_coord_mnkl, include_diag=1)
 
     def rotate_batch_last(self, mA, mB, mD, epilogue_args, append_batch_if_2d=False):
         mA, mB, mD, epilogue_args = super().rotate_batch_last(

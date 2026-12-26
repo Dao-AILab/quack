@@ -151,6 +151,16 @@ def cta_tile_shape_m(
     return tile_m
 
 
+def symmetric_diag_block(cta_tile_m: int, footprint_m: int, footprint_n: int) -> int:
+    """Size of the square blocks of D that symmetric GEMM stores directly or mirrors as a whole.
+
+    Either dimension of the cluster footprint works: the clusters scheduled for a row reach the
+    end of its diagonal block. But the rows of a CTA must all be in one block. The N dimension
+    is better if it allows that, because then no block boundary cuts through a tile's columns.
+    """
+    return footprint_n if footprint_n % cta_tile_m == 0 else footprint_m
+
+
 def blockscaled_config_ok(c: GemmConfig, device_capacity: Optional[int] = None) -> bool:
     """Can this config run a blockscaled GEMM (SM100 tcgen05 MMA, or SM120
     warp MMA)? THE single statement of the constraint set — all autotune and

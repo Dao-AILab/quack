@@ -1049,9 +1049,9 @@ class TileStore(_TileOpBase):
             ``2`` for 2-element-per-acc tiles in ``mode="element"``).
         rounding: per-op RoundingMode override; None = the kernel-global
             ``gemm.rounding_mode`` (the legacy mixin behavior)
-        store_pred_fn: optional ``(gemm, tile_coord_mnkl) -> Boolean``
-            evaluated once per CTA tile; False skips this op's gmem store
-            (e.g. GemmSymmetric skips the mirrored write on diagonal tiles)
+        store_cols_fn: optional ``(gemm, tile_coord_mnkl) -> Int32`` evaluated
+            once per CTA tile: only the first that many epi subtile columns
+            are stored to gmem (e.g. GemmSymmetric doesn't mirror the diagonal)
         quant: optional quantize codec (BlockScaleFactorStore) for this
             output, declared where the output is declared. Declaration sugar:
             the EpiMod frontend lifts it into the op set (extra_ops), and the
@@ -1075,7 +1075,7 @@ class TileStore(_TileOpBase):
         *,
         elems_per_acc=1,
         rounding=None,
-        store_pred_fn=None,
+        store_cols_fn=None,
         quant=None,
         optional=False,
         convert_dtype: bool = True,
@@ -1091,7 +1091,7 @@ class TileStore(_TileOpBase):
             _half_n_epi_tile_fn if (elems_per_acc == 0.5 and epi_tile_fn is None) else epi_tile_fn
         )
         self.rounding = rounding
-        self.store_pred_fn = store_pred_fn
+        self.store_cols_fn = store_cols_fn
         if quant is not None:
             assert getattr(quant, "quant_output", None) == name, (
                 f"quantize codec for output {name!r} must declare output={name!r}"
@@ -1138,7 +1138,7 @@ class TileStore(_TileOpBase):
             type(self) is TileStore
             and self.epi_tile_fn is None
             and self.elems_per_acc == 1
-            and self.store_pred_fn is None
+            and self.store_cols_fn is None
             and self.quant is None
         ):
             return self
@@ -1149,7 +1149,7 @@ class TileStore(_TileOpBase):
             _callable_config_key(self.epi_tile_fn),
             self.elems_per_acc,
             self.rounding,
-            _callable_config_key(self.store_pred_fn),
+            _callable_config_key(self.store_cols_fn),
             self.quant.cache_key() if self.quant is not None else None,
             self.convert_dtype,
         )
@@ -1252,8 +1252,8 @@ class TileStore(_TileOpBase):
         tidx,
     ):
         """Per-CTA-tile setup. Returns the tail of the driver's store context
-        ``(tiled_copy_r2s, tRS_sAux, copy_fn, store_pred)`` where store_pred
-        is None (always store) or a per-tile Boolean (the mixin prepends the
+        ``(tiled_copy_r2s, tRS_sAux, copy_fn, store_cols)`` where store_cols
+        is None (store everything) or an Int32 (the mixin prepends the
         op itself and its quantize codec — see GemmBase.epilogue)."""
         tiled_copy_aux_r2s = self._make_tiled_copy_r2s(gemm, params, tiled_copy_r2s, tiled_copy_t2r)
         thr_copy_aux = tiled_copy_aux_r2s.get_slice(tidx)
@@ -1273,8 +1273,8 @@ class TileStore(_TileOpBase):
             smem_tensor,
             tile_coord_mnkl,
         )
-        pred = self.store_pred_fn(gemm, tile_coord_mnkl) if self.store_pred_fn else None
-        return (tiled_copy_aux_r2s, tRS_sAux, copy_aux, pred)
+        store_cols = self.store_cols_fn(gemm, tile_coord_mnkl) if self.store_cols_fn else None
+        return (tiled_copy_aux_r2s, tRS_sAux, copy_aux, store_cols)
 
     @cute.jit
     def store_convert(

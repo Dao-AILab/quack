@@ -234,6 +234,10 @@ class GemmBase:
         epi smem swizzle makes the vectorized store 2-way conflicted."""
         return False
 
+    def epi_d_store_cols(self, tile_coord_mnkl: cute.Coord) -> Optional[Int32]:
+        """Store only this many epi subtile columns of D, like TileStore's ``store_cols_fn``."""
+        return None
+
     def _init_epilogue_barrier(self):
         self.epilogue_barrier = pipeline.NamedBarrier(
             barrier_id=int(NamedBarrierGemm.Epilogue),
@@ -297,13 +301,14 @@ class GemmBase:
 
         # Store contexts — one per stored output, D first (when present), then
         # the aux TileStore outputs. Each is ``(op, quant, tiled_copy, tRS_s,
-        # copy_fn, store_pred)``: the op owns the storage-dtype convert
+        # copy_fn, store_cols)``: the op owns the storage-dtype convert
         # (store_convert) and the register->smem copy (store_r2s); ``quant``
         # is the output's optional quantize codec (BlockScaleFactorStore),
         # run by this driver on the final fragment right before the convert;
-        # ``store_pred`` is None for an unconditional store, else a
-        # per-CTA-tile Boolean (e.g. GemmSymmetric skips the mirrored write
-        # on diagonal tiles). D's host pieces stay kernel-built (see DStore).
+        # ``store_cols`` is None to store the whole tile, else the number of
+        # leading epi subtile columns to store (e.g. GemmSymmetric keeps D and
+        # its mirror on opposite sides of the diagonal). D's host pieces stay
+        # kernel-built (see DStore).
         store_ctxs = self.epi_setup_aux_out(
             params,
             epi_smem_tensors,
@@ -321,7 +326,7 @@ class GemmBase:
                     tiled_copy_r2s,
                     tRS_sD,
                     copy_D,
-                    None,
+                    self.epi_d_store_cols(tile_coord_mnkl),
                 ),
             ) + store_ctxs
 
@@ -479,22 +484,22 @@ class GemmBase:
                 epilogue_barrier.arrive_and_wait()
                 if is_tma_warp:
                     for i in cutlass.range_constexpr(len(store_ctxs)):
-                        _, _, _, _, copy_out, store_pred = store_ctxs[i]
-                        if const_expr(store_pred is None):
+                        _, _, _, _, copy_out, store_cols = store_ctxs[i]
+                        if const_expr(store_cols is None):
                             copy_out(src_idx=epi_buffer, dst_idx=epi_coord)
                         else:
-                            if store_pred:
+                            if epi_coord[1] < store_cols:
                                 copy_out(src_idx=epi_buffer, dst_idx=epi_coord)
                     epi_store_pipeline.producer_commit()
                 iket.range_pop()
             else:
                 epilogue_barrier.arrive_and_wait()
                 for i in cutlass.range_constexpr(len(store_ctxs)):
-                    _, _, _, _, copy_out, store_pred = store_ctxs[i]
-                    if const_expr(store_pred is None):
+                    _, _, _, _, copy_out, store_cols = store_ctxs[i]
+                    if const_expr(store_cols is None):
                         copy_out(src_idx=epi_buffer, dst_idx=epi_coord)
                     else:
-                        if store_pred:
+                        if epi_coord[1] < store_cols:
                             copy_out(src_idx=epi_buffer, dst_idx=epi_coord)
                 epilogue_barrier.arrive_and_wait()
 
@@ -1048,7 +1053,7 @@ class GemmBase:
         tidx,
     ):
         """Return a tuple of ``(op, quant, tiled_copy, tRS_sAuxOut,
-        copy_aux_out, store_pred)`` store contexts — one per aux output (see
+        copy_aux_out, store_cols)`` store contexts — one per aux output (see
         TileStore.store_setup; ComposableEpiMixin provides the generic
         op-driven implementation). The default epilogue has no aux output, so
         the tuple is empty.
