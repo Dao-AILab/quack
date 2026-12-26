@@ -1867,3 +1867,113 @@ def test_cute_op_postponed_annotations_external_alias(tmp_path, monkeypatch):
     t = torch.zeros(4)
     mod._op(t)
     assert torch.equal(t, torch.ones(4))
+
+
+def test_getfuncargnames_cache_distinguishes_wrapped_tests(tmp_path):
+    """Wrapped tests sharing a wrapper code object and qualname across modules
+    must not collide in pytest_plugin's getfuncargnames cache."""
+    (tmp_path / "conftest.py").write_text('pytest_plugins = ["quack.testing.pytest_plugin"]\n')
+    (tmp_path / "helpers.py").write_text(
+        "import functools\n"
+        "def passthrough(fn):\n"
+        "    @functools.wraps(fn)\n"
+        "    def wrapper(*args, **kwargs):\n"
+        "        return fn(*args, **kwargs)\n"
+        "    return wrapper\n"
+    )
+    template = (
+        "from unittest.mock import patch\n"
+        "from helpers import passthrough\n"
+        '@patch("os.getpid", return_value={pid})\n'
+        "def test_patched(mock_pid, {fix}):\n"
+        "    assert mock_pid() == {pid} and {fix} is not None\n"
+        "@passthrough\n"
+        "def test_wrapped({fix}):\n"
+        "    assert {fix} is not None\n"
+    )
+    (tmp_path / "test_a.py").write_text(template.format(pid=101, fix="tmp_path"))
+    (tmp_path / "test_b.py").write_text(template.format(pid=202, fix="monkeypatch"))
+    returncode, out = _inner_pytest(tmp_path)
+    assert returncode == 0 and "4 passed" in out, out
+
+
+def test_getfuncargnames_cache_edge_cases_and_closure_reuse(monkeypatch):
+    """Distinguish __signature__, bound/unbound methods, stacked @patch, dynamic
+    code objects, and default shapes while reusing cache entries across rebuilt
+    closures (e.g. pytest's RequestFixtureDef lambda)."""
+    import inspect
+    from unittest.mock import patch
+
+    import _pytest.compat as _compat
+    import _pytest.fixtures as _fixtures
+
+    from quack.testing import pytest_plugin as tp
+
+    orig_c, orig_f = _compat.getfuncargnames, _fixtures.getfuncargnames
+    saved_c, saved_f = tp._orig_compat_getfuncargnames, tp._orig_fixtures_getfuncargnames
+    real = saved_c or orig_c
+    calls = 0
+
+    def counted(function, *, name="", cls=None):
+        nonlocal calls
+        calls += 1
+        return real(function, name=name, cls=cls)
+
+    try:
+        tp._orig_compat_getfuncargnames = tp._orig_fixtures_getfuncargnames = None
+        _compat.getfuncargnames = _fixtures.getfuncargnames = counted
+        monkeypatch.delenv("QUACK_PYTEST_NO_GETFUNCARGNAMES_CACHE", raising=False)
+        tp._install_getfuncargnames_cache()
+
+        def make_sig(param):
+            def w(*args, **kwargs):
+                return None
+
+            w.__signature__ = inspect.Signature(
+                [inspect.Parameter(param, inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+            )
+            return w
+
+        assert _compat.getfuncargnames(make_sig("alpha")) == ("alpha",)
+        assert _compat.getfuncargnames(make_sig("beta")) == ("beta",)
+
+        class Holder:
+            def run(self, x):
+                return x
+
+        assert _compat.getfuncargnames(Holder.run) == ("self", "x")
+        assert _compat.getfuncargnames(Holder().run) == ("x",)
+
+        def base(a, b, c):
+            return (a, b, c)
+
+        assert _compat.getfuncargnames(patch("os.getpid")(base)) == ("b", "c")
+        assert _compat.getfuncargnames(patch("os.getpid")(patch("os.getppid")(base))) == ("c",)
+
+        ns1, ns2 = {}, {}
+        exec("def f(a): pass", ns1)
+        exec("def f(b): pass", ns2)
+        assert _compat.getfuncargnames(ns1["f"]) == ("a",)
+        assert _compat.getfuncargnames(ns2["f"]) == ("b",)
+
+        def make_plain(with_default, with_kwdefault):
+            def fn(a, b, *, c):
+                return (a, b, c)
+
+            if with_default:
+                fn.__defaults__ = (1,)
+            if with_kwdefault:
+                fn.__kwdefaults__ = {"c": 2}
+            return fn
+
+        assert _compat.getfuncargnames(make_plain(False, False)) == ("a", "b", "c")
+        assert _compat.getfuncargnames(make_plain(True, False)) == ("a", "c")
+        assert _compat.getfuncargnames(make_plain(False, True)) == ("a", "b")
+
+        calls_before = calls
+        for i in range(10):
+            assert _compat.getfuncargnames((lambda v: lambda: v)(i)) == ()
+        assert calls - calls_before == 1
+    finally:
+        _compat.getfuncargnames, _fixtures.getfuncargnames = orig_c, orig_f
+        tp._orig_compat_getfuncargnames, tp._orig_fixtures_getfuncargnames = saved_c, saved_f
