@@ -13,6 +13,7 @@ on NCCL-gathered operands (same tile config): the AG path must be exact,
 not approximately right.
 """
 
+from quack.cute_dsl_utils import get_compile_target_capacity
 from quack.epilogue.library import linear
 from quack.gemm_config import GemmConfig
 import os
@@ -323,6 +324,10 @@ def _visible_gpus() -> str:
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs >= 2 GPUs")
+@pytest.mark.skipif(
+    torch.cuda.is_available() and get_compile_target_capacity()[0] < 10,
+    reason="Hopper has no block-scaled MMA, also when QUACK_ARCH=120",
+)
 def test_blockscaled_all_gather_gemm_multirank():
     gpus = _visible_gpus()
     nproc = min(len(gpus.split(",")), 8)
