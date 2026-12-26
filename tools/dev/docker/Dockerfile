@@ -206,6 +206,9 @@ ARG CLANG_FORMAT_VERSION=23.1.8
 # Install basic nsight-python, not nsight-python[cu13], so cuda-core[cu13] does
 # not pull an additional CUDA toolkit stack.
 #
+# cutlass-dsl's `tools` extra is the IKET in-kernel tracer (`run-iket`, `python -m
+# iket.cli.main`); without it only the marker API (cutlass.cute.experimental.iket) exists.
+#
 # PYTHONDONTWRITEBYTECODE is set for this build step only: the image ships no
 # .pyc beyond the hot path baked at the end, yet Python caches bytecode normally
 # at run time (notably for the bind-mounted repo).
@@ -242,7 +245,7 @@ uv pip install --system \
     "cuda-python==${CUDA_PYTHON_VERSION}" \
     "nsight-python==${NSIGHT_PYTHON_VERSION}" \
     "nvidia-cudnn-frontend==${CUDNN_FRONTEND_VERSION}" \
-    "nvidia-cutlass-dsl[cu13]==${CUTLASS_DSL_VERSION}" \
+    "nvidia-cutlass-dsl[cu13,tools]==${CUTLASS_DSL_VERSION}" \
     "nvidia-matmul-heuristics==${MATMUL_HEURISTICS_VERSION}" \
     "ruff==${RUFF_VERSION}" \
     "tilelang==${TILELANG_VERSION}" \
@@ -304,6 +307,9 @@ if platform.machine() == "aarch64":
     # Unlike torch.cuda.get_arch_list(), this build-time query needs no GPU.
     assert "sm_110" in torch._C._cuda_getArchFlags().split(), "torch lacks Thor kernels"
 PY
+
+# The IKET CLI must survive the cleanup above (no GPU needed for --help).
+run-iket --help >/dev/null
 
 # Bake bytecode for the imports nearly every session starts with (about 41 MB).
 # A read-only SIF can never cache it and every fresh container starts without
