@@ -1223,12 +1223,57 @@ def test_small_m_swap_selection(m, n, l, blockscaled, expected):
     )
     if blockscaled:
         assert blockscaled_config_ok(c)
-    for other_cap in (8, 9, 12):
+    for other_cap in (8, 9):
         assert small_m_swap_config(m, n, 148, other_cap, blockscaled=blockscaled, l=l) is None
+    assert small_m_swap_config(m, n, 148, 12, blockscaled=True, l=l) is None
     # Explicit split_k counts toward occupancy (32 * 2 * 2 = 128 > 111: no split).
     if (m, n, l, blockscaled) == (64, 4096, 1, False):
         c_sk = small_m_swap_config(m, n, 148, 10, blockscaled=False, l=1, split_k=2)
         assert c_sk.swap_ab and (c_sk.tile_m, c_sk.tile_n, c_sk.cluster_m) == (256, 64, 2)
+
+
+@pytest.mark.parametrize(
+    "m,n,l,split_k,sm_count,blockscaled,expected",
+    [
+        # M <= 32 always takes 128x32 pingpong without needing sm_count.
+        (1, 4096, 1, 1, None, False, 32),
+        (32, 14336, 1, 1, 36, False, 32),
+        # 36 SMs (wave_budget = 27).
+        (128, 512, 1, 1, 36, False, 32),
+        (96, 1024, 1, 1, 36, False, 32),
+        (128, 1024, 1, 1, 36, False, 64),
+        (33, 4096, 1, 1, 36, False, 64),
+        (96, 4096, 1, 1, 36, False, None),
+        (64, 4096, 1, 1, None, False, 64),
+        # 170 SMs (wave_budget = 127).
+        (96, 4096, 1, 1, 170, False, 32),
+        (128, 4096, 1, 1, 170, False, 64),
+        # Batch and split_k count toward weight_tiles.
+        (128, 512, 4, 1, 36, False, None),
+        (64, 512, 2, 2, 36, False, 64),
+        # Blockscaled, empty, and M > 128 return None.
+        (16, 4096, 1, 1, 36, True, None),
+        (0, 4096, 1, 1, 36, False, None),
+        (16, 0, 1, 1, 36, False, None),
+        (129, 4096, 1, 1, 36, False, None),
+    ],
+)
+def test_small_m_swap_selection_sm120(m, n, l, split_k, sm_count, blockscaled, expected):
+    """Host-only SM120 decode-M swap selector check."""
+    from quack.gemm_config import small_m_swap_config
+
+    c = small_m_swap_config(m, n, sm_count, 12, blockscaled=blockscaled, l=l, split_k=split_k)
+    if expected is None:
+        assert c is None, f"expected None, got {c}"
+        return
+    assert c is not None
+    assert (
+        c.swap_ab
+        and c.pingpong
+        and c.is_dynamic_persistent
+        and c.device_capacity == 12
+        and (c.tile_m, c.tile_n, c.cluster_m, c.cluster_n) == (128, expected, 1, 1)
+    )
 
 
 def test_get_device_multiprocessor_count_resolves_current_device(monkeypatch):
@@ -1343,7 +1388,7 @@ def test_select_valid_config_small_m_swap(monkeypatch):
         a_fp32 = torch.empty((16, 1024), device="cuda:0", dtype=torch.float32)
         b_fp32 = torch.empty((1024, 4096), device="cuda:0", dtype=torch.float32)
 
-        # 1. Lazy SM-count guard: SM90/120, M>128, dense M<=16, blockscaled M<=64, float32, OOB ordinal skip query.
+        # 1. Lazy SM-count guard: SM90, M>128, dense M<=16, blockscaled M<=64, float32, OOB ordinal skip query.
         sm_calls.clear()
         c_sm90 = rt_autotune.select_valid_config(
             None, a_fp8.device, 64, 6144, A=a_fp8, B=b_fp8, device_capacity=9
@@ -1542,3 +1587,74 @@ def test_default_launch_config_small_m_fp8_swap(monkeypatch):
         64,
         2,
     )
+
+
+def test_select_valid_config_small_m_swap_sm120(monkeypatch):
+    """SM120 select_valid_config checks lazy SM query, wave splits, vetoes, and blockscaled."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch._dynamo.source import ConstantSource
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+    from quack.epilogue.library import linear_act_mod
+    import quack.gemm_interface as gi
+    import quack.gemm_runtime.autotune as rt_autotune
+
+    sm_calls = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(
+        rt_autotune, "get_device_multiprocessor_count", lambda dev: (sm_calls.append(dev), 36)[1]
+    )
+    sel = lambda mod, a, b, m, n, **kw: rt_autotune.select_valid_config(
+        mod, a.device, m, n, A=a, B=b, device_capacity=12, **kw
+    )
+
+    with FakeTensorMode():
+        a_bf16 = torch.empty((32, 1024), device="cuda:0", dtype=torch.bfloat16)
+        b_bf16 = torch.empty((1024, 4096), device="cuda:0", dtype=torch.bfloat16)
+        a_fp8 = torch.empty((64, 1024), device="cuda:0", dtype=torch.float8_e4m3fn)
+        b_fp8 = torch.empty((1024, 4096), device="cuda:0", dtype=torch.float8_e4m3fn)
+        a_fp32 = torch.empty((16, 1024), device="cuda:0", dtype=torch.float32)
+        b_fp32 = torch.empty((1024, 4096), device="cuda:0", dtype=torch.float32)
+
+        # Lazy SM-count guard: M <= 32, blockscaled, fp32, M > 128 skip SM query.
+        c = sel(None, a_bf16, b_bf16, 32, 4096)
+        assert c.swap_ab and c.pingpong and (c.tile_m, c.tile_n) == (128, 32)
+        for args, kw in (
+            ((None, a_fp8, b_fp8, 16, 4096), dict(blockscaled=True)),
+            ((None, a_fp8, b_fp8, 64, 4096), dict(blockscaled=True)),
+            ((None, a_fp32, b_fp32, 16, 4096), {}),
+            ((None, a_bf16, b_bf16, 129, 4096), {}),
+        ):
+            assert not sel(*args, **kw).swap_ab
+        assert sm_calls == []
+
+        # M > 32 queries SM count lazily and applies 36-SM wave split.
+        assert (sel(None, a_fp8, b_fp8, 96, 512).tile_n, len(sm_calls)) == (32, 1)
+        assert (sel(None, a_fp8, b_fp8, 64, 4096).tile_n, len(sm_calls)) == (64, 2)
+        assert not sel(None, a_fp8, b_fp8, 96, 4096).swap_ab and len(sm_calls) == 3
+
+        # Epilogue, bias, split_k, batch, m_bins, and veto coverage.
+        bias = torch.empty((4096,), device="cuda:0", dtype=torch.bfloat16)
+        assert sel(linear_act_mod("silu", gated=False), a_fp8, b_fp8, 64, 4096).tile_n == 64
+        assert sel(gi.linear, a_fp8, b_fp8, 32, 4096, operands={"bias": bias}).tile_n == 32
+        assert sel(gi.linear, a_fp8, b_fp8, 64, 512, split_k=2).tile_n == 32
+        a3 = torch.empty((4, 64, 1024), device="cuda:0", dtype=torch.bfloat16)
+        b3 = torch.empty((4, 1024, 4096), device="cuda:0", dtype=torch.bfloat16)
+        assert sel(gi.linear, a3, b3, 64, 4096).tile_n == 64
+        assert sel(gi.linear, a_fp8, b_fp8, 16, 4096, m_bins=(32, 128)).tile_n == 32
+        assert not sel(linear_act_mod("swiglu", gated=True), a_fp8, b_fp8, 16, 4096).swap_ab
+        assert not sel(None, a_fp8, b_fp8, 16, 4096, allow_small_m_swap=False).swap_ab
+
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env):
+        sym_m = shape_env.create_symintnode(
+            shape_env.create_symbol(16, source=ConstantSource("m_sm120")), hint=16
+        )
+        a_sym = torch.empty((sym_m, 1024), device="cuda:0", dtype=torch.bfloat16)
+        b_sym = torch.empty((1024, 4096), device="cuda:0", dtype=torch.bfloat16)
+        assert not sel(gi.linear, a_sym, b_sym, sym_m, 4096).swap_ab
+
+    am = torch.empty((64, 1024), device="meta", dtype=torch.bfloat16)
+    bm = torch.empty((1024, 4096), device="meta", dtype=torch.bfloat16)
+    assert sel(gi.linear, am, bm, 64, 4096).tile_n == 64
+    assert not sel(gi.linear, am, bm, 96, 4096).swap_ab
