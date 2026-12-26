@@ -564,6 +564,7 @@ def bench_candidates_interleaved(
     verify_outputs: Optional[Callable[[tuple, dict], Sequence[Tensor]]] = None,
     ref_outputs: Optional[Sequence[Tensor]] = None,
     reset_outputs: Optional[Callable[[tuple, dict], None]] = None,
+    samples_out: Optional[Dict[Any, list[float]]] = None,
 ) -> Tuple[Dict[Any, float], Dict[Any, str], bool]:
     """Benchmark multiple kernel configs L2-cold with interleaved rotated rounds.
 
@@ -578,7 +579,8 @@ def bench_candidates_interleaved(
     Pass ``reset_outputs(args, kwargs)`` (e.g. filling output buffers with NaN)
     so stale values from an earlier candidate cannot mask skipped writes.
 
-    Returns ``(medians_ms, errors, l2_cold)``.
+    Returns ``(medians_ms, errors, l2_cold)``. If supplied, ``samples_out`` also receives
+    each successful candidate's per-round times in ms for paired comparisons.
     """
     if not isinstance(fn, functools.partial):
         raise TypeError(
@@ -653,4 +655,6 @@ def bench_candidates_interleaved(
                     errors[cfg] = f"{type(exc).__name__}: {exc}"
                     samples.pop(cfg, None)
                     active.remove(cfg)
+        if samples_out is not None:
+            samples_out.update(samples)
         return {cfg: statistics.median(v) for cfg, v in samples.items() if v}, errors, l2_cold
