@@ -12,7 +12,7 @@ module docstring).
 
 import itertools
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Optional
 
 import torch
@@ -794,10 +794,10 @@ def get_sm_count(N: int, device: torch.device) -> int:
 
 
 _CTA_THREAD_SIZE = (128, 256)
-# Both tuners sweep 64/128/256 threads per row. The forward grid is built before N
-# is known, so it must also enumerate 8/16/32: the heuristic uses these widths for
-# narrow rows (e.g. 32 at N=1024). The per-call pruner keeps only the exact heuristic
-# config at those widths, rather than benchmarking every narrow-row variant.
+# Both tuners sweep 64/128/256 threads per row. For narrow rows the heuristics use 8/16/32
+# (e.g. 32 at N=1024 forward, N=256 backward): the per-call pruners add that one config,
+# rather than benchmarking every narrow-row variant. The forward grid lists these widths
+# too, for benchmarks/tune_norm_heuristics.py.
 _SWEEP_THREADS_PER_ROW = (64, 128, 256)
 _FWD_THREADS_PER_ROW = (8, 16, 32, *_SWEEP_THREADS_PER_ROW)
 # Stage 1 enables wide rows on 99 KB/163 KB GPUs (and 256K fp32 on 227 KB);
@@ -1021,149 +1021,104 @@ def rmsnorm_bwd_tuning_key(named_args: dict) -> tuple:
     return _rmsnorm_bwd_alignment(named_args)
 
 
-def prune_invalid_rmsnorm_fwd_configs(configs, named_args: dict, **kwargs):
-    """Select forward autotune candidates for this row from the device-specific grid.
+def _prune_configs(kernel: str, configs, heuristic, N: int, operands: str, smem_bytes):
+    """Autotune candidates for rows of ``N``: the configs worth timing, and the heuristic's.
 
-    The regular sweep drops layouts with ``threads_per_row * cluster_n > N`` to
-    avoid idle lanes or CTAs. This is a performance filter, not a launch limit:
-    on tiny rows even the heuristic can leave lanes idle. Keep its exact config
-    so the tuner can compare against the untuned path. The per-CTA shared-memory
-    limit still applies to every candidate, including the heuristic.
+    Layouts with ``threads_per_row * cluster_n > N`` are dropped to avoid idle lanes or CTAs.
+    This is a performance filter, not a launch limit: on tiny rows even the heuristic can
+    leave lanes idle. Its exact config is always kept, and added for narrow rows, where it
+    is outside the sweep, so the tuner can compare against the untuned path. The per-CTA
+    shared-memory limit (``smem_bytes(config)``) applies to every candidate.
     """
-    kwargs = named_args | kwargs
-    x = kwargs["x"]
-    residual = kwargs.get("residual")
-    is_layernorm = bool(kwargs.get("is_layernorm", False))
-    N = int(x.size(-1))
-    x_width = x.element_size() * 8
-    res_width = residual.element_size() * 8 if residual is not None else 0
-    vecsize = _rmsnorm_fwd_vecsize(kwargs)
-    arch_major = _detect_arch_major()
+    if heuristic.threads_per_row not in _SWEEP_THREADS_PER_ROW:
+        from quack.autotuner import AutotuneConfig
+
+        added = AutotuneConfig(config=heuristic)
+        configs = configs if added in configs else [added, *configs]
     capacity = _max_dynamic_smem_bytes()
-    heuristic = _select_fwd_config(
-        N,
-        x_width,
-        arch_major,
-        is_layernorm,
-        res_width=res_width,
-        vecsize=vecsize,
-        capacity=capacity,
-    )
-    smallest_overflow = None
-    pruned = []
+    pruned, overflows = [], []
     for ac in configs:
         c = ac.kwargs["config"]
-        if c != heuristic and (
-            c.threads_per_row not in _SWEEP_THREADS_PER_ROW or c.threads_per_row * c.cluster_n > N
-        ):
+        if c != heuristic and c.threads_per_row * c.cluster_n > N:
             continue
-        if capacity:
-            needed = c.smem_bytes(
-                N,
-                x_width,
-                vecsize=vecsize,
-                arch_major=arch_major,
-                res_width=res_width,
-                is_layernorm=is_layernorm,
-            )
-            if needed > capacity:
-                if smallest_overflow is None or needed < smallest_overflow:
-                    smallest_overflow = needed
-                continue
-        pruned.append(ac)
-    if not pruned and smallest_overflow is not None:
+        needed = smem_bytes(c)
+        if capacity and needed > capacity:
+            overflows.append(needed)
+        else:
+            pruned.append(ac)
+    if overflows and not pruned:
         from quack.cute_dsl_utils import get_device_capacity
 
         major, minor = get_device_capacity()
         raise ValueError(
-            f"No RMSNorm autotune config fits N={N}, x={x_width} bits: smallest requires "
-            f"{smallest_overflow} bytes of dynamic shared memory per CTA, but sm_{major}{minor} "
+            f"No {kernel} autotune config fits N={N}, {operands}: smallest requires "
+            f"{min(overflows)} bytes of dynamic shared memory per CTA, but sm_{major}{minor} "
             f"supports {capacity} bytes"
         )
     return pruned
 
 
+def prune_invalid_rmsnorm_fwd_configs(configs, named_args: dict, **kwargs):
+    """Select forward autotune candidates for this row (see :func:`_prune_configs`)."""
+    kwargs = named_args | kwargs
+    x = kwargs["x"]
+    residual = kwargs.get("residual")
+    N = int(x.size(-1))
+    x_width = x.element_size() * 8
+    layout = dict(
+        vecsize=_rmsnorm_fwd_vecsize(kwargs),
+        arch_major=_detect_arch_major(),
+        res_width=residual.element_size() * 8 if residual is not None else 0,
+        is_layernorm=bool(kwargs.get("is_layernorm", False)),
+    )
+    sweep = [ac for ac in configs if ac.kwargs["config"].threads_per_row in _SWEEP_THREADS_PER_ROW]
+    return _prune_configs(
+        "RMSNorm",
+        sweep,
+        RmsNormFwdConfig.from_analytical_heuristic(N, x_width, **layout),
+        N,
+        f"x={x_width} bits",
+        lambda c: c.smem_bytes(N, x_width, **layout),
+    )
+
+
 def prune_invalid_rmsnorm_bwd_configs(configs, named_args: dict, **kwargs):
-    """Check the per-CTA smem budget and fwd shape filter, plus ``use_tma`` drops
-    that mirror the runtime ``USE_TMA`` guard in :class:`RMSNormBackward`
-    (``USE_TMA = use_tma and not per_head and row_bytes_x % 16 == 0 and
-    row_bytes_do % 16 == 0``). Configs that would silently fall back to the
-    cp.async path are dropped here so the autotune bench doesn't time the
-    same kernel twice and pick whichever happens to bench faster by noise.
+    """Select backward autotune candidates for this row (see :func:`_prune_configs`).
+
+    A ``use_tma`` config that :class:`RMSNormBackward` would run with cp.async (its
+    ``USE_TMA`` guard, :meth:`RmsNormBwdConfig.uses_tma`) is dropped, or replaced by its
+    ``use_tma=False`` twin if it is the heuristic's: the bench would otherwise time the same
+    kernel twice and pick whichever happens to be faster by noise.
     """
     kwargs = named_args | kwargs
     x = kwargs["x"]
     dout = kwargs.get("dout")
     N = int(x.size(-1))
-    per_head = bool(kwargs.get("per_head", x.dim() == 3))
-    is_layernorm = bool(kwargs.get("is_layernorm", False))
-    x_bytes = x.element_size()
-    dout_bytes = dout.element_size() if dout is not None else x_bytes
+    widths = (x.element_size() * 8, (x if dout is None else dout).element_size() * 8)
     vecsize, tma_aligned = _rmsnorm_bwd_alignment(kwargs)
-    arch_major = _detect_arch_major()
-    capacity = _max_dynamic_smem_bytes()
-    smallest_overflow = None
-    pruned = []
-    for ac in configs:
-        c = ac.kwargs["config"]
-        if c.threads_per_row * c.cluster_n > N:
-            continue
-        if c.use_tma and not c.uses_tma(
-            N, x_bytes * 8, dout_bytes * 8, per_head, tma_aligned=tma_aligned
-        ):
-            continue
-        if capacity:
-            needed = c.smem_bytes(
-                N,
-                x_bytes * 8,
-                dout_bytes * 8,
-                vecsize=vecsize,
-                arch_major=arch_major,
-                per_head=per_head,
-                is_layernorm=is_layernorm,
-                tma_aligned=tma_aligned,
-            )
-            if needed > capacity:
-                if smallest_overflow is None or needed < smallest_overflow:
-                    smallest_overflow = needed
-                continue
-        pruned.append(ac)
-    if not pruned and smallest_overflow is None:
-        # Narrow rows (N < 64) drop every sweep candidate (tpr >= 64 > N); fall back to
-        # the analytical narrow-row heuristic so rmsnorm_bwd_tuned still launches cleanly.
-        from quack.autotuner import AutotuneConfig
-
-        heuristic = RmsNormBwdConfig.from_analytical_heuristic(
-            N,
-            x_bytes * 8,
-            dout_bytes * 8,
-            arch_major=arch_major,
-            vecsize=vecsize,
-            per_head=per_head,
-            is_layernorm=is_layernorm,
-            tma_aligned=tma_aligned,
-        )
-        needed = heuristic.smem_bytes(
-            N,
-            x_bytes * 8,
-            dout_bytes * 8,
-            vecsize=vecsize,
-            arch_major=arch_major,
-            per_head=per_head,
-            is_layernorm=is_layernorm,
-            tma_aligned=tma_aligned,
-        )
-        if not capacity or needed <= capacity:
-            pruned.append(AutotuneConfig(config=heuristic))
-        else:
-            smallest_overflow = needed
-    if not pruned and smallest_overflow is not None:
-        from quack.cute_dsl_utils import get_device_capacity
-
-        major, minor = get_device_capacity()
-        raise ValueError(
-            f"No RMSNormBackward autotune config fits N={N}, x={x_bytes * 8} bits, "
-            f"dout={dout_bytes * 8} bits: smallest requires {smallest_overflow} bytes "
-            f"of dynamic shared memory per CTA, but sm_{major}{minor} supports {capacity} bytes"
-        )
-    return pruned
+    per_head = bool(kwargs.get("per_head", x.dim() == 3))
+    layout = dict(
+        vecsize=vecsize,
+        arch_major=_detect_arch_major(),
+        per_head=per_head,
+        is_layernorm=bool(kwargs.get("is_layernorm", False)),
+        tma_aligned=tma_aligned,
+    )
+    runs_tma = lambda c: c.uses_tma(N, *widths, per_head, tma_aligned=tma_aligned)
+    # The untuned path rounds T_hint up to a power of two, which changes nothing here: so
+    # are the heuristic's row thresholds.
+    heuristic = RmsNormBwdConfig.from_analytical_heuristic(
+        N,
+        *widths,
+        T_hint=int(x.size(0)),
+        num_acc=sum(kwargs.get(name) is not None for name in ("dw_partial", "db_partial")),
+        **layout,
+    )
+    return _prune_configs(
+        "RMSNormBackward",
+        [ac for ac in configs if ac.kwargs["config"].use_tma == runs_tma(ac.kwargs["config"])],
+        replace(heuristic, use_tma=runs_tma(heuristic)),
+        N,
+        f"x={widths[0]} bits, dout={widths[1]} bits",
+        lambda c: c.smem_bytes(N, *widths, **layout),
+    )

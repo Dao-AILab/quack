@@ -1,5 +1,6 @@
 # Copyright (c) 2025, Wentao Guo, Ted Zadouri, Tri Dao.
 
+import dataclasses
 import math
 
 import pytest
@@ -24,8 +25,11 @@ from quack.rmsnorm_config import (
     RmsNormBwdConfig,
     RmsNormFwdConfig,
     _max_dynamic_smem_bytes,
+    get_all_bwd_configs,
+    get_all_fwd_configs,
     prune_invalid_rmsnorm_bwd_configs,
     prune_invalid_rmsnorm_fwd_configs,
+    resolve_rmsnorm_bwd_config,
     resolve_rmsnorm_fwd_config,
 )
 
@@ -1025,6 +1029,44 @@ def test_rmsnorm_bwd_prune_no_smem_fit():
         prune_invalid_rmsnorm_fwd_configs(fwd_configs, dict(x=x))
 
 
+@pytest.mark.parametrize("is_layernorm", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("M", [4, 8192])
+def test_rmsnorm_tuners_time_the_heuristic(M, dtype, is_layernorm):
+    """Both tuners must time the config of the untuned path at every N. The backward one
+    missed it for 64 <= N <= 256, where it has fewer threads per row than the sweep."""
+    _device_capacity_or_skip()
+    bits = dtype.itemsize * 8
+    fwd = [AutotuneConfig(config=c) for c in get_all_fwd_configs()]
+    bwd = [AutotuneConfig(config=c) for c in get_all_bwd_configs()]
+    for N in (4, 40, 64, 100, 128, 192, 256, 260, 512, 1024, 2048, 4096, 8192, 16384, 32768):
+        for shape in ((M, N), (M, 2, N)):
+            x = torch.empty(shape, device="meta", dtype=dtype)
+            args = dict(x=x, is_layernorm=is_layernorm)
+            config = resolve_rmsnorm_fwd_config(N, bits, is_layernorm=is_layernorm)
+            assert AutotuneConfig(config=config) in prune_invalid_rmsnorm_fwd_configs(fwd, args)
+
+            per_head = x.ndim == 3
+            partial = torch.empty(4, *shape[1:], device="meta")
+            args |= dict(dout=x, per_head=per_head, dw_partial=partial)
+            if is_layernorm:
+                args["db_partial"] = partial
+            config = resolve_rmsnorm_bwd_config(
+                N,
+                bits,
+                bits,
+                per_head=per_head,
+                is_layernorm=is_layernorm,
+                T_hint=M,
+                num_acc=1 + is_layernorm,
+            )
+            # Where TMA cannot run, the kernel is the one of use_tma=False.
+            use_tma = config.uses_tma(N, bits, bits, per_head)
+            config = dataclasses.replace(config, use_tma=use_tma)
+            candidates = prune_invalid_rmsnorm_bwd_configs(bwd, args)
+            assert AutotuneConfig(config=config) in candidates, (N, config)
+
+
 @pytest.mark.long_running
 @pytest.mark.parametrize("N", [4, 1024])  # Partial warp and one warp per row (issue #211).
 def test_rmsnorm_fwd_tuned_dispatch(N):
@@ -1091,7 +1133,10 @@ def test_rmsnorm_bwd_tuned_dispatch():
         has_dw_partial=True,
         has_db_partial=False,
     )
-    assert rmsnorm_bwd_tuned.best_config is not None
+    # 32 threads per row, narrower than anything in the sweep.
+    heuristic = RmsNormBwdConfig.from_analytical_heuristic(N, 16, 16, T_hint=M)
+    assert heuristic.threads_per_row == 32
+    assert math.isfinite(rmsnorm_bwd_tuned.configs_timings[AutotuneConfig(config=heuristic)][0])
     dw = dw_partial.sum(dim=0).to(weight.dtype)
     dx_ref, dw_ref = rmsnorm_bwd_ref(x, weight, dout, rstd, eps=1e-6)
     # Tuned path may pick a config with a different reduction tree than the
