@@ -18,7 +18,7 @@ from torch import Tensor
 import quack.copy_utils as copy_utils
 from quack.compile_utils import KernelSpec, Layout, compile_kernel, validate_writable_output
 from quack.reduce import row_reduce
-from quack.reduction_base import ReductionBase
+from quack.reduction_base import TableReduction
 from quack.cache import jit_cache
 from quack.cute_dsl_utils import torch2cute_dtype_map
 from quack.dispatch import FREE, BODY, Dispatch, Launch, key_vecsize
@@ -26,25 +26,15 @@ from quack.dispatch import arg as op_arg, scalar as op_scalar
 from quack.dsl import cute_op
 
 
-class RmsFinalReduce(ReductionBase, KernelSpec):
+class RmsFinalReduce(TableReduction, KernelSpec):
     """Reduce partial squared sums and compute rstd: rstd[m] = rsqrt(sum_n(x[m,n]) * scale + eps).
 
-    Inherits from ReductionBase for tiled copy, reduction buffer, and cluster support.
+    Inherits from TableReduction for the tiled copy and reduction buffer.
     """
 
     def __init__(self, dtype: Type[cutlass.Numeric], N: int, vecsize: Optional[int] = None):
         super().__init__(dtype, N, stage=1)
         self.vecsize = math.gcd(N, 128 // dtype.width) if vecsize is None else vecsize
-
-    def _threads_per_row(self):
-        N = self.N
-        for limit, threads in [(64, 8), (128, 16), (3072, 32), (6144, 64), (16384, 128)]:
-            if N <= limit:
-                return threads
-        return 256
-
-    def _set_cluster_n(self):
-        self.cluster_n = 1
 
     @cute.jit
     def __call__(
@@ -56,7 +46,6 @@ class RmsFinalReduce(ReductionBase, KernelSpec):
         stream: cuda.CUstream,
     ):
         assert mX.element_type == self.dtype
-        self._set_cluster_n()
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=self.vecsize)
         num_threads = tiled_copy.size
         self.kernel(mX, mRstd, scale, eps, tiler_mn, tiled_copy, threads_per_row).launch(

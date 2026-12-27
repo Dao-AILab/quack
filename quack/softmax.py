@@ -19,16 +19,16 @@ from quack.dispatch import FREE, NOOP, Dispatch, Launch, key_vecsize
 from quack.dispatch import arg as op_arg
 from quack.dsl import cute_op
 from quack.reduce import row_reduce, online_softmax_reduce
-from quack.reduction_base import ReductionBase
+from quack.reduction_base import TableReduction
 from quack.cache import jit_cache
-from quack.cute_dsl_utils import max_cluster_size, torch2cute_dtype_map
+from quack.cute_dsl_utils import torch2cute_dtype_map
 
 
 def _align_up(size: int, alignment: int) -> int:
     return (size + alignment - 1) // alignment * alignment
 
 
-class Softmax(ReductionBase, KernelSpec):
+class Softmax(TableReduction, KernelSpec):
     def __init__(
         self,
         dtype: Type[cutlass.Numeric],
@@ -46,38 +46,6 @@ class Softmax(ReductionBase, KernelSpec):
         self.online_softmax = online_softmax
         self._vecsize = vecsize
 
-    @staticmethod
-    def _threads_per_row_for(N: int) -> int:
-        for limit, threads in [(64, 8), (128, 16), (3072, 32), (6144, 64), (16384, 128)]:
-            if N <= limit:
-                return threads
-        return 256
-
-    def _threads_per_row(self):
-        return self._threads_per_row_for(self.N)
-
-    @staticmethod
-    def _compute_cluster_n(arch_major: int, dtype_width: int, N: int) -> int:
-        # SM8x (Ampere/Ada) lacks cluster support
-        if arch_major < 9:
-            return 1
-        max_cluster = max_cluster_size(arch_major)
-        if arch_major == 12 and dtype_width >= 32:
-            # SM12x 99 KB SMEM: fp32 needs tighter clustering (same limits as fp16)
-            thresholds = [(16 * 1024, 1), (32 * 1024, 2), (64 * 1024, 4), (128 * 1024, 8)]
-        elif dtype_width == 16:
-            thresholds = [(16 * 1024, 1), (32 * 1024, 2), (64 * 1024, 4), (128 * 1024, 8)]
-        else:
-            thresholds = [(32 * 1024, 1), (64 * 1024, 2), (128 * 1024, 4), (256 * 1024, 8)]
-        for limit, cluster in thresholds:
-            if N <= limit:
-                return cluster
-        return max_cluster
-
-    def _set_cluster_n(self):
-        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
-        self.cluster_n = self._compute_cluster_n(arch.major, self.dtype.width, self.N)
-
     @classmethod
     def smem_bytes(
         cls,
@@ -89,7 +57,7 @@ class Softmax(ReductionBase, KernelSpec):
     ) -> int:
         """Exact per-CTA dynamic SMEM bytes allocated by ``Softmax.kernel``."""
         tpr = cls._threads_per_row_for(N)
-        num_threads = 128 if N <= 16384 else 256
+        num_threads = cls._num_threads_for(N)
         cluster_n = cls._compute_cluster_n(arch_major, dtype_width, N)
         cluster_n = min(cluster_n, max(1, (N // vecsize) // tpr))
         return cls._smem_bytes(num_threads, cluster_n, online_softmax)
@@ -296,48 +264,18 @@ def softmax_fwd(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-class SoftmaxBackward(ReductionBase, KernelSpec):
+class SoftmaxBackward(TableReduction, KernelSpec):
+    # Two smem tiles (dy and y): rows move to 256 threads, and to clusters, earlier.
+    THREADS_PER_ROW = ((64, 8), (128, 16), (3072, 32), (6144, 64), (8192, 128))
+
     def __init__(self, dtype: Type[cutlass.Numeric], N: int, vecsize: Optional[int] = None):
         # 1 stage for computing dot product
         super().__init__(dtype, N, stage=1, reduction_dtype=Float32)
         self._vecsize = vecsize
 
     @staticmethod
-    def _threads_per_row_for(N: int) -> int:
-        for limit, threads in [(64, 8), (128, 16), (3072, 32), (6144, 64), (8192, 128)]:
-            if N <= limit:
-                return threads
-        return 256
-
-    def _threads_per_row(self):
-        return self._threads_per_row_for(self.N)
-
-    @staticmethod
-    def _compute_cluster_n(arch_major: int, dtype_width: int, N: int) -> int:
-        # SM8x (Ampere/Ada) lacks cluster support
-        if arch_major < 9:
-            return 1
-        max_cluster = max_cluster_size(arch_major)
-        if arch_major == 12 and dtype_width >= 32:
-            # SM12x 99 KB SMEM: fp32 bwd has 2 SMEM tensors, needs tighter clustering
-            thresholds = [(8 * 1024, 1), (16 * 1024, 2), (32 * 1024, 4), (64 * 1024, 8)]
-        else:
-            thresholds = [(16 * 1024, 1), (32 * 1024, 2), (64 * 1024, 4), (128 * 1024, 8)]
-        for limit, cluster in thresholds:
-            if N <= limit:
-                return cluster
-        return max_cluster
-
-    def _set_cluster_n(self):
-        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
-        self.cluster_n = self._compute_cluster_n(arch.major, self.dtype.width, self.N)
-
-    @staticmethod
-    def _num_threads_for(N: int) -> int:
-        return 128 if N <= 8192 else 256
-
-    def _num_threads(self):
-        return self._num_threads_for(self.N)
+    def _max_single_cta_n(arch_major: int, dtype_width: int) -> int:
+        return 8 * 1024 if arch_major == 12 and dtype_width >= 32 else 16 * 1024
 
     @classmethod
     def smem_bytes(

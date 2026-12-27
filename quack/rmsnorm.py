@@ -44,7 +44,6 @@ from quack.rmsnorm_config import (
     rmsnorm_bwd_tuning_key,
     rmsnorm_fwd_tuning_key,
 )
-from cutlass import Arch
 
 
 def _bucket_T_hint(T_hint: int) -> int:
@@ -60,6 +59,22 @@ def _bucket_T_hint(T_hint: int) -> int:
     if T_hint <= 0:
         return 0
     return 1 << (T_hint - 1).bit_length()
+
+
+class ConfigReduction(ReductionBase):
+    """A reduction whose tile comes from ``self.config``, set by the subclass."""
+
+    config: RmsNormFwdConfig | RmsNormBwdConfig
+
+    def _num_threads(self):
+        return self.config.num_threads
+
+    def _threads_per_row(self):
+        return self.config.threads_per_row
+
+    def _set_cluster_n(self):
+        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+        self.cluster_n = min(self.config.cluster_n, max_cluster_size(arch.major))
 
 
 class RMSNormSpec(NamedTuple):
@@ -81,7 +96,7 @@ class RMSNormSpec(NamedTuple):
     config: RmsNormFwdConfig
 
 
-class RMSNorm(ReductionBase, KernelSpec):
+class RMSNorm(ConfigReduction, KernelSpec):
     def __init__(
         self,
         dtype: Type[cutlass.Numeric],
@@ -110,23 +125,6 @@ class RMSNorm(ReductionBase, KernelSpec):
         self.config = config
         self.reload_from = config.reload_from
         self.delay_w_load = config.delay_w_load
-        self._num_threads_val = config.num_threads
-        self._threads_per_row_val = config.threads_per_row
-        self._cluster_n_val = config.cluster_n
-
-    def _num_threads(self):
-        return self._num_threads_val
-
-    def _threads_per_row(self):
-        return self._threads_per_row_val
-
-    def _set_cluster_n(self):
-        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
-        # SM8x (Ampere/Ada) lacks cluster support
-        if arch < Arch.sm_90:
-            self.cluster_n = 1
-            return
-        self.cluster_n = min(self._cluster_n_val, max_cluster_size(arch.major))
 
     @cute.jit
     def __call__(
@@ -747,7 +745,7 @@ class RMSNormBackwardSpec(NamedTuple):
     tma_aligned: bool
 
 
-class RMSNormBackward(ReductionBase, KernelSpec):
+class RMSNormBackward(ConfigReduction, KernelSpec):
     def __init__(
         self,
         dtype: cutlass.Numeric,
@@ -788,27 +786,10 @@ class RMSNormBackward(ReductionBase, KernelSpec):
         self.reload_wdy = config.reload_wdy
         self.reload_x = config.reload_x
         self.per_head = per_head
-        self._num_threads_val = config.num_threads
-        self._threads_per_row_val = config.threads_per_row
-        self._cluster_n_val = config.cluster_n
         self.USE_TMA = config.uses_tma(
             N, dtype.width, dout_width, per_head, tma_aligned=tma_aligned
         )
         self._can_use_tma = self.USE_TMA
-
-    def _num_threads(self):
-        return self._num_threads_val
-
-    def _threads_per_row(self):
-        return self._threads_per_row_val
-
-    def _set_cluster_n(self):
-        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
-        # SM8x (Ampere/Ada) lacks cluster support
-        if arch < Arch.sm_90:
-            self.cluster_n = 1
-            return
-        self.cluster_n = min(self._cluster_n_val, max_cluster_size(arch.major))
 
     @cute.jit
     def __call__(

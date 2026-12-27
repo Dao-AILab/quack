@@ -73,7 +73,7 @@ from quack.compile_utils import KernelSpec, Layout, compile_kernel
 from quack.dispatch import FREE, NOOP, Dispatch, Launch, key_vecsize
 from quack.dispatch import arg as op_arg
 
-class Softmax(ReductionBase, KernelSpec):
+class Softmax(TableReduction, KernelSpec):
     @staticmethod
     def signature(dtype, out_dtype, N, vecsize):      # the kernel's parameters, in order
         row = Layout(div=vecsize)                     # unit stride along N, vecsize-aligned

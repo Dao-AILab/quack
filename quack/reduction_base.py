@@ -7,23 +7,33 @@ import cutlass.cute as cute
 from cutlass import Int32, Int64, Float32, const_expr
 
 import quack.copy_utils as copy_utils
+from quack.cute_dsl_utils import max_cluster_size
 
 
 class ReductionBase:
-    def __init__(self, dtype: Type[cutlass.Numeric], N: int, stage: int, reduction_dtype=Float32):
+    """Tiling and buffers shared by kernels that reduce over a row of ``N`` elements.
+
+    Subclasses choose the tile: ``_num_threads`` in a CTA, ``_threads_per_row``, and
+    ``cluster_n``, which is 1 unless the kernel calls ``_set_cluster_n`` to split a wide row
+    over the CTAs of a cluster."""
+
+    def __init__(
+        self, dtype: Type[cutlass.Numeric], N: int, stage: int = 1, reduction_dtype=Float32
+    ):
         self.dtype = dtype
         self.N = N
         self.stage = stage
         self.reduction_dtype = reduction_dtype
+        self.cluster_n = 1
 
-    def _threads_per_row(self):
+    def _num_threads(self) -> int:
         raise NotImplementedError()
 
-    def _num_threads(self):
-        return 128 if self.N <= 16384 else 256
+    def _threads_per_row(self) -> int:
+        raise NotImplementedError()
 
-    def _set_cluster_n(self):
-        self.cluster_n = 1
+    def _set_cluster_n(self) -> None:
+        raise NotImplementedError()
 
     def _cap_cluster_n(self, vecsize: int) -> None:
         """Cap ``cluster_n`` so every peer CTA owns a distinct, non-empty N-tile.
@@ -92,3 +102,43 @@ class ReductionBase:
             cute.arch.mbarrier_init_fence()
             # Cluster arrive after barrier init
             cute.arch.cluster_arrive_relaxed()
+
+
+class TableReduction(ReductionBase):
+    """A reduction that picks its tile from the row width, and its cluster from the width,
+    dtype and arch. Kernels override the parts where they differ."""
+
+    # (widest row, threads per row) in a 128-thread CTA. A row wider than the last entry
+    # has a 256-thread CTA to itself.
+    THREADS_PER_ROW = ((64, 8), (128, 16), (3072, 32), (6144, 64), (16384, 128))
+
+    @classmethod
+    def _threads_per_row_for(cls, N: int) -> int:
+        return next((threads for limit, threads in cls.THREADS_PER_ROW if N <= limit), 256)
+
+    @classmethod
+    def _num_threads_for(cls, N: int) -> int:
+        return 128 if N <= cls.THREADS_PER_ROW[-1][0] else 256
+
+    @staticmethod
+    def _max_single_cta_n(arch_major: int, dtype_width: int) -> int:
+        """Widest row that one CTA reduces by itself. SM12x has 99 KB of shared memory, so
+        fp32 rows are split as early as 16-bit ones there."""
+        return 16 * 1024 if dtype_width == 16 or arch_major == 12 else 32 * 1024
+
+    @classmethod
+    def _compute_cluster_n(cls, arch_major: int, dtype_width: int, N: int) -> int:
+        """Smallest power of two of CTAs with at most ``_max_single_cta_n`` elements each, up
+        to the largest cluster of the arch (1 on SM8x, which has none)."""
+        cluster_n = 1 << ((N - 1) // cls._max_single_cta_n(arch_major, dtype_width)).bit_length()
+        return min(cluster_n, max_cluster_size(arch_major))
+
+    def _threads_per_row(self):
+        return self._threads_per_row_for(self.N)
+
+    def _num_threads(self):
+        return self._num_threads_for(self.N)
+
+    def _set_cluster_n(self):
+        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+        self.cluster_n = self._compute_cluster_n(arch.major, self.dtype.width, self.N)

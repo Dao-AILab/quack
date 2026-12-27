@@ -21,10 +21,9 @@ from quack.dispatch import FREE, NOOP, BODY, Dispatch, Launch, key_vecsize
 from quack.dispatch import arg as op_arg, scalar as op_scalar
 from quack.dsl import cute_op
 from quack.reduce import row_reduce, online_softmax_reduce
-from quack.reduction_base import ReductionBase
+from quack.reduction_base import TableReduction
 from quack.cache import jit_cache
 from quack.cute_dsl_utils import max_cluster_size, torch2cute_dtype_map
-from cutlass import Arch
 
 
 def _encode_target(target_raw, elem_ty, ignore_index, limit) -> Int32:
@@ -57,7 +56,7 @@ class CrossEntropySpec(NamedTuple):
     vecsize: int
 
 
-class CrossEntropy(ReductionBase, KernelSpec):
+class CrossEntropy(TableReduction, KernelSpec):
     def __init__(
         self,
         dtype: Type[cutlass.Numeric],
@@ -76,33 +75,11 @@ class CrossEntropy(ReductionBase, KernelSpec):
         self.reload_from = None if N <= 16384 or self.online_softmax else "smem"
         self._vecsize = vecsize
 
-    def _threads_per_row(self):
-        N = self.N
-        for limit, threads in [(64, 8), (128, 16), (3072, 32), (6144, 64), (16384, 128)]:
-            if N <= limit:
-                return threads
-        return 256
-
-    def _set_cluster_n(self):
-        arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
-        # SM8x (Ampere/Ada) lacks cluster support
-        if arch < Arch.sm_90:
-            self.cluster_n = 1
-            return
-        max_cluster = max_cluster_size(arch.major)
-        N = self.N
-        if arch.major == 12 and const_expr(self.dtype.width >= 32):
-            # SM12x 99 KB SMEM: fp32 needs tighter clustering (same limits as fp16)
-            thresholds = [(16 * 1024, 1), (32 * 1024, 2), (64 * 1024, 4), (128 * 1024, 8)]
-        elif const_expr(self.dtype.width == 16):
-            thresholds = [(16 * 1024, 1), (32 * 1024, 2), (64 * 1024, 4), (128 * 1024, 8)]
-        else:
-            thresholds = [(16 * 1024, 1), (64 * 1024, 2), (128 * 1024, 4), (256 * 1024, 8)]
-        for limit, cluster in thresholds:
-            if N <= limit:
-                self.cluster_n = cluster
-                return
-        self.cluster_n = max_cluster
+    @classmethod
+    def _compute_cluster_n(cls, arch_major: int, dtype_width: int, N: int) -> int:
+        cluster_n = super()._compute_cluster_n(arch_major, dtype_width, N)
+        # fp32 rows of 16K < N <= 32K take 2 CTAs, although one could hold them.
+        return min(max(cluster_n, 2), max_cluster_size(arch_major)) if N > 16384 else cluster_n
 
     @cute.jit
     def __call__(
@@ -585,31 +562,14 @@ def cross_entropy_fwd(
         return loss
 
 
-class CrossEntropyBackward(KernelSpec):
+class CrossEntropyBackward(TableReduction, KernelSpec):
     def __init__(self, dtype: Type[cutlass.Numeric], N: int, vecsize: Optional[int] = None):
-        self.dtype = dtype
-        self.N = N
-        self._vecsize = vecsize
-
-    def _threads_per_row(self):
-        N = min(self.N, 16384)  # We split by blocks of 16k
-        for limit, threads in [(64, 8), (128, 16), (3072, 32), (6144, 64), (16384, 128)]:
-            if N <= limit:
-                return threads
-        return 256
-
-    def _get_tiled_copy(self, vecsize: int):
-        assert self.N % vecsize == 0, f"Input N {self.N} is not divisible by vector size {vecsize}"
-        N = min(self.N, 16384)
-        num_threads = 128 if N <= 16384 else 256
-        threads_per_row = self._threads_per_row()
-        cols_per_block = num_threads // threads_per_row
-        num_blocks_N = cute.ceil_div(N // vecsize, threads_per_row)
-        tiler_mn = (cols_per_block, vecsize * num_blocks_N * threads_per_row)
-        tiled_copy = copy_utils.tiled_copy_2d(
-            self.dtype, threads_per_row, num_threads, num_copy_elems=vecsize
-        )
-        return tiled_copy, tiler_mn, threads_per_row
+        # Nothing is reduced over the row: independent CTAs each take a block of up to 16K
+        # columns, which is the N that the tiling sees.
+        super().__init__(dtype, min(N, 16384))
+        # e.g. if N isn't divisible by 8 for bf16, we might use 64 bits (4 elements) copy
+        self._vecsize = vecsize if vecsize is not None else math.gcd(N, 128 // dtype.width)
+        assert N % self._vecsize == 0, f"N {N} is not divisible by vector size {self._vecsize}"
 
     @cute.jit
     def __call__(
@@ -625,12 +585,7 @@ class CrossEntropyBackward(KernelSpec):
     ):
         assert mX.element_type == self.dtype
         assert mdX.element_type == self.dtype
-        # e.g. if self.N isn't divisible by 8 for bf16, we might use 64 bits (4 elements) copy
-        vecsize = const_expr(
-            self._vecsize
-            if self._vecsize is not None
-            else math.gcd(self.N, 128 // self.dtype.width)
-        )
+        vecsize = const_expr(self._vecsize)
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
         num_threads = tiled_copy.size
         self.kernel(

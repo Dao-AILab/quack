@@ -47,7 +47,7 @@ Key rules:
 
 ### Kernel patterns
 
-**Reduction kernels** (`rmsnorm.py`, `softmax.py`, `cross_entropy.py`) inherit from `ReductionBase` in `reduction_base.py`. They share a pattern: configure cluster size, get tiled copies, allocate reduction buffers with mbarriers, then launch a `@cute.kernel`.
+**Reduction kernels** (`rmsnorm.py`, `softmax.py`, `cross_entropy.py`) inherit from `ReductionBase` in `reduction_base.py`, through `TableReduction` (tile picked from the row width) or rmsnorm's `ConfigReduction` (tile given by a config). They share a pattern: configure cluster size, get tiled copies, allocate reduction buffers with mbarriers, then launch a `@cute.kernel`.
 
 **GEMM** has a multi-layer design (see `docs/gemm_interface_design.md`):
 - `gemm.py` — legacy explicit-tile adapter (warn for two releases), kernel classes and AllGather arguments

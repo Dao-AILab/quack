@@ -15,7 +15,7 @@ from cutlass import Int32, Float32, const_expr
 import quack.utils as utils
 import quack.copy_utils as copy_utils
 from quack.compile_utils import KernelSpec, Layout, compile_kernel, default_vecsize
-from quack.reduction_base import ReductionBase
+from quack.reduction_base import TableReduction
 from quack.reduce import row_reduce
 from quack.cache import jit_cache
 from quack.cute_dsl_utils import torch2cute_dtype_map
@@ -30,10 +30,9 @@ def _result_vecsize(N, k):
     return math.gcd(N, k, 128 // Int32.width)
 
 
-class TopK(KernelSpec):
+class TopK(TableReduction, KernelSpec):
     def __init__(self, dtype: Type[cutlass.Numeric], N: int, k: int, softmax: bool = False):
-        self.dtype = dtype
-        self.N = N
+        super().__init__(dtype, N)
         self.vecsize = default_vecsize(N, dtype)
         self.k = k
         self.softmax = softmax
@@ -49,19 +48,6 @@ class TopK(KernelSpec):
         num_threads_per_row = max(min(N // self.k, 32, N // 64), 1)
         return num_threads_per_row
 
-    def _get_tiled_copy(self):
-        N = self.N
-        vecsize = self.vecsize
-        num_threads = 128 if N <= 16384 else 256
-        threads_per_row = self._threads_per_row()
-        cols_per_block = num_threads // threads_per_row
-        num_blocks_N = cute.ceil_div(min(N, 16384) // vecsize, threads_per_row)
-        tiler_mn = (cols_per_block, vecsize * num_blocks_N * threads_per_row)
-        tiled_copy = copy_utils.tiled_copy_2d(
-            self.dtype, threads_per_row, num_threads, num_copy_elems=vecsize
-        )
-        return tiled_copy, tiler_mn, threads_per_row
-
     @cute.jit
     def __call__(
         self,
@@ -72,7 +58,7 @@ class TopK(KernelSpec):
     ):
         assert mX.element_type == self.dtype
         assert mIndices.element_type == Int32
-        tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy()
+        tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=self.vecsize)
         num_threads = tiled_copy.size
         self.kernel(mX, mValues, mIndices, tiler_mn, tiled_copy, threads_per_row).launch(
             grid=[cute.ceil_div(mX.shape[0], tiler_mn[0]), 1, 1],
@@ -310,22 +296,17 @@ def topk_fwd(
     return values, indices
 
 
-class TopKBackward(ReductionBase, KernelSpec):
+class TopKBackward(TableReduction, KernelSpec):
     def __init__(self, dtype: Type[cutlass.Numeric], N: int, k: int, softmax: bool = False):
         super().__init__(dtype, N, stage=1, reduction_dtype=Float32)
-        self.dtype = dtype
-        self.N = N
+        self.vecsize = _result_vecsize(N, k)
         self.k = k
         self.softmax = softmax
         assert k <= N
         assert k <= 32768
 
-    @staticmethod
-    def _num_threads_for(N: int) -> int:
-        return 128 if N <= 16384 else 256
-
-    def _num_threads(self):
-        return self._num_threads_for(self.N)
+    def _threads_per_row(self):
+        return min(self.N // self.vecsize, self._num_threads())
 
     @classmethod
     def smem_bytes(cls, dx_width: int, N: int, vecsize: int) -> int:
@@ -338,20 +319,6 @@ class TopKBackward(ReductionBase, KernelSpec):
         smem = cols_per_block * tiler_n * (dx_width // 8)
         smem = ((smem + 7) // 8) * 8 + (num_threads // 32) * 4
         return smem
-
-    def _get_tiled_copy(self, N: int, vecsize: Optional[int] = None):
-        if vecsize is None:
-            vecsize = min(N, 128 // self.dtype.width)
-        assert N % vecsize == 0, f"Input N {N} is not divisible by vector size {vecsize}"
-        num_threads = self._num_threads()
-        threads_per_row = min(N // vecsize, num_threads)
-        cols_per_block = num_threads // threads_per_row
-        num_blocks_N = cute.ceil_div(N // vecsize, threads_per_row)
-        tiler_mn = (cols_per_block, vecsize * num_blocks_N * threads_per_row)
-        tiled_copy = copy_utils.tiled_copy_2d(
-            self.dtype, threads_per_row, num_threads, num_copy_elems=vecsize
-        )
-        return tiled_copy, tiler_mn, threads_per_row
 
     @cute.jit
     def __call__(
@@ -366,9 +333,7 @@ class TopKBackward(ReductionBase, KernelSpec):
         if const_expr(mValues is not None):
             assert mValues.element_type == self.dtype
         assert mIndices.element_type == Int32
-        self._set_cluster_n()
-        vecsize = const_expr(_result_vecsize(self.N, self.k))
-        tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(self.N, vecsize=vecsize)
+        tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=self.vecsize)
         num_threads = tiled_copy.size
         self.kernel(
             mdValues,
