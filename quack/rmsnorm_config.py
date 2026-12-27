@@ -28,8 +28,6 @@ class RmsNormFwdConfig:
     # None = compute once into registers; "smem" / "gmem" = reload x (and
     # residual) before the post-reduction epilogue.
     reload_from: Optional[str]
-    # Defer the weight/bias load until after the row reduction.
-    delay_w_load: bool = False
 
     def smem_bytes(
         self,
@@ -191,7 +189,6 @@ def _select_fwd_config(
             threads_per_row=tpr,
             cluster_n=cn,
             reload_from=reload_from,
-            delay_w_load=False,
         )
 
     cn = min(cluster_n, max_cluster)
@@ -893,15 +890,13 @@ def get_all_fwd_configs() -> List[RmsNormFwdConfig]:
     max_cluster = max_cluster_size(arch_major)
     cluster_vals = tuple(c for c in (1, 2, 4, 8, 16) if c <= max_cluster)
     reload_from_vals = (None, "smem", "gmem")
-    delay_w_load_vals = (False,)
 
     configs: List[RmsNormFwdConfig] = []
-    for num_threads, threads_per_row, cluster_n, reload_from, delay_w_load in itertools.product(
+    for num_threads, threads_per_row, cluster_n, reload_from in itertools.product(
         _CTA_THREAD_SIZE,
         _FWD_THREADS_PER_ROW,
         cluster_vals,
         reload_from_vals,
-        delay_w_load_vals,
     ):
         if threads_per_row > num_threads:
             continue
@@ -913,7 +908,6 @@ def get_all_fwd_configs() -> List[RmsNormFwdConfig]:
                 threads_per_row=threads_per_row,
                 cluster_n=cluster_n,
                 reload_from=reload_from,
-                delay_w_load=delay_w_load,
             )
         )
     return configs

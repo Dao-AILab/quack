@@ -124,7 +124,6 @@ class RMSNorm(ConfigReduction, KernelSpec):
         self._expected_vecsize = vecsize
         self.config = config
         self.reload_from = config.reload_from
-        self.delay_w_load = config.delay_w_load
 
     @cute.jit
     def __call__(
@@ -291,11 +290,10 @@ class RMSNorm(ConfigReduction, KernelSpec):
         if const_expr(use_async):
             cute.arch.cp_async_commit_group()
 
-        if const_expr(not self.delay_w_load):
-            if const_expr(mW is not None):
-                copy(tXgW, tXrW)
-            if const_expr(mB is not None):
-                copy(tXgB, tXrB)
+        if const_expr(mW is not None):
+            copy(tXgW, tXrW)
+        if const_expr(mB is not None):
+            copy(tXgB, tXrB)
 
         if const_expr(use_async):
             cute.arch.cp_async_wait_group(0)
@@ -383,11 +381,6 @@ class RMSNorm(ConfigReduction, KernelSpec):
                 and (self.cluster_n == 1 or cute.arch.block_idx_in_cluster() == 0)
             ):
                 tXrRstd[0] = rstd
-        if const_expr(self.delay_w_load):
-            if const_expr(mW is not None):
-                copy(tXgW, tXrW)
-            if const_expr(mB is not None):
-                copy(tXgB, tXrB)
         if const_expr(self.reload_from == "smem" or self.reload_from == "gmem"):
             if const_expr(self.reload_from == "smem"):
                 cute.autovec_copy(tXsX, tXrX)

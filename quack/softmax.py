@@ -33,17 +33,10 @@ class Softmax(TableReduction, KernelSpec):
         self,
         dtype: Type[cutlass.Numeric],
         N: int,
-        online_softmax: bool = True,
         vecsize: Optional[int] = None,
     ):
-        # 2 stages: 1 for max, 1 for sum
-        super().__init__(
-            dtype,
-            N,
-            stage=2 if not online_softmax else 1,
-            reduction_dtype=Float32 if not online_softmax else Int64,
-        )
-        self.online_softmax = online_softmax
+        # 1 stage: max and sum are reduced together, packed in an Int64
+        super().__init__(dtype, N, stage=1, reduction_dtype=Int64)
         self._vecsize = vecsize
 
     @classmethod
@@ -53,23 +46,18 @@ class Softmax(TableReduction, KernelSpec):
         N: int,
         vecsize: int,
         arch_major: int,
-        online_softmax: bool = True,
     ) -> int:
         """Exact per-CTA dynamic SMEM bytes allocated by ``Softmax.kernel``."""
         tpr = cls._threads_per_row_for(N)
         num_threads = cls._num_threads_for(N)
         cluster_n = cls._compute_cluster_n(arch_major, dtype_width, N)
         cluster_n = min(cluster_n, max(1, (N // vecsize) // tpr))
-        return cls._smem_bytes(num_threads, cluster_n, online_softmax)
+        return cls._smem_bytes(num_threads, cluster_n)
 
     @staticmethod
-    def _smem_bytes(num_threads: int, cluster_n: int, online_softmax: bool) -> int:
-        stage = 1 if online_softmax else 2
-        red_bytes = 8 if online_softmax else 4
-        smem = (num_threads // 32) * cluster_n * stage * red_bytes
-        if cluster_n > 1:
-            smem = _align_up(smem, 8) + 8 * stage
-        return smem
+    def _smem_bytes(num_threads: int, cluster_n: int) -> int:
+        # One Int64 per warp and CTA, and a barrier when clustered.
+        return (num_threads // 32) * cluster_n * 8 + (8 if cluster_n > 1 else 0)
 
     @cute.jit
     def __call__(
@@ -107,7 +95,6 @@ class Softmax(TableReduction, KernelSpec):
         # them at 80 is up to ~4% slower on SM90.
         if const_expr(
             self.dtype.width == 16
-            and self.online_softmax
             and tiler_mn[0] * tiler_mn[1] <= 64 * num_threads
             and (
                 num_threads == 256 or cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum().major == 9
@@ -117,7 +104,7 @@ class Softmax(TableReduction, KernelSpec):
             launch_kwargs["min_blocks_per_mp"] = occupancy
             # Match CuTe's automatic carveout without querying a live GPU in async
             # compile workers. CUDA reserves 1 KiB per CTA; capacity excludes one.
-            smem_per_cta = self._smem_bytes(num_threads, self.cluster_n, self.online_softmax) + 1024
+            smem_per_cta = self._smem_bytes(num_threads, self.cluster_n) + 1024
             smem_per_sm = cutlass.memory.get_smem_capacity_in_bytes() + 1024
             launch_kwargs["preferred_smem_carveout"] = math.ceil(
                 100 * occupancy * smem_per_cta / smem_per_sm
@@ -172,37 +159,14 @@ class Softmax(TableReduction, KernelSpec):
         if const_expr(not is_even_N):
             utils.fill_oob(tXrX, tXpX, -tXrX.element_type.inf)
         x = tXrX.load().to(cute.Float32)
-        if const_expr(not self.online_softmax):
-            max_x = row_reduce(
-                x,
-                cute.ReductionOp.MAX,
-                threads_per_row,
-                reduction_buffer[None, None, 0],
-                mbar_ptr + 0 if const_expr(self.cluster_n > 1) else None,
-                init_val=-Float32.inf,
-                hook_fn=cute.arch.cluster_wait if const_expr(self.cluster_n > 1) else None,
-            )
-            log2_e = math.log2(math.e)
-            max_x_safe = Float32(0.0) if max_x == -Float32.inf else max_x
-            # Subtract before scaling (see online_softmax_reduce).
-            exp_x = cute.math.exp2((x - max_x_safe) * log2_e, fastmath=True)
-            denom = row_reduce(
-                exp_x,
-                cute.ReductionOp.ADD,
-                threads_per_row,
-                reduction_buffer[None, None, 1],
-                mbar_ptr + 1 if const_expr(self.cluster_n > 1) else None,
-                init_val=0.0,
-            )
-        else:
-            max_x, denom, exp_x = online_softmax_reduce(
-                x,
-                threads_per_row,
-                reduction_buffer[None, None, 0],
-                mbar_ptr,
-                hook_fn=cute.arch.cluster_wait if const_expr(self.cluster_n > 1) else None,
-                return_exp_x=True,
-            )
+        max_x, denom, exp_x = online_softmax_reduce(
+            x,
+            threads_per_row,
+            reduction_buffer[None, None, 0],
+            mbar_ptr,
+            hook_fn=cute.arch.cluster_wait if const_expr(self.cluster_n > 1) else None,
+            return_exp_x=True,
+        )
         # y = exp_x * (1.0 / denom)
         y = exp_x * cute.arch.rcp_approx(denom)
         tXrO.store(y.to(tXrO.element_type))

@@ -434,11 +434,7 @@ def fwd_candidates(
             )
         else:
             specs = _select_band(row_bytes, _FWD_FOCUSED_BANDS)
-        raw = [
-            RmsNormFwdConfig(nt, tpr, cn, rf, delay_w_load=False)
-            for nt, tpr, cn in specs
-            for rf in (None, "smem")
-        ]
+        raw = [RmsNormFwdConfig(nt, tpr, cn, rf) for nt, tpr, cn in specs for rf in (None, "smem")]
 
     seen = set()
     cands: List[RmsNormFwdConfig] = []

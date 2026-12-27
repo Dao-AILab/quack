@@ -822,7 +822,6 @@ def test_rmsnorm_degenerate_cluster_config_is_clamped(threads_per_row):
         threads_per_row=threads_per_row,
         cluster_n=2,  # degenerate at N=256: tile_n >= N
         reload_from=None,
-        delay_w_load=False,
     )
     rmsnorm_fwd_tuned.fn(
         x,
@@ -915,7 +914,6 @@ def test_rmsnorm_fwd_tuned_config(num_threads, threads_per_row, cluster_n, reloa
         threads_per_row=threads_per_row,
         cluster_n=cluster_n,
         reload_from=reload_from,
-        delay_w_load=False,
     )
     rmsnorm_fwd_tuned.fn(
         x,
@@ -1018,7 +1016,7 @@ def test_rmsnorm_bwd_prune_no_smem_fit():
     ):
         prune_invalid_rmsnorm_bwd_configs(bwd_configs, dict(x=x, dout=x))
 
-    fwd_configs = [AutotuneConfig(config=RmsNormFwdConfig(128, 128, 1, None, False))]
+    fwd_configs = [AutotuneConfig(config=RmsNormFwdConfig(128, 128, 1, None))]
     with pytest.raises(
         ValueError,
         match=f"N=65536, x=32 bits: smallest requires 262160 bytes.*"
@@ -1317,9 +1315,9 @@ def test_rmsnorm_bwd_config_sm120_smem_budget():
         )
         assert kept_bwd == [ok_bwd], f"smem_max={smem_max}, kept={kept_bwd}"
 
-        too_big_fwd_cfg = RmsNormFwdConfig(256, 8, 1, None, False)
+        too_big_fwd_cfg = RmsNormFwdConfig(256, 8, 1, None)
         too_big_fwd = AutotuneConfig(config=too_big_fwd_cfg)
-        ok_fwd = AutotuneConfig(config=RmsNormFwdConfig(128, 128, 1, "smem", False))
+        ok_fwd = AutotuneConfig(config=RmsNormFwdConfig(128, 128, 1, "smem"))
         kept_fwd = prune_invalid_rmsnorm_fwd_configs([too_big_fwd, ok_fwd], {"x": x_dummy})
         assert kept_fwd == [ok_fwd], f"smem_max={smem_max}, kept={kept_fwd}"
         with pytest.raises(ValueError, match="dynamic shared memory"):
@@ -1446,14 +1444,14 @@ def test_rmsnorm_bwd_config_wide_cluster_tiles():
 @pytest.mark.parametrize(
     "kind,N,dtype,res_dtype,is_ln,cfg",
     [
-        ("fwd", 4096, torch.bfloat16, None, False, RmsNormFwdConfig(128, 128, 1, None, False)),
+        ("fwd", 4096, torch.bfloat16, None, False, RmsNormFwdConfig(128, 128, 1, None)),
         (
             "fwd",
             4096,
             torch.bfloat16,
             torch.float32,
             True,
-            RmsNormFwdConfig(128, 128, 2, "smem", False),
+            RmsNormFwdConfig(128, 128, 2, "smem"),
         ),
         (
             "fwd",
@@ -1461,7 +1459,7 @@ def test_rmsnorm_bwd_config_wide_cluster_tiles():
             torch.bfloat16,
             None,
             True,
-            RmsNormFwdConfig(128, 128, 4, "smem", False),
+            RmsNormFwdConfig(128, 128, 4, "smem"),
         ),
         (
             "bwd",
@@ -2159,7 +2157,7 @@ def test_rmsnorm_alignment_tuning_key_empty_and_overlap_edges(monkeypatch):
         mean=mean_tail,
         eps=1e-6,
         is_layernorm=True,
-        config=RmsNormFwdConfig(128, 64, 1, "gmem", False),
+        config=RmsNormFwdConfig(128, 64, 1, "gmem"),
     )
     torch.testing.assert_close(
         out_tail,
