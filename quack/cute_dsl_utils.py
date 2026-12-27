@@ -241,20 +241,18 @@ class MlirFieldsMixin:
         return new
 
 
-def _partition_fields(obj):
-    """Split dataclass fields into (constexpr_dict, non_constexpr_dict) by type."""
-    all_fields = {field.name: getattr(obj, field.name) for field in fields(obj)}
-    constexpr = {n: f for n, f in all_fields.items() if isinstance(f, StaticTypes)}
-    non_constexpr = {n: f for n, f in all_fields.items() if not isinstance(f, StaticTypes)}
-    return constexpr, non_constexpr
+@dataclass
+class ParamsBase(MlirFieldsMixin):
+    """MlirFieldsMixin for a dataclass, without the list: every field that isn't a dtype (or
+    another class) is in ``_mlir_fields``, where plain numbers stay compile-time.
 
+    Prefer it to CuTe-DSL's own support for dataclasses, which makes every plain number a
+    runtime value, including the ints inside a tuple, unless the field is annotated
+    ``cutlass.Constexpr[...]``."""
 
-def _new_from_mlir_values(self, values):
-    constexpr_fields, non_constexpr_fields = _partition_fields(self)
-    for (name, field), n_items in zip(non_constexpr_fields.items(), self._values_pos):
-        non_constexpr_fields[name] = cutlass.new_from_mlir_values(field, values[:n_items])
-        values = values[n_items:]
-    return self.__class__(**non_constexpr_fields, **constexpr_fields)
+    @property
+    def _mlir_fields(self) -> Tuple[str, ...]:
+        return tuple(f.name for f in fields(self) if not isinstance(getattr(self, f.name), type))
 
 
 def _namedtuple_new_from_mlir_values(self, values):
@@ -349,17 +347,3 @@ def mlir_namedtuple(cls):
     cls.__extract_mlir_values__ = _namedtuple_extract_mlir_values
     cls.__new_from_mlir_values__ = _namedtuple_new_from_mlir_values
     return cls
-
-
-@dataclass
-class ParamsBase:
-    def __extract_mlir_values__(self):
-        _, non_constexpr_fields = _partition_fields(self)
-        values, self._values_pos = [], []
-        for obj in non_constexpr_fields.values():
-            obj_values = cutlass.extract_mlir_values(obj)
-            values += obj_values
-            self._values_pos.append(len(obj_values))
-        return values
-
-    __new_from_mlir_values__ = _new_from_mlir_values

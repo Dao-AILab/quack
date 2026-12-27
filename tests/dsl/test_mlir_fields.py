@@ -1,5 +1,8 @@
 # Copyright (c) 2026, Tri Dao.
-"""MlirFieldsMixin: a stateful Python object carried through kernel and control-flow regions."""
+"""MlirFieldsMixin and ParamsBase: Python objects carried through kernel and control-flow regions."""
+
+from dataclasses import dataclass
+from typing import Optional
 
 import cutlass
 import cutlass.cute as cute
@@ -8,7 +11,7 @@ from cutlass import Float32, Int32
 from cutlass._mlir import ir
 from cutlass.cute.runtime import from_dlpack
 
-from quack.cute_dsl_utils import MlirFieldsMixin
+from quack.cute_dsl_utils import MlirFieldsMixin, ParamsBase
 
 
 class _Accumulator(MlirFieldsMixin):
@@ -51,6 +54,43 @@ def test_state_through_kernel_loop_and_branch():
         [src[picked].sum() * 2, src.new_tensor(len(picked)), src.new_tensor(picked[-1])]
     )
     torch.testing.assert_close(out, expected)
+
+
+@dataclass
+class _Params(ParamsBase):
+    src: cute.Tensor
+    tile: tuple
+    width: int
+    dtype: type
+    unused: Optional[cute.Tensor] = None
+
+
+@cute.kernel
+def _params_kernel(params: _Params, out: cute.Tensor, n: Int32):
+    # Ints stay compile-time, also inside a tuple: SM90's epi tile shape sizes registers and
+    # layouts. CuTe-DSL alone would make all three Int32 kernel arguments.
+    assert all(type(x) is int for x in (*params.tile, params.width))
+    assert params.dtype is Float32 and params.unused is None
+    regs = cute.make_rmem_tensor(params.tile, params.dtype)
+    regs.fill(0.0)
+    for i in cutlass.range(n):
+        if i % params.width == 0:
+            regs[1, 2] += params.src[i]
+    if cute.arch.thread_idx()[0] == 0:
+        out[0] = regs[1, 2]
+
+
+@cute.jit
+def _launch_params(src: cute.Tensor, out: cute.Tensor, n: Int32):
+    params = _Params(src, tile=(2, 3), width=4, dtype=Float32)
+    _params_kernel(params, out, n).launch(grid=(1, 1, 1), block=(32, 1, 1))
+
+
+def test_params_base_keeps_static_fields_static():
+    src = torch.randn(17, dtype=torch.float32, device="cuda")
+    out = torch.zeros(1, dtype=torch.float32, device="cuda")
+    _launch_params(from_dlpack(src), from_dlpack(out), 17)
+    torch.testing.assert_close(out[0], src[::4].sum())
 
 
 @cute.kernel

@@ -84,6 +84,18 @@ MXFP4 and MXFP6 now default to `scaling_mode="rceil"`, like MXFP8. Pass
 
 See the [GEMM interface guide](docs/gemm_interface_design.md) for examples.
 
+### Writing kernels with `quack.cute_dsl_utils`
+
+- Added `MlirFieldsMixin`, which replaces hand-written `__extract_mlir_values__` /
+  `__new_from_mlir_values__` pairs. Name the attributes that hold runtime values in
+  `_mlir_fields`; everything else is a compile-time constant.
+- `ParamsBase` now builds on it and needs no changes in subclasses. One difference: a
+  rebuilt object is a shallow copy, so `__post_init__` doesn't run again and attributes that
+  aren't fields are kept.
+- **Breaking:** `VarlenManager` is a dataclass. Replace `VarlenManager.create(...)` with
+  `VarlenManager(...)`, and `len_m_static`, `len_k_static` and `len_n_static` with
+  `dense_len_m`, `dense_len_k` and `len_n`. `len_n` is now a field: drop the call parentheses.
+
 ### Fixes
 
 - SM120 blockscaled GEMM no longer propagates NaNs from unused scale slots in

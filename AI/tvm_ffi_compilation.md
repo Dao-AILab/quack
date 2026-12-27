@@ -110,27 +110,25 @@ if (isinstance(arg, tuple) and hasattr(type(arg), "_fields")
     return _original_convert_single_arg(arg, arg_name, type(arg), ctx)
 ```
 
-## ParamsBase (Dataclass Arguments)
+## Structs inside the kernel
 
-`ParamsBase` is the dataclass counterpart for kernel parameters that go through
-`epi_to_underlying_arguments` (the JIT-level struct, not the user-facing args).
-It partitions fields into constexpr (static) and non-constexpr:
+`MlirFieldsMixin` carries an object into a kernel and through control flow. List the
+attributes holding runtime values in `_mlir_fields`; everything else is compile-time.
+`FastDivmod`, which computes its fields, uses it. For a dataclass, `ParamsBase` builds the
+list by itself: every field that isn't a dtype. `TileScheduler`, `VarlenManager` and
+`EpilogueParams` use that.
 
-```python
-@dataclass
-class ParamsBase:
-    def __extract_mlir_values__(self):
-        _, non_constexpr_fields = _partition_fields(self)
-        values, self._values_pos = [], []
-        for obj in non_constexpr_fields.values():
-            obj_values = cutlass.extract_mlir_values(obj)
-            values += obj_values
-            self._values_pos.append(len(obj_values))
-        return values
-```
+CuTe-DSL also carries a plain `@dataclass` by itself (`TileScheduler.Params`), with two traps:
 
-`_values_pos` tracks how many MLIR values each field consumed, so
-`_new_from_mlir_values` can reconstruct fields in the right order.
+- Every plain number becomes a runtime value unless its field is annotated
+  `cutlass.Constexpr[...]`, **including ints inside a tuple**. An SM90 epi tile shape like
+  `(64, 32)` loses its static size this way; SM100's holds static layouts and is unaffected,
+  so test both.
+- A dtype class breaks the trace even in a `Constexpr` field (up to 4.9.0): `tree_flatten`
+  rejects it with a message that includes `repr(obj)`, and a tensor's `repr` emits IR.
+
+At the FFI boundary, prefer a NamedTuple: the TVM-FFI wrapper unpacks a dataclass in Python
+on every launch (measured on GB300, 4 fields: 2.06 us vs 1.19 us per call).
 
 ## Compilation and Caching Flow
 
@@ -158,5 +156,5 @@ cluster dims, activation, etc.). Same args → same compiled kernel.
 |------|------|
 | `compile_utils.py` | `make_fake_tensor` — creates symbolic tensors |
 | `gemm_tvm_ffi_utils.py` | `make_fake_gemm_tensors`, `compile_gemm_kernel`, varlen/scheduler helpers |
-| `cute_dsl_utils.py` | `@mlir_namedtuple`, `ParamsBase`, Constexpr converter patch |
+| `cute_dsl_utils.py` | `@mlir_namedtuple`, `MlirFieldsMixin`, `ParamsBase`, Constexpr converter patch |
 | `quack/cache/jit.py` | `@jit_cache` decorator — in-memory + filesystem `.o` caching |

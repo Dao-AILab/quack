@@ -75,7 +75,7 @@ Key rules:
 
 - `copy_utils.py` — memory copy operations (shared↔register, async copies, tiled copies)
 - `layout_utils.py` — layout algebra (transpose, select, expand, permute)
-- `cute_dsl_utils.py` — dtype mapping, device capability queries, parameter base classes
+- `cute_dsl_utils.py` — dtype mapping, device capability queries, struct helpers (`MlirFieldsMixin`, `ParamsBase`, `@mlir_namedtuple`)
 - `tile_scheduler.py` — tile scheduling for persistent kernels
 - `varlen_utils.py` — variable-length sequence support
 - `quack/dispatch/` — picks and launches an op's kernel from a per-call key, natively,

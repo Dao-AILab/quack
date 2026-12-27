@@ -939,9 +939,6 @@ class _TileOpBase(EpiOp):
     def _dtype_gemm_attr(self):
         return f"{self._gemm_attr_prefix}_dtype_{self.name}"
 
-    def _dtype_field(self):
-        return f"{self.name}_dtype"
-
     def host_arg_key(self, value):
         if value is None:
             return None
@@ -988,13 +985,12 @@ class _TileOpBase(EpiOp):
 
     def param_fields(self):
         # Defaults are None so EpilogueParams can be constructed when this op is
-        # filtered out (inactive). Active calls always set all five via to_params.
+        # filtered out (inactive). Active calls always set all four via to_params.
         return [
             (self._tma_atom_key(), object, None),
             (self.name, object, None),
             (self._smem_layout_key(), object, None),
             (self._epi_tile_key(), object, None),
-            (self._dtype_field(), object, None),
         ]
 
     def smem_bytes(self, arg_tensor, cta_tile_shape_mnk, epi_tile, warp_shape_mnk=None):
@@ -1008,7 +1004,7 @@ class _TileOpBase(EpiOp):
 
     def smem_struct_field(self, gemm, params):
         smem_layout = getattr(params, self._smem_layout_key())
-        dtype = getattr(params, self._dtype_field())
+        dtype = getattr(gemm, self._dtype_gemm_attr())
         return (
             f"s_{self.name}",
             cute.struct.Align[
@@ -1186,7 +1182,6 @@ class TileStore(_TileOpBase):
             self.name: tma_tensor,
             self._smem_layout_key(): smem_layout,
             self._epi_tile_key(): epi_tile_out,
-            self._dtype_field(): tensor.element_type,
         }
 
     # --- Device-side store path (driven by GemmBase.epilogue) ---
@@ -1443,7 +1438,6 @@ class TileLoad(_TileOpBase):
             self.name: tma_tensor,
             self._smem_layout_key(): smem_layout,
             self._epi_tile_key(): epi_tile_out,
-            self._dtype_field(): tensor.element_type,
         }
 
     def is_tile_load(self):
