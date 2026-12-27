@@ -20,7 +20,7 @@ from quack.cute_dsl_utils import get_device_capacity
 from quack.gemm_config import GemmConfig, cta_tile_shape_m
 from quack.gemm_interface import gemm_symmetric
 
-# (tile_m, tile_n, cluster_m, cluster_n, pingpong). The first is today's default.
+# (tile_m, tile_n, cluster_m, cluster_n, pingpong). The first is the baseline.
 CONFIGS = {
     9: [
         (128, 256, 2, 1, False),
@@ -38,6 +38,12 @@ CONFIGS = {
         (256, 192, 1, 1, False),
         (256, 192, 1, 2, False),
         (128, 256, 1, 1, False),
+        (128, 96, 1, 1, True),
+        (64, 128, 1, 1, True),
+        (64, 96, 1, 1, True),
+        (64, 64, 1, 1, True),
+        (64, 64, 2, 2, True),
+        (64, 32, 1, 1, True),
     ],
     10: [
         (256, 256, 2, 1, False),
@@ -57,6 +63,23 @@ CONFIGS = {
         (128, 256, 2, 1, False),
         (128, 192, 2, 2, False),
         (128, 160, 2, 2, False),
+        (256, 64, 2, 1, False),
+        (128, 64, 2, 1, False),
+        (128, 64, 1, 1, False),
+        (128, 32, 1, 1, False),
+    ],
+    12: [
+        (128, 128, 1, 1, True),
+        (128, 128, 1, 1, False),
+        (128, 160, 1, 1, True),
+        (192, 96, 1, 1, True),
+        (128, 96, 1, 1, True),
+        (128, 64, 1, 1, True),
+        (64, 128, 1, 1, True),
+        (64, 96, 1, 1, True),
+        (64, 64, 1, 1, True),
+        (64, 64, 1, 1, False),
+        (64, 32, 1, 1, True),
     ],
 }
 

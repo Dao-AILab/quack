@@ -876,14 +876,17 @@ def test_gemm_symmetric_varlen_k():
         .T.contiguous()
         .T
     )
-    out1 = gemm_symmetric(A, A.mT, cu_seqlens_k=cu)
+    out1 = gemm_symmetric(A, A.mT, cu_seqlens_k=cu, tuned=False)
     # Second call exercises _SymmetricGemmMod._call_cache warm replay
-    out2 = gemm_symmetric(A, A.mT, cu_seqlens_k=cu)
+    out2 = gemm_symmetric(A, A.mT, cu_seqlens_k=cu, tuned=False)
     ref = gemm_ref(A.float(), A.mT.float(), cu_seqlens_k=cu)
     pt = gemm_ref(A, A.mT, cu_seqlens_k=cu)
     tol = 2 * (pt - ref).abs().max() + 1e-4
     assert (out1 - ref).abs().max() < tol
     assert torch.equal(out1, out2)
+    tuned = gemm_symmetric(A, A.mT, cu_seqlens_k=cu)
+    assert (tuned - ref).abs().max() < tol
+    assert torch.equal(tuned, tuned.mT)
 
 
 @pytest.mark.parametrize("gather_A", [False, True])

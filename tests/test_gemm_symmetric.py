@@ -7,13 +7,16 @@ from cutlass import Int32
 from cutlass.cute.runtime import from_dlpack
 
 from quack.cute_dsl_utils import get_device_capacity
-from quack.gemm_config import GemmConfig
+from quack.gemm_config import GemmConfig, symmetric_configs
 from quack.gemm_interface import gemm_symmetric
+from quack.gemm_runtime.autotune import symmetric_config_valid
 from quack.tile_scheduler import (
     RasterOrderOption,
     TileSchedulerArguments,
     TriangularTileScheduler,
 )
+
+_SM = get_device_capacity(torch.device("cuda"))[0] if torch.cuda.is_available() else None
 
 
 def test_symmetric_sm80_caller_layout(monkeypatch):
@@ -43,7 +46,7 @@ def test_symmetric_sm80_caller_layout(monkeypatch):
         c = a.new_empty(256, 256).normal_()
         c = c + c.mT
         d = torch.empty_like(c)
-        gemm_symmetric(a, b, C=c, out=d, alpha=alpha)
+        gemm_symmetric(a, b, C=c, out=d, alpha=alpha, tuned=False)
         ref = alpha * (a.float() @ b.float()) + c.float()
         baseline = alpha * (a @ b) + c
         assert (d - ref).abs().max() <= 2 * (baseline - ref).abs().max() + 1e-6
@@ -83,7 +86,7 @@ def test_symmetric_gemm(dtype, L, M, K, has_C, alpha, beta, scalar_kind):
     else:
         alpha_arg, beta_arg = alpha, beta
 
-    out = gemm_symmetric(a, a.transpose(-2, -1), C=C, alpha=alpha_arg, beta=beta_arg)
+    out = gemm_symmetric(a, a.transpose(-2, -1), C=C, alpha=alpha_arg, beta=beta_arg, tuned=False)
 
     # baddbmm only accepts python scalars; reference always uses the float values.
     out_ref = torch.baddbmm(
@@ -120,7 +123,8 @@ def test_gemm_symmetric_empty(zero_dim, has_C):
     if C is not None:
         for l in range(L):
             C[l] = (C[l] + C[l].T) / 2
-    out = gemm_symmetric(A, A.transpose(-2, -1), C=C)
+    # Tuning K=0 compiles every candidate, so do it for one case only.
+    out = gemm_symmetric(A, A.transpose(-2, -1), C=C, tuned=has_C)
     assert out.shape == (L, M, M)
     if K == 0 and has_C:
         # K=0: A @ A.T = 0; out = 0 + 1.0 * C = C.
@@ -139,8 +143,8 @@ def test_gemm_symmetric_tensor_scalar_k0(scalar_kind):
         C[l] = (C[l] + C[l].T) / 2
     val = 2.5 if scalar_kind == "alpha" else 0.5
     val_t = torch.tensor(val, device="cuda", dtype=torch.float32)
-    out_tensor = gemm_symmetric(A, A.transpose(-2, -1), C=C.clone(), **{scalar_kind: val_t})
-    out_float = gemm_symmetric(A, A.transpose(-2, -1), C=C.clone(), **{scalar_kind: val})
+    out_tensor = gemm_symmetric(A, A.mT, C=C, **{scalar_kind: val_t}, tuned=False)
+    out_float = gemm_symmetric(A, A.mT, C=C, **{scalar_kind: val}, tuned=False)
     assert torch.equal(out_tensor, out_float)
 
 
@@ -263,8 +267,7 @@ def test_triangular_decode_covers_the_triangle_once(tile_mn):
 
 def _footprint_cases():
     """(tile_m, tile_n, cluster_m, cluster_n, pingpong, dynamic, expected diagonal block)"""
-    sm = get_device_capacity(torch.device("cuda"))[0] if torch.cuda.is_available() else 0
-    if sm == 9:
+    if _SM == 9:
         return [
             (128, 192, 2, 1, True, False, 256),
             (128, 192, 2, 1, True, True, 256),
@@ -276,7 +279,7 @@ def _footprint_cases():
             (256, 128, 1, 1, False, False, 256),
             (128, 128, 2, 2, True, False, 256),  # square
         ]
-    if sm in (10, 11):
+    if _SM in (10, 11):
         return [
             (256, 192, 2, 1, False, True, 256),
             (256, 128, 2, 1, False, False, 128),
@@ -293,7 +296,7 @@ def _footprint_cases():
             (128, 192, 2, 2, False, True, 384),
             (128, 160, 2, 2, False, True, 320),
         ]
-    if sm == 12:
+    if _SM == 12:
         return [(128, 192, 1, 1, False, True, 128), (128, 256, 1, 1, False, True, 256)]
     return []
 
@@ -343,3 +346,90 @@ def test_symmetric_footprint(case):
         tol = 2 * (torch.where(direct, pt, pt.mT) - ref).abs().max() + 1e-6
         assert (out - ref).abs().max() < tol, (L, M)
         assert torch.equal(out, torch.where(direct, out, out.mT)), (L, M)
+
+
+@pytest.mark.parametrize("sm", [8, 9, 10, 11, 12])
+def test_symmetric_candidates_are_valid(sm):
+    """The first one is the default, so it must also work with blockscaled inputs."""
+    configs = symmetric_configs(sm)
+    assert len(set(configs)) == len(configs)
+    assert all(symmetric_config_valid(c, device_capacity=sm) for c in configs)
+    if sm >= 10:
+        assert symmetric_config_valid(configs[0], device_capacity=sm, blockscaled=True)
+
+
+@pytest.mark.parametrize(
+    "config",
+    symmetric_configs(_SM) if _SM else [],
+    ids=lambda c: f"{c.tile_m}x{c.tile_n}x{c.cluster_m}x{c.cluster_n}x{c.pingpong}",
+)
+def test_symmetric_candidate(config):
+    """Tuning can pick any candidate, so each must be correct on its own."""
+    torch.manual_seed(0)
+    a = torch.randn(1000, 256, device="cuda", dtype=torch.bfloat16) / 16
+    c = torch.randn(1000, 1000, device="cuda", dtype=torch.bfloat16)
+    c = c + c.mT
+    out = gemm_symmetric(a, a.mT, C=c, config=config)
+    ref = a.float() @ a.float().mT + c.float()
+    assert (out - ref).abs().max() < 2 * ((a @ a.mT + c) - ref).abs().max() + 1e-6
+    assert torch.equal(out, out.mT)
+
+
+@pytest.fixture
+def tuners(monkeypatch, tmp_path):
+    """Forget every tuning decision. Returns the tuners that the test creates."""
+    import quack.gemm_interface as gi
+    import quack.gemm_runtime.autotune as autotune
+
+    monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(autotune, "_MOD_TUNERS", {})
+    monkeypatch.setattr(gi._SYMMETRIC_GEMM_MOD, "_call_cache", {})
+    return autotune._MOD_TUNERS
+
+
+@pytest.mark.long_running
+@pytest.mark.parametrize("use_compile", [False, True])
+def test_symmetric_tuned(use_compile, tuners):
+    """Tuning runs the kernel many times, but the caller must see out = A @ A.T + out once."""
+    fn = lambda a, c, out: gemm_symmetric(a, a.mT, C=c, out=out, alpha=0.5)
+    if use_compile:
+        fn = torch.compile(fn, fullgraph=True)
+    torch.manual_seed(0)
+    a = torch.randn(640, 256, device="cuda", dtype=torch.bfloat16) / 16
+    c0 = torch.randn(640, 640, device="cuda", dtype=torch.bfloat16)
+    c0 = c0 + c0.mT
+    ref = 0.5 * (a.float() @ a.float().mT) + c0.float()
+    tol = 2 * ((0.5 * (a @ a.mT) + c0) - ref).abs().max() + 1e-6
+    a_before = a.clone()
+    for _ in range(2):  # tune, then replay
+        c = c0.clone()
+        fn(a, c, c)
+        assert (c - ref).abs().max() < tol
+        assert torch.equal(c, c.mT)
+    assert torch.equal(a, a_before)
+
+    configs = symmetric_configs(_SM)
+    (tuner,) = tuners.values()
+    assert len(tuner.cache) == 1  # one shape, tuned once
+    assert next(iter(tuner.cache.values())).kwargs["config"] in configs
+    # tuned=False and an explicit config don't tune.
+    gemm_symmetric(a[:512], a[:512].mT, tuned=False)
+    gemm_symmetric(a[:512], a[:512].mT, config=configs[-1])
+    assert len(tuners) == 1 and len(tuner.cache) == 1
+
+
+def test_symmetric_tuning_fallback(monkeypatch, tuners):
+    """Without memory for private inputs, a tuned call uses the default config."""
+    import quack.autotuner as autotuner
+
+    def no_memory(*args):
+        raise autotuner.TuningUnavailable("no memory")
+
+    monkeypatch.setattr(autotuner, "_private_inputs", no_memory)
+    a = torch.randn(512, 256, device="cuda", dtype=torch.bfloat16) / 16
+    with pytest.warns(RuntimeWarning, match="fell back to the default config"):
+        out = gemm_symmetric(a, a.mT)
+    assert torch.equal(out, gemm_symmetric(a, a.mT, tuned=False))
+    (tuner,) = tuners.values()
+    (choice,) = tuner.cache.values()
+    assert choice.kwargs["config"] == symmetric_configs(_SM)[0]

@@ -492,10 +492,10 @@ def test_gemm_symmetric_is_not_served_natively():
     op = _gemm_op()
     A = _g(256, 256)
     B = A.T.contiguous()
-    c = torch.compile(lambda a, b: gemm_symmetric(a, b), fullgraph=True)
+    c = torch.compile(lambda a, b: gemm_symmetric(a, b, tuned=False), fullgraph=True)
     s0 = op.stats()
     got = c(A, B)
-    assert torch.equal(got, gemm_symmetric(A, B))
+    assert torch.equal(got, gemm_symmetric(A, B, tuned=False))
     _close(got, _mm(A, B))
     assert _delta(op, s0) == {}
 

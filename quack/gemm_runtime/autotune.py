@@ -54,6 +54,7 @@ from quack.gemm_config import (
     default_config,
     get_all_configs,
     small_m_swap_config,
+    symmetric_configs,
     symmetric_footprint_ok,
 )
 
@@ -456,6 +457,8 @@ def _config_space_for(mod, device, transform_a=None):
 def _config_space(mod, device, transform_a=None):
     """Coarse per-arch config list for this mod (before per-call pruning)."""
     cap = _get_device_capacity_const(device)[0]
+    if getattr(mod, "symmetric", False):
+        return symmetric_configs(cap)
     cfg_cap = config_capacity(cap)
     hint = (
         "gated"
@@ -558,6 +561,8 @@ def select_valid_config(
     """Pick the default ``GemmConfig`` for ``(mod, dev, dims)``, falling back to
     the first candidate in ``_config_space`` that satisfies ``config_valid``."""
     cap = _get_device_capacity_const(dev)[0] if device_capacity is None else device_capacity
+    if getattr(mod, "symmetric", False):
+        return symmetric_configs(cap)[0]
     n_full = n_chk if (transform_a is not None and transform_a.owned_fmt is not None) else None
 
     def _ok(c: GemmConfig, exact_sinks: bool, *, allow_swap: bool = False) -> bool:
@@ -835,6 +840,7 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
             n_full=n_full,
             m=m,
             n=n,
+            symmetric=getattr(mod, "symmetric", False),
             allow_tma_gather=True,
             **constraints,
         )

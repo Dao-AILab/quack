@@ -2516,7 +2516,7 @@ def test_config_valid_and_unified_gemm_mods():
     A_sym = torch.randn(M, K, device="cuda", dtype=torch.bfloat16) / math.sqrt(K)
     C_sym = (0.5 * (C.float() + C.float().mT)).to(torch.bfloat16)
     out_sym = torch.compile(
-        lambda a, c: gemm_symmetric(a, a.mT, C=c, alpha=0.5, beta=0.25),
+        lambda a, c: gemm_symmetric(a, a.mT, C=c, alpha=0.5, beta=0.25, tuned=False),
         fullgraph=True,
     )(A_sym, C_sym)
     ref_sym_fp32 = gemm_add_ref(
@@ -2531,7 +2531,7 @@ def test_config_valid_and_unified_gemm_mods():
         torch.compile(lambda a: gemm_symmetric(a, a.mT, config=bad_sym_cfg), fullgraph=True)(A_sym)
 
     # 4. Positional argument compatibility, _module_locator resolution, split_k<=0 guard, and 64-row W4
-    pos_sym = gemm_symmetric(A_sym, A_sym.mT, C_sym, None, None, False, 0.5, 0.25)
+    pos_sym = gemm_symmetric(A_sym, A_sym.mT, C_sym, None, None, False, 0.5, 0.25, tuned=False)
     _assert_close_vs_fp32(pos_sym, ref_sym_fp32, ref_sym_bf16, eps=1e-3)
 
     from quack.gemm_interface import _SYMMETRIC_GEMM_MOD
@@ -2667,13 +2667,10 @@ def test_k0_is_a_zero_product(fn, ragged):
     else:
         kw.update(C=x + x.T, beta=0.5)
 
-    if fn != "gemm_symmetric":
-        kw["tuned"] = False
-
     def run(k):
         a = x.new_zeros(m, k)
         b = a.mT if fn == "gemm_symmetric" else x.new_zeros(*((5,) if ragged else ()), k, n)
-        res = getattr(gi, fn)(a, b, **kw)
+        res = getattr(gi, fn)(a, b, **kw, tuned=False)
         return res if isinstance(res, tuple) else (res,)
 
     got = run(0)

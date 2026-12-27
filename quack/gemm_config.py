@@ -188,6 +188,61 @@ def symmetric_footprint_ok(
     return footprint_n // math.gcd(footprint_m, footprint_n) <= 16
 
 
+def symmetric_configs(device_capacity: int) -> List[GemmConfig]:
+    """Symmetric GEMM's candidates for tuning. The first is the default of ``tuned=False``.
+
+    Bf16 on H100, GB300 and RTX 5090, M = 256 to 16384 and K = 256 to 4096: the best of these is
+    within 1% of the best config in benchmark_gemm_symmetric_footprint.py on average. Small tiles
+    win for small M, because one triangle of large ones doesn't fill the GPU.
+    """
+    # (tile_m, tile_n, cluster_m, cluster_n, pingpong)
+    if device_capacity == 8:
+        tiles = [(128, 128, 1, 1, False)]
+    elif device_capacity == 9:
+        tiles = [
+            (128, 128, 2, 2, True),
+            (128, 128, 1, 1, True),
+            (128, 160, 2, 1, True),
+            (128, 96, 1, 1, True),
+            (64, 128, 1, 1, True),
+            (64, 96, 1, 1, True),
+            (64, 64, 1, 1, True),
+            (64, 32, 1, 1, True),
+        ]
+    elif device_capacity in (10, 11):
+        tiles = [
+            (256, 256, 2, 1, False),
+            (256, 224, 2, 1, False),
+            (128, 256, 2, 1, False),
+            (128, 192, 2, 1, False),
+            (128, 192, 1, 1, False),
+            (128, 128, 2, 1, False),
+            (128, 64, 2, 1, False),
+        ]
+    elif device_capacity == 12:
+        tiles = [
+            (128, 128, 1, 1, True),  # the only good one for blockscaled inputs
+            (128, 64, 1, 1, True),
+            (64, 96, 1, 1, True),
+            (64, 64, 1, 1, True),
+            (64, 32, 1, 1, True),
+        ]
+    else:
+        raise NotImplementedError(f"gemm_symmetric does not support SM{device_capacity}0")
+    return [
+        GemmConfig(
+            tile_m=tile_m,
+            tile_n=tile_n,
+            cluster_m=cluster_m,
+            cluster_n=cluster_n,
+            pingpong=pingpong,
+            is_dynamic_persistent=device_capacity >= 10,
+            device_capacity=config_capacity(device_capacity),
+        )
+        for tile_m, tile_n, cluster_m, cluster_n, pingpong in tiles
+    ]
+
+
 def blockscaled_config_ok(c: GemmConfig, device_capacity: Optional[int] = None) -> bool:
     """Can this config run a blockscaled GEMM (SM100 tcgen05 MMA, or SM120
     warp MMA)? THE single statement of the constraint set — all autotune and

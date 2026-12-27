@@ -91,7 +91,7 @@ Pass `config=cfg` to pin a tile; you don't need a lower-level launcher.
 | Fused activation, gradient or normalization | `gemm_act`, `gemm_dact`, `gemm_rms`, `gemm_norm_act` | The wrapper selects a built-in epilogue and handles any final reduction. |
 | Custom math, multiple stores or reductions | `mod(a, b, ...)` | The [epilogue function](#writing-an-epilogue) declares the inputs and named results. |
 | Repeated launches with fixed metadata | `mod.plan(...)` then `plan.run(...)` | [Prepare once](#prepared-replay) and supply the output buffers on each launch. Use `linear.plan` for plain GEMM. |
-| Symmetric product | `gemm_symmetric(a, b, ...)` | You guarantee symmetry. The scheduler computes one triangle and mirrors off-diagonal tiles. It supports ragged K but not ragged M, `swap_ab` or split-K. |
+| Symmetric product | `gemm_symmetric(a, b, ...)` | You guarantee symmetry. The scheduler computes one triangle and mirrors off-diagonal tiles. It supports ragged K but not ragged M, `swap_ab` or split-K. Tuning tries a short list, [`symmetric_configs`](../quack/gemm_config.py). |
 | A hand-written kernel class | `epilogue_from_class(GemmCls)` | [Static plans](#static-plans) reuse the launcher without operand inference, tuning or graph registration. |
 
 ### Prepared replay

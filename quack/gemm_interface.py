@@ -25,6 +25,7 @@ from quack.gemm_config import (
     SplitKMode as SplitKMode,
     split_k_request,
     default_config as default_config,
+    symmetric_configs,
 )
 
 from quack.compile_utils import tensor_align_elems
@@ -1050,21 +1051,6 @@ def gemm_dact_ref(
 gemm_dgated_ref = gemm_dact_ref
 
 
-def _symmetric_gemm_config(sm: int) -> tuple[int, int, int, bool]:
-    configs = {
-        8: (128, 128, 1, False),
-        9: (128, 256, 2, False),
-        10: (256, 256, 2, False),
-        11: (256, 256, 2, False),
-        12: (128, 128, 1, True),
-    }
-    if sm not in configs:
-        raise NotImplementedError(
-            "gemm_symmetric is only supported on SM8x, SM90, SM100, SM110, and SM120"
-        )
-    return configs[sm]
-
-
 def _validate_symmetric_config(config: GemmConfig, capacity: int, blockscaled: bool) -> None:
     desc = (config.tile_m, config.tile_n, config.cluster_m, config.cluster_n)
     if config.swap_ab or config.split_k not in (None, 1) or config.cluster_k != 1:
@@ -1078,69 +1064,11 @@ def _validate_symmetric_config(config: GemmConfig, capacity: int, blockscaled: b
         )
 
 
-def _gemm_symmetric_execute(
-    A: Tensor,
-    B: Tensor,
-    out: Tensor,
-    C: Optional[Tensor],
-    *,
-    dynamic_scheduler: bool,
-    config: Optional[GemmConfig] = None,
-    alpha: float | Tensor,
-    beta: float | Tensor,
-    cu_seqlens_k: Optional[Tensor] = None,
-    SFA: Optional[Tensor] = None,
-    SFB: Optional[Tensor] = None,
-    bs_format_a: Optional[str] = None,
-    bs_format_b: Optional[str] = None,
-):
-    capacity = get_device_capacity(A.device)[0]
-    if config is not None:
-        _validate_symmetric_config(config, capacity, SFA is not None)
-        tile_m, tile_n = config.tile_m, config.tile_n
-        cluster_m, cluster_n = config.cluster_m, config.cluster_n
-        pingpong = config.pingpong
-        max_swizzle = config.max_swizzle_size
-        tile_k = config.tile_k
-        dyn_p = config.dynamic(dynamic_scheduler)
-    else:
-        tile_m, tile_n, cluster_m, pingpong = _symmetric_gemm_config(capacity)
-        cluster_n, max_swizzle, tile_k = 1, 8, None
-        dyn_p = dynamic_scheduler or (capacity >= 10)
-    semaphore = (
-        torch.zeros(1, dtype=torch.int32, device=A.device) if (dyn_p and capacity <= 9) else None
-    )
-    return gemm_symmetric_dispatch(
-        A,
-        B,
-        out,
-        C,
-        semaphore,
-        tile_M=tile_m,
-        tile_N=tile_n,
-        cluster_M=cluster_m,
-        cluster_N=cluster_n,
-        tile_K=tile_k,
-        pingpong=pingpong,
-        persistent=config.persistent if config is not None else True,
-        use_pdl=config.use_pdl if config is not None else True,
-        is_dynamic_persistent=dyn_p,
-        max_swizzle_size=max_swizzle,
-        alpha=alpha,
-        beta=beta,
-        SFA=SFA,
-        SFB=SFB,
-        bs_format_a=bs_format_a,
-        bs_format_b=bs_format_b,
-        b_kn=True,
-        cu_seqlens_k=cu_seqlens_k,
-    )
-
-
 class _SymmetricGemmMod(GemmMod):
     """``GemmMod`` adapter for ``GemmSymmetricMixin``."""
 
     mode = "element"
+    symmetric = True  # the tuner tries symmetric_configs()
     swap_at_trace = False
     supports_split_k = False
     outputs = ()
@@ -1162,6 +1090,52 @@ class _SymmetricGemmMod(GemmMod):
     def _module_locator(self):
         return ("quack.gemm_interface", "_SYMMETRIC_GEMM_MOD")
 
+    def _launch_config(
+        self,
+        config,
+        A,
+        B,
+        D,
+        *,
+        epi_args,
+        dynamic_scheduler=False,
+        cu_seqlens_k=None,
+        SFA=None,
+        SFB=None,
+        bs_format_a=None,
+        bs_format_b=None,
+        **_,  # the tuner passes every GEMM argument; the others are at their defaults
+    ):
+        """Launch one config, for a tuning trial and a real call alike."""
+        capacity = get_device_capacity(A.device)[0]
+        _validate_symmetric_config(config, capacity, SFA is not None)
+        dyn_p = config.dynamic(dynamic_scheduler)
+        return gemm_symmetric_dispatch(
+            A,
+            B,
+            D,
+            epi_args.get("c"),
+            torch.zeros(1, dtype=torch.int32, device=A.device) if dyn_p and capacity <= 9 else None,
+            tile_M=config.tile_m,
+            tile_N=config.tile_n,
+            cluster_M=config.cluster_m,
+            cluster_N=config.cluster_n,
+            tile_K=config.tile_k,
+            pingpong=config.pingpong,
+            persistent=config.persistent,
+            use_pdl=config.use_pdl,
+            is_dynamic_persistent=dyn_p,
+            max_swizzle_size=config.max_swizzle_size,
+            alpha=epi_args.get("alpha", 1.0),
+            beta=epi_args.get("beta", 1.0),
+            SFA=SFA,
+            SFB=SFB,
+            bs_format_a=bs_format_a,
+            bs_format_b=bs_format_b,
+            b_kn=True,
+            cu_seqlens_k=cu_seqlens_k,
+        )
+
     @torch.compiler.disable
     def _run_eager(
         self,
@@ -1172,6 +1146,7 @@ class _SymmetricGemmMod(GemmMod):
         out,
         out_dtype,
         config,
+        tuned,
         dynamic_scheduler,
         cu_seqlens_k,
         SFA,
@@ -1193,6 +1168,7 @@ class _SymmetricGemmMod(GemmMod):
             out_dtype,
             dynamic_scheduler,
             config,
+            tuned,
             scalar_mode(alpha),
             scalar_mode(beta),
             tensor_key(SFA),
@@ -1221,21 +1197,23 @@ class _SymmetricGemmMod(GemmMod):
 
         shape = _gemm_out_shape(A, B, cu_seqlens_k=cu_seqlens_k)
         D = alloc_outputs(self, shape, A, out, True, out_dtype, ())["D"]
-        plan = _gemm_symmetric_execute(
-            A,
-            B,
-            D,
-            C,
+        launch_args = dict(
+            epi_args=operands if C is None else {"c": C, **operands},
             dynamic_scheduler=dynamic_scheduler,
-            config=config,
-            alpha=alpha,
-            beta=beta,
             cu_seqlens_k=cu_seqlens_k,
             SFA=SFA,
             SFB=SFB,
             bs_format_a=bs_format_a,
             bs_format_b=bs_format_b,
         )
+        if config is None and tuned:
+            from quack.gemm_runtime.autotune import tuned_mod_gemm
+
+            plan = tuned_mod_gemm(self, A, B, D, **launch_args).plan
+        else:
+            if config is None:
+                config = symmetric_configs(get_device_capacity(A.device)[0])[0]
+            plan = self._launch_config(config, A, B, D, **launch_args)
         self._call_cache[ck] = (plan, shape, D.dtype)
         return {"D": D}
 
@@ -1249,7 +1227,7 @@ class _SymmetricGemmMod(GemmMod):
         out_dtype=None,
         store_d=True,
         config=None,
-        tuned=False,
+        tuned=True,
         dynamic_scheduler=False,
         concat_layout=None,
         cu_seqlens_m=None,
@@ -1281,7 +1259,7 @@ class _SymmetricGemmMod(GemmMod):
                 out_dtype=out_dtype,
                 store_d=store_d,
                 config=config,
-                tuned=False,
+                tuned=tuned,
                 dynamic_scheduler=dynamic_scheduler,
                 cu_seqlens_k=cu_seqlens_k,
                 SFA=SFA,
@@ -1298,6 +1276,7 @@ class _SymmetricGemmMod(GemmMod):
             out=out,
             out_dtype=out_dtype,
             config=config,
+            tuned=tuned,
             dynamic_scheduler=dynamic_scheduler,
             cu_seqlens_k=cu_seqlens_k,
             SFA=SFA,
@@ -1325,8 +1304,12 @@ def gemm_symmetric(
     config: Optional[GemmConfig] = None,
     *,
     cu_seqlens_k: Optional[Tensor] = None,
+    tuned: bool = True,
 ) -> Tensor:
-    """GEMM with symmetric output."""
+    """GEMM with symmetric output: alpha * (A @ B) + beta * C, where you guarantee the symmetry.
+
+    Without a config, the first call for each shape times a few configs and caches the fastest.
+    ``tuned=False`` uses a fixed default instead."""
     _reserve_blockscaled_out(out_dtype)
     if split_k not in (None, 1):
         raise NotImplementedError("gemm_symmetric does not support split_k > 1")
@@ -1366,6 +1349,7 @@ def gemm_symmetric(
         out=None if out is None else {"D": out},
         out_dtype=eff_out_dtype,
         config=config,
+        tuned=tuned,
         dynamic_scheduler=dynamic_scheduler,
         cu_seqlens_k=cu_seqlens_k,
         SFA=SFA,

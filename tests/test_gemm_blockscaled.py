@@ -598,11 +598,21 @@ def test_blockscaled_gemm_symmetric(fmt, batched, tile_mn):
         config = GemmConfig(
             tile_m=tile_mn[0], tile_n=tile_mn[1], cluster_m=1, cluster_n=1, pingpong=False
         )
-    out = gemm_symmetric(A, A.mT, config=config)
+    out = gemm_symmetric(A, A.mT, config=config, tuned=False)
     ref = gemm_blockscaled_ref(A, A.mT, out_dtype=torch.float32)
     assert out.dtype == torch.bfloat16
     assert torch.equal(out, out.mT), f"{fmt}: mirror output is not exactly symmetric"
     assert _rel_err(out, ref) < 5e-3, f"{fmt} batched={batched}"
+
+
+@pytest.mark.long_running
+@pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "nvfp4"])
+def test_blockscaled_gemm_symmetric_tuned(fmt):
+    """Tuning must skip the candidates that blockscaled inputs can't use."""
+    A = _quantized_symmetric_operand(fmt, 512, 512)
+    out = gemm_symmetric(A, A.mT)
+    assert torch.equal(out, out.mT)
+    assert _rel_err(out, gemm_blockscaled_ref(A, A.mT, out_dtype=torch.float32)) < 5e-3
 
 
 def test_blockscaled_gemm_symmetric_per_tensor_scale():
@@ -621,7 +631,7 @@ def test_blockscaled_gemm_symmetric_per_tensor_scale():
     ref = gemm_blockscaled_ref(A, A.mT, alpha=alpha, out_dtype=torch.float32) + beta * C.float()
 
     def f(a, c):
-        return gemm_symmetric(a, a.mT, C=c, alpha=alpha, beta=beta)
+        return gemm_symmetric(a, a.mT, C=c, alpha=alpha, beta=beta, tuned=False)
 
     for fn in (f, torch.compile(f, dynamic=False, fullgraph=True)):
         out = fn(A, C)

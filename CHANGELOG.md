@@ -60,6 +60,9 @@ MXFP4 and MXFP6 now default to `scaling_mode="rceil"`, like MXFP8. Pass
   requires K>0. K=0 compiles its own kernels and is autotuned by default, like K>0; pass
   `tuned=False` to skip that. Prepared plans accept plain empty operands such as `torch.empty(M,
   0)`.
+- `gemm_symmetric` autotunes by default, like the other GEMMs, so the first call for each
+  shape is slower. Pass `tuned=False` for a fixed config, or `config=` to choose one. Explicit
+  configs no longer need a square cluster footprint.
 - Kernel classes moved from `quack.gemm_sm*` to `quack.gemm_kernel.sm*`. For example,
   import `GemmSm100` from `quack.gemm_kernel.sm100`. The `GemmDefaultSm*` classes
   are still available from `quack.gemm`.
