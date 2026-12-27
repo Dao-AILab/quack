@@ -129,7 +129,7 @@ def test_gemm_symmetric_empty(zero_dim, has_C):
 
 @pytest.mark.parametrize("scalar_kind", ["alpha", "beta"])
 def test_gemm_symmetric_tensor_scalar_k0(scalar_kind):
-    """Tensor alpha / beta on the K=0 fast path. The K>0 case is folded into
+    """Tensor alpha / beta at K=0. The K>0 case is folded into
     test_symmetric_gemm via the scalar_kind='tensor' parametrization."""
     torch.manual_seed(0)
     L, M = 3, 1024

@@ -69,10 +69,10 @@ along M, use `linear(..., col_bias=...)`.
   non-additively, so the runtime cannot infer this optimization from aliasing alone.
   Other overlapping views are unsupported.
 - **Empty dimensions:** `gemm` checks the supplied output shape even when the result is empty.
-  For a nonempty result with K=0, it computes the residual and bias terms without a
-  GEMM launch. Quantized outputs use those values to compute scales. Stochastic
-  rounding is unsupported at K=0. Fused wrappers define their own zero-K behavior:
-  not every epilogue maps zero to zero.
+  For a nonempty result with K=0, every wrapper launches its kernel on empty dense operands: the
+  epilogue runs on a zero product, exactly as it would after a K>0 contraction of zeros. So K=0
+  takes the same outputs, layouts and rounding modes as K>0, and not every epilogue maps zero to
+  zero. These calls use the default config; they are never tuned.
 - **Return type:** `gemm` returns a tensor or a `BlockScaledOperand` for quantized output.
   Decorated calls name their results so requesting an optional output doesn't change
   the meaning of any other result. Pass `store_d=False` to avoid writing D when only

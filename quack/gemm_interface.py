@@ -43,14 +43,13 @@ from quack.gemm_runtime.geometry import (
     require_shape,
     scale_shape,
     storage_shape as _fp4_storage_shape,
+    storage_width,
     validate_blockscaled_pair,
-    validate_scale_buffer,
 )
 from quack.gemm_runtime.host import (
     BoundedPlanCache,
     interleave_concat,
     run_gemm_epi_plan,
-    validate_empty_k_concat,
 )
 from quack.gemm_runtime.identity import GemmMod
 from quack.gemm_runtime.torch_op import compile_call
@@ -65,81 +64,31 @@ def _broadcast_bias(bias: Tensor, out_ndim: int) -> Tensor:
     return bias if (bias.ndim == 1 or out_ndim == 2) else bias.unsqueeze(-2)
 
 
-def _store_logical_into(out: Tensor, val: Tensor) -> None:
-    """Copy a logical-shape float tensor into ``out``, packing nibbles for ``float4_e2m1fn_x2``."""
-    if out.dtype == torch.float4_e2m1fn_x2:
-        from quack.blockscaled.quantize import _f32_to_floatx_unpacked, _pack_uint4
-
-        packed = _pack_uint4(_f32_to_floatx_unpacked(val.float().contiguous(), 2, 1))
-        out.view(torch.uint8).copy_(packed)
-        return
-    out.copy_(val.to(out.dtype))
-
-
 def _same_c_out_concat(concat_layout) -> bool:
     return bool(concat_layout and "C" in concat_layout) == bool(
         concat_layout and "out" in concat_layout
     )
 
 
-def _deinterleave_concat(t: Tensor, ref_strides_like: Tensor) -> Tensor:
-    if ref_strides_like.stride(-1) == 1:
-        return torch.cat([t[..., ::2, :], t[..., 1::2, :]], dim=-2)
-    return torch.cat([t[..., ::2], t[..., 1::2]], dim=-1)
+def _empty_k_operands(out_shape, device, cu_seqlens_m=None):
+    """Dense (..., M, 0) and (..., 0, N) operands for a product that is zero.
 
-
-def _empty_k_matmul_into(
-    out: Tensor,
-    *,
-    bias: Optional[Tensor] = None,
-    bias_name: str = "bias",
-    C: Optional[Tensor] = None,
-    beta: float | Tensor = 1.0,
-    cu_seqlens_m: Optional[Tensor] = None,
-    concat_layout: tuple | None = None,
-) -> None:
-    """K=0 fast path: write `beta * C + bias` (or zero if neither) into `out`.
-
-    Used by every gemm-flavored wrapper to skip a kernel launch when the
-    contraction dim is empty. The matmul A @ B contributes zero, so the only
-    remaining terms are the C term and the (broadcast) bias.
+    With K=0 the kernels skip the MMA and run the epilogue on a zeroed accumulator. The
+    caller's own operands may have no dense K>0 form there (packed or blockscaled storage,
+    fp32), and the strides PyTorch gives an empty tensor don't fit a TMA descriptor. These are
+    empty slices of 16-byte rows. With no K left, varlen_k is an ordinary batch and gather_A
+    has nothing to gather.
     """
-    if concat_layout:
-        if bias_name in concat_layout and bias is not None:
-            bias = interleave_concat(bias, is_vec=True)
-        if "C" in concat_layout and C is not None:
-            C = interleave_concat(C)
-    if C is None and bias is None:
-        out.zero_()
-        return
-    deinterleave_out = bool(concat_layout and "out" in concat_layout)
-    logical_shape = (
-        (*out.shape[:-1], out.shape[-1] * 2) if out.dtype == torch.float4_e2m1fn_x2 else out.shape
-    )
-    acc = (
-        (
-            C.float().expand(logical_shape)
-            if isinstance(beta, float) and beta == 1.0
-            else C.float().expand(logical_shape) * beta
-        )
-        if C is not None
-        else torch.zeros(logical_shape, dtype=torch.float32, device=out.device)
-    )
-    if bias is not None:
-        if bias_name == "col_bias":
-            acc = acc + bias.float().unsqueeze(-1)
-        elif cu_seqlens_m is not None and bias.ndim == 2:
-            seq_idx = torch.searchsorted(
-                cu_seqlens_m[1:-1],
-                torch.arange(acc.shape[0], device=acc.device, dtype=cu_seqlens_m.dtype),
-                right=True,
-            )
-            acc = acc + bias[seq_idx].float()
-        else:
-            acc = acc + _broadcast_bias(bias.float(), out.ndim)
-    if deinterleave_out:
-        acc = _deinterleave_concat(acc, out)
-    _store_logical_into(out, acc)
+    *lead, m, n = out_shape
+    lead_b = lead if cu_seqlens_m is None else (cu_seqlens_m.shape[0] - 1,)
+    A = torch.empty((*lead, m, 8), dtype=torch.bfloat16, device=device)[..., :0]
+    B = torch.empty((*lead_b, 1, (n + 7) // 8 * 8), dtype=torch.bfloat16, device=device)
+    return A, B[..., :0, :n]
+
+
+def _without_ab(concat_layout):
+    """An empty product has no halves to interleave."""
+    return tuple(k for k in concat_layout if k not in ("A", "B")) if concat_layout else None
 
 
 def _silu_tanh(x: Tensor) -> Tensor:
@@ -299,47 +248,6 @@ def _output(name, out, shape, dtype, device, cu_m, operands):
     return BlockScaledOperand(values, sf, fmt, per_tensor_scale=pts, quant_dim=dim)
 
 
-def _store_empty_k(out, val, cu_m):
-    """Store the fp32 epilogue result when there was no MMA or device epilogue."""
-    if not isinstance(out, BlockScaledOperand):
-        _store_logical_into(out, val)
-        return
-    from quack.blockscaled.quantize import (
-        _quantize_nvfp4,
-        pack_scale_2d_to_blocked_contig,
-        quantize_mx,
-    )
-
-    fmt, dim = out.format, out.quant_dim
-    vec = fmt.sf_vec_size
-    sf = out.scale.unsqueeze(0) if out.scale.ndim == 5 else out.scale
-    validate_scale_buffer("out", sf, out.qdata, cu_m, dim == -2)
-    if cu_m is not None:
-        # Give each sequence its own 128-row stripes before reducing. Keep
-        # offsets on device even for a graph with a zero contraction extent.
-        rows = torch.arange(val.shape[0], device=val.device)
-        seq = torch.searchsorted(cu_m[1:-1], rows, right=True)
-        start = cu_m[seq]
-        padded_rows = rows - start + (start // 128 + seq) * 128
-        rm = scale_shape(val.shape, vec, False, cu_m.shape[0] - 1)[1]
-        val = val.new_zeros((rm * 128, val.shape[1])).index_copy_(0, padded_rows, val)
-    pad = -val.shape[dim] % vec
-    if pad:
-        val = F.pad(val, (0, pad) if dim == -1 else (0, 0, 0, pad))
-    val = val.contiguous()
-    if fmt.has_per_tensor_scale:
-        q, sc, _ = _quantize_nvfp4(val, vec, out.per_tensor_scale, min_scale=0.0)
-    else:
-        q, sc = quantize_mx(val, fmt.name, dim=dim, scaling_mode="rceil")
-    dst = out.qdata.view(torch.uint8)
-    q = q.view(torch.uint8)
-    if cu_m is not None:
-        q = q.index_select(0, padded_rows)
-    dst.copy_(q[..., : dst.shape[-2], : dst.shape[-1]])
-    packed = pack_scale_2d_to_blocked_contig(sc if dim == -1 else sc.mT.contiguous())
-    sf[:, : packed.shape[1], : packed.shape[2]].copy_(packed)
-
-
 def _gemm_inputs(A, B, c=None):
     """Storage tensors for allocation and empty cases. The mod gets the original
     containers so it owns scale folding and transform binding."""
@@ -465,33 +373,6 @@ def gemm(
         out = out_op.qdata
         if not out.numel():
             return out_op
-        if not a.numel() or not b.numel():
-            if rounding_mode == RoundingMode.RS:
-                raise NotImplementedError("K=0 GEMM does not support stochastic rounding")
-            if concat_layout:
-                validate_empty_k_concat(
-                    linear,
-                    concat_layout,
-                    a,
-                    b,
-                    out,
-                    {**operands, "c": c, bias_name: bias},
-                    cu_seqlens_m,
-                    cu_seqlens_k,
-                    isinstance(A, BlockScaledOperand),
-                )
-            val = torch.empty(out_shape, dtype=torch.float32, device=a.device)
-            _empty_k_matmul_into(
-                val,
-                C=c,
-                beta=beta,
-                bias=bias,
-                bias_name=bias_name,
-                cu_seqlens_m=cu_seqlens_m,
-                concat_layout=concat_layout,
-            )
-            _store_empty_k(out_op, val, cu_seqlens_m)
-            return out_op
         out_dtype = out.dtype
     else:
         assert not isinstance(out, BlockScaledOperand), (
@@ -501,54 +382,43 @@ def gemm(
             out_dtype = out.dtype
         elif out_dtype is None:
             out_dtype = default_dtype
-        if (
-            a.numel() == 0
-            or b.numel() == 0
-            or (out is not None and out.numel() == 0)
-            or (A_idx is not None and A_idx.numel() == 0 and cu_seqlens_m is not None)
-            or (out is None and n_out == 0)
-            or (cu_seqlens_k is not None and cu_seqlens_k.shape[0] == 1)
-        ):
-            split_k_request(split_k, split_k_mode, True, config)
-            n_full = None
-            if isinstance(B, PackedWeight):
-                if a.ndim != 2:
-                    raise ValueError("PackedWeight requires a 2D activation matrix")
-                n_full, n_out = B.padded_n, B.logical_n
-                if a.shape[-1] != B.k:
-                    raise ValueError(f"K mismatch: activations K={a.shape[-1]}, blob K={B.k}")
-                for name, value in (("c", c), ("bias", bias)):
-                    if value is not None and value.shape[-1] not in (n_out, n_full):
-                        raise ValueError(
-                            f"{name} must span logical or padded N ({n_out} or {n_full})"
-                        )
-            # Only caller-owned storage needs the kernel's padded width. With no
-            # launch, compute directly in logical coordinates, even for packed FP4.
-            n = n_out if out is None else n_full
-            shape = _gemm_out_shape(a, b, cu_seqlens_m, cu_seqlens_k, A_idx, n_override=n)
-            out = output_buffer("out", out, shape, out_dtype, a.device)
-            if not out.numel() or n_out == 0:
-                return out
-            if rounding_mode == RoundingMode.RS:
-                raise NotImplementedError("K=0 GEMM does not support stochastic rounding")
-            if n_out is not None and n_out != n_full:
-                if n == n_full:
-                    operands["c"] = c
-                    operands["bias"] = bias
-                    pad_packed_inputs(linear, a.shape[-2], n_out, n_full, operands)
-                    c, bias = operands["c"], operands["bias"]
-                else:
-                    c = c[..., :n] if c is not None else None
-                    bias = bias[..., :n] if bias is not None else None
-            _empty_k_matmul_into(
-                out,
-                C=c,
-                beta=beta,
-                bias=bias,
-                cu_seqlens_m=cu_seqlens_m,
-                concat_layout=concat_layout,
-            )
-            return out
+    empty_k, n_clip = False, None
+    if (
+        a.numel() == 0
+        or b.numel() == 0
+        or (out is not None and out.numel() == 0)
+        or (A_idx is not None and A_idx.numel() == 0 and cu_seqlens_m is not None)
+        or (out is None and n_out == 0)
+        or (cu_seqlens_k is not None and cu_seqlens_k.shape[0] == 1)
+    ):
+        split_k_request(split_k, split_k_mode, True, config)
+        n_full = None
+        if isinstance(B, PackedWeight):
+            if a.ndim != 2:
+                raise ValueError("PackedWeight requires a 2D activation matrix")
+            n_full, n_out = B.padded_n, B.logical_n
+            if a.shape[-1] != B.k:
+                raise ValueError(f"K mismatch: activations K={a.shape[-1]}, blob K={B.k}")
+            for name, value in (("c", c), ("bias", bias)):
+                if value is not None and value.shape[-1] not in (n_out, n_full):
+                    raise ValueError(f"{name} must span logical or padded N ({n_out} or {n_full})")
+        shape = _gemm_out_shape(a, b, cu_seqlens_m, cu_seqlens_k, A_idx, n_override=n_full)
+        require_shape("out", out, _fp4_storage_shape(shape, out_dtype))
+        if n_out == 0 or any(d == 0 for d in shape):
+            shape = (*shape[:-1], n_out) if out is None and n_out is not None else shape
+            return output_buffer("out", out, shape, out_dtype, a.device)
+        if n_full is not None:
+            # As for K>0, launch at the padded width and clip what we allocate.
+            padded = {"c": c, "bias": bias}
+            pad_packed_inputs(linear, a.shape[-2], n_out, n_full, padded)
+            c, bias = padded["c"], padded["bias"]
+            n_clip = n_out if out is None else None
+        empty_k = True
+        A, B = _empty_k_operands(shape, a.device, cu_seqlens_m)
+        # Nothing to scale, gather or wait for, and no throughput to tune.
+        cu_seqlens_k = A_idx = batch_idx_permute = ag_args = None
+        alpha, split_k, tuned = 1.0, 1, False
+        concat_layout = _without_ab(concat_layout)
 
     if scalar_mode(alpha) != 0:
         operands["alpha"] = alpha
@@ -563,6 +433,7 @@ def gemm(
     add_to_output = (
         c is not None
         and c is out
+        and not empty_k  # reduce-add would round the bias to D's dtype before adding it
         and "beta" not in operands
         and out_dtype in (torch.float32, torch.bfloat16, torch.float16)
         and rounding_mode == RoundingMode.RN
@@ -590,7 +461,10 @@ def gemm(
         split_k_mode=split_k_mode,
         **operands,
     )
-    return out_op if out_op is not None else result["D"]
+    if out_op is not None:
+        return out_op
+    d = result["D"]
+    return d if n_clip is None else d[..., : storage_width(n_clip, d.dtype)]
 
 
 def gemm_ref(
@@ -993,47 +867,10 @@ def gemm_act(
         operands["mRowVecBroadcast"] = bias
     concat_layout = _resolve_bias_concat_key(bias, concat_layout)
     if a.numel() == 0 or b.numel() == 0:
-        if concat_layout:
-            validate_empty_k_concat(
-                mod,
-                concat_layout,
-                a,
-                b,
-                _values(preact_out),
-                {**operands, "c": C, "mAuxOut": _values(postact_out)},
-                cu_seqlens_m,
-                cu_seqlens_k,
-                isinstance(A, BlockScaledOperand),
-            )
-        preact = torch.empty(out_shape, dtype=torch.float32, device=a.device)
-        base_concat = (
-            tuple(k for k in concat_layout if k not in ("out", "mAuxOut"))
-            if concat_layout
-            else None
-        )
-        _empty_k_matmul_into(
-            preact,
-            C=C,
-            bias=bias,
-            bias_name="mRowVecBroadcast",
-            cu_seqlens_m=cu_seqlens_m,
-            concat_layout=base_concat,
-        )
-        if preact_out is not None:
-            preact_save = (
-                _deinterleave_concat(preact, _values(preact_out))
-                if (concat_layout and "out" in concat_layout)
-                else preact
-            )
-            _store_empty_k(preact_out, preact_save, cu_seqlens_m)
-        if is_gated:
-            postact = gated_to_pytorch_fn_map[activation](preact[..., ::2], preact[..., 1::2])
-        else:
-            postact = act_to_pytorch_fn_map[activation](preact)
-        if concat_layout and "mAuxOut" in concat_layout:
-            postact = _deinterleave_concat(postact, _values(postact_out))
-        _store_empty_k(postact_out, postact, cu_seqlens_m)
-        return preact_out, postact_out
+        A, B = _empty_k_operands(out_shape, a.device, cu_seqlens_m)
+        cu_seqlens_k = A_idx = None
+        split_k, tuned = 1, False
+        alpha, concat_layout = 1.0, _without_ab(concat_layout)
     if scalar_mode(alpha) != 0:
         operands["alpha"] = alpha
     mod(
@@ -1174,31 +1011,15 @@ def gemm_dact(
         dx_out = torch.empty_like(PreAct, dtype=out_dtype)
     dx_out = output_buffer("dx_out", dx_out, out_shape, out_dtype, a.device)
     postact_out = output_buffer("postact_out", postact_out, postact_shape, postact_dtype, a.device)
-    if dx_out.numel() == 0 or a.numel() == 0 or b.numel() == 0:
-        # Compute and store postact BEFORE zeroing dx_out: callers may alias
-        # dx_out=PreAct (in-place backward) and .float() does not copy fp32.
-        if postact_out.numel() > 0:
-            preact_f = PreAct.float()
-            if is_dgated:
-                if m_packed:
-                    postact = gated_to_pytorch_fn_map[activation](
-                        preact_f[..., ::2, :], preact_f[..., 1::2, :]
-                    )
-                else:
-                    postact = gated_to_pytorch_fn_map[activation](
-                        preact_f[..., ::2], preact_f[..., 1::2]
-                    )
-            else:
-                postact = act_to_pytorch_fn_map[activation](preact_f)
-            if colvec_scale is not None:
-                postact = postact * colvec_scale.float().unsqueeze(-1)
-            _store_logical_into(postact_out, postact)
-        dx_out.zero_()
+    if dx_out.numel() == 0:
         results = [dx_out, postact_out]
         if colvec_reduce:
-            colvec_shape = (*postact_shape[:-1],)
-            results.append(torch.zeros(colvec_shape, dtype=torch.float32, device=a.device))
+            results.append(torch.zeros(postact_shape[:-1], dtype=torch.float32, device=a.device))
         return tuple(results)
+    if a.numel() == 0 or b.numel() == 0:
+        A, B = _empty_k_operands(postact_shape, a.device, cu_seqlens_m)
+        cu_seqlens_k = A_idx = None
+        split_k, tuned = 1, False
     mod = (dgated_mod if is_dgated else dact_mod)(activation, has_reduce=colvec_reduce)
     operands = {"preact": PreAct}
     if colvec_scale is not None:
@@ -1587,11 +1408,9 @@ def gemm_symmetric(
             out if out is not None else torch.empty(out_shape, dtype=eff_out_dtype, device=A.device)
         )
     if A.numel() == 0 or B.numel() == 0:
-        require_shape("out", out, out_shape)
-        if out is None:
-            out = torch.empty(out_shape, dtype=eff_out_dtype, device=A.device)
-        _empty_k_matmul_into(out, C=C, beta=beta)
-        return out
+        A, B = _empty_k_operands(out_shape, A.device)
+        cu_seqlens_k = SFA = SFB = bs_format_a = bs_format_b = None
+        alpha = 1.0
 
     operands = {}
     if scalar_mode(alpha) != 0:
@@ -1692,28 +1511,9 @@ def gemm_rms(
         # when M == 0 / L == 0, torch.full returns a 0-element tensor.
         return out, torch.full(rstd_shape, float("nan"), dtype=torch.float32, device=a.device)
     if a.numel() == 0 or b.numel() == 0:
-        d_raw = (
-            C.float().expand(logical_shape)
-            if C is not None
-            else torch.zeros(logical_shape, dtype=torch.float32, device=a.device)
-        )
-        rstd = torch.rsqrt(d_raw.square().mean(dim=-1) + eps)
-        if premult_out is not None:
-            _store_logical_into(premult_out, d_raw)
-        if norm_weight is not None:
-            if cu_seqlens_m is not None and norm_weight.ndim == 2:
-                seq_idx = torch.searchsorted(
-                    cu_seqlens_m[1:-1],
-                    torch.arange(d_raw.shape[0], device=d_raw.device, dtype=cu_seqlens_m.dtype),
-                    right=True,
-                )
-                d_out = d_raw * norm_weight[seq_idx].float()
-            else:
-                d_out = d_raw * _broadcast_bias(norm_weight.float(), out.ndim)
-        else:
-            d_out = d_raw
-        _store_empty_k(out, d_out, cu_seqlens_m)
-        return out, rstd
+        A, B = _empty_k_operands(logical_shape, a.device, cu_seqlens_m)
+        cu_seqlens_k = A_idx = None
+        split_k, tuned = 1, False
     mod = sq_reduce_mod(has_aux=premult_out is not None)
     outputs = {"D": _values(out)}
     if premult_out is not None:
@@ -1794,21 +1594,9 @@ def gemm_norm_act(
     if _values(postact_out).numel() == 0:
         return preact_out, postact_out
     if a.numel() == 0 or b.numel() == 0:
-        d_f = (
-            C.float().expand(out_shape)
-            if C is not None
-            else torch.zeros(out_shape, dtype=torch.float32, device=a.device)
-        )
-        if rstd is not None:
-            d_f = d_f * rstd.float().unsqueeze(-1)
-        if preact_out is not None:
-            _store_empty_k(preact_out, d_f, cu_seqlens_m)
-        if is_gated:
-            postact = gated_to_pytorch_fn_map[activation](d_f[..., ::2], d_f[..., 1::2])
-        else:
-            postact = act_to_pytorch_fn_map[activation](d_f)
-        _store_empty_k(postact_out, postact, cu_seqlens_m)
-        return preact_out, postact_out
+        A, B = _empty_k_operands(out_shape, a.device, cu_seqlens_m)
+        cu_seqlens_k = A_idx = None
+        split_k, tuned = 1, False
     mod = norm_act_mod(activation, gated=is_gated)
     if rstd is not None:
         operands["mColVecBroadcast"] = rstd

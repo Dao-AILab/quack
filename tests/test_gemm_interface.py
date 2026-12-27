@@ -21,7 +21,7 @@ import torch.nn.functional as F
 
 from quack.activation import silu as dsl_silu
 from quack.activation import swiglu
-from quack.cute_dsl_utils import get_device_capacity
+from quack.cute_dsl_utils import get_compile_target_capacity, get_device_capacity
 from quack.epilogue import ColVec, RowVec, Scalar, Tile, gemm_epilogue
 from quack.epilogue.frontend import epilogue_from_class, unpack
 from quack.epilogue.head_rmsnorm import HeadRstd
@@ -222,7 +222,7 @@ def test_operand_containers_gemm_and_epimod(fmt_name, use_compile):
         with pytest.raises(ValueError, match="2D"):
             gemm_w4a16(act[:0].unsqueeze(0), pw)
         if fmt_name == "qtip2s":
-            # The host K=0 epilogue must accept both residual widths too.
+            # K=0 must accept both residual widths too.
             pw0 = PackedWeight.from_quantized(q[:, :0], format=fmt_name)
             with pytest.raises(ValueError, match="K mismatch"):
                 gemm(act, pw0)
@@ -987,8 +987,6 @@ def test_epilogue_from_class_rejects_local_class():
 
 
 def test_epimod_asymmetric_5d_6d_sf():
-    from quack.cute_dsl_utils import get_compile_target_capacity
-
     cap = get_device_capacity(torch.device("cuda"))[0]
     if cap not in (10, 11, 12) or get_compile_target_capacity()[0] < 10:
         pytest.skip("SM100/SM120 blockscaled")
@@ -1992,8 +1990,8 @@ def test_output_extent_before_empty_return():
         gemm_act(a[:, :0], b[:0], store_preact=False, split_k=2)
     with pytest.raises(ValueError, match="split_k"):
         gemm_rms(a[:, :0], b[:0], split_k=0)
-    with pytest.raises(NotImplementedError, match="stochastic"):
-        gemm(a[:, :0], b[:0], c=c, rounding_mode=RoundingMode.RS)
+    y = gemm(a[:, :0], b[:0], c=c, rounding_mode=RoundingMode.RS)
+    torch.testing.assert_close(y, c, atol=0, rtol=0)  # representable, so nothing to round
     pre, post = gemm_act(a[:, :0], b[:0], C=c, activation="relu")
     torch.testing.assert_close(pre, c)
     torch.testing.assert_close(post, c.relu())
@@ -2238,7 +2236,6 @@ def test_gemm_interface_edge_regressions():
     )
 
     # Missing coverage #1: AOT functionalization of e8m0 write through a slice view (SM100+/SM120+)
-    from quack.cute_dsl_utils import get_compile_target_capacity
 
     if cap in (10, 11, 12) and get_compile_target_capacity()[0] >= 10:
         qmod = gated_quant_mod("reglu")
@@ -2559,7 +2556,7 @@ def test_config_valid_and_unified_gemm_mods():
 
 
 def test_fused_wrappers_k0_semantics():
-    """K == 0 fast paths in gemm_act, gemm_dact, gemm_rms, and gemm_norm_act must
+    """K == 0 in gemm_act, gemm_dact, gemm_rms, and gemm_norm_act must
     evaluate the epilogue on C/bias/PreAct rather than zero-filling."""
     from quack.gemm_interface import (
         gemm_act_ref,
@@ -2627,6 +2624,61 @@ def test_fused_wrappers_k0_semantics():
         )
         torch.testing.assert_close(pre_n, pre_nr.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(post_n, post_nr.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("ragged", [False, True])
+@pytest.mark.parametrize(
+    "fn", ["gemm", "gemm_act", "gemm_dact", "gemm_rms", "gemm_norm_act", "gemm_symmetric"]
+)
+def test_k0_is_a_zero_product(fn, ragged, monkeypatch):
+    """K=0 stores bitwise what a K>0 product of zeros does, NaN included, and never tunes."""
+    import quack.gemm_interface as gi
+    from quack.gemm_runtime import autotune
+
+    if fn == "gemm_symmetric" and ragged:
+        pytest.skip("gemm_symmetric has no varlen_m")
+
+    def no_tuning(*args, **kwargs):
+        raise AssertionError("K=0 must not tune")
+
+    monkeypatch.setattr(autotune, "tuned_mod_gemm", no_tuning)
+    torch.manual_seed(3)
+    m, n = 300, 256
+    if fn == "gemm_symmetric":
+        m = n
+    # Sequences of 33, 0, 126, 1 and 140 rows, several to a 128-row tile.
+    cu = torch.tensor([0, 33, 33, 159, 160, m], device="cuda", dtype=torch.int32)
+    x = torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
+    row = torch.randn(*((5,) if ragged else ()), n, device="cuda", dtype=torch.bfloat16)
+    col = torch.rand(m, device="cuda") + 0.5
+    kw = {"cu_seqlens_m": cu} if ragged else {}
+    if fn == "gemm":
+        kw.update(c=x, beta=-0.75, bias=row)
+    elif fn == "gemm_act":
+        kw.update(C=x, bias=row, activation="swiglu")
+    elif fn == "gemm_dact":
+        x[0, 0], x[1, 1] = float("inf"), float("nan")
+        kw.update(PreAct=x, activation="silu", colvec_scale=col, colvec_reduce=True)
+    elif fn == "gemm_rms":
+        kw.update(C=x, norm_weight=row)
+    elif fn == "gemm_norm_act":
+        kw.update(C=x, rstd=col, activation="silu", store_preact=True)
+    else:
+        kw.update(C=x + x.T, beta=0.5)
+
+    def run(k, **tuned):
+        a = x.new_zeros(m, k)
+        b = a.mT if fn == "gemm_symmetric" else x.new_zeros(*((5,) if ragged else ()), k, n)
+        res = getattr(gi, fn)(a, b, **kw, **tuned)
+        return res if isinstance(res, tuple) else (res,)
+
+    got = run(0)
+    want = run(64, **({} if fn == "gemm_symmetric" else {"tuned": False}))
+    for g, w in zip(got, want, strict=True):
+        as_int = {2: torch.int16, 4: torch.int32}[g.element_size()]
+        assert torch.equal(g.view(as_int), w.view(as_int))
+    if fn == "gemm_dact":
+        assert got[0].isnan().sum() == 2  # 0 * act'(x) at the two non-finite inputs
 
 
 def test_config_valid_and_library_registry():
@@ -2819,8 +2871,8 @@ def test_fp4_splitk_k0_and_compile_edge_cases():
     """Regressions for fp4 split-K, K=0 edge cases, and compile split-K sync:
     1. alloc_split_k_kernel_buffers sizes packed fp4 D in logical N (before transpose).
     2. gemm_dact(K=0, dx_out=PreAct) preserves PreAct for postact; m-major (2M, N) PreAct packs M.
-    3. K=0 fused stores pack torch.float4_e2m1fn_x2 nibbles rather than failing .to(fp4).
-    4. gemm_rms returns NaN rstd for M>0, N=0 and keeps batch dim for broadcast C at K=0.
+    3. K=0 fused stores pack torch.float4_e2m1fn_x2 nibbles.
+    4. gemm_rms returns NaN rstd for M>0, N=0, and K=0 keeps the batch dim.
     5. Compiled EpiMod keeps explicit split_k under tuned=True+m_bins and avoids auto split_k>1 under RS.
     6. The default fused split_k=1 overrides config.split_k>1.
     """
@@ -2846,8 +2898,6 @@ def test_fp4_splitk_k0_and_compile_edge_cases():
     )
     assert sem_t.shape == (4, 2, 1) and ws_t.shape == (128 * 128, 4, 2, 1)
     if cap >= 10:
-        from quack.cute_dsl_utils import get_compile_target_capacity
-
         if get_compile_target_capacity()[0] >= 10:
             torch.manual_seed(31)
             A_f4 = torch.randn((256, 512), device=dev, dtype=torch.bfloat16) / math.sqrt(512)
@@ -2893,34 +2943,35 @@ def test_fp4_splitk_k0_and_compile_edge_cases():
     torch.testing.assert_close(post_m, exp_post_m, atol=1e-2, rtol=1e-2)
 
     # 3. K=0 fused stores with torch.float4_e2m1fn_x2 pack nibbles correctly
-    vals = torch.tensor([0.5, 1.0, 1.5, 2.0, -0.5, -1.0, 3.0, 4.0], device=dev, dtype=torch.float32)
-    C_fp4_src = vals.repeat(4, 4)  # (4, 32), all exact FP4 E2M1FN values
-    A_k0_s = torch.empty((4, 0), device=dev, dtype=torch.bfloat16)
-    B_k0_s = torch.empty((0, 32), device=dev, dtype=torch.bfloat16)
-    pre_fp4, post_fp4 = gemm_act(
-        A_k0_s,
-        B_k0_s,
-        C=C_fp4_src,
-        activation=None,
-        out_dtype=torch.float4_e2m1fn_x2,
-        postact_dtype=torch.float4_e2m1fn_x2,
-        store_preact=True,
-    )
-    assert pre_fp4.shape == (4, 16) and post_fp4.shape == (4, 16)
-    torch.testing.assert_close(dequant_operand(pre_fp4), C_fp4_src, atol=0, rtol=0)
-    torch.testing.assert_close(dequant_operand(post_fp4), C_fp4_src, atol=0, rtol=0)
+    if get_compile_target_capacity()[0] >= 10:  # as for K>0: no f32 -> fp4 cvt before SM100
+        vals = torch.tensor([0.5, 1.0, 1.5, 2.0, -0.5, -1.0, 3.0, 4.0], device=dev)
+        C_fp4_src = vals.repeat(4, 4)  # (4, 32), all exact FP4 E2M1FN values
+        A_k0_s = torch.empty((4, 0), device=dev, dtype=torch.bfloat16)
+        B_k0_s = torch.empty((0, 32), device=dev, dtype=torch.bfloat16)
+        pre_fp4, post_fp4 = gemm_act(
+            A_k0_s,
+            B_k0_s,
+            C=C_fp4_src,
+            activation=None,
+            out_dtype=torch.float4_e2m1fn_x2,
+            postact_dtype=torch.float4_e2m1fn_x2,
+            store_preact=True,
+        )
+        assert pre_fp4.shape == (4, 16) and post_fp4.shape == (4, 16)
+        torch.testing.assert_close(dequant_operand(pre_fp4), C_fp4_src, atol=0, rtol=0)
+        torch.testing.assert_close(dequant_operand(post_fp4), C_fp4_src, atol=0, rtol=0)
 
-    out_rms_fp4, _ = gemm_rms(A_k0_s, B_k0_s, C=C_fp4_src, out_dtype=torch.float4_e2m1fn_x2)
-    assert out_rms_fp4.shape == (4, 16)
-    torch.testing.assert_close(dequant_operand(out_rms_fp4), C_fp4_src, atol=0, rtol=0)
+        out_rms_fp4, _ = gemm_rms(A_k0_s, B_k0_s, C=C_fp4_src, out_dtype=torch.float4_e2m1fn_x2)
+        assert out_rms_fp4.shape == (4, 16)
+        torch.testing.assert_close(dequant_operand(out_rms_fp4), C_fp4_src, atol=0, rtol=0)
 
-    _, post_na_fp4 = gemm_norm_act(
-        A_k0_s, B_k0_s, C=C_fp4_src, activation=None, postact_dtype=torch.float4_e2m1fn_x2
-    )
-    assert post_na_fp4.shape == (4, 16)
-    torch.testing.assert_close(dequant_operand(post_na_fp4), C_fp4_src, atol=0, rtol=0)
+        _, post_na_fp4 = gemm_norm_act(
+            A_k0_s, B_k0_s, C=C_fp4_src, activation=None, postact_dtype=torch.float4_e2m1fn_x2
+        )
+        assert post_na_fp4.shape == (4, 16)
+        torch.testing.assert_close(dequant_operand(post_na_fp4), C_fp4_src, atol=0, rtol=0)
 
-    # 4. gemm_rms M>0, N=0 -> NaN rstd; batched A with broadcast (M, N) C keeps batch dim
+    # 4. gemm_rms M>0, N=0 -> NaN rstd; batched K=0 takes a batched C, as K>0 does
     out_n0, rstd_n0 = gemm_rms(
         torch.randn((8, 16), device=dev, dtype=torch.bfloat16),
         torch.empty((16, 0), device=dev, dtype=torch.bfloat16),
@@ -2929,9 +2980,11 @@ def test_fp4_splitk_k0_and_compile_edge_cases():
 
     A_bk0 = torch.empty((3, 8, 0), device=dev, dtype=torch.bfloat16)
     B_bk0 = torch.empty((3, 0, 16), device=dev, dtype=torch.bfloat16)
-    C_bcast = torch.randn((8, 16), device=dev, dtype=torch.bfloat16)
-    out_br, rstd_br = gemm_rms(A_bk0, B_bk0, C=C_bcast)
-    ref_br_d, ref_br_r = gemm_rms_ref(A_bk0.float(), B_bk0.float(), C_bcast.float())
+    C_bk0 = torch.randn((3, 8, 16), device=dev, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="c must have shape"):
+        gemm_rms(A_bk0, B_bk0, C=C_bk0[0])
+    out_br, rstd_br = gemm_rms(A_bk0, B_bk0, C=C_bk0)
+    ref_br_d, ref_br_r = gemm_rms_ref(A_bk0.float(), B_bk0.float(), C_bk0.float())
     assert out_br.shape == (3, 8, 16) and rstd_br.shape == (3, 8)
     torch.testing.assert_close(out_br.float(), ref_br_d, atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(rstd_br, ref_br_r, atol=1e-4, rtol=1e-4)
@@ -3250,7 +3303,6 @@ def test_concat_layout_validation_and_fast_paths():
 def test_concat_layout_generalized():
     """Verify lifted concat_layout generalizations: non-gated gemm_act, EpiMod.plan,
     epilogue TileStore, blockscaled GEMM on out/C/bias, and quantized output on A/B/bias."""
-    from quack.cute_dsl_utils import get_compile_target_capacity
     from quack.epilogue.library import gated_quant_mod, linear_act_mod
     from quack.gemm_interface import (
         gemm_act,

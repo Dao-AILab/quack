@@ -66,7 +66,7 @@ def output_shape(A, B, cu_seqlens_m=None, cu_seqlens_k=None, A_idx=None, *, n_ov
 
 
 def pad_packed_inputs(mod, m, n_out, n_full, operands, *, prepare=False):
-    """Pad N-dependent operands in place, also for the host K=0 epilogue."""
+    """Pad N-dependent operands in place."""
 
     def pad(name, value):
         # Replay rebinds pointers; never plan against a temporary padded tensor.
@@ -193,7 +193,7 @@ def scale_shape(shape, vec, col, num_varlen_batches=None):
 
 
 def validate_scale_buffer(name, sf, values, cu_seqlens_m, col):
-    """Check blocked output storage, including stores that bypass the planner at K=0."""
+    """Check blocked output storage."""
     if sf.ndim != 6 or sf.shape[-3:] != (32, 4, 4) or sf.stride()[-3:] != (16, 4, 1):
         raise ValueError(f"{name} requires a 6D buffer with contiguous (32, 4, 4) atoms")
     # Every outer index must own a disjoint 512-byte atom. Allow pitched

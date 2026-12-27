@@ -50,6 +50,12 @@ MXFP4 and MXFP6 now default to `scaling_mode="rceil"`, like MXFP8. Pass
   `B.mT` to the new interface, which expects `(K, N)`.
 - `gemm` accepts residuals with packed weights and quantized outputs. Fused activation,
   backward and RMS wrappers support in-kernel split-K when the main output is stored.
+- With K=0, GEMM wrappers run the epilogue in the kernel, on a zero product, instead of
+  recomputing it in PyTorch. Results now match a K>0 product of zeros bit for bit, and K=0
+  accepts what K>0 does: stochastic rounding works, while SM80, FP4 or blockscaled outputs on
+  SM90, a C to broadcast, and rows that aren't 16-byte aligned now raise. `gemm_dact` returns
+  NaN rather than 0 where the activation's derivative isn't finite, and `gemm_symmetric`
+  mirrors one triangle of C.
 - Kernel classes moved from `quack.gemm_sm*` to `quack.gemm_kernel.sm*`. For example,
   import `GemmSm100` from `quack.gemm_kernel.sm100`. The `GemmDefaultSm*` classes
   are still available from `quack.gemm`.
