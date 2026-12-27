@@ -51,15 +51,15 @@ def _make_state(index: Int32, phase: Int32) -> PipelineState:
     return PipelineState(stages=0, count=Int32(0), index=index, phase=phase)
 
 
-def _call_with_elect_one(parent_method, self, state, elect_one, syncwarp, loc, ip):
-    """Optionally wrap a parent pipeline method call in sync_warp + elect_one."""
+def _call_with_elect_one(method, state, elect_one, syncwarp, loc, ip):
+    """Call a bound pipeline method, optionally wrapped in sync_warp + elect_one."""
     if const_expr(elect_one):
         if const_expr(syncwarp):
             cute.arch.sync_warp()
         with cute.arch.elect_one():
-            parent_method(self, state, loc=loc, ip=ip)
+            method(state, loc=loc, ip=ip)
     else:
-        parent_method(self, state, loc=loc, ip=ip)
+        method(state, loc=loc, ip=ip)
 
 
 # ── Mixin: _w_index / _w_index_phase variants ───────────────────────────────
@@ -109,6 +109,90 @@ class _PipelineIndexPhaseMixin:
         self.consumer_release(state, loc=loc, ip=ip)
 
 
+# ── Mixins: optional elect_one for consumer_release / producer_commit ───────
+
+
+@dataclass(frozen=True)
+class _ElectOneReleaseMixin(_PipelineIndexPhaseMixin):
+    """Optionally call consumer_release from one elected lane per warp.
+
+    Use when the barrier expects one arrival per warp. List this mixin before the
+    CuTe-DSL pipeline class in the bases.
+
+    Args (to create, on top of the CuTe-DSL pipeline's own):
+        elect_one_release: If True, only the elected lane calls consumer_release.
+        syncwarp_before_release: If True (default), issue sync_warp before elect_one.
+            Set to False only when the warp's prior accesses are already ordered
+            (e.g. after wgmma wait_group); convergence alone is not enough.
+    """
+
+    _elect_one_release: bool = False
+    _syncwarp_before_release: bool = True
+
+    @classmethod
+    def create(
+        cls,
+        *args,
+        elect_one_release: bool = False,
+        syncwarp_before_release: bool = True,
+        **kwargs,
+    ):
+        obj = super().create(*args, **kwargs)
+        # Can't assign to __class__ directly since the dataclass is frozen
+        object.__setattr__(obj, "__class__", cls)
+        object.__setattr__(obj, "_elect_one_release", elect_one_release)
+        object.__setattr__(obj, "_syncwarp_before_release", syncwarp_before_release)
+        return obj
+
+    @dsl_user_op
+    def consumer_release(self, state: PipelineState, *, loc=None, ip=None):
+        _call_with_elect_one(
+            super().consumer_release,
+            state,
+            self._elect_one_release,
+            self._syncwarp_before_release,
+            loc,
+            ip,
+        )
+
+
+@dataclass(frozen=True)
+class _ElectOneMixin(_ElectOneReleaseMixin):
+    """_ElectOneReleaseMixin plus the same options for producer_commit.
+
+    Args (to create):
+        elect_one_commit: If True, only the elected lane calls producer_commit.
+        syncwarp_before_commit: If True (default), issue sync_warp before elect_one.
+    """
+
+    _elect_one_commit: bool = False
+    _syncwarp_before_commit: bool = True
+
+    @classmethod
+    def create(
+        cls,
+        *args,
+        elect_one_commit: bool = False,
+        syncwarp_before_commit: bool = True,
+        **kwargs,
+    ):
+        obj = super().create(*args, **kwargs)
+        object.__setattr__(obj, "_elect_one_commit", elect_one_commit)
+        object.__setattr__(obj, "_syncwarp_before_commit", syncwarp_before_commit)
+        return obj
+
+    @dsl_user_op
+    def producer_commit(self, state: PipelineState, *, loc=None, ip=None):
+        _call_with_elect_one(
+            super().producer_commit,
+            state,
+            self._elect_one_commit,
+            self._syncwarp_before_commit,
+            loc,
+            ip,
+        )
+
+
 # ── NamedBarrier ─────────────────────────────────────────────────────────────
 
 
@@ -143,66 +227,8 @@ class NamedBarrier(NamedBarrierOg):
 
 
 @dataclass(frozen=True)
-class PipelineAsync(_PipelineIndexPhaseMixin, PipelineAsyncOg):
-    """
-    PipelineAsync with optional elect_one for producer_commit and consumer_release.
-
-    When elect_one_*=True (set at create time), only one elected thread per warp
-    signals the barrier arrive. This is useful when the mask count is set to 1 per warp.
-
-    Args (to create):
-        elect_one_commit: If True, only elected thread signals producer_commit.
-        syncwarp_before_commit: If True (default), issue syncwarp before elect_one.
-        elect_one_release: If True, only elected thread signals consumer_release.
-        syncwarp_before_release: If True (default), issue syncwarp before elect_one.
-            Set syncwarp to False when threads are already converged (e.g. after wgmma wait_group).
-    """
-
-    _elect_one_commit: bool = False
-    _syncwarp_before_commit: bool = True
-    _elect_one_release: bool = False
-    _syncwarp_before_release: bool = True
-
-    @staticmethod
-    def create(
-        *args,
-        elect_one_commit: bool = False,
-        syncwarp_before_commit: bool = True,
-        elect_one_release: bool = False,
-        syncwarp_before_release: bool = True,
-        **kwargs,
-    ):
-        obj = PipelineAsyncOg.create(*args, **kwargs)
-        object.__setattr__(obj, "__class__", PipelineAsync)
-        object.__setattr__(obj, "_elect_one_commit", elect_one_commit)
-        object.__setattr__(obj, "_syncwarp_before_commit", syncwarp_before_commit)
-        object.__setattr__(obj, "_elect_one_release", elect_one_release)
-        object.__setattr__(obj, "_syncwarp_before_release", syncwarp_before_release)
-        return obj
-
-    @dsl_user_op
-    def producer_commit(self, state: PipelineState, *, loc=None, ip=None):
-        _call_with_elect_one(
-            PipelineAsyncOg.producer_commit,
-            self,
-            state,
-            self._elect_one_commit,
-            self._syncwarp_before_commit,
-            loc,
-            ip,
-        )
-
-    @dsl_user_op
-    def consumer_release(self, state: PipelineState, *, loc=None, ip=None):
-        _call_with_elect_one(
-            PipelineAsyncOg.consumer_release,
-            self,
-            state,
-            self._elect_one_release,
-            self._syncwarp_before_release,
-            loc,
-            ip,
-        )
+class PipelineAsync(_ElectOneMixin, PipelineAsyncOg):
+    """PipelineAsync with optional elect_one for producer_commit and consumer_release."""
 
 
 # ── PipelineClusterAsync ─────────────────────────────────────────────────────
@@ -341,59 +367,20 @@ class PipelineClusterAsync(PipelineAsync):
 
 
 @dataclass(frozen=True)
-class PipelineCpAsync(_PipelineIndexPhaseMixin, PipelineCpAsyncOg):
-    _elect_one_release: bool = False
-    _syncwarp_before_release: bool = True
+class PipelineCpAsync(_ElectOneReleaseMixin, PipelineCpAsyncOg):
+    """PipelineCpAsync with optional barrier_storage and elect_one for consumer_release."""
 
-    @staticmethod
-    def create(
-        *args,
-        barrier_storage: Optional[cute.Pointer] = None,
-        elect_one_release: bool = False,
-        syncwarp_before_release: bool = True,
-        **kwargs,
-    ):
-        obj = PipelineCpAsyncOg.create(*args, barrier_storage=barrier_storage, **kwargs)
-        object.__setattr__(obj, "__class__", PipelineCpAsync)
-        object.__setattr__(obj, "_elect_one_release", elect_one_release)
-        object.__setattr__(obj, "_syncwarp_before_release", syncwarp_before_release)
-        return obj
-
-    @dsl_user_op
-    def consumer_release(self, state: PipelineState, *, loc=None, ip=None):
-        _call_with_elect_one(
-            PipelineCpAsyncOg.consumer_release,
-            self,
-            state,
-            self._elect_one_release,
-            self._syncwarp_before_release,
-            loc,
-            ip,
-        )
+    @classmethod
+    def create(cls, *args, barrier_storage: Optional[cute.Pointer] = None, **kwargs):
+        return super().create(*args, barrier_storage=barrier_storage, **kwargs)
 
 
 # ── PipelineTmaAsync ────────────────────────────────────────────────────────
 
 
 @dataclass(frozen=True)
-class PipelineTmaAsync(_PipelineIndexPhaseMixin, PipelineTmaAsyncOg):
+class PipelineTmaAsync(_ElectOneReleaseMixin, PipelineTmaAsyncOg):
     """PipelineTmaAsync with expected_tx plus optional elected consumer release."""
-
-    _elect_one_release: bool = False
-    _syncwarp_before_release: bool = True
-
-    @staticmethod
-    def create(
-        *args,
-        elect_one_release: bool = False,
-        syncwarp_before_release: bool = True,
-        **kwargs,
-    ):
-        obj = PipelineTmaAsyncOg.create(*args, **kwargs)
-        object.__setattr__(obj, "__class__", PipelineTmaAsync)
-        object.__setattr__(obj, "_elect_one_release", elect_one_release)
-        object.__setattr__(obj, "_syncwarp_before_release", syncwarp_before_release)
-        return obj
 
     @dsl_user_op
     def producer_acquire(
@@ -418,18 +405,6 @@ class PipelineTmaAsync(_PipelineIndexPhaseMixin, PipelineTmaAsyncOg):
             self.sync_object_full.arrive(state.index, self.producer_mask, loc=loc, ip=ip)
         else:
             self.sync_object_full.arrive_and_expect_tx(state.index, expected_tx, loc=loc, ip=ip)
-
-    @dsl_user_op
-    def consumer_release(self, state: PipelineState, *, loc=None, ip=None):
-        _call_with_elect_one(
-            PipelineTmaAsyncOg.consumer_release,
-            self,
-            state,
-            self._elect_one_release,
-            self._syncwarp_before_release,
-            loc,
-            ip,
-        )
 
 
 # ── PipelineStasAsync ───────────────────────────────────────────────────────
@@ -606,114 +581,16 @@ PipelineTmaUmma.create = _override_create(PipelineTmaUmmaOg, PipelineTmaUmma)
 
 
 @dataclass(frozen=True)
-class PipelineUmmaAsync(_PipelineIndexPhaseMixin, PipelineUmmaAsyncOg):
-    """
-    PipelineUmmaAsync with optional elect_one for producer_commit and
-    consumer_release, mirroring PipelineAsync.
-    """
-
-    _elect_one_commit: bool = False
-    _syncwarp_before_commit: bool = True
-    _elect_one_release: bool = False
-    _syncwarp_before_release: bool = True
-
-    @staticmethod
-    def create(
-        *args,
-        elect_one_commit: bool = False,
-        syncwarp_before_commit: bool = True,
-        elect_one_release: bool = False,
-        syncwarp_before_release: bool = True,
-        **kwargs,
-    ):
-        obj = PipelineUmmaAsyncOg.create(*args, **kwargs)
-        object.__setattr__(obj, "__class__", PipelineUmmaAsync)
-        object.__setattr__(obj, "_elect_one_commit", elect_one_commit)
-        object.__setattr__(obj, "_syncwarp_before_commit", syncwarp_before_commit)
-        object.__setattr__(obj, "_elect_one_release", elect_one_release)
-        object.__setattr__(obj, "_syncwarp_before_release", syncwarp_before_release)
-        return obj
-
-    @dsl_user_op
-    def producer_commit(self, state: PipelineState, *, loc=None, ip=None):
-        _call_with_elect_one(
-            PipelineUmmaAsyncOg.producer_commit,
-            self,
-            state,
-            self._elect_one_commit,
-            self._syncwarp_before_commit,
-            loc,
-            ip,
-        )
-
-    @dsl_user_op
-    def consumer_release(self, state: PipelineState, *, loc=None, ip=None):
-        _call_with_elect_one(
-            PipelineUmmaAsyncOg.consumer_release,
-            self,
-            state,
-            self._elect_one_release,
-            self._syncwarp_before_release,
-            loc,
-            ip,
-        )
+class PipelineUmmaAsync(_ElectOneMixin, PipelineUmmaAsyncOg):
+    """PipelineUmmaAsync with optional elect_one for producer_commit and consumer_release."""
 
 
 # ── PipelineAsyncUmma ───────────────────────────────────────────────────────
 
 
 @dataclass(frozen=True)
-class PipelineAsyncUmma(_PipelineIndexPhaseMixin, PipelineAsyncUmmaOg):
-    """
-    PipelineAsyncUmma with optional elect_one for producer_commit and
-    consumer_release, mirroring PipelineAsync.
-    """
-
-    _elect_one_commit: bool = False
-    _syncwarp_before_commit: bool = True
-    _elect_one_release: bool = False
-    _syncwarp_before_release: bool = True
-
-    @staticmethod
-    def create(
-        *args,
-        elect_one_commit: bool = False,
-        syncwarp_before_commit: bool = True,
-        elect_one_release: bool = False,
-        syncwarp_before_release: bool = True,
-        **kwargs,
-    ):
-        obj = PipelineAsyncUmmaOg.create(*args, **kwargs)
-        object.__setattr__(obj, "__class__", PipelineAsyncUmma)
-        object.__setattr__(obj, "_elect_one_commit", elect_one_commit)
-        object.__setattr__(obj, "_syncwarp_before_commit", syncwarp_before_commit)
-        object.__setattr__(obj, "_elect_one_release", elect_one_release)
-        object.__setattr__(obj, "_syncwarp_before_release", syncwarp_before_release)
-        return obj
-
-    @dsl_user_op
-    def producer_commit(self, state: PipelineState, *, loc=None, ip=None):
-        _call_with_elect_one(
-            PipelineAsyncUmmaOg.producer_commit,
-            self,
-            state,
-            self._elect_one_commit,
-            self._syncwarp_before_commit,
-            loc,
-            ip,
-        )
-
-    @dsl_user_op
-    def consumer_release(self, state: PipelineState, *, loc=None, ip=None):
-        _call_with_elect_one(
-            PipelineAsyncUmmaOg.consumer_release,
-            self,
-            state,
-            self._elect_one_release,
-            self._syncwarp_before_release,
-            loc,
-            ip,
-        )
+class PipelineAsyncUmma(_ElectOneMixin, PipelineAsyncUmmaOg):
+    """PipelineAsyncUmma with optional elect_one for producer_commit and consumer_release."""
 
 
 # ── PipelineTmaCpAsync ──────────────────────────────────────────────────────
