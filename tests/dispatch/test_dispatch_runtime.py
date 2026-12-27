@@ -215,7 +215,7 @@ def test_body_launch_cache_respects_bound():
 
 
 def test_raw_jit_clear_invalidates_recipes():
-    from quack.rmsnorm import _compile_rmsnorm_bwd_kernel, rmsnorm_bwd
+    from quack.rmsnorm import RMSNormBackward, rmsnorm_bwd
 
     x = torch.randn(64, 128, device="cuda", requires_grad=True)
     w = torch.randn(128, device="cuda", requires_grad=True)
@@ -224,12 +224,12 @@ def test_raw_jit_clear_invalidates_recipes():
     ref = torch.autograd.grad(rmsnorm_ref(x, w), (x, w), dout)
     op = OPS["quack::rmsnorm_bwd_f"]
     for _ in range(2):
-        _compile_rmsnorm_bwd_kernel.cache.clear()  # as in through_pool
+        RMSNormBackward.compile.cache.clear()  # as in through_pool
         before = op.stats()
         dx, dw, *_ = rmsnorm_bwd(x.detach(), w.detach(), dout, rstd)
         torch.testing.assert_close((dx, dw), ref, atol=1e-5, rtol=1e-4)
         assert _delta(op, before).get("misses") == 1
-        assert _compile_rmsnorm_bwd_kernel.cache
+        assert RMSNormBackward.compile.cache
 
 
 def test_cache_is_bounded_and_evicts_least_recently_used():

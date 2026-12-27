@@ -1,7 +1,7 @@
 # Copyright (c) 2025, Wentao Guo, Ted Zadouri, Tri Dao.
 
 import math
-from typing import Optional, Tuple, Type
+from typing import NamedTuple, Optional, Tuple, Type
 import ast
 import dataclasses
 from functools import lru_cache, partial
@@ -20,13 +20,7 @@ from torch import Tensor
 import quack.utils as utils
 import quack.copy_utils as copy_utils
 import quack.layout_utils as layout_utils
-from quack.compile_utils import (
-    KernelHandle,
-    Layout,
-    compile_kernel,
-    default_vecsize,
-    ensure_last_dim_contiguous,
-)
+from quack.compile_utils import KernelSpec, Layout, compile_kernel, ensure_last_dim_contiguous
 from quack.dispatch import FREE, BODY, Dispatch, Launch, Out, bins, functional_launch, key_vecsize
 from quack.dispatch import arg as op_arg, scalar as op_scalar
 from quack.dsl import cute_op, functional_op
@@ -68,7 +62,26 @@ def _bucket_T_hint(T_hint: int) -> int:
     return 1 << (T_hint - 1).bit_length()
 
 
-class RMSNorm(ReductionBase):
+class RMSNormSpec(NamedTuple):
+    """One compiled :class:`RMSNorm` kernel. A dtype of None is an absent tensor."""
+
+    dtype: Type[cutlass.Numeric]
+    out_dtype: Type[cutlass.Numeric]
+    res_dtype: Optional[Type[cutlass.Numeric]]
+    weight_dtype: Optional[Type[cutlass.Numeric]]
+    bias_dtype: Optional[Type[cutlass.Numeric]]
+    res_out_dtype: Optional[Type[cutlass.Numeric]]
+    N: int
+    has_rstd: bool
+    has_mean: bool
+    is_layernorm: bool
+    per_head: bool
+    weight_offset: float
+    vecsize: int
+    config: RmsNormFwdConfig
+
+
+class RMSNorm(ReductionBase, KernelSpec):
     def __init__(
         self,
         dtype: Type[cutlass.Numeric],
@@ -404,6 +417,41 @@ class RMSNorm(ReductionBase):
         if row < shape[0]:
             copy(tXrO, tXgO)
 
+    @staticmethod
+    def signature(spec: RMSNormSpec):
+        """(x, weight, bias, residual, out, residual_out, rstd, mean, eps)."""
+        N = spec.N
+        batch = ("M", "H") if spec.per_head else ("M",)
+        row = Layout(div=spec.vecsize)  # rows of N, ``vecsize`` elements at a time
+        stat = Layout()  # one value a row (and head), written along the last dim
+        tile = lambda dt: row.of(dt, (*batch, N))
+        vec = lambda dt: row.of(dt, ("H", N) if spec.per_head else (N,))
+        return (
+            tile(spec.dtype),
+            vec(spec.weight_dtype),
+            vec(spec.bias_dtype),
+            tile(spec.res_dtype),
+            tile(spec.out_dtype),
+            tile(spec.res_out_dtype),
+            stat.of(Float32 if spec.has_rstd else None, batch),
+            stat.of(Float32 if spec.has_mean else None, batch),
+            Float32(0),  # eps
+        )
+
+    @staticmethod
+    @jit_cache
+    def compile(spec: RMSNormSpec):
+        kernel = RMSNorm(
+            spec.dtype,
+            spec.N,
+            is_layernorm=spec.is_layernorm,
+            weight_offset=spec.weight_offset,
+            config=spec.config,
+            res_dtype=spec.res_dtype,
+            vecsize=spec.vecsize,
+        )
+        return compile_kernel(kernel, RMSNorm.signature(spec))
+
 
 _RMSNORM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -453,16 +501,34 @@ def _rmsnorm_fwd_resolve(k):
         return BODY
     N = x.size(-1)
     cute_dt = lambda t: torch2cute_dtype_map[t.dtype] if t is not None else None
-    dtypes = tuple(map(cute_dt, (x, out, residual, weight, bias, residual_out)))
-    config = _config_from(RmsNormFwdConfig, k.config)
-    vecsize, config = _resolve_fwd_launch(
-        *dtypes, N, k.is_layernorm, config, key_vecsize(N, *tiles, *vecs)
+    dtype, res_dtype = cute_dt(x), cute_dt(residual)
+    vecsize = key_vecsize(N, *tiles, *vecs)
+    config = resolve_rmsnorm_fwd_config(
+        N,
+        dtype.width,
+        res_width=res_dtype.width if res_dtype is not None else 0,
+        vecsize=vecsize,
+        is_layernorm=k.is_layernorm,
+        config=_config_from(RmsNormFwdConfig, k.config),
     )
-    spec = (*dtypes, N, rstd is not None, mean is not None, k.is_layernorm, per_head)
-    spec = (*spec, k.weight_offset, vecsize, config)
-    kernel = KernelHandle(_compile_rmsnorm_fwd_kernel, spec, _rmsnorm_fwd_params(*spec))
+    spec = RMSNormSpec(
+        dtype=dtype,
+        out_dtype=cute_dt(out),
+        res_dtype=res_dtype,
+        weight_dtype=cute_dt(weight),
+        bias_dtype=cute_dt(bias),
+        res_out_dtype=cute_dt(residual_out),
+        N=N,
+        has_rstd=rstd is not None,
+        has_mean=mean is not None,
+        is_layernorm=k.is_layernorm,
+        per_head=per_head,
+        weight_offset=k.weight_offset,
+        vecsize=vecsize,
+        config=config,
+    )
     return Launch(
-        kernel,
+        RMSNorm.handle(spec),
         (
             op_arg("x"),
             op_arg("weight"),
@@ -541,115 +607,6 @@ def _rmsnorm_fwd(
         weight_offset,
         config,
     )
-
-
-@lru_cache(maxsize=None)
-def _resolve_fwd_launch(
-    dtype,
-    out_dtype,
-    res_dtype,
-    weight_dtype,
-    bias_dtype,
-    res_out_dtype,
-    N,
-    is_layernorm,
-    config,
-    vecsize=None,
-):
-    dtypes = (dtype, out_dtype, res_dtype, weight_dtype, bias_dtype, res_out_dtype)
-    if vecsize is None:
-        vecsize = default_vecsize(N, *dtypes)
-    res_width = res_dtype.width if res_dtype is not None else 0
-    config = resolve_rmsnorm_fwd_config(
-        N,
-        dtype.width,
-        res_width=res_width,
-        vecsize=vecsize,
-        is_layernorm=is_layernorm,
-        config=config,
-    )
-    return vecsize, config
-
-
-def _rmsnorm_fwd_params(
-    dtype,
-    out_dtype,
-    res_dtype,
-    weight_dtype,
-    bias_dtype,
-    res_out_dtype,
-    N,
-    has_rstd,
-    has_mean,
-    is_layernorm,
-    per_head,
-    weight_offset,
-    vecsize,
-    config,
-):
-    """(x, weight, bias, residual, out, residual_out, rstd, mean, eps), for the arguments
-    of ``_compile_rmsnorm_fwd_kernel``."""
-    batch = ("M", "H") if per_head else ("M",)
-    row = Layout(div=vecsize)  # rows of N, ``vecsize`` elements at a time
-    stat = Layout()  # one value a row (and head), written along the last dim
-    tile = lambda dt: row.of(dt, (*batch, N))
-    vec = lambda dt: row.of(dt, ("H", N) if per_head else (N,))
-    return (
-        tile(dtype),
-        vec(weight_dtype),
-        vec(bias_dtype),
-        tile(res_dtype),
-        tile(out_dtype),
-        tile(res_out_dtype),
-        stat.of(Float32 if has_rstd else None, batch),
-        stat.of(Float32 if has_mean else None, batch),
-        Float32(0),  # eps
-    )
-
-
-@jit_cache
-def _compile_rmsnorm_fwd_kernel(
-    dtype,
-    out_dtype,
-    res_dtype,
-    weight_dtype,
-    bias_dtype,
-    res_out_dtype,
-    N,
-    has_rstd,
-    has_mean,
-    is_layernorm,
-    per_head,
-    weight_offset,
-    vecsize,
-    config,
-):
-    kernel = RMSNorm(
-        dtype,
-        N,
-        is_layernorm=is_layernorm,
-        weight_offset=weight_offset,
-        config=config,
-        res_dtype=res_dtype,
-        vecsize=vecsize,
-    )
-    params = _rmsnorm_fwd_params(
-        dtype,
-        out_dtype,
-        res_dtype,
-        weight_dtype,
-        bias_dtype,
-        res_out_dtype,
-        N,
-        has_rstd,
-        has_mean,
-        is_layernorm,
-        per_head,
-        weight_offset,
-        vecsize,
-        config,
-    )
-    return compile_kernel(kernel, params)
 
 
 def rmsnorm_fwd(
@@ -770,7 +727,27 @@ def rmsnorm_bwd_ref(x, w, dout, rstd, eps=1e-6, weight_offset=0.0):
         return dx.to(x.dtype), None
 
 
-class RMSNormBackward(ReductionBase):
+class RMSNormBackwardSpec(NamedTuple):
+    """One compiled :class:`RMSNormBackward` kernel. A dtype of None is an absent tensor."""
+
+    N: int
+    dtype: Type[cutlass.Numeric]
+    dout_dtype: Type[cutlass.Numeric]
+    dx_dtype: Type[cutlass.Numeric]
+    weight_dtype: Optional[Type[cutlass.Numeric]]
+    has_db_partial: bool
+    dres_dtype: Optional[Type[cutlass.Numeric]]
+    dres_out_dtype: Optional[Type[cutlass.Numeric]]
+    has_dw_partial: bool
+    per_head: bool
+    is_layernorm: bool
+    weight_offset: float
+    vecsize: int
+    config: RmsNormBwdConfig
+    tma_aligned: bool
+
+
+class RMSNormBackward(ReductionBase, KernelSpec):
     def __init__(
         self,
         dtype: cutlass.Numeric,
@@ -1428,6 +1405,59 @@ class RMSNormBackward(ReductionBase):
         if const_expr(self.cluster_n > 1):
             pipeline_reduce.producer_tail(prod_state_reduce)
 
+    @staticmethod
+    def signature(spec: RMSNormBackwardSpec):
+        """(x, weight, dout, dresidual_out, rstd, mean, dx, dw_partial, dresidual, db_partial,
+        sm_count)."""
+        N, vecsize = spec.N, spec.vecsize
+        batch = ("M", "H") if spec.per_head else ("M",)
+        row = Layout(div=vecsize)  # rows of N, ``vecsize`` elements at a time
+        each = Layout(leading_dim=None)  # rstd, mean: one scalar read a row (and head)
+        # The fp32 partial accumulators are written 16 bytes (4 elements) at a time at most,
+        # also when the 16-bit operands use a vector of 8.
+        partial = Layout(div=math.gcd(vecsize, 4))
+        use_tma = spec.config.uses_tma(
+            N,
+            spec.dtype.width,
+            spec.dout_dtype.width,
+            spec.per_head,
+            tma_aligned=spec.tma_aligned,
+        )
+        # TMA needs 16-byte pointers and row pitches on x and dout, even when a wider operand
+        # (an fp32 weight) holds the vector below that.
+        loaded = lambda dt: Layout(div=max(vecsize, 128 // dt.width)) if use_tma else row
+        tile = lambda dt, layout=row: layout.of(dt, (*batch, N))
+        acc = lambda has: partial.of(Float32 if has else None, ("P", *batch[1:], N))
+        return (
+            tile(spec.dtype, loaded(spec.dtype)),
+            row.of(spec.weight_dtype, ("H", N) if spec.per_head else (N,)),
+            tile(spec.dout_dtype, loaded(spec.dout_dtype)),
+            tile(spec.dres_out_dtype),
+            each.of(Float32, batch),
+            each.of(Float32 if spec.is_layernorm else None, batch),
+            tile(spec.dx_dtype),
+            acc(spec.has_dw_partial),
+            tile(spec.dres_dtype),
+            acc(spec.has_db_partial),
+            0,  # sm_count
+        )
+
+    @staticmethod
+    @jit_cache
+    def compile(spec: RMSNormBackwardSpec):
+        kernel = RMSNormBackward(
+            spec.dtype,
+            spec.N,
+            dout_dtype=spec.dout_dtype,
+            per_head=spec.per_head,
+            is_layernorm=spec.is_layernorm,
+            weight_offset=spec.weight_offset,
+            vecsize=spec.vecsize,
+            config=spec.config,
+            tma_aligned=spec.tma_aligned,
+        )
+        return compile_kernel(kernel, RMSNormBackward.signature(spec))
+
 
 # The backward config depends on the row count only through ``_bucket_T_hint`` (the next
 # power of two), so the batch dim is bucketed at powers of two: each bucket's
@@ -1480,16 +1510,37 @@ def _rmsnorm_bwd_resolve(k):
         and x.align_elems() * x.dtype.itemsize == 16
         and dout.align_elems() * dout.dtype.itemsize == 16
     )
-    base = (N, dtype, dout_dtype, cute_dt(dx), cute_dt(weight), db_partial is not None)
-    base = (*base, cute_dt(dresidual), cute_dt(dresidual_out), dw_partial is not None, per_head)
-    config = _config_from(RmsNormBwdConfig, k.config)
-    vecsize, config = _resolve_bwd_launch(
-        *base, x.rep(0), k.is_layernorm, config, vecsize, tma_aligned
+    config = resolve_rmsnorm_bwd_config(
+        N,
+        dtype.width,
+        dout_dtype.width,
+        vecsize=vecsize,
+        per_head=per_head,
+        is_layernorm=k.is_layernorm,
+        T_hint=x.rep(0),
+        num_acc=len(partials),
+        config=_config_from(RmsNormBwdConfig, k.config),
+        tma_aligned=tma_aligned,
     )
-    spec = (*base, k.is_layernorm, k.weight_offset, vecsize, config, tma_aligned)
-    kernel = KernelHandle(_compile_rmsnorm_bwd_kernel, spec, _rmsnorm_bwd_params(*spec))
+    spec = RMSNormBackwardSpec(
+        N=N,
+        dtype=dtype,
+        dout_dtype=dout_dtype,
+        dx_dtype=cute_dt(dx),
+        weight_dtype=cute_dt(weight),
+        has_db_partial=db_partial is not None,
+        dres_dtype=cute_dt(dresidual),
+        dres_out_dtype=cute_dt(dresidual_out),
+        has_dw_partial=dw_partial is not None,
+        per_head=per_head,
+        is_layernorm=k.is_layernorm,
+        weight_offset=k.weight_offset,
+        vecsize=vecsize,
+        config=config,
+        tma_aligned=tma_aligned,
+    )
     return Launch(
-        kernel,
+        RMSNormBackward.handle(spec),
         (
             op_arg("x"),
             op_arg("weight"),
@@ -1586,137 +1637,6 @@ def _rmsnorm_bwd(
         weight_offset,
         config,
     )
-
-
-@lru_cache(maxsize=None)
-def _resolve_bwd_launch(
-    N,
-    dtype,
-    dout_dtype,
-    dx_dtype,
-    weight_dtype,
-    has_db_partial,
-    dres_dtype,
-    dres_out_dtype,
-    has_dw_partial,
-    per_head,
-    T_hint,
-    is_layernorm,
-    config,
-    vecsize=None,
-    tma_aligned=True,
-):
-    dtypes = (dtype, dout_dtype, dx_dtype, weight_dtype, dres_dtype, dres_out_dtype)
-    if vecsize is None:
-        vecsize = math.gcd(N, 128 // max(dt.width for dt in dtypes if dt is not None))
-    config = resolve_rmsnorm_bwd_config(
-        N,
-        dtype.width,
-        dout_dtype.width,
-        vecsize=vecsize,
-        per_head=per_head,
-        is_layernorm=is_layernorm,
-        T_hint=T_hint,
-        num_acc=int(has_dw_partial) + int(has_db_partial),
-        config=config,
-        tma_aligned=tma_aligned,
-    )
-    return vecsize, config
-
-
-def _rmsnorm_bwd_params(
-    N,
-    dtype,
-    dout_dtype,
-    dx_dtype,
-    weight_dtype,
-    has_db_partial,
-    dres_dtype,
-    dres_out_dtype,
-    has_dw_partial,
-    per_head,
-    is_layernorm,
-    weight_offset,
-    vecsize,
-    config,
-    tma_aligned=True,
-):
-    """(x, weight, dout, dresidual_out, rstd, mean, dx, dw_partial, dresidual, db_partial,
-    sm_count), for the arguments of ``_compile_rmsnorm_bwd_kernel``."""
-    batch = ("M", "H") if per_head else ("M",)
-    row = Layout(div=vecsize)  # rows of N, ``vecsize`` elements at a time
-    each = Layout(leading_dim=None)  # rstd, mean: one scalar read a row (and head)
-    # The fp32 partial accumulators are written 16 bytes (4 elements) at a time at most,
-    # also when the 16-bit operands use a vector of 8.
-    partial = Layout(div=math.gcd(vecsize, 4))
-    use_tma = config.uses_tma(N, dtype.width, dout_dtype.width, per_head, tma_aligned=tma_aligned)
-    # TMA needs 16-byte pointers and row pitches on x and dout, even when a wider operand
-    # (an fp32 weight) holds the vector below that.
-    loaded = lambda dt: Layout(div=max(vecsize, 128 // dt.width)) if use_tma else row
-    tile = lambda dt, layout=row: layout.of(dt, (*batch, N))
-    acc = lambda has: partial.of(Float32 if has else None, ("P", *batch[1:], N))
-    return (
-        tile(dtype, loaded(dtype)),
-        row.of(weight_dtype, ("H", N) if per_head else (N,)),
-        tile(dout_dtype, loaded(dout_dtype)),
-        tile(dres_out_dtype),
-        each.of(Float32, batch),
-        each.of(Float32 if is_layernorm else None, batch),
-        tile(dx_dtype),
-        acc(has_dw_partial),
-        tile(dres_dtype),
-        acc(has_db_partial),
-        0,  # sm_count
-    )
-
-
-@jit_cache
-def _compile_rmsnorm_bwd_kernel(
-    N,
-    dtype,
-    dout_dtype,
-    dx_dtype,
-    weight_dtype,
-    has_db_partial,
-    dres_dtype,
-    dres_out_dtype,
-    has_dw_partial,
-    per_head,
-    is_layernorm,
-    weight_offset,
-    vecsize,
-    config,
-    tma_aligned=True,
-):
-    kernel = RMSNormBackward(
-        dtype,
-        N,
-        dout_dtype=dout_dtype,
-        per_head=per_head,
-        is_layernorm=is_layernorm,
-        weight_offset=weight_offset,
-        vecsize=vecsize,
-        config=config,
-        tma_aligned=tma_aligned,
-    )
-    params = _rmsnorm_bwd_params(
-        N,
-        dtype,
-        dout_dtype,
-        dx_dtype,
-        weight_dtype,
-        has_db_partial,
-        dres_dtype,
-        dres_out_dtype,
-        has_dw_partial,
-        per_head,
-        is_layernorm,
-        weight_offset,
-        vecsize,
-        config,
-        tma_aligned,
-    )
-    return compile_kernel(kernel, params)
 
 
 def rmsnorm_bwd(

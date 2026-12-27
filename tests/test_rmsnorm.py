@@ -10,8 +10,6 @@ from quack.cute_dsl_utils import get_device_capacity
 from quack.rmsnorm import (
     RMSNorm,
     RMSNormBackward,
-    _compile_rmsnorm_bwd_kernel,
-    _compile_rmsnorm_fwd_kernel,
     layernorm_bwd,
     layernorm_fwd,
     rmsnorm,
@@ -429,39 +427,39 @@ def test_rmsnorm_compile_cache():
     eps = 1e-6
 
     # Clear cache
-    _compile_rmsnorm_fwd_kernel.cache_clear()
-    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 0
+    RMSNorm.compile.cache_clear()
+    assert RMSNorm.compile.cache_info().currsize == 0
 
     x1 = torch.randn(M, N, device=device, dtype=torch.float16)
     weight1 = torch.randn(N, device=device, dtype=torch.float32)
 
     # First call should compile
     out1 = rmsnorm_fwd(x1, weight1, eps=eps)
-    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 1
+    assert RMSNorm.compile.cache_info().currsize == 1
 
     # Same shape should reuse cache
     x2 = torch.randn(M, N, device=device, dtype=torch.float16)
     weight2 = torch.randn(N, device=device, dtype=torch.float32)
     out2 = rmsnorm_fwd(x2, weight2, eps=eps)
-    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 1
+    assert RMSNorm.compile.cache_info().currsize == 1
 
     # Changing batch size should reuse cache
     x2 = torch.randn(M * 2, N, device=device, dtype=torch.float16)
     weight2 = torch.randn(N, device=device, dtype=torch.float32)
     out2 = rmsnorm_fwd(x2, weight2, eps=eps)
-    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 1
+    assert RMSNorm.compile.cache_info().currsize == 1
 
     # Different shape should create new cache entry
     x3 = torch.randn(M, N * 2, device=device, dtype=torch.float16)
     weight3 = torch.randn(N * 2, device=device, dtype=torch.float32)
     out3 = rmsnorm_fwd(x3, weight3, eps=eps)
-    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 2
+    assert RMSNorm.compile.cache_info().currsize == 2
 
     # Different dtype should create new cache entry
     x4 = torch.randn(M, N, device=device, dtype=torch.float32)
     weight4 = torch.randn(N, device=device, dtype=torch.float32)
     out4 = rmsnorm_fwd(x4, weight4, eps=eps)
-    assert _compile_rmsnorm_fwd_kernel.cache_info().currsize == 3
+    assert RMSNorm.compile.cache_info().currsize == 3
 
 
 @pytest.mark.parametrize(
@@ -1788,7 +1786,7 @@ def test_rmsnorm_bwd_smem_stages_1_explicit(N, cfg):
 
 
 def test_rmsnorm_bwd_through_pool(through_pool):
-    """Verify _compile_rmsnorm_bwd_kernel submits cleanly to the async-compile pool."""
+    """Verify RMSNormBackward.compile submits cleanly to the async-compile pool."""
     _device_capacity_or_skip()
     # Use an N not shared with other tests so the session async-compile pool
     # hasn't already marked this sha done in the global CACHE_DIR under --async-compile.
@@ -1803,7 +1801,7 @@ def test_rmsnorm_bwd_through_pool(through_pool):
     def _call():
         return rmsnorm_bwd(x, w, dout, rstd)
 
-    (dx, dw, *_), n_submitted = through_pool(_call, cold=(_compile_rmsnorm_bwd_kernel,))
+    (dx, dw, *_), n_submitted = through_pool(_call, cold=(RMSNormBackward.compile,))
     assert n_submitted >= 1
     dx_ref, dw_ref = rmsnorm_bwd_ref(x, w, dout, rstd, eps=1e-6)
     torch.testing.assert_close(dx, dx_ref, atol=TOLERANCES[dtype], rtol=1e-3)
@@ -2027,7 +2025,7 @@ def test_rmsnorm_alignment_tuning_key_empty_and_overlap_edges(monkeypatch):
     """Verify: (1) alignment-sensitive autotune keys distinguish aligned vs shifted views
     that have different smem footprints; (2) empty M=0 bwd zeros dw/db_partial;
     (3) M>0,N=0 fwd raises; (4) overlapping outputs raise and singleton last-dim works."""
-    from quack.rmsnorm import _compile_rmsnorm_bwd_kernel, _rmsnorm_bwd, _rmsnorm_fwd
+    from quack.rmsnorm import _rmsnorm_bwd, _rmsnorm_fwd
     from quack.rmsnorm_config import prune_invalid_rmsnorm_bwd_configs, rmsnorm_bwd_tuning_key
 
     _device_capacity_or_skip()
@@ -2086,19 +2084,19 @@ def test_rmsnorm_alignment_tuning_key_empty_and_overlap_edges(monkeypatch):
         rmsnorm_bwd(x_m1, w_tma, d_m1, r_m1)
         tma_keys = [
             k
-            for k in _compile_rmsnorm_bwd_kernel.cache
-            if k[0] == 4096 and k[-1] is True and k[-2].use_tma
+            for k in RMSNormBackward.compile.cache
+            if k[0].N == 4096 and k[0].tma_aligned and k[0].config.use_tma
         ]
         assert tma_keys, "Expected warmed N=4096 TMA backward kernel in cache"
         for k in tma_keys:
-            orig_fn = _compile_rmsnorm_bwd_kernel.cache[k]
+            orig_fn = RMSNormBackward.compile.cache[k]
 
             def _guarded_tma(x_arg, w_arg, d_arg, *rest, _fn=orig_fn):
                 assert (x_arg.stride(0) * x_arg.element_size()) % 16 == 0, x_arg.stride()
                 assert (d_arg.stride(0) * d_arg.element_size()) % 16 == 0, d_arg.stride()
                 return _fn(x_arg, w_arg, d_arg, *rest)
 
-            monkeypatch.setitem(_compile_rmsnorm_bwd_kernel.cache, k, _guarded_tma)
+            monkeypatch.setitem(RMSNormBackward.compile.cache, k, _guarded_tma)
 
         x_m1_odd = torch.randn(2 * 4097, device=device, dtype=torch.bfloat16).as_strided(
             (1, 4096), (4097, 1)

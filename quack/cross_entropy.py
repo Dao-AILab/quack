@@ -3,7 +3,7 @@
 
 import math
 from functools import partial
-from typing import Optional, Type, Literal
+from typing import Literal, NamedTuple, Optional, Type
 
 import torch
 from torch import Tensor
@@ -40,6 +40,21 @@ def _encode_target(target_raw, elem_ty, ignore_index, limit) -> Int32:
     return cutlass.select_(
         ignored, Int32(-1), cutlass.select_(in_range, Int32(target_raw), Int32(-2))
     )
+
+
+class CrossEntropySpec(NamedTuple):
+    """One compiled :class:`CrossEntropy` kernel. A dtype of None is an absent tensor."""
+
+    dtype: Type[cutlass.Numeric]
+    target_dtype: Type[cutlass.Numeric]
+    target_logit_dtype: Optional[Type[cutlass.Numeric]]
+    target_logit_ndim: Optional[int]
+    weight_dtype: Optional[Type[cutlass.Numeric]]
+    loss_weight_dtype: Optional[Type[cutlass.Numeric]]
+    N: int
+    has_lse: bool
+    has_dx: bool
+    vecsize: int
 
 
 class CrossEntropy(ReductionBase, KernelSpec):
@@ -352,65 +367,34 @@ class CrossEntropy(ReductionBase, KernelSpec):
                 copy(tXrdX, tXgdX)
 
     @staticmethod
-    def signature(
-        dtype,
-        target_dtype,
-        target_logit_dtype,
-        N,
-        has_lse,
-        has_dx,
-        weight_dtype,
-        target_logit_ndim,
-        vecsize,
-        loss_weight_dtype=None,
-    ):
+    def signature(spec: CrossEntropySpec):
         """(x, target, target_logit, loss, lse, dx, weight, loss_weight, ignore_index)."""
-        row = Layout(div=vecsize)  # x and dx: rows of N, ``vecsize`` elements at a time
+        N = spec.N
+        row = Layout(div=spec.vecsize)  # x and dx: rows of N, ``vecsize`` elements at a time
         each = Layout(leading_dim=None)  # read an element at a time: any strides, broadcasts
         out = Layout()  # loss and lse: one value a row, written along the dim
         return (
-            row.of(dtype, ("M", N)),
-            each.of(target_dtype, ("M",)),
-            each.of(target_logit_dtype, ("M", "K") if target_logit_ndim == 2 else ("M",)),
+            row.of(spec.dtype, ("M", N)),
+            each.of(spec.target_dtype, ("M",)),
+            each.of(spec.target_logit_dtype, ("M", "K") if spec.target_logit_ndim == 2 else ("M",)),
             out.of(Float32, ("M",)),
-            out.of(Float32 if has_lse else None, ("M",)),
-            row.of(dtype if has_dx else None, ("M", N)),
+            out.of(Float32 if spec.has_lse else None, ("M",)),
+            row.of(spec.dtype if spec.has_dx else None, ("M", N)),
             # Indexed by class, which may span target_logit's width K != N (partial LSE):
             # its length is its own.
-            each.of(weight_dtype, ("W",)),
-            each.of(loss_weight_dtype, ("M",)),
+            each.of(spec.weight_dtype, ("W",)),
+            each.of(spec.loss_weight_dtype, ("M",)),
             Int64(0),  # ignore_index
         )
 
     @staticmethod
     @jit_cache
-    def compile(
-        dtype,
-        target_dtype,
-        target_logit_dtype,
-        N,
-        has_lse,
-        has_dx,
-        weight_dtype,
-        target_logit_ndim,
-        vecsize,
-        loss_weight_dtype=None,
-    ):
-        params = CrossEntropy.signature(
-            dtype,
-            target_dtype,
-            target_logit_dtype,
-            N,
-            has_lse,
-            has_dx,
-            weight_dtype,
-            target_logit_ndim,
-            vecsize,
-            loss_weight_dtype,
-        )
+    def compile(spec: CrossEntropySpec):
         # If there's dx, it's faster to not use online softmax since we want the exp(x - max)
-        kernel = CrossEntropy(dtype, N, online_softmax=not has_dx, vecsize=vecsize)
-        return compile_kernel(kernel, params)
+        kernel = CrossEntropy(
+            spec.dtype, spec.N, online_softmax=not spec.has_dx, vecsize=spec.vecsize
+        )
+        return compile_kernel(kernel, CrossEntropy.signature(spec))
 
 
 _CE_FLOAT = (torch.float16, torch.bfloat16, torch.float32)
@@ -456,20 +440,20 @@ def _cross_entropy_fwd_resolve(k):
         return BODY
 
     cute_dt = lambda t: torch2cute_dtype_map[t.dtype] if t is not None else None
-    kernel = CrossEntropy.handle(
-        cute_dt(x),
-        cute_dt(target),
-        cute_dt(tl),
-        N,
-        k.lse is not None,
-        dx is not None,
-        cute_dt(weight),
-        tl.ndim if tl is not None else None,
-        key_vecsize(N, x, dx),
-        cute_dt(loss_weight),
+    spec = CrossEntropySpec(
+        dtype=cute_dt(x),
+        target_dtype=cute_dt(target),
+        target_logit_dtype=cute_dt(tl),
+        target_logit_ndim=tl.ndim if tl is not None else None,
+        weight_dtype=cute_dt(weight),
+        loss_weight_dtype=cute_dt(loss_weight),
+        N=N,
+        has_lse=k.lse is not None,
+        has_dx=dx is not None,
+        vecsize=key_vecsize(N, x, dx),
     )
     return Launch(
-        kernel,
+        CrossEntropy.handle(spec),
         (
             op_arg("x"),
             op_arg("target"),
