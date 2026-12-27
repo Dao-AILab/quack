@@ -1638,7 +1638,7 @@ def compile_call(
             const_ops[k] = None
         elif op is not None and op.is_inactive_value(v):
             const_ops[k] = getattr(op, "neutral", None)
-        elif op is not None and op.host_arg_form(v) == "Const":
+        elif op is not None and op.host_static_arg(v) is not None:
             const_ops[k] = _realize_int(v) if isinstance(v, numbers.Integral) else v
         elif isinstance(v, numbers.Integral) and (
             op is None or getattr(op, "dtype", None) == Int32

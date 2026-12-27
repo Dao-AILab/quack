@@ -95,6 +95,16 @@ See the [GEMM interface guide](docs/gemm_interface_design.md) for examples.
 - **Breaking:** `VarlenManager` is a dataclass. Replace `VarlenManager.create(...)` with
   `VarlenManager(...)`, and `len_m_static`, `len_k_static` and `len_n_static` with
   `dense_len_m`, `dense_len_k` and `len_n`. `len_n` is now a field: drop the call parentheses.
+- **Breaking:** QuACK no longer patches CuTe-DSL's TVM-FFI argument converter. The patch
+  let a NamedTuple field annotated `cutlass.Constexpr` be compiled in and passed as `None`;
+  `@mlir_namedtuple` now raises a `TypeError` for one. If the struct is only built inside
+  `@cute.jit` code, make it a `ParamsBase` dataclass, where `Constexpr` fields work. If it is
+  a launch argument, put the value on the kernel object.
+- **Breaking:** removed `TileSchedulerOptions.raster_order`, which nothing in QuACK set.
+  It is now an attribute of the GEMM kernel class: override it in a subclass or pass it in
+  `post_init_attrs`. Don't assign to an existing class, which the kernel cache can't see.
+- **Breaking:** in epilogue ops, `host_static_arg(value)` replaces `host_arg_form(value)`:
+  return the compile-time constant itself, or `None`. Removed `arg_spec_type()`.
 
 ### Fixes
 

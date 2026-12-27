@@ -94,14 +94,9 @@ class GemmTmaBase(GemmBase):
     def make_tma_epilogue_atoms_and_tensors(
         self,
         mD: Optional[cute.Tensor],
-        epilogue_args,
     ):
         if const_expr(self.split_k > 1):
             assert mD is not None, "split_k requires an output tensor D"
-        add_to_output = const_expr(
-            self.add_to_output
-            or (hasattr(epilogue_args, "add_to_output") and epilogue_args.add_to_output)
-        )
         # Split-K needs no special D atom: only the finalizing entity stores D (a plain
         # store, or the reduce-add atom with add_to_output, exactly like the non-split
         # kernel); partials travel through the f32 workspace, not through D.
@@ -111,7 +106,7 @@ class GemmTmaBase(GemmBase):
                 mD,
                 self.epi_smem_layout_staged,
                 self.epi_tile,
-                op_type="store" if not add_to_output else "add",
+                op_type="add" if const_expr(self.add_to_output) else "store",
             )
         return (tma_atom_d, tma_tensor_d)
 

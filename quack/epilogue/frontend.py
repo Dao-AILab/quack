@@ -173,6 +173,12 @@ rules) must respect:
   compares arguments with ``==``, the disk key pickles them: an IntEnum and
   its int (``RoundingMode.RN`` / ``0``), ``True`` and ``1`` are one entry in
   memory and two kernels on disk. Normalize where the plan is built.
+* A compile-time setting enters through the key, never by assigning to a class.
+  The key is the mod's digest, the mint key (with each ``host_static_arg``
+  value) and ``post_init_attrs``. The worker re-mints the class from it, so
+  after ``GemmCls.raster_order = ...`` or ``Args.qk = ...`` it would compile
+  the old setting, and the cache would serve that kernel for the new one.
+  Nothing detects this. Pass ``post_init_attrs=(("raster_order", ...),)``.
 
 Why this design (and not an epilogue IR)
 ----------------------------------------
@@ -209,7 +215,8 @@ from __future__ import annotations
 import hashlib
 import inspect
 import sys
-from typing import NamedTuple, Optional
+from collections import namedtuple
+from typing import Optional
 
 import cutlass.cute as cute
 import torch
@@ -628,7 +635,7 @@ class EpiMod(GemmMod):
         paired_acc,
         prepass_sig,
         rounding,
-        arg_forms,
+        static_args,
         add_to_output,
         active_outputs=None,
         active_sinks=None,
@@ -642,7 +649,7 @@ class EpiMod(GemmMod):
                 paired_acc,
                 prepass_sig,
                 rounding,
-                arg_forms,
+                static_args,
                 add_to_output,
             )
         else:
@@ -652,7 +659,7 @@ class EpiMod(GemmMod):
                 paired_acc,
                 prepass_sig,
                 rounding,
-                arg_forms,
+                static_args,
                 add_to_output,
                 eff_outputs,
                 eff_sinks,
@@ -684,28 +691,18 @@ class EpiMod(GemmMod):
                 continue
             epi_ops.append(op)
 
-        # The DSL's TVM-FFI arg-spec converter reads per-field type hints off
-        # the NamedTuple, so mint through typing.NamedTuple with the same
-        # annotations the hand-written EpilogueArguments use.
-        forms_by_name = dict(arg_forms)
-        arg_specs = [
-            (op.name, op.arg_spec_type(const=forms_by_name.get(op.name) == "Const"))
-            for op in epi_ops
-        ]
+        static_names = {name for name, _ in static_args}
+        arg_names = [op.name for op in epi_ops if op.name not in static_names]
         # Split-K (SERIAL/PARALLEL) per-tile flag + partials workspace; None
         # (and constexpr'd away) for split_k == 1 compiles.
-        arg_specs += [
-            ("split_k_semaphore", Optional[cute.Tensor]),
-            ("split_k_workspace", Optional[cute.Tensor]),
-        ]
-        Args = NamedTuple("EpilogueArguments", arg_specs)
-        Args.__new__.__defaults__ = (None,) * len(arg_specs)
-        Args = mlir_namedtuple(Args)
-        # Class attribute, not a field: GemmBase reads epilogue_args.add_to_output
-        # (duck-typed) to pick the D TMA atom — "add" (cp.reduce.async.bulk,
-        # D += delta with no C load) vs "store". A plain bool on the class is
-        # trace-time constexpr and invisible to the FFI field walk.
-        Args.add_to_output = add_to_output
+        arg_names += ["split_k_semaphore", "split_k_workspace"]
+        Args = mlir_namedtuple(
+            namedtuple("EpilogueArguments", arg_names, defaults=[None] * len(arg_names))
+        )
+        # Class attributes, not fields: compile-time constants the ops read off
+        # epilogue_args at trace, with nothing to pass at launch.
+        for name, value in static_args:
+            setattr(Args, name, value)
 
         active_op_names = {n for n, _ in kind_sig}
         inactive_defaults = tuple((n, None) for n in self.operand_names if n not in active_op_names)
@@ -740,6 +737,8 @@ class EpiMod(GemmMod):
                 "_epi_mod_prepass_outs": self.prepass_outs,
                 "_epi_mod_rounding": rounding,
                 "_epi_mod_d_store": self.d_store_op,
+                # D's TMA atom: "add" (cp.reduce.async.bulk, D += delta, no C load) or "store"
+                "add_to_output": add_to_output,
                 "_extra_param_fields": (
                     ("split_k_semaphore", Optional[cute.Tensor], None),
                     ("split_k_workspace", Optional[cute.Tensor], None),
@@ -1292,10 +1291,11 @@ class EpiMod(GemmMod):
                         f"prepass operand '{pname}': TileLoad / C inputs are not staged "
                         "during the accumulator prepass"
                     )
-        arg_forms = tuple(
-            (name, pins[name].host_arg_form(epi_args.get(name)))
+        static_args = tuple(
+            (name, value)
             for name, _ in kind_sig
-            if name in pins and pins[name].host_arg_form(epi_args.get(name))
+            if name in pins
+            and (value := pins[name].host_static_arg(epi_args.get(name))) is not None
         )
         base_mint_key = (
             visit_sig,
@@ -1303,7 +1303,7 @@ class EpiMod(GemmMod):
             paired_acc,
             prepass_sig,
             rounding_mode,
-            arg_forms,
+            static_args,
             add_to_output,
         )
         if active_outputs == self.outputs and active_sinks == tuple(self.sinks):

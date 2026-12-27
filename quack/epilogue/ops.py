@@ -464,17 +464,13 @@ class EpiOp:
         """Per-call runtime argument matching the compiled signature."""
         return value
 
-    def arg_spec_type(self, const=False):
-        """Type annotation for this op's EpilogueArguments field. ``const``
-        reflects host_arg_form: a Constexpr[...] annotation makes the TVM-FFI
-        converter emit NO runtime argument (value baked at trace, None at
-        call — see the converter patch in quack.cute_dsl_utils)."""
-        return Optional[cute.Tensor]
-
-    def host_arg_form(self, value):
-        """Mint-key suffix for per-call arg FORMS that change the compiled
-        signature (e.g. constexpr vs tensor); "" when there is one form."""
-        return ""
+    def host_static_arg(self, value):
+        """The compile-time constant this argument is, or None if the kernel receives it at
+        run time. A constant is part of the mint key and becomes a class attribute of the
+        minted EpilogueArguments: ``args.<name>`` still reads it at trace time, but it is
+        not a field, so there is nothing to pass at launch. As part of the key it must be
+        hashable, picklable and the same in every process: an int, not a lambda."""
+        return None
 
     # --- Host-side: args → params ---
     def param_fields(self):
@@ -622,9 +618,6 @@ class Scalar(EpiOp):
 
     def _target_dtype(self):
         return self.dtype if self.dtype is not None else Float32
-
-    def arg_spec_type(self, const=False):
-        return Optional[(self.dtype or Float32) | cute.Tensor]
 
     def _validate_pointer_value(self, value):
         if not isinstance(value, torch.Tensor):
@@ -3013,25 +3006,17 @@ class GroupedColStatsBase(EpiOp):
 
     def host_arg_key(self, value):
         if isinstance(value, int):
-            # Plain group width: a true constexpr — baked at trace, no kernel
-            # argument at all (distinct key from the tensor form, which
-            # carries a runtime pointer).
+            # Plain group width: a compile-time constant (host_static_arg), no
+            # kernel argument at all (distinct key from the tensor form,
+            # which carries a runtime pointer).
             return ("width", value)
         return (torch2cute_dtype_map[value.dtype], value.shape[0])
 
     def host_fake_arg(self, key, fctx):
-        if key[0] == "width":
-            # Baked at trace through the Constexpr[int]-annotated Args field.
-            return key[1]
         dtype, group_cols = key
         return make_fake_tensor(
             dtype, (group_cols,), leading_dim=0, divisibility=128 // dtype.width
         )
-
-    def host_call_arg(self, value, key):
-        # Constexpr-annotated fields carry no runtime argument: the traced
-        # value is baked; pass None at call time (converter emits ConstNone).
-        return None if isinstance(value, int) else value
 
     @staticmethod
     def _group_cols_val(value):
@@ -3072,11 +3057,8 @@ class GroupedColStatsBase(EpiOp):
     def param_fields(self):
         return [(self.name, object, None)]
 
-    def arg_spec_type(self, const=False):
-        return cutlass.Constexpr[int] if const else Optional[cute.Tensor]
-
-    def host_arg_form(self, value):
-        return "Const" if isinstance(value, int) else ""  # suffix must stay symbol-name-safe
+    def host_static_arg(self, value):
+        return value if isinstance(value, int) else None
 
     def _group_cols(self, arg):
         return arg if isinstance(arg, int) else arg.shape[0]

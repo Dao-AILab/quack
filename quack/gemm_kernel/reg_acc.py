@@ -382,7 +382,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
             self.num_tma_load_bytes += cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
             self.num_tma_load_bytes += cute.size_in_bytes(self.sf_dtype, sfb_smem_layout)
 
-        tma_atom_d, tma_tensor_d = self.make_tma_epilogue_atoms_and_tensors(mD, epilogue_args)
+        tma_atom_d, tma_tensor_d = self.make_tma_epilogue_atoms_and_tensors(mD)
 
         epilogue_params = self.epi_to_underlying_arguments(epilogue_args)
         varlen_params = VarlenManager.to_underlying_arguments(varlen_args)

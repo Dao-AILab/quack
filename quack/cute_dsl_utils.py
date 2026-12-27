@@ -1,6 +1,6 @@
 # Copyright (c) 2025, Tri Dao.
 
-from typing import Tuple, get_origin
+from typing import Tuple, get_origin, get_type_hints
 from functools import lru_cache, wraps
 from dataclasses import dataclass, fields
 
@@ -12,45 +12,7 @@ import torch
 
 import cutlass
 from cutlass import Int32, Int64, Float16, BFloat16, Float32
-from cutlass.base_dsl.tvm_ffi_builder import spec
-from cutlass.cutlass_dsl import NumericMeta
-
-
-StaticTypes = (cutlass.Constexpr, NumericMeta, int, bool, str, float, type(None))
-
-
-# Patch the TVM-FFI converter for NamedTuple arguments. It honors Constexpr only on dataclass
-# fields (as a literal, checked against the value passed at call time). Here:
-# - A NamedTuple field annotated cutlass.Constexpr[T] is emitted as ConstNone, not as a runtime
-#   arg: the compile-time value is baked in, and the caller passes None for it.
-# - A NamedTuple passed to a parameter annotated `tuple` (a kernel's EpilogueArguments class is
-#   minted per epilogue) is converted with its own field annotations, not as a plain tuple.
-# The converter recurses through this module global, so the patch also sees nested fields.
-# Keyword-only arguments (is_constexpr, adapted, ...) are the converter's own: forward them.
-import cutlass.cute._tvm_ffi_args_spec_converter as _converter_module  # noqa
-
-_original_convert_single_arg = _converter_module._convert_single_arg
-
-
-def _patched_convert_single_arg(arg, arg_name, arg_type, ctx, **kwargs):
-    # is_constexpr=True: the converter already treats this as a constexpr (a dataclass field,
-    # whose value is passed at call time and checked against the baked one).
-    if (
-        not kwargs.get("is_constexpr")
-        and arg_type is not None
-        and get_origin(arg_type) is cutlass.Constexpr
-    ):
-        return spec.ConstNone(arg_name)
-    if (
-        isinstance(arg, tuple)
-        and hasattr(type(arg), "_fields")
-        and (arg_type is None or not hasattr(arg_type, "_fields"))
-    ):
-        arg_type = type(arg)
-    return _original_convert_single_arg(arg, arg_name, arg_type, ctx, **kwargs)
-
-
-_converter_module._convert_single_arg = _patched_convert_single_arg
+from cutlass.base_dsl.typing import get_c_pointers, get_mlir_types
 
 
 torch2cute_dtype_map = {
@@ -244,7 +206,8 @@ class MlirFieldsMixin:
 @dataclass
 class ParamsBase(MlirFieldsMixin):
     """MlirFieldsMixin for a dataclass, without the list: every field that isn't a dtype (or
-    another class) is in ``_mlir_fields``, where plain numbers stay compile-time.
+    another class) is in ``_mlir_fields``, where plain numbers stay compile-time. Annotate
+    those ``cutlass.Constexpr[...]`` for the reader; the value decides.
 
     Prefer it to CuTe-DSL's own support for dataclasses, which makes every plain number a
     runtime value, including the ints inside a tuple, unless the field is annotated
@@ -255,95 +218,29 @@ class ParamsBase(MlirFieldsMixin):
         return tuple(f.name for f in fields(self) if not isinstance(getattr(self, f.name), type))
 
 
-def _namedtuple_new_from_mlir_values(self, values):
-    """Generic __new_from_mlir_values__ for NamedTuples.
-
-    Applied to NamedTuple classes via the ``@mlir_namedtuple`` decorator.
-
-    Fields that are None or Constexpr (StaticTypes) are preserved from ``self`` (the compile-time
-    template). Only non-static fields consume MLIR values. Multi-value fields (e.g. cute.Tensor)
-    consume the correct number of values via ``cutlass.new_from_mlir_values``.
-
-    Constexpr fields (annotated ``cutlass.Constexpr[T]``) are baked into the compiled kernel via
-    a converter patch (see above). At call time, pass None for these fields.
-    """
-    from cutlass.base_dsl.typing import get_mlir_types
-
-    values = list(values)
-    new_fields = []
-    for field_val in self:
-        if field_val is None or isinstance(field_val, StaticTypes):
-            new_fields.append(field_val)
-        else:
-            n_items = len(get_mlir_types(field_val))
-            new_fields.append(cutlass.new_from_mlir_values(field_val, values[:n_items]))
-            values = values[n_items:]
-    return self.__class__(*new_fields)
-
-
-def _namedtuple_dynamic_fields(self):
-    """Yield fields that are represented by MLIR/runtime values.
-
-    Keep this in sync with ``_namedtuple_new_from_mlir_values``: fields that
-    are ``None`` or plain Python compile-time constants are preserved from the
-    compile-time template and do not consume MLIR block arguments.
-    """
-    for field_val in self:
-        if field_val is None or isinstance(field_val, StaticTypes):
-            continue
-        yield field_val
-
-
-def _namedtuple_extract_mlir_values(self):
-    """Generic ``__extract_mlir_values__`` for ``@mlir_namedtuple`` classes.
-
-    Must agree with ``__get_mlir_types__`` field-for-field: without this, the
-    DSL's default tuple walk emits values for static fields (e.g. a plain int
-    width) that the declared types skipped — an off-by-N operand arity at the
-    generated call site (llvm.call verification failure)."""
-    values = []
-    for field_val in _namedtuple_dynamic_fields(self):
-        values.extend(cutlass.extract_mlir_values(field_val))
-    return values
-
-
-def _namedtuple_c_pointers(self):
-    """Generic ``JitArgument.__c_pointers__`` for ``@mlir_namedtuple`` classes."""
-    from cutlass.base_dsl.typing import get_c_pointers
-
-    ptrs = []
-    for field_val in _namedtuple_dynamic_fields(self):
-        ptrs.extend(get_c_pointers(field_val))
-    return ptrs
-
-
-def _namedtuple_get_mlir_types(self):
-    """Generic ``JitArgument.__get_mlir_types__`` for ``@mlir_namedtuple`` classes."""
-    from cutlass.base_dsl.typing import get_mlir_types
-
-    types = []
-    for field_val in _namedtuple_dynamic_fields(self):
-        types.extend(get_mlir_types(field_val))
-    return types
-
-
 def mlir_namedtuple(cls):
-    """Decorator that makes a NamedTuple usable as a CuTe JIT argument.
+    """Decorator that makes a NamedTuple usable as a launch argument of a CuTe kernel.
 
-    Adds the full ``JitArgument`` protocol.  This matters even when a concrete
-    instance has no dynamic fields: newer CuTe DSL versions warn for non-
-    constexpr compile-only arguments that flatten to zero MLIR values unless
-    they explicitly implement the protocol.
+    CuTe already carries a NamedTuple field by field, but it warns about one whose fields are
+    all None (e.g. a plain GEMM's EpilogueArguments) unless the class has these methods.
+    They do what CuTe does for a plain tuple.
 
-    Usage::
-
-        @mlir_namedtuple
-        class MyArgs(NamedTuple):
-            tensor_arg: cute.Tensor
-            const_arg: cutlass.Constexpr[int] = 0
+    Every field is passed at run time (or None), so ``Constexpr`` fields are rejected: CuTe's
+    TVM-FFI converter would pass one to a kernel compiled without it. For a struct that is
+    not a launch argument use a :class:`ParamsBase` dataclass, where they work. A
+    compile-time choice of the caller belongs on the kernel object.
     """
-    cls.__c_pointers__ = _namedtuple_c_pointers
-    cls.__get_mlir_types__ = _namedtuple_get_mlir_types
-    cls.__extract_mlir_values__ = _namedtuple_extract_mlir_values
-    cls.__new_from_mlir_values__ = _namedtuple_new_from_mlir_values
+    for name, annotation in get_type_hints(cls).items():
+        if annotation is cutlass.Constexpr or get_origin(annotation) is cutlass.Constexpr:
+            raise TypeError(
+                f"{cls.__name__}.{name}: a NamedTuple is a launch argument, so its fields cannot "
+                "be Constexpr. If it is only built inside @cute.jit code, make it a ParamsBase "
+                "dataclass; otherwise set the value on the kernel object."
+            )
+    cls.__c_pointers__ = lambda self: get_c_pointers(tuple(self))
+    cls.__get_mlir_types__ = lambda self: get_mlir_types(tuple(self))
+    cls.__extract_mlir_values__ = lambda self: cutlass.extract_mlir_values(tuple(self))
+    cls.__new_from_mlir_values__ = lambda self, values: type(self)(
+        *cutlass.new_from_mlir_values(tuple(self), values)
+    )
     return cls

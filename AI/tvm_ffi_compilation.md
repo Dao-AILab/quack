@@ -60,55 +60,39 @@ mD = fake_tensor(d_dtype, (m, m, l), ...)  # square output
 ## NamedTuples as Kernel Arguments
 
 Epilogue arguments, scheduler options, and varlen arguments are NamedTuples
-decorated with `@mlir_namedtuple`. This decorator adds `__new_from_mlir_values__`
-so the TVM-FFI runtime can reconstruct the struct from flat MLIR values.
+decorated with `@mlir_namedtuple`. CuTe-DSL already carries a NamedTuple field by field;
+the decorator stops its warning about one whose fields are all `None`, and rejects
+`Constexpr` fields.
 
 ```python
 @mlir_namedtuple
 class EpilogueArguments(NamedTuple):
     mPostAct: cute.Tensor
-    act_fn: cutlass.Constexpr[Callable] = None   # baked in at compile time
     alpha: Optional[Float32 | cute.Tensor] = None
     beta: Optional[Float32 | cute.Tensor] = None
 ```
 
-### How reconstruction works
+## Compile-time values
 
-`_namedtuple_new_from_mlir_values(self, values)`:
-1. Iterates fields of the compile-time template (`self`)
-2. `None` and `StaticTypes` (int, bool, str, Constexpr, ...) are preserved as-is
-3. Complex types (cute.Tensor, pointers) consume N MLIR values via
-   `cutlass.new_from_mlir_values(field_val, values[:n_items])`
-4. Returns a new NamedTuple instance with reconstructed fields
+Where a `cutlass.Constexpr[...]` field works depends on whether the struct crosses the launch
+(FFI) boundary:
 
-## Constexpr Fields
+| Struct | Use | `Constexpr` fields |
+|---|---|---|
+| Only built inside `@cute.jit` code (`FoldParams`, `EpilogueParams`) | `ParamsBase` dataclass | Yes |
+| Launch argument (`TileSchedulerOptions`, `VarlenArguments`) | `@mlir_namedtuple` | Rejected: every field is passed at run time, or `None` |
 
-Fields annotated `cutlass.Constexpr[T]` are compile-time constants — their values
-are baked into the compiled kernel. At call time, pass `None` for these fields.
+CuTe-DSL's converter does take `Constexpr` fields on a launch argument that is a dataclass,
+but the value is then passed and checked on every launch, and a kernel reloaded from the `.o`
+cache rejects dataclass arguments: only the freshly compiled wrapper unpacks them.
 
-This is enabled by a monkey-patch on the TVM-FFI argument converter:
+So a compile-time choice of the caller goes where the FFI field walk doesn't look:
 
-```python
-def _patched_convert_single_arg(arg, arg_name, arg_type, ctx):
-    if arg_type is not None and get_origin(arg_type) is cutlass.Constexpr:
-        return spec.ConstNone(arg_name)  # not a runtime arg
-    ...
-```
-
-Example: `act_fn` is `Constexpr[Callable]`, so the activation function is compiled
-into the kernel. Different activations produce different compiled kernels.
-
-### NamedTuple type hint workaround
-
-When a NamedTuple is passed as a `tuple`-annotated parameter (e.g.
-`epilogue_args: tuple`), the TVM-FFI converter doesn't see the NamedTuple's field
-types. The patch redirects to use `type(arg)` (the actual NamedTuple class):
-
-```python
-if (isinstance(arg, tuple) and hasattr(type(arg), "_fields")
-        and (arg_type is None or not hasattr(arg_type, "_fields"))):
-    return _original_convert_single_arg(arg, arg_name, type(arg), ctx)
-```
+- on the kernel object, like `GemmBase.raster_order`; or
+- for an epilogue argument that is sometimes a constant (the int form of a grouped-stats
+  width), return it from `EpiOp.host_static_arg`. It joins the mint key and becomes a class
+  attribute of the minted `EpilogueArguments`, so `args.<name>` reads it at trace time and
+  there is nothing to pass at launch.
 
 ## Structs inside the kernel
 
@@ -142,7 +126,7 @@ gemm_act(A, B, D, ...)          # user-facing API
   │    └─ compile_gemm_kernel(...)
   │         └─ cute.compile(gemm_obj, *fake_args, options="--enable-tvm-ffi")
   │
-  ├─ Build runtime epilogue args (real tensors, None for Constexpr fields)
+  ├─ Build runtime epilogue args (real tensors)
   ├─ Build runtime scheduler/varlen args
   └─ compiled_fn(A_p, B_p, D_p, C_p, epi_args, scheduler_args, varlen_args)
 ```
@@ -156,5 +140,5 @@ cluster dims, activation, etc.). Same args → same compiled kernel.
 |------|------|
 | `compile_utils.py` | `make_fake_tensor` — creates symbolic tensors |
 | `gemm_tvm_ffi_utils.py` | `make_fake_gemm_tensors`, `compile_gemm_kernel`, varlen/scheduler helpers |
-| `cute_dsl_utils.py` | `@mlir_namedtuple`, `MlirFieldsMixin`, `ParamsBase`, Constexpr converter patch |
+| `cute_dsl_utils.py` | `@mlir_namedtuple`, `MlirFieldsMixin`, `ParamsBase` |
 | `quack/cache/jit.py` | `@jit_cache` decorator — in-memory + filesystem `.o` caching |

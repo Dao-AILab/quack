@@ -2,10 +2,8 @@
 
 """Tests for NamedTuple-based arguments with TVM-FFI compilation."""
 
-import inspect
-from dataclasses import dataclass
-from enum import IntEnum
-from typing import NamedTuple
+import warnings
+from typing import NamedTuple, Optional
 
 import pytest
 import torch
@@ -14,10 +12,6 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import const_expr
 
-import quack.cache
-
-# Ensure the Constexpr converter patch is loaded.
-import quack.cute_dsl_utils  # noqa: F401
 from quack.compile_utils import make_fake_tensor as fake_tensor
 from quack.cute_dsl_utils import mlir_namedtuple
 from quack.varlen_utils import VarlenArguments
@@ -94,151 +88,66 @@ def test_sub_byte_fake_tensor_alignment():
     assert fake_tensor(cutlass.Boolean, (n,), divisibility=1)._assumed_align == 1
 
 
-def test_varlen_construction():
-    """Smoke test that VarlenArguments NamedTuple has the right interface."""
-    # Default construction (all None)
-    args = VarlenArguments()
-    assert args.mCuSeqlensM is None
-    assert args.mCuSeqlensK is None
-    assert args.mAIdx is None
-    assert hasattr(args, "_fields")
-    assert args._fields == ("mCuSeqlensM", "mCuSeqlensK", "mAIdx")
-
-    # Keyword construction
-    t = torch.zeros(4, dtype=torch.int32, device="cuda")
-    args2 = VarlenArguments(mCuSeqlensM=t, mCuSeqlensK=None, mAIdx=t)
-    assert args2.mCuSeqlensM is t
-    assert args2.mCuSeqlensK is None
-    assert args2.mAIdx is t
-
-
-class MyEnum(IntEnum):
-    ADD = 0
-    MUL = 1
+@cute.kernel
+def _double(mOut: cute.Tensor, mA: cute.Tensor):
+    tidx, _, _ = cute.arch.thread_idx()
+    if tidx < mOut.shape[0]:
+        mOut[tidx] = mA[tidx] * 2
 
 
 @mlir_namedtuple
 class MyArgs(NamedTuple):
     mOut: cute.Tensor
     mA: cute.Tensor
-    op: cutlass.Constexpr[int] = 0
-
-
-@cute.kernel
-def _apply_op_add(mOut: cute.Tensor, mA: cute.Tensor):
-    tidx, _, _ = cute.arch.thread_idx()
-    if tidx < mOut.shape[0]:
-        mOut[tidx] = mA[tidx] + 1
-
-
-@cute.kernel
-def _apply_op_mul(mOut: cute.Tensor, mA: cute.Tensor):
-    tidx, _, _ = cute.arch.thread_idx()
-    if tidx < mOut.shape[0]:
-        mOut[tidx] = mA[tidx] * 2
+    mUnused: Optional[cute.Tensor] = None
 
 
 @cute.jit
-def apply_op(args: MyArgs):
-    if const_expr(args.op == MyEnum.ADD):
-        _apply_op_add(args.mOut, args.mA).launch(grid=(1, 1, 1), block=(128, 1, 1))
-    else:
-        _apply_op_mul(args.mOut, args.mA).launch(grid=(1, 1, 1), block=(128, 1, 1))
+def apply_tuple_annotated(args: tuple):
+    """Like a GEMM's ``epilogue_args: tuple``: each mod mints its own NamedTuple class, so
+    the annotation can't name it and the DSL converts the fields from their values."""
+    assert args.mUnused is None
+    _double(args.mOut, args.mA).launch(grid=(1, 1, 1), block=(128, 1, 1))
 
 
-@cute.jit
-def apply_op_tuple_annotated(args: tuple):
-    """Like a GEMM's ``epilogue_args: tuple``: the NamedTuple class is not in
-    the annotation, so the converter patch must read the field annotations
-    off the value."""
-    if const_expr(args.op == MyEnum.ADD):
-        _apply_op_add(args.mOut, args.mA).launch(grid=(1, 1, 1), block=(128, 1, 1))
-    else:
-        _apply_op_mul(args.mOut, args.mA).launch(grid=(1, 1, 1), block=(128, 1, 1))
-
-
-@pytest.mark.parametrize("fn", [apply_op, apply_op_tuple_annotated])
-@pytest.mark.parametrize("op", [MyEnum.ADD, MyEnum.MUL])
-def test_constexpr_in_namedtuple(op, fn):
-    """Constexpr fields are baked in at compile time, passed as None at call time."""
+def test_namedtuple_under_tuple_annotation():
     n = cute.sym_int()
-    out_fake = fake_tensor(cute.Float32, (n,), divisibility=1)
-    a_fake = fake_tensor(cute.Float32, (n,), divisibility=1)
-
-    compiled = cute.compile(
-        fn,
-        MyArgs(mOut=out_fake, mA=a_fake, op=int(op)),
-        options="--enable-tvm-ffi",
-    )
-
-    a = torch.arange(32, dtype=torch.float32, device="cuda")  # a + 1 != a * 2
-    out = torch.zeros(32, dtype=torch.float32, device="cuda")
-    # At call time, constexpr fields must be None (baked into compiled fn)
-    compiled(MyArgs(mOut=out, mA=a, op=None))
-
-    expected = (a + 1) if op == MyEnum.ADD else (a * 2)
-    torch.testing.assert_close(out, expected)
-
-
-@dataclass
-class MyDataclassArgs:
-    mOut: cute.Tensor
-    mA: cute.Tensor
-    op: cutlass.Constexpr[int] = 0
-
-
-@cute.jit
-def apply_op_dataclass(args: MyDataclassArgs):
-    if const_expr(args.op == MyEnum.ADD):
-        _apply_op_add(args.mOut, args.mA).launch(grid=(1, 1, 1), block=(128, 1, 1))
-    else:
-        _apply_op_mul(args.mOut, args.mA).launch(grid=(1, 1, 1), block=(128, 1, 1))
-
-
-@pytest.mark.parametrize("op", [MyEnum.ADD, MyEnum.MUL])
-def test_constexpr_in_dataclass(op):
-    """Dataclass args are the converter's own: it converts each field with
-    is_constexpr=..., recursing through the patched function, and a
-    Constexpr field keeps its value at call time (checked against the baked
-    one). The patch used to take no keyword arguments, so a dataclass
-    argument with fields failed to compile with a TypeError."""
-    n = cute.sym_int()
-    out_fake = fake_tensor(cute.Float32, (n,), divisibility=1)
-    a_fake = fake_tensor(cute.Float32, (n,), divisibility=1)
-    compiled = cute.compile(
-        apply_op_dataclass,
-        MyDataclassArgs(mOut=out_fake, mA=a_fake, op=int(op)),
-        options="--enable-tvm-ffi",
-    )
+    fakes = MyArgs(*(fake_tensor(cute.Float32, (n,), divisibility=1) for _ in range(2)))
+    compiled = cute.compile(apply_tuple_annotated, fakes, options="--enable-tvm-ffi")
 
     a = torch.randn(32, dtype=torch.float32, device="cuda")
     out = torch.zeros(32, dtype=torch.float32, device="cuda")
-    compiled(MyDataclassArgs(mOut=out, mA=a, op=int(op)))
-
-    expected = (a + 1) if op == MyEnum.ADD else (a * 2)
-    torch.testing.assert_close(out, expected)
+    compiled(MyArgs(mOut=out, mA=a))
+    torch.testing.assert_close(out, a * 2)
 
 
-def test_converter_patch_forwards_keywords():
-    """The converter's keyword-only arguments reach it through the patch.
-    It passes ``adapted=`` (4.9+) only to a function whose own signature
-    takes it, so the patch must take ``**kwargs``."""
-    from cutlass.base_dsl.tvm_ffi_builder import spec
-    from cutlass.cute import _tvm_ffi_args_spec_converter as cv
+@cute.jit
+def launch_without_args(mOut: cute.Tensor, mA: cute.Tensor, args: VarlenArguments):
+    assert args == VarlenArguments()
+    _double(mOut, mA).launch(grid=(1, 1, 1), block=(128, 1, 1))
 
-    from quack.cute_dsl_utils import _original_convert_single_arg
 
-    assert cv._convert_single_arg is not _original_convert_single_arg
-    ctx = cv.ConverterContext()
-    # A dataclass's Constexpr field: the converter's literal, checked at call time.
-    param = cv._convert_single_arg(3, "x", cutlass.Constexpr[int], ctx, is_constexpr=True)
-    assert isinstance(param, spec.ConstInt) and param.value == 3
-    # A NamedTuple's Constexpr field: no runtime argument, None at call time.
-    param = cv._convert_single_arg(3, "x", cutlass.Constexpr[int], ctx)
-    assert isinstance(param, spec.ConstNone)
-    if "adapted" in inspect.signature(_original_convert_single_arg).parameters:
-        # The converter's own test for whether it may pass adapted= (4.9+).
-        assert cv._accepts_adapted_keyword(cv._convert_single_arg)
-        # An unsupported value the DSL adapted: converted as the adapted value.
-        param = cv._convert_single_arg(object(), "x", None, ctx, adapted=cutlass.Int32(3))
-        assert isinstance(param, spec.Var) and str(param.dtype) == "int32"
+def test_all_none_namedtuple_does_not_warn():
+    """CuTe-DSL warns about an undecorated one, e.g. a plain GEMM's EpilogueArguments."""
+    n = cute.sym_int()
+    fakes = [fake_tensor(cute.Float32, (n,), divisibility=1) for _ in range(2)]
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*cannot be converted to a JitArgument")
+        compiled = cute.compile(
+            launch_without_args, *fakes, VarlenArguments(), options="--enable-tvm-ffi"
+        )
+    a = torch.randn(32, dtype=torch.float32, device="cuda")
+    out = torch.zeros(32, dtype=torch.float32, device="cuda")
+    compiled(out, a, VarlenArguments())
+    torch.testing.assert_close(out, a * 2)
+
+
+def test_namedtuple_rejects_constexpr():
+    """The DSL's converter would make it a run-time argument of a kernel compiled without
+    one ("incorrect number of operands"); say so where the class is defined."""
+    with pytest.raises(TypeError, match="Bad.op: .* cannot be Constexpr"):
+
+        @mlir_namedtuple
+        class Bad(NamedTuple):
+            mA: cute.Tensor
+            op: "cutlass.Constexpr[int]" = 0  # a string, as under PEP 563

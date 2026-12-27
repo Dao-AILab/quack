@@ -288,8 +288,8 @@ class AgSchedulerArguments(NamedTuple):
     num_chunks: Int32 = Int32(1)
 
 
-@mlir_namedtuple
-class AgParams(NamedTuple):
+@dataclass
+class AgParams(ParamsBase):
     """Decode-ready AllGather scheduler params: AgSchedulerArguments' gate
     fields plus the derived per-shard/per-chunk cluster geometry. Work ids
     decode shard-major with the L2 swizzle confined to one shard's
@@ -308,8 +308,8 @@ class AgParams(NamedTuple):
     nclusters_m_per_chunk: Int32
 
 
-@mlir_namedtuple
-class FoldParams(NamedTuple):
+@dataclass
+class FoldParams(ParamsBase):
     """How TriangularTileScheduler folds its triangle into a rectangle (see there)."""
 
     slope: cutlass.Constexpr[Tuple[int, int]]  # of the diagonal: n / m clusters, reduced
@@ -324,7 +324,6 @@ class FoldParams(NamedTuple):
 @mlir_namedtuple
 class TileSchedulerOptions(NamedTuple):
     max_active_clusters: Int32
-    raster_order: cutlass.Constexpr[RasterOrderOption] = RasterOrderOption.Heuristic
     max_swizzle_size: Int32 = Int32(8)
     tile_count_semaphore: Optional[cute.Pointer] = None
     batch_idx_permute: Optional[cute.Tensor] = None

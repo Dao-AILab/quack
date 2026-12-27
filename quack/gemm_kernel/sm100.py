@@ -926,7 +926,7 @@ class GemmSm100(GemmTmaBase):
             self.num_tma_load_bytes += sfa_copy_size + sfb_copy_size
         self.num_tma_load_bytes *= atom_thr_size
 
-        tma_atom_d, tma_tensor_d = self.make_tma_epilogue_atoms_and_tensors(mD, epilogue_args)
+        tma_atom_d, tma_tensor_d = self.make_tma_epilogue_atoms_and_tensors(mD)
 
         epilogue_params = self.epi_to_underlying_arguments(epilogue_args)
         varlen_params = VarlenManager.to_underlying_arguments(varlen_args)

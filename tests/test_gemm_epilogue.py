@@ -651,7 +651,7 @@ def test_epi_mod_identity_is_its_content():
     from quack.rounding import RoundingMode
 
     assert _cache_add_mod.semantic_digest != _cache_max_mod.semantic_digest
-    # trailing (): arg_forms; trailing False: add_to_output
+    # trailing (): static_args; trailing False: add_to_output
     mint_key = ((), 10, False, (), RoundingMode.RN, (), False)
     copy = cloudpickle.loads(cloudpickle.dumps(_cache_add_mod))
     assert copy is not _cache_add_mod and copy.semantic_digest == _cache_add_mod.semantic_digest
@@ -2467,6 +2467,22 @@ def test_epi_mod_qknorm_prepass(tile_N, head_dim, pingpong):
             A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=tile_N), qk=head_dim
         )
         _rel_check(D, _qknorm_ref(x, torch.ones_like(w), 1e-6), "D (unweighted)")
+
+
+def test_epi_mod_static_arg_is_part_of_identity():
+    """An int group width is compiled in and never passed at launch, so nothing but the
+    cache keys tells these calls apart. Each needs its own minted class and kernel."""
+    _skip_unless_acc_prepass()
+    torch.random.manual_seed(17)
+    m, n, k = 384, 512, 736
+    A = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) / math.sqrt(k) * 4
+    B = torch.randn((n, k), device="cuda", dtype=torch.bfloat16) / math.sqrt(k) * 4
+    x = A.float() @ B.float().T
+    D = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    for head_dim in (128, 64, 128):
+        head_rmsnorm_epi(A, B.mT, out={"D": D}, config=_tile(tile_m=128, tile_n=128), qk=head_dim)
+        ones = torch.ones(head_dim, device="cuda")
+        _rel_check(D, _qknorm_ref(x, ones, 1e-6), f"D (head_dim={head_dim})")
 
 
 @pytest.mark.parametrize(

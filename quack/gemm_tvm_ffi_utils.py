@@ -256,7 +256,6 @@ def make_scheduler_args(
 ):
     return TileSchedulerOptions(
         max_active_clusters=Int32(max_active_clusters),
-        raster_order=None,
         max_swizzle_size=max_swizzle_size,
         tile_count_semaphore=(
             tile_count_semaphore.data_ptr() if tile_count_semaphore is not None else None

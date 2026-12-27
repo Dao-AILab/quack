@@ -131,6 +131,8 @@ it validates the inputs and selects a plan without requiring you to track metada
 strides, dtypes, devices, alignments, active ports and alias relationships. Keep each
 scalar in the same mode: compiled out, host immediate or device pointer. Changing a
 non-neutral host scale from 2 to 3 is fine; changing it to a device tensor needs a new plan.
+So does changing a compile-time operand, such as an int group width (`qk=128`): `run` ignores
+the new value.
 
 A prepared plan owns default reduction scratch and any required dynamic scheduler counter
 for **one ordered stream**. Two streams sharing this state could overwrite each other's

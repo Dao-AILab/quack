@@ -866,7 +866,7 @@ def build_gemm_epi_plan(
         # SEPARATE split-K routes every epi operand (alpha, beta*C, bias,
         # add_to_output) to the reduce kernel; the GEMM itself writes raw f32
         # partials into a per-call workspace with D's majorness.
-        staged_add_to_output = GemmCls.EpilogueArguments.add_to_output
+        staged_add_to_output = GemmCls.add_to_output
         mod, _ = minted_by
         mint_key = ((), device_capacity[0], False, (), RoundingMode.RN, (), False)
         GemmCls = mod._mint(*mint_key)
@@ -885,6 +885,8 @@ def build_gemm_epi_plan(
         overrides = epi_key_overrides or {}
         epi_keys = []
         for name, op in ops.items():
+            if name not in GemmCls.EpilogueArguments._fields:
+                continue  # a compile-time constant (host_static_arg), keyed by minted_by
             key = overrides[name] if name in overrides else op.host_arg_key(epi_values.get(name))
             if not op.is_absent_key(key):
                 epi_keys.append((name, key))
@@ -1063,8 +1065,8 @@ def run_gemm_epi_plan(
     """Launch a resolved plan: only per-call pointers and scalar values here.
 
     The tensors must match the metadata the plan was built from (the variant
-    wrapper guarantees that via its plan-cache key). Constexpr fields are
-    passed ``None`` — they are baked into the compiled kernel."""
+    wrapper guarantees that via its plan-cache key). Compile-time arguments
+    (``EpiOp.host_static_arg``) are baked into the compiled kernel."""
     if plan.use_d_as_c:
         epi_values = {**(epi_values or {}), "c": D}
     elif plan.alias_clone_pairs and not plan.staged_split_k:

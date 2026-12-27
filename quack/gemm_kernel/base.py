@@ -19,6 +19,7 @@ from quack.rounding import RoundingMode
 from quack.sync import Semaphore
 from quack.tile_scheduler import (
     PersistenceMode,
+    RasterOrderOption,
     TileScheduler,
     TileSchedulerArguments,
     VarlenMTileScheduler,
@@ -45,11 +46,14 @@ class NamedBarrierGemm(enum.IntEnum):
 class GemmBase:
     """Common non-mainloop pieces shared by GEMM architectures."""
 
+    # Compile-time settings. Override them in a subclass or through post_init_attrs, which is
+    # part of the cache key. Assigning to an existing class is not: it can get a stale kernel.
     arch = 0
     buffer_align_bytes = 1024
     blockscaled = False
     rounding_mode = RoundingMode.RN
     add_to_output = False
+    raster_order = RasterOrderOption.Heuristic
     # Epilogue mixins that need a reduction over the full accumulator tile
     # BEFORE any subtile is stored (e.g. QK-norm's per-head sum of squares)
     # set this in epi_to_underlying_arguments. The epilogue then runs a
@@ -861,7 +865,7 @@ class GemmBase:
             )
             tile_sched_args = TileSchedulerArguments(
                 problem_shape_ntile_mnl=problem_shape_ntile_mnl,
-                raster_order=scheduler_args.raster_order,
+                raster_order=self.raster_order,
                 group_size=scheduler_args.max_swizzle_size,
                 cluster_shape_mnk=self.cluster_shape_mnk,
                 tile_count_semaphore=scheduler_args.tile_count_semaphore,
@@ -895,7 +899,7 @@ class GemmBase:
                     )
                 ),
                 cu_seqlens_m=varlen_args.mCuSeqlensM,
-                raster_order=scheduler_args.raster_order,
+                raster_order=self.raster_order,
                 group_size=scheduler_args.max_swizzle_size,
                 tile_shape_mn=self.cta_tile_shape_mnk[:2],
                 cluster_shape_mnk=self.cluster_shape_mnk,
