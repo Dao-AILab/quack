@@ -227,6 +227,12 @@ def _get_sm90_configs(
 ) -> List[GemmConfig]:
     tile_n_vals = [128, 160, 192, 208]
     tile_mn_vals_coop = [(256, tile_n) for tile_n in tile_n_vals] + [
+        # 128-row cooperative tiles keep fp8's two accumulators (slow accum) in
+        # registers: 64 x tile_n per warpgroup = tile_n regs per thread. The
+        # 256-row and pingpong tiles spill them (~300 TFLOPS fp8 on H100).
+        (128, 128),
+        (128, 160),
+        (128, 192),
         (128, 224),
         (128, 256),
         # (192, 256),  # Getting IOT instruction (core dumped) in the bwd
