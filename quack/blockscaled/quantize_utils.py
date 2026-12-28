@@ -19,6 +19,9 @@ byte gives rcp(2^(b-127)) = 2^((254-b)-127); NaN (0xFF) wraps back to 0xFF
 and propagates. Rescaling by the reciprocal of the *quantized* scale (not the
 raw amax/max ratio) keeps the stored values consistent with the stored SF
 byte.
+
+Before SM100 there is no e8m0 cvt, and software versions with the same results
+take its place (quack.blockscaled.convert).
 """
 
 import cutlass
@@ -28,6 +31,7 @@ from cutlass import Arch
 
 import quack.utils as utils
 import quack.copy_utils as copy_utils
+from quack.blockscaled.convert import arch_has_e2m1_cvt, cvt_e8m0_f32_sw, cvt_f32_e8m0_rp_sw
 
 # Max representable value of the quantized value dtype (the "MAX" in
 # scale = amax / MAX). Mirrors cutlass::platform::numeric_limits<T>::max().
@@ -70,14 +74,20 @@ def quantize_sf_slots(tAmax_flt, tSFD_flt, tScale_flt, value_dtype, norm_const=N
     sf_dtype = tSFD_flt.element_type
     is_e8m0 = const_expr(sf_dtype is cutlass.Float8E8M0FNU)
     n_slots = cute.size(tSFD_flt)
+    hw_cvt = const_expr(arch_has_e2m1_cvt())
     if const_expr(is_e8m0):
         tRcpB = cute.make_rmem_tensor(cute.make_layout(n_slots), cutlass.Uint8)
         tRcp_e8 = cute.recast_tensor(tRcpB, cutlass.Float8E8M0FNU)
         tSFD_u8 = cute.recast_tensor(tSFD_flt, cutlass.Uint8)
     for vi in cutlass.range_constexpr(n_slots):
-        tSFD_flt[vi] = sf_dtype(tAmax_flt[vi] * norm_scaled)
+        if const_expr(is_e8m0 and not hw_cvt):
+            tSFD_u8[vi] = cutlass.Uint8(cvt_f32_e8m0_rp_sw(tAmax_flt[vi] * norm_scaled))
+        else:
+            tSFD_flt[vi] = sf_dtype(tAmax_flt[vi] * norm_scaled)
     for vi in cutlass.range_constexpr(n_slots):
-        if const_expr(is_e8m0):
+        if const_expr(is_e8m0 and not hw_cvt):
+            rescale = cvt_e8m0_f32_sw(cutlass.Uint32((254 - tSFD_u8[vi]) & 0xFF))
+        elif const_expr(is_e8m0):
             tRcpB[vi] = cutlass.Uint8((254 - tSFD_u8[vi]) & 0xFF)
             rescale = tRcp_e8[vi].to(Float32)
         else:

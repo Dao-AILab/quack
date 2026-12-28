@@ -10,13 +10,16 @@ Includes:
   where the dialect lacks byte-lane unpack or optimization barriers.
 - Packed ``bf16x2`` arithmetic (add/mul/fma with lane broadcast) and constant
   pinning helpers.
+- Software FP32 <-> E8M0 and FP32 -> E2M1 (RN + satfinite) register converters
+  for pre-SM100 targets (``sm_80``, ``sm_89``, ``sm_90a``), plus shared
+  ``f16x2`` conversion/clamp primitives.
 """
 
 from typing import Tuple, Type
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Arch, BFloat16, Float16, Float32, Int8, Int16, Int32, const_expr
+from cutlass import Arch, BFloat16, Float16, Float32, Int8, Int16, Int32, Uint32, const_expr
 from cutlass.cutlass_dsl import T, dsl_user_op, target_version
 from cutlass.experimental import primitives as prims
 from cutlass._mlir import ir
@@ -34,10 +37,19 @@ __all__ = [
     "cvt_subbyte_x4_to_fp8x4",
     "pack_u4x8",
     "arch_has_bf16_narrow_cvt",
+    "arch_has_e2m1_cvt",
     "use_s2f6_int_cvt",
     "asm_i32",
     "prmt",
     "i32_as_f32",
+    "cvt_f32x2_f16x2_satfinite",
+    "abs_f16x2",
+    "min_f16x2",
+    "max_f16x2",
+    "cvt_f32x4_e2m1x4_rn_sw",
+    "cvt_f32x8_e2m1x8_rn_sw",
+    "cvt_f32_e8m0_rp_sw",
+    "cvt_e8m0_f32_sw",
     "lop3_or_and",
     "lop3_and_imm_or",
     "imad_lo",
@@ -118,14 +130,28 @@ E4M3_LUT_A, E4M3_LUT_B = _pack_table(_E4M3_MAG)
 
 
 def arch_has_bf16_narrow_cvt() -> bool:
-    """True on Blackwell-family targets (sm_100/103/110/120/121, a/f): the
+    """True on Blackwell-family targets with an ``a``/``f`` suffix
+    (sm_100/103/110/120/121 a/f; bare sm_100/sm_120 are rejected by ptxas): the
     PTX 9.2 direct fp4/fp8 -> bf16x2 converts (SASS F2FP.BF16.E2M1/E4M3,
     optional fused ue8m0 scale) are available. Measured on RTX 5090: the hw
     convert decodes e2m1 at 2.0x the prmt-LUT sequence's rate (2.45x with
     the fused scale) and e4m3 at 1.6x the f16-route — both are shorter AND
     faster, so the arch check is the only gate."""
     arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
-    return arch >= Arch.sm_100
+    return arch >= Arch.sm_100 and arch.suffix in ("a", "f")
+
+
+def arch_has_e2m1_cvt() -> bool:
+    """True iff the compile target has cvt.rn.satfinite.e2m1x2.f32, and the e8m0 cvts
+    (cvt.rp.ue8m0x2.f32, cvt.rn.bf16x2.ue8m0x2), which exist on the same targets.
+
+    Every arch/family-specific sm_100+ target at PTX ISA >= 9.0 (probed with
+    ptxas 13.3/13.5: sm_100a/f, sm_103a, sm_110a, sm_120a/f, sm_121a assemble
+    it, while generic sm_100/sm_120 without an a/f suffix are rejected). The
+    pre-100 targets (sm_80..sm_90a) have no f32 -> e2m1 or e8m0 cvt at all.
+    """
+    arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
+    return arch >= Arch.sm_100 and arch.suffix in ("a", "f")
 
 
 def use_s2f6_int_cvt() -> bool:
@@ -162,7 +188,7 @@ def prmt(a: Int32, b: Int32, sel: Int32, *, loc=None, ip=None) -> Int32:
 @dsl_user_op
 def i32_as_f32(v: Int32, *, loc=None, ip=None):
     """Bitcast an Int32 register to Float32 (arith.bitcast, zero instructions)."""
-    return prims.mov_b32(Int32(v), target_type=Float32, loc=loc, ip=ip)
+    return Int32(v).bitcast(Float32, loc=loc, ip=ip)
 
 
 @cute.jit
@@ -820,3 +846,243 @@ def sf_pair_to_bf16x2(sf_bytes: Int32, byte_idx: cutlass.Constexpr[int]) -> Int3
         return e4m3x2_to_bf16x2(sf_bytes, hi=byte_idx == 2)
     sel = 0x4400 + 0x0010 * (byte_idx + 1) + byte_idx
     return e4m3x2_to_bf16x2(prmt(sf_bytes, Int32(0), Int32(sel)))
+
+
+# ---------------------------------------------------------------------------
+# Packed f16x2 helpers & software FP32 <-> E8M0 / FP32 -> E2M1 converters
+# (sm_80, sm_89, sm_90a — bit-exact with sm_100+ hardware on all 2^32 f32s)
+# ---------------------------------------------------------------------------
+
+
+def _u32_to_f16x2(x: Uint32, *, loc=None, ip=None) -> Vector:
+    return Vector.from_elements([Uint32(x)], Uint32, loc=loc, ip=ip).bitcast(
+        Float16, loc=loc, ip=ip
+    )
+
+
+def _f16x2_ir_to_u32(v, *, loc=None, ip=None) -> Uint32:
+    return Uint32(Vector[Float16, 2](v).bitcast(Uint32, loc=loc, ip=ip)[0])
+
+
+@dsl_user_op
+def cvt_f32x2_f16x2_satfinite(
+    a: Float32,
+    b: Float32,
+    rnd: prims.FPRoundingMode = prims.FPRoundingMode.RN,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Pack cvt(a) into d[15:0], cvt(b) into d[31:16] with ``rnd`` + satfinite.
+
+    Single F2FP.SATFINITE.F16.F32.PACK_AB(.RZ); NaN -> +0x7FFF (sign cleared),
+    |x| > 65504 (incl Inf) -> sign|0x7BFF, -0.0 -> 0x8000.
+    """
+    # PTX: cvt.{rn,rz}.satfinite.f16x2.f32 d, b, a
+    v = Vector.from_elements([Float32(b), Float32(a)], Float32, loc=loc, ip=ip)
+    return Uint32(
+        prims.convert(
+            v,
+            Float16,
+            rnd=rnd,
+            sat=prims.SaturationMode.SATFINITE,
+            loc=loc,
+            ip=ip,
+        ).bitcast(Uint32)[0]
+    )
+
+
+@dsl_user_op
+def abs_f16x2(a: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Packed f16x2 absolute value via ``prims.fabs`` (sm_80+): lowers to ``abs.f16x2``
+    and folds into HMNMX2/VHMNMX ``|R|`` modifier (``cute.math.abs`` emits ``math.absf``,
+    which scalarizes ``v2f16``)."""
+    va = _u32_to_f16x2(a, loc=loc, ip=ip)
+    return _f16x2_ir_to_u32(prims.fabs(va, loc=loc, ip=ip), loc=loc, ip=ip)
+
+
+@dsl_user_op
+def min_f16x2(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Packed f16x2 minimum via ``llvm.intr_minnum``: one HMNMX2 (sm_80+; fuses into
+    3-input VHMNMX on sm_90+), zero inline PTX. (``cute.math.min`` lowers through
+    ``arith.minnumf`` which scalarizes ``v2f16``; ``prims.fmin``/``nvvm.fmin`` only
+    accept scalar ``f32``.)
+
+    Number-favoring NaN semantics (min(NaN, y) = y) — load-bearing for the
+    e2m1 emulations' NaN -> +6.0 rule. Honors f16 subnormals (no .ftz).
+    """
+    va = _u32_to_f16x2(a, loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
+    vb = _u32_to_f16x2(b, loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
+    return _f16x2_ir_to_u32(llvm.intr_minnum(va, vb, loc=loc, ip=ip), loc=loc, ip=ip)
+
+
+@dsl_user_op
+def max_f16x2(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
+    """Packed f16x2 maximum via ``llvm.intr_maxnum``: one HMNMX2 (sm_80+); see min_f16x2."""
+    va = _u32_to_f16x2(a, loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
+    vb = _u32_to_f16x2(b, loc=loc, ip=ip).ir_value(loc=loc, ip=ip)
+    return _f16x2_ir_to_u32(llvm.intr_maxnum(va, vb, loc=loc, ip=ip), loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _e2m1x4_rn_sw_prepack(
+    v0: Float32, v1: Float32, v2: Float32, v3: Float32, *, loc=None, ip=None
+) -> Uint32:
+    """Core f32x4 -> e2m1x4 RN+satfinite returning pre-packed ``t = (nib << 12) + nib``.
+
+    Byte 1 of ``t`` is ``(n1 << 4) | n0`` and byte 3 is ``(n3 << 4) | n2``, so
+    a single PRMT extracts a u16 quad (0x4431) or combines two quads into a
+    32-bit 8-nibble word (0x7531).
+
+    The e2m1 magnitude code is the concave minimum of four linear functions of
+    |x|, each rounded to integer with ties to even:
+      - [0, 2]: round_even(2*|x|)       (exact: |x| * 2^-23 -> f16 subnormal)
+      - [2, 4]: round_even(|x|) + 2     (exact: |x| * 2^-24 -> f16 subnormal + 2)
+      - [4, 6]: round_even(0.5*|x|) + 4 (exact: |x| * 2^-25 -> f16 subnormal + 4)
+      - [6, ∞): 7                       (and NaN loses number-favoring min -> 7)
+    Scaling by 2^-23 / 2^-24 / 2^-25 is exact in f32 (pure exponent shift for
+    every value near a midpoint), and cvt.rn.satfinite.f16x2.f32 rounds directly
+    onto f16's 2^-24 subnormal integer grid with zero double rounding. Passing
+    signed ``v * 2^-23`` to the first convert captures the exact hardware sign
+    bit in bit 15 (-0.0 -> 1, +-NaN -> +0x7FFF so sign=0), while ``abs_f16x2``
+    folds into VHMNMX's free ``|R|`` modifier.
+
+    SM90 SASS (per 4 values in 8-wide): 12 FMUL + 4 HADD2 (16 FMA, 20.5 clk)
+    and 6 F2FP + 2 HMNMX2 + 2 VHMNMX + 2.5 PRMT + 1 SHF + 1 LOP3 + 1 LEA
+    (15.5 ALU, 31.0 clk) = 31.5 ops/quad, balanced on the mixed-stream dispatch
+    ceiling (measured 3.01 Tevals/s / 44.4 clk/quad on H100 SXM vs 1.76 Tevals/s
+    for a scalar f32 magic-add). Zero inline PTX; compiles cleanly on sm_80,
+    sm_89, and sm_90a.
+    """
+    s1 = Float32(2.0**-23)
+    s2 = Float32(2.0**-24)
+    s3 = Float32(2.0**-25)
+    c2 = Int32(0x00020002)
+    c4 = Int32(0x00040004)
+    c7 = Uint32(0x00070007)
+
+    v0, v1, v2, v3 = Float32(v0), Float32(v1), Float32(v2), Float32(v3)
+    a0, a1, a2, a3 = abs(v0), abs(v1), abs(v2), abs(v3)
+
+    q1s_01 = cvt_f32x2_f16x2_satfinite(v0 * s1, v1 * s1, loc=loc, ip=ip)
+    q1s_23 = cvt_f32x2_f16x2_satfinite(v2 * s1, v3 * s1, loc=loc, ip=ip)
+    q2_01 = Uint32(
+        cute.arch.add_packed_f16x2(
+            Int32(cvt_f32x2_f16x2_satfinite(a0 * s2, a1 * s2, loc=loc, ip=ip)),
+            c2,
+            loc=loc,
+            ip=ip,
+        )
+    )
+    q2_23 = Uint32(
+        cute.arch.add_packed_f16x2(
+            Int32(cvt_f32x2_f16x2_satfinite(a2 * s2, a3 * s2, loc=loc, ip=ip)),
+            c2,
+            loc=loc,
+            ip=ip,
+        )
+    )
+    q3_01 = Uint32(
+        cute.arch.add_packed_f16x2(
+            Int32(cvt_f32x2_f16x2_satfinite(a0 * s3, a1 * s3, loc=loc, ip=ip)),
+            c4,
+            loc=loc,
+            ip=ip,
+        )
+    )
+    q3_23 = Uint32(
+        cute.arch.add_packed_f16x2(
+            Int32(cvt_f32x2_f16x2_satfinite(a2 * s3, a3 * s3, loc=loc, ip=ip)),
+            c4,
+            loc=loc,
+            ip=ip,
+        )
+    )
+    # On SM90 the outer min(min(|q1|, q2), min(q3, 7)) fuses into one HMNMX2 + one 3-input VHMNMX |R|.
+    c01 = min_f16x2(
+        min_f16x2(abs_f16x2(q1s_01, loc=loc, ip=ip), q2_01, loc=loc, ip=ip),
+        min_f16x2(q3_01, c7, loc=loc, ip=ip),
+        loc=loc,
+        ip=ip,
+    )
+    c23 = min_f16x2(
+        min_f16x2(abs_f16x2(q1s_23, loc=loc, ip=ip), q2_23, loc=loc, ip=ip),
+        min_f16x2(q3_23, c7, loc=loc, ip=ip),
+        loc=loc,
+        ip=ip,
+    )
+    # Gather codes into bytes [c2, c3, c0, c1] and signs into bit 7 of matching bytes so
+    # (nib << 12) + nib (a single LEA) packs (n1<<4|n0) into byte 1 and (n3<<4|n2) into byte 3.
+    codes = Uint32(prims.prmt(c01, 0x4602, prims.PermuteMode.DEFAULT, hi=c23, loc=loc, ip=ip))
+    signs = Uint32(prims.prmt(q1s_01, 0x5713, prims.PermuteMode.DEFAULT, hi=q1s_23, loc=loc, ip=ip))
+    nib = codes | ((signs >> 4) & Uint32(0x08080808))
+    return (nib << 12) + nib
+
+
+@dsl_user_op
+def cvt_f32x4_e2m1x4_rn_sw(
+    v0: Float32, v1: Float32, v2: Float32, v3: Float32, *, loc=None, ip=None
+) -> cutlass.Uint16:
+    """Two cvt.rn.satfinite.e2m1x2.f32 in software (sm_80+): v0 -> [3:0] .. v3 -> [15:12].
+
+    Bit-identical to hardware on all 2^32 f32 inputs; see :func:`_e2m1x4_rn_sw_prepack`.
+    """
+    t = _e2m1x4_rn_sw_prepack(v0, v1, v2, v3, loc=loc, ip=ip)
+    return cutlass.Uint16(
+        Uint32(prims.prmt(t, 0x4431, prims.PermuteMode.DEFAULT, hi=0, loc=loc, ip=ip))
+    )
+
+
+@dsl_user_op
+def cvt_f32x8_e2m1x8_rn_sw(
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    v4: Float32,
+    v5: Float32,
+    v6: Float32,
+    v7: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> Int32:
+    """Four cvt.rn.satfinite.e2m1x2.f32 in software (sm_80+): v0 -> [3:0] .. v7 -> [31:28].
+
+    Packs both quads into a single 32-bit word with one trailing PRMT instead of two
+    per-quad PRMTs + merge. Bit-identical to hardware on all 2^32 f32 inputs.
+    """
+    t0 = _e2m1x4_rn_sw_prepack(v0, v1, v2, v3, loc=loc, ip=ip)
+    t1 = _e2m1x4_rn_sw_prepack(v4, v5, v6, v7, loc=loc, ip=ip)
+    return Int32(prims.prmt(t0, 0x7531, prims.PermuteMode.DEFAULT, hi=t1, loc=loc, ip=ip))
+
+
+@dsl_user_op
+def cvt_f32_e8m0_rp_sw(x: Float32, *, loc=None, ip=None) -> Uint32:
+    """cvt.rp.ue8m0x2.f32 (what ``Float8E8M0FNU(x)`` emits) in software: the byte b with value
+    2^(b-127), |x| rounded up. There is no .satfinite: above 2^127, inf and NaN all give 255.
+
+    4 SASS ops on SM90 (FMNMX |x|,+INF; ISETP > 0x400000; @P VIADD +0x7FFFFF; SHF >> 23),
+    zero inline PTX. ``fmin(|x|, +inf)`` clears the sign bit and clamps NaN to +inf
+    (0x7F800000, whose +0x7FFFFF >> 23 is 255) in one op while preserving subnormals;
+    for ``u <= 0x00400000`` (<= 2^-127), skipping the carry add leaves ``u >> 23 == 0``.
+    """
+    ax = cute.arch.fmin(abs(Float32(x)), Float32(float("inf")), loc=loc, ip=ip)
+    u = ax.bitcast(Uint32, loc=loc, ip=ip)
+    res = cutlass.select_(u > Uint32(0x00400000), u + Uint32(0x007FFFFF), u)
+    return res >> 23
+
+
+@dsl_user_op
+def cvt_e8m0_f32_sw(b: Uint32, *, loc=None, ip=None) -> Float32:
+    """e8m0 byte -> f32, bit-exact with hardware for all 256 bytes.
+
+    0 is 2^-127 (0x00400000, an f32 subnormal), 1..254 is 2^(b-127) (b << 23), and 255 is
+    the hardware's canonical NaN (0x7FFF0000). 4 SASS ops on SM90 (IMAD.SHL, FMNMX, ISETP,
+    SEL), zero inline PTX.
+    """
+    b = Uint32(b)
+    v = cute.arch.fmax(
+        (b << 23).bitcast(Float32, loc=loc, ip=ip), Float32(2.0**-127), loc=loc, ip=ip
+    )
+    return cutlass.select_(b == Uint32(255), Uint32(0x7FFF0000).bitcast(Float32, loc=loc, ip=ip), v)

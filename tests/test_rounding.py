@@ -1,7 +1,8 @@
 # Copyright (c) 2026, Tri Dao.
-"""Tests for hardware and software stochastic-rounding converters (all 5 dtypes).
+"""Tests for hardware and software converters: stochastic rounding (all 5 dtypes), and
+round-to-nearest e2m1 and e8m0.
 
-Contract under test (Blackwell sm_100a / sm_103a PTX cvt.rs.satfinite semantics):
+Stochastic-rounding contract under test (Blackwell sm_100a / sm_103a PTX cvt.rs.satfinite semantics):
 - bf16x2: 16 rbits/value (v0 <- r[15:0], v1 <- r[31:16]), exact for all f32.
 - f16x2: 13 rbits/value (v0 <- r[12:0], v1 <- r[28:16]), exact for normals,
   13-bit add-and-truncate on subnormals.
@@ -28,6 +29,13 @@ import cutlass.cute as cute
 from cutlass import Arch, Float32, Int32, Uint32
 from cutlass.cute.runtime import from_dlpack
 
+from quack.blockscaled.convert import (
+    arch_has_e2m1_cvt,
+    cvt_e8m0_f32_sw,
+    cvt_f32_e8m0_rp_sw,
+    cvt_f32x4_e2m1x4_rn_sw,
+    cvt_f32x8_e2m1x8_rn_sw,
+)
 from quack.cute_dsl_utils import get_compile_target_capacity
 from quack.rounding import (
     BF16_MAX_NORM,
@@ -36,8 +44,11 @@ from quack.rounding import (
     PHILOX_N_ROUNDS_DEFAULT,
     PHILOX_ROUND_A,
     PHILOX_ROUND_B,
+    _bits_f32,
+    _f32_bits,
     _has_e2m1_cvt,
     _use_hw_cvt,
+    convert_f32_frag,
     convert_f32_frag_sr,
     cvt_f32x2_bf16x2_rs,
     cvt_f32x2_bf16x2_rs_sw,
@@ -60,15 +71,14 @@ TARGET_ARCH = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
 # Independently derived from the target arch enum (not from production predicates)
 # so a broken _use_hw_cvt() / _has_e2m1_cvt() cannot silently skip HW tests.
 HAS_HW_CVT = TARGET_ARCH in (Arch.sm_100a, Arch.sm_103a)
-HAS_DIRECT_E2M1_CVT = (
-    TARGET_ARCH.name[-1] in ("a", "f") and int(TARGET_ARCH.name.split("_")[1][:-1]) >= 100
-)
+HAS_DIRECT_E2M1_CVT = TARGET_ARCH >= Arch.sm_100 and TARGET_ARCH.suffix in ("a", "f")
 HAS_F8_CVT = TARGET_CAP >= (8, 9)
 
 
 def test_arch_dispatch_predicates():
     assert _use_hw_cvt() == HAS_HW_CVT
     assert _has_e2m1_cvt() == HAS_DIRECT_E2M1_CVT
+    assert arch_has_e2m1_cvt() == HAS_DIRECT_E2M1_CVT
 
 
 # ---------------------------------------------------------------------------
@@ -744,3 +754,250 @@ def test_frag_sr_philox_wiring(path, dst_dtype, seed, offset_base, monkeypatch):
     if dst_dtype.width == 4:
         codes = codes[0::2] | (codes[1::2] << 4)
     np.testing.assert_array_equal(got, codes.view(np.uint32))
+
+
+# ---------------------------------------------------------------------------
+# Round-to-nearest e2m1 and e8m0: software (any sm_80+ target) and hardware (sm_100+)
+# ---------------------------------------------------------------------------
+
+RN_VARIANTS = ["sw"] + (["hw"] if HAS_DIRECT_E2M1_CVT else [])
+
+
+def _e8m0_reg():
+    """One e8m0 register, as its byte and as the e8m0 value."""
+    byte = cute.make_rmem_tensor(cute.make_layout(1), cutlass.Uint8)
+    return byte, cute.recast_tensor(byte, cutlass.Float8E8M0FNU)
+
+
+def cvt_f32_e8m0_hw(x):
+    byte, val = _e8m0_reg()
+    val[0] = cutlass.Float8E8M0FNU(x)
+    return Uint32(byte[0])
+
+
+def cvt_e8m0_f32_hw(b):
+    byte, val = _e8m0_reg()
+    byte[0] = cutlass.Uint8(b)
+    return val[0].to(Float32)
+
+
+def cvt_f32x4_e2m1x4_hw(*vals):
+    frag = cute.make_rmem_tensor(cute.make_layout(8), Float32)  # .to() packs whole 32-bit words
+    for j in range(8):
+        frag[j] = vals[j % 4]
+    return cute.recast_tensor(frag.to(cutlass.Float4E2M1FN), cutlass.Uint16)[0]
+
+
+def cvt_f32x8_e2m1x8_hw(*vals):
+    frag = cute.make_rmem_tensor(cute.make_layout(8), Float32)
+    for j in range(8):
+        frag[j] = vals[j]
+    return cute.recast_tensor(frag.to(cutlass.Float4E2M1FN), Int32)[0]
+
+
+def ref_e8m0_rp(x: torch.Tensor) -> torch.Tensor:
+    """Smallest 2^(b-127) >= |x|; 255 above 2^127, inf and NaN. In f64, so f32 subnormals are
+    ordinary values."""
+    a = x.double().abs()
+    mant, e = torch.frexp(a)
+    b = torch.where(mant == 0.5, e - 1, e) + 127
+    b = torch.where(a == 0, 0, b.clamp(0, 255))
+    return torch.where(a.isfinite(), b, 255).to(torch.uint8)
+
+
+def ref_e2m1_rn(x: torch.Tensor) -> torch.Tensor:
+    """Nearest e2m1 code, ties to the even code; |x| > 6 saturates, NaN is +6."""
+    grid = torch.from_numpy(E2M1_GRID).to(x.device)
+    mids = (grid[1:] + grid[:-1]) / 2
+    a = x.double().abs()
+    code = torch.bucketize(a, mids)  # a tie gives the lower code
+    code += (code % 2 == 1) & (a == mids[code.clamp(max=6)])
+    code = torch.where(x.isnan(), 7, code | (torch.signbit(x).long() << 3))
+    return code.to(torch.uint8)
+
+
+def _make_all_bits_launch(cvt_fn, group: int):
+    """out[i] = cvt_fn of the ``group`` f32s whose bit patterns start at base + group * i."""
+
+    @cute.kernel
+    def _kernel(mOut: cute.Tensor, base: Uint32):
+        i = cute.arch.block_idx()[0] * 256 + cute.arch.thread_idx()[0]
+        vals = [_bits_f32(base + Uint32(group * i + j)) for j in range(group)]
+        mOut[i] = mOut.element_type(cvt_fn(*vals))
+
+    @cute.jit
+    def _launch(mOut: cute.Tensor, base: Uint32):
+        _kernel(mOut, base).launch(grid=(cute.size(mOut.shape) // 256, 1, 1), block=(256, 1, 1))
+
+    return _launch
+
+
+@pytest.mark.parametrize("variant", RN_VARIANTS)
+@pytest.mark.parametrize("dst", ["e2m1", "e2m1x8", "e8m0"])
+def test_rn_all_f32(dst, variant):
+    """All 2^32 inputs, against an exact reference. On sm_100+ the instruction is checked too, so
+    software and hardware agree on every input."""
+    if dst == "e2m1":
+        cvt_fn = cvt_f32x4_e2m1x4_rn_sw if variant == "sw" else cvt_f32x4_e2m1x4_hw
+        group, ref_fn, dtype = 4, ref_e2m1_rn, torch.uint16
+    elif dst == "e2m1x8":
+        cvt_fn = cvt_f32x8_e2m1x8_rn_sw if variant == "sw" else cvt_f32x8_e2m1x8_hw
+        group, ref_fn, dtype = 8, ref_e2m1_rn, torch.int32
+    else:
+        cvt_fn = cvt_f32_e8m0_rp_sw if variant == "sw" else cvt_f32_e8m0_hw
+        group, ref_fn, dtype = 1, ref_e8m0_rp, torch.uint8
+    chunk = 1 << 26
+    out = torch.empty(chunk // group, dtype=dtype, device="cuda")
+    offsets = torch.arange(chunk, device="cuda")
+    fn = cute.compile(_make_all_bits_launch(cvt_fn, group), from_dlpack(out), Uint32(0))
+    for base in range(0, 1 << 32, chunk):
+        fn(from_dlpack(out), Uint32(base))
+        bits = base + offsets
+        x = torch.where(bits >= 1 << 31, bits - (1 << 32), bits).int().view(torch.float32)
+        want = ref_fn(x)
+        got = out
+        if dst in ("e2m1", "e2m1x8"):
+            got = out.view(torch.uint8)
+            got = torch.stack([got & 0xF, got >> 4], dim=1).view(-1)
+        bad = (got != want).nonzero().view(-1)
+        assert bad.numel() == 0, f"{bad.numel()} differ from base {base:#x}: " + ", ".join(
+            f"{base + i:#010x} ({x[i].item()}): {got[i].item()} != {want[i].item()}"
+            for i in bad[:8].tolist()
+        )
+
+
+@pytest.mark.parametrize("variant", RN_VARIANTS)
+def test_e8m0_to_f32_all_bytes(variant):
+    cvt_fn = cvt_e8m0_f32_sw if variant == "sw" else cvt_e8m0_f32_hw
+
+    @cute.kernel
+    def _kernel(mOut: cute.Tensor):
+        b = cute.arch.thread_idx()[0]
+        mOut[b] = Int32(_f32_bits(cvt_fn(Uint32(b))))  # bits, so nothing flushes 2^-127
+
+    @cute.jit
+    def _launch(mOut: cute.Tensor):
+        _kernel(mOut).launch(grid=(1, 1, 1), block=(256, 1, 1))
+
+    out = torch.empty(256, dtype=torch.int32, device="cuda")
+    cute.compile(_launch, from_dlpack(out))(from_dlpack(out))
+    want = torch.exp2(torch.arange(256, dtype=torch.float64) - 127).float().view(torch.int32)
+    want[255] = 0x7FFF0000  # the hardware's NaN
+    assert torch.equal(out.cpu(), want)
+
+
+@pytest.mark.parametrize("path", RN_VARIANTS)
+def test_convert_frag_e2m1(path, monkeypatch):
+    """convert_f32_frag for e2m1: dispatch spy, element order, and special values."""
+    import quack.rounding as rounding_mod
+
+    if path == "sw":
+        monkeypatch.setattr(rounding_mod, "_has_e2m1_cvt", lambda: False)
+    calls = []
+    orig_sw = rounding_mod.cvt_f32x8_e2m1x8_rn_sw
+    monkeypatch.setattr(
+        rounding_mod,
+        "cvt_f32x8_e2m1x8_rn_sw",
+        lambda *a, **kw: calls.append(1) or orig_sw(*a, **kw),
+    )
+
+    @cute.kernel
+    def _kernel(mX: cute.Tensor, mOut: cute.Tensor):
+        t = cute.arch.thread_idx()[0]
+        frag = cute.make_rmem_tensor(cute.make_layout(N_PER_THREAD), Float32)
+        for j in cutlass.range_constexpr(N_PER_THREAD):
+            frag[j] = mX[t * N_PER_THREAD + j]
+        out = cute.recast_tensor(convert_f32_frag(frag, cutlass.Float4E2M1FN), Int32)
+        for j in cutlass.range_constexpr(N_PER_THREAD // 8):
+            mOut[t * (N_PER_THREAD // 8) + j] = out[j]
+
+    @cute.jit
+    def _launch(mX: cute.Tensor, mOut: cute.Tensor):
+        _kernel(mX, mOut).launch(grid=(1, 1, 1), block=(N_THREADS, 1, 1))
+
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.rand(N_THREADS * N_PER_THREAD, generator=gen, device="cuda") * 16 - 8
+    # Inject critical boundaries: ±0, ±Inf, ±NaN, and exact midpoints.
+    specials = torch.tensor(
+        [
+            0.0,
+            -0.0,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            -float("nan"),
+            0.25,
+            0.75,
+            1.25,
+            1.75,
+            2.5,
+            3.5,
+            5.0,
+            -0.25,
+            -0.75,
+            -5.0,
+        ],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    x[: specials.numel()] = specials
+    out = torch.empty(x.numel() // 8, dtype=torch.int32, device="cuda")
+    args = (from_dlpack(x), from_dlpack(out))
+    cute.compile(_launch, *args)(*args)
+    assert bool(calls) == (path == "sw")
+    want = ref_e2m1_rn(x)
+    assert torch.equal(out.view(torch.uint8), want[0::2] | (want[1::2] << 4))
+
+
+@pytest.mark.parametrize("path", RN_VARIANTS)
+def test_convert_frag_e8m0(path, monkeypatch):
+    """convert_f32_frag for e8m0: dispatch spy, subnormals, exact powers of 2, and specials."""
+    import quack.rounding as rounding_mod
+
+    if path == "sw":
+        monkeypatch.setattr(rounding_mod, "_has_e2m1_cvt", lambda: False)
+    calls = []
+    orig_sw = rounding_mod.cvt_f32_e8m0_rp_sw
+    monkeypatch.setattr(
+        rounding_mod, "cvt_f32_e8m0_rp_sw", lambda *a, **kw: calls.append(1) or orig_sw(*a, **kw)
+    )
+
+    @cute.kernel
+    def _kernel(mX: cute.Tensor, mOut: cute.Tensor):
+        t = cute.arch.thread_idx()[0]
+        frag = cute.make_rmem_tensor(cute.make_layout(16), Float32)
+        for j in cutlass.range_constexpr(16):
+            frag[j] = mX[t * 16 + j]
+        out = cute.recast_tensor(convert_f32_frag(frag, cutlass.Float8E8M0FNU), cutlass.Uint8)
+        for j in cutlass.range_constexpr(16):
+            mOut[t * 16 + j] = out[j]
+
+    @cute.jit
+    def _launch(mX: cute.Tensor, mOut: cute.Tensor):
+        _kernel(mX, mOut).launch(grid=(1, 1, 1), block=(N_THREADS, 1, 1))
+
+    gen = torch.Generator(device="cuda").manual_seed(1)
+    x = torch.randn(N_THREADS * 16, generator=gen, device="cuda") * 100.0
+    specials = torch.tensor(
+        [
+            0.0,
+            -0.0,
+            2.0**-127,
+            2.0**-126,
+            2.0**127,
+            -(2.0**127),
+            3.4e38,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            -float("nan"),
+        ],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    x[: specials.numel()] = specials
+    out = torch.empty(x.numel(), dtype=torch.uint8, device="cuda")
+    args = (from_dlpack(x), from_dlpack(out))
+    cute.compile(_launch, *args)(*args)
+    assert bool(calls) == (path == "sw")
+    assert torch.equal(out, ref_e8m0_rp(x))

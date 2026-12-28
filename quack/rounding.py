@@ -43,15 +43,27 @@ from cutlass._mlir_helpers.vector import Vector
 from cutlass.cutlass_dsl import dsl_user_op, Int32, T
 from cutlass.experimental import primitives as prims
 
+from quack.blockscaled.convert import (
+    abs_f16x2,  # noqa: F401
+    arch_has_e2m1_cvt as _has_e2m1_cvt,
+    cvt_e8m0_f32_sw,  # noqa: F401
+    cvt_f32_e8m0_rp_sw,
+    cvt_f32x2_f16x2_satfinite,
+    cvt_f32x4_e2m1x4_rn_sw,  # noqa: F401
+    cvt_f32x8_e2m1x8_rn_sw,
+    max_f16x2,
+    min_f16x2,
+)
+
 
 def _f32_bits(x: Float32) -> Uint32:
     """Reinterpret an f32 as its u32 bit pattern (no instruction generated)."""
-    return prims.mov_b32(Float32(x), target_type=Uint32)  # PTX: mov.b32
+    return Float32(x).bitcast(Uint32)
 
 
 def _bits_f32(x: Uint32) -> Float32:
     """Reinterpret a u32 bit pattern as f32 (no instruction generated)."""
-    return prims.mov_b32(Uint32(x), target_type=Float32)  # PTX: mov.b32
+    return Uint32(x).bitcast(Float32)
 
 
 def _asm(res_type, ptx: str, constraints: str, args):
@@ -492,26 +504,6 @@ F16_RAND_MASK = 0x1FFF1FFF  # 13 rbits per value (PTX: 3 MSBs of each half must 
 
 
 @dsl_user_op
-def cvt_f32x2_f16x2_rz_satfinite(a: Float32, b: Float32, *, loc=None, ip=None) -> cutlass.Int32:
-    """Pack cvt(a) into d[15:0], cvt(b) into d[31:16] with RZ + satfinite.
-
-    Single F2FP; NaN -> 0x7FFF, |x| > 65504 (incl Inf) -> sign|0x7BFF.
-    """
-    # PTX: cvt.rz.satfinite.f16x2.f32 d, b, a
-    v = Vector.from_elements([Float32(b), Float32(a)], Float32, loc=loc, ip=ip)
-    return cutlass.Int32(
-        prims.convert(
-            v,
-            cutlass.Float16,
-            rnd=prims.FPRoundingMode.RZ,
-            sat=prims.SaturationMode.SATFINITE,
-            loc=loc,
-            ip=ip,
-        ).bitcast(Int32)[0]
-    )
-
-
-@dsl_user_op
 def cvt_f32x2_f16x2_rs(
     a: Float32,
     b: Float32,
@@ -573,7 +565,9 @@ def cvt_f32x2_f16x2_rs_sw(
     # delta = r * 2^(e-23) = r * f16_ulp(x) * 2^-13.
     ya = _sr_scale_fma(a, rf_a, 0x38800000, 23)
     yb = _sr_scale_fma(b, rf_b, 0x38800000, 23)
-    return cvt_f32x2_f16x2_rz_satfinite(ya, yb, loc=loc, ip=ip)
+    return cutlass.Int32(
+        cvt_f32x2_f16x2_satfinite(ya, yb, rnd=prims.FPRoundingMode.RZ, loc=loc, ip=ip)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -617,8 +611,8 @@ def _cvt_f32x2_f8x2_rs_sw_rfs(a, b, rf_a, rf_b, f8_kind, loc, ip):
         a, b = a * kind["prescale"], b * kind["prescale"]  # FMUL x2, exact
     ya = _sr_scale_fma(a, rf_a, kind["min_scale"], kind["exp_shift"])
     yb = _sr_scale_fma(b, rf_b, kind["min_scale"], kind["exp_shift"])
-    h = cvt_f32x2_f16x2_rz_satfinite(ya, yb, loc=loc, ip=ip)
-    h = Uint32(h) & Uint32(kind["mask"])  # packed floor onto the f8 grid
+    h = cvt_f32x2_f16x2_satfinite(ya, yb, rnd=prims.FPRoundingMode.RZ, loc=loc, ip=ip)
+    h = h & Uint32(kind["mask"])  # packed floor onto the f8 grid
     return cvt_f16x2_f8x2_rn_satfinite(
         h, f8_kind, unscale=kind["prescale"] is not None, loc=loc, ip=ip
     )
@@ -845,18 +839,6 @@ def cvt_f32x4_e2m1x4_rs(
 E2M1_PRESCALE = 2.0**-14  # aligns the e2m1 subnormal knee (1.0) with f16's (2^-14)
 
 
-def _has_e2m1_cvt() -> bool:
-    """True iff the compile target has cvt.rn.satfinite.e2m1x2.f32.
-
-    Every arch/family-specific sm_100+ target at PTX ISA >= 9.0 (probed with
-    ptxas 13.3/13.5: sm_100a/f, sm_103a, sm_110a, sm_120a/f, sm_121a assemble
-    it, while generic sm_100/sm_120 without an a/f suffix are rejected). The
-    pre-100 targets (sm_80..sm_90a) have no f32 -> e2m1 cvt at all.
-    """
-    arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
-    return arch.name[-1] in ("a", "f") and int(arch.name.split("_")[1][:-1]) >= 100
-
-
 @dsl_user_op
 def cvt_scaled_f16x2x2_e2m1x4(h01: Uint32, h23: Uint32, *, loc=None, ip=None) -> Uint32:
     """e2m1x4 from two packed f16x2 on the 2^-14-scaled grid, via the direct
@@ -951,38 +933,9 @@ def cvt_f32x4_e2m1x4_rs_direct(
         u16x2_to_f32(rev, 1, loc=loc, ip=ip),
     ]
     ys = [_sr_scale_fma(x * E2M1_PRESCALE, rf, 0x38800000, 17) for x, rf in zip(vals, rfs)]
-    h01 = cvt_f32x2_f16x2_rz_satfinite(ys[0], ys[1], loc=loc, ip=ip)
-    h23 = cvt_f32x2_f16x2_rz_satfinite(ys[2], ys[3], loc=loc, ip=ip)
+    h01 = cvt_f32x2_f16x2_satfinite(ys[0], ys[1], rnd=prims.FPRoundingMode.RZ, loc=loc, ip=ip)
+    h23 = cvt_f32x2_f16x2_satfinite(ys[2], ys[3], rnd=prims.FPRoundingMode.RZ, loc=loc, ip=ip)
     return cutlass.Uint16(cvt_scaled_f16x2x2_e2m1x4(h01, h23, loc=loc, ip=ip))
-
-
-@dsl_user_op
-def min_f16x2(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
-    """Packed f16x2 minimum: one HMNMX2 (alu pipe, 0.5/clk; sm_80+).
-
-    Number-favoring NaN semantics (min(NaN, y) = y) — load-bearing for the
-    e2m1 emulation's NaN -> +6.0 rule. Honors f16 subnormals (no .ftz)."""
-    return Uint32(
-        _asm(
-            T.i32(),
-            "min.f16x2 $0, $1, $2;",
-            "=r,r,r",
-            [Uint32(v).ir_value(loc=loc, ip=ip) for v in (a, b)],
-        )
-    )
-
-
-@dsl_user_op
-def max_f16x2(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
-    """Packed f16x2 maximum: one HMNMX2 (alu pipe, 0.5/clk; sm_80+); see min_f16x2."""
-    return Uint32(
-        _asm(
-            T.i32(),
-            "max.f16x2 $0, $1, $2;",
-            "=r,r,r",
-            [Uint32(v).ir_value(loc=loc, ip=ip) for v in (a, b)],
-        )
-    )
 
 
 @dsl_user_op
@@ -1034,8 +987,8 @@ def cvt_f32x4_e2m1x4_rs_sw(
         u16x2_to_f32(rev, 0, loc=loc, ip=ip),
     ]
     ys = [_sr_scale_fma(x * E2M1_PRESCALE, rf, 0x38800000, 17) for x, rf in zip(vals, rfs)]
-    h01 = Uint32(cvt_f32x2_f16x2_rz_satfinite(ys[0], ys[1], loc=loc, ip=ip))
-    h23 = Uint32(cvt_f32x2_f16x2_rz_satfinite(ys[2], ys[3], loc=loc, ip=ip))
+    h01 = cvt_f32x2_f16x2_satfinite(ys[0], ys[1], rnd=prims.FPRoundingMode.RZ, loc=loc, ip=ip)
+    h23 = cvt_f32x2_f16x2_satfinite(ys[2], ys[3], rnd=prims.FPRoundingMode.RZ, loc=loc, ip=ip)
     # Two-sided f16 clamp into [-val(0x0FFF), val(0x0FFF)]: every half becomes
     # sign | mag<=0x0FFF (bits 14:12 zero) with in-range values untouched.
     hi_bound, lo_bound = Uint32(0x0FFF0FFF), Uint32(0x8FFF8FFF)
@@ -1107,6 +1060,38 @@ def philox(
         k1 += key_b
 
     return c0, c1, c2, c3
+
+
+def convert_f32_frag(frag: cute.Tensor, dtype) -> cute.Tensor:
+    """``frag.to(dtype)``, also for e2m1 and e8m0 on targets without the sm_100+ instructions."""
+    if dtype not in (cutlass.Float4E2M1FN, cutlass.Float8E8M0FNU) or _has_e2m1_cvt():
+        return frag.to(dtype)
+    from cutlass.cute.tensor import TensorSSA
+
+    src_vec = frag.load()
+    if dtype is cutlass.Float4E2M1FN:
+        raw_vec = _convert_f32_e2m1_rn_sw(src_vec)
+    else:
+        raw_vec = _convert_f32_e8m0_rp_sw(src_vec)
+    out = cute.make_rmem_tensor_like(frag, dtype)
+    out.store(TensorSSA(raw_vec, src_vec.shape, dtype))
+    return out
+
+
+@dsl_user_op
+def _convert_f32_e2m1_rn_sw(src_vec, *, loc=None, ip=None):
+    def cvt_oct(v0, v1, v2, v3, v4, v5, v6, v7, rand, *, loc=None, ip=None):
+        return cvt_f32x8_e2m1x8_rn_sw(v0, v1, v2, v3, v4, v5, v6, v7, loc=loc, ip=ip)
+
+    return _convert_f32_impl(src_vec, None, cvt_oct, cutlass.Float4E2M1FN, 8, loc, ip)
+
+
+@dsl_user_op
+def _convert_f32_e8m0_rp_sw(src_vec, *, loc=None, ip=None):
+    def cvt_one(v0, rand, *, loc=None, ip=None):
+        return cutlass.Uint8(cvt_f32_e8m0_rp_sw(v0, loc=loc, ip=ip))
+
+    return _convert_f32_impl(src_vec, None, cvt_one, cutlass.Float8E8M0FNU, 1, loc, ip)
 
 
 def _use_hw_cvt() -> bool:
@@ -1256,28 +1241,42 @@ def convert_f32_frag_sr(frag: cute.Tensor, dtype, seed: Int32, offset: Int32) ->
 
 
 def _convert_f32_sr_impl(src_vec, seed, offset, cvt_fn, dst_numeric, group_size, loc, ip):
-    """Shared Philox + grouped-convert loop for pair (16-bit) and quad (8/4-bit) SR.
+    """Philox-driven grouped convert for pair (16-bit) and quad (8/4-bit) SR.
 
     Each group consumes one 32-bit Philox word (so one 4-word Philox batch
-    covers 4 groups = 8 16-bit values or 16 8/4-bit values). Packs each
-    group's result word (i32 for 16/8-bit, u16 for 4-bit) and bitcasts to the
-    destination vector type.
+    covers 4 groups = 8 16-bit values or 16 8/4-bit values).
     """
-    src_vec_type = ir.VectorType(src_vec.type)
-    num_elems = src_vec_type.shape[0]
-    assert num_elems % group_size == 0, (
-        f"stochastic rounding to {dst_numeric} requires num_elems % {group_size} == 0, "
-        f"got {num_elems}"
-    )
-    num_groups = num_elems // group_size
+    num_elems = ir.VectorType(src_vec.type).shape[0]
     max_elems = SR_MAX_BATCHES * 4 * group_size
     assert num_elems <= max_elems, (
         f"stochastic rounding to {dst_numeric} supports at most {max_elems} elements "
         f"per call, got {num_elems}"
     )
+    batch = []
+
+    def rand_word(grp_idx):
+        if grp_idx % 4 == 0:
+            counter = Uint32((grp_idx // 4) << SR_OFFSET_BITS) | Uint32(offset)
+            batch[:] = philox(counter, Uint32(seed))
+        return batch[grp_idx % 4]
+
+    return _convert_f32_impl(src_vec, rand_word, cvt_fn, dst_numeric, group_size, loc, ip)
+
+
+def _convert_f32_impl(src_vec, rand_word, cvt_fn, dst_numeric, group_size, loc, ip):
+    """Convert a vector ``group_size`` values at a time. Packs each group's result word
+    (i32 for 32-bit groups, u16 for 16-bit groups, u8 for 8-bit groups) and bitcasts to
+    the destination vector type. ``rand_word`` maps a group index to its random bits;
+    None when rounding to nearest / +inf."""
+    num_elems = ir.VectorType(src_vec.type).shape[0]
+    assert num_elems % group_size == 0, (
+        f"conversion to {dst_numeric} requires num_elems % {group_size} == 0, got {num_elems}"
+    )
+    num_groups = num_elems // group_size
 
     dst_vec_type = ir.VectorType.get([num_elems], dst_numeric.mlir_type, loc=loc)
-    word_numeric = Int32 if dst_numeric.width * group_size == 32 else cutlass.Uint16
+    group_bits = dst_numeric.width * group_size
+    word_numeric = {32: Int32, 16: cutlass.Uint16, 8: cutlass.Uint8}[group_bits]
     word_vec_type = ir.VectorType.get([num_groups], word_numeric.mlir_type, loc=loc)
     word_vec = llvm.mlir_undef(word_vec_type, loc=loc, ip=ip)
 
@@ -1294,12 +1293,8 @@ def _convert_f32_sr_impl(src_vec, seed, offset, cvt_fn, dst_numeric, group_size,
             )
             for j in range(group_size)
         ]
-        batch_idx = grp_idx // 4
-        intra_idx = grp_idx % 4
-        if intra_idx == 0:
-            counter = Uint32(batch_idx << SR_OFFSET_BITS) | Uint32(offset)
-            rand_batch = philox(counter, Uint32(seed))
-        packed = cvt_fn(*vals, rand_batch[intra_idx], loc=loc, ip=ip)
+        rand = rand_word(grp_idx) if rand_word is not None else None
+        packed = cvt_fn(*vals, rand, loc=loc, ip=ip)
         word_vec = vector.insert(
             word_numeric(packed).ir_value(loc=loc, ip=ip),
             word_vec,

@@ -9,7 +9,8 @@
   quantize core shared by the SFD epilogue and fused-kernel quantized
   outputs (bit-exact cuBLAS/CUTLASS SF semantics).
 - :mod:`quack.blockscaled.convert` — device-side register conversions (FP6/FP4
-  -> FP8, narrow-float/int -> BF16/FP8, U4 nibble packing, packed BF16x2 ops).
+  -> FP8, narrow-float/int -> BF16/FP8, FP32 <-> E8M0 / FP32 -> E2M1 software
+  emulations for arch < SM100, U4 nibble packing, packed BF16x2/F16x2 ops).
 
 The GEMM entry points live in :mod:`quack.gemm_interface`; pass
 :class:`BlockScaledOperand` operands (``(data, scale_factor)`` tuples are
