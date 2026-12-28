@@ -131,6 +131,17 @@ class GemmSm90(GemmRegAccTmaBase):
 
         self._finish_reg_acc_init(transform_a)
 
+    def _max_ab_stage(self) -> Optional[int]:
+        # Without a cluster, pingpong runs slower with the deepest AB pipeline that
+        # fits: on H100, bf16 4096x8192xK at K 1024-8192, 4 AB stages vs the 6 that
+        # fit is 8-13% faster for 128x128 and 128x160 tiles and 2-8% for 192x128, and
+        # neutral for 128x192 (5 fit). Clusters with multicast keep the full depth (4
+        # stages is 3-5% slower there), and so do tiles with M or N below 128.
+        m, n = self.cta_tile_shape_mnk[:2]
+        if self.pingpong and self.cluster_shape_mnk[:2] == (1, 1) and m >= 128 and n >= 128:
+            return 4
+        return None
+
     def epi_smem_warp_shape_mnk(self):
         atom_m, atom_n, atom_k = self.atom_layout_mnk
         return (atom_m * 4, atom_n, atom_k)
