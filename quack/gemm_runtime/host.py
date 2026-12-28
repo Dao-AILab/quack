@@ -787,6 +787,13 @@ def build_gemm_epi_plan(
         if varlen_k:
             # Strides of (1, 1) don't say which dim is contiguous; varlen_k needs this one.
             a_major, b_major = "m", "n"
+        else:
+            # An (mn, 0) tensor's strides (1, 1) fit K-major too, the only major SM90 fp8
+            # MMAs take. K is dim -2 of the caller's (k, n) B, in either slot.
+            if owned_fmt is None and A.stride(-2 if swap_ab else -1) == 1:
+                a_major = "k"
+            if B.stride(-2 if b_kn else -1) == 1:
+                b_major = "k"
     ops = _ops_by_name(GemmCls)
     if varlen_m and epi_values:
         for name, op in ops.items():
