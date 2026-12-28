@@ -2687,6 +2687,15 @@ def test_k0_is_a_zero_product(fn, ragged):
         assert got[0].isnan().sum() == 2  # 0 * act'(x) at the two non-finite inputs
 
 
+@pytest.mark.skipif(get_device_capacity(torch.device("cuda"))[0] < 9, reason="fp8 GEMM needs SM90+")
+def test_k0_fp8():
+    """fp8 at K=0: an (n, 0) weight's .mT has strides (1, 1), which must cross K-major,
+    the only major SM90 fp8 MMAs take."""
+    empty = partial(torch.empty, device="cuda", dtype=torch.float8_e4m3fn)
+    d = gemm(empty(256, 0), empty(384, 0).mT, out_dtype=torch.bfloat16, tuned=False)
+    assert torch.equal(d, torch.zeros_like(d))
+
+
 @pytest.mark.parametrize("b_transposed", [False, True])
 @pytest.mark.parametrize("swap_ab", [False, True])
 @pytest.mark.parametrize("varlen", [None, "m", "k"])
