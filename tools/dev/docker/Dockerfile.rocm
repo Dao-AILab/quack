@@ -21,11 +21,9 @@
 # - torch comes from download.pytorch.org with --no-deps: its metadata requires
 #   rocm[device-all,libraries]. The METADATA pin is rewritten to our device extras so
 #   `pip check` stays clean. Only the gfx942/gfx950 AOTriton (SDPA) images are kept.
-# - AITER is the prebuilt release wheel (gfx942+gfx950 modules; built for ROCm 10.1
-#   against torch 2.13), not a source build (~1 h). Against torch 2.16 its modules miss
-#   exactly one symbol, the pre-2.14 c10_cuda_check_implementation overload;
-#   rocm/aiter_torch_compat.cpp defines it and patchelf adds it to the modules that
-#   need it.
+# - AITER is the prebuilt release wheel (gfx942+gfx950 modules; built for ROCm 10.2
+#   against torch >= 2.14), not a source build (~1 h). The build checks that its modules
+#   find every symbol they need in our torch and ROCm.
 #   aiter/jit is world-writable so a non-root container user can JIT modules that were
 #   not prebuilt; otherwise AITER copies its whole jit/ dir (GBs) into ~/.aiter on first
 #   import.
@@ -58,7 +56,6 @@ ARG BASE_IMAGE=ubuntu:24.04
 FROM scratch AS helpers
 COPY --chmod=755 tools/docker/strip-elf.sh /strip-elf
 COPY --chmod=755 tools/docker/check-needed.sh /check-needed
-COPY tools/dev/docker/rocm/aiter_torch_compat.cpp /aiter_torch_compat.cpp
 
 FROM ${BASE_IMAGE} AS base
 
@@ -163,7 +160,7 @@ packages=/usr/local/lib/python${PYTHON_VERSION}/dist-packages
 IFS=';' read -ra archs <<< "$GFX_ARCHS"
 device_extras=$(printf 'device-%s,' "${archs[@]}"); device_extras=${device_extras%,}
 export DEVICE_EXTRAS=$device_extras
-python${PYTHON_VERSION} -m pip install 'setuptools<82' wheel packaging "uv==${UV_VERSION}"
+python${PYTHON_VERSION} -m pip install --upgrade setuptools packaging "uv==${UV_VERSION}"
 
 # ROCm SDK for our GPU targets: core (compiler, runtime, rocprofv3, rocgdb, amd-smi),
 # libraries (hipBLASLt, MIOpen, ...), devel (headers, cmake, hipcc), one kernel pack per target.
@@ -279,9 +276,9 @@ BASH
 ENV PATH=${PATH}:/opt/rocm/bin:/opt/rocm/lib/llvm/bin
 
 # ---- AITER, FlyDSL, TileLang, dev tooling -----------------------------------
-ARG AITER_VERSION=0.1.33
-# Newest ROCm line AITER publishes wheels for; its modules need only libamdhip64.so.7.
-ARG AITER_ROCM=10.1
+ARG AITER_VERSION=0.1.34
+# AITER publishes one wheel per ROCm line; keep in step with ROCM_VERSION.
+ARG AITER_ROCM=10.2
 # Must equal AITER_VERSION's own flydsl pin (see the design notes).
 ARG FLYDSL_VERSION=0.6.0
 ARG TILELANG_VERSION=0.1.16
@@ -292,8 +289,7 @@ ARG CLANG_FORMAT_VERSION=23.1.8
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,from=helpers,source=/strip-elf,target=/usr/local/bin/strip-elf \
-    --mount=type=bind,from=helpers,source=/check-needed,target=/usr/local/bin/check-needed \
-    --mount=type=bind,from=helpers,source=/aiter_torch_compat.cpp,target=/tmp/aiter_torch_compat.cpp <<'BASH'
+    --mount=type=bind,from=helpers,source=/check-needed,target=/usr/local/bin/check-needed <<'BASH'
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1 UV_LINK_MODE=copy
 packages=/usr/local/lib/python${PYTHON_VERSION}/dist-packages
@@ -319,41 +315,22 @@ keep=(); for a in "${archs[@]}"; do keep+=(! -name "$a"); done
 find "$packages"/aiter_meta/hsa -mindepth 1 -maxdepth 1 -name 'gfx*' "${keep[@]}" -exec rm -rf {} +
 rm -f "$packages"/aiter/jit/*gfx1250*.so "$packages"/torch_c_dlpack_ext/*-cuda.so
 rm -rf "$packages"/aiter_meta/3rdparty/composable_kernel/dispatcher/heuristics/models
-# Strip before patchelf below: strip can mangle a patchelf-edited ELF.
 strip-elf "$packages"/aiter "$packages"/flydsl "$packages"/tilelang /usr/local/bin/py-spy
 
-# Shim the one torch symbol the prebuilt modules miss (see rocm/aiter_torch_compat.cpp), then
-# prove nothing else is missing: every undefined symbol must resolve somewhere.
-jit=$packages/aiter/jit
-old_check=_ZN3c104cuda29c10_cuda_check_implementationEiPKcS2_jb
-g++ -shared -fPIC -O2 -std=c++17 /tmp/aiter_torch_compat.cpp -o "$jit"/libaiter_torch_compat.so \
-    -L"$packages"/torch/lib -lc10_hip -Wl,-rpath,'$ORIGIN/../../torch/lib'
-# (grep reads files, not pipes: under pipefail, `nm | grep -q` fails when grep's early
-# exit SIGPIPEs nm, which happens on the large modules.)
-modules=(); for so in "$jit"/*.so; do [[ $so == */libaiter_torch_compat.so ]] || modules+=("$so"); done
+# The modules link against torch's C++ ABI, which can change between releases: every
+# undefined symbol must resolve somewhere.
 syms=$(mktemp -d)
-for so in "${modules[@]}"; do
-    nm -D --undefined-only "$so" | awk '{print $2}' | sed 's/@.*//' > "$syms/${so##*/}"
-    grep -qx "$old_check" "$syms/${so##*/}" || continue
-    patchelf --add-needed libaiter_torch_compat.so "$so"
-    readelf -d "$so" > "$syms/dyn"
-    grep -qE 'R(UN)?PATH' "$syms/dyn" || patchelf --set-rpath '$ORIGIN' "$so"
-done
+modules=("$packages"/aiter/jit/*.so)
+for so in "${modules[@]}"; do nm -D --undefined-only "$so" | awk '{print $2}'; done |
+    sed 's/@.*//' | sort -u > "$syms/undefined"
 for so in "$packages"/torch/lib/*.so* "$packages"/_rocm_sdk_core/lib/*.so* "$packages"/_rocm_sdk_libraries/lib/*.so* \
           "${modules[@]}" /lib/x86_64-linux-gnu/lib{c,m,stdc++,gcc_s}.so* /lib64/ld-linux-x86-64.so.2 \
           /usr/lib/x86_64-linux-gnu/libpython${PYTHON_VERSION}.so*; do
     [[ -f $so ]] && nm -D --defined-only "$so" 2>/dev/null | awk '{print $3}' || true
 done | sed 's/@.*//' | sort -u > "$syms/defined"
-# Without the shim, the old overload must be the only unresolved symbol...
-missing=$(for so in "${modules[@]}"; do cat "$syms/${so##*/}"; done |
-    grep -vE '^(_?Py|__gmon_start__|_ITM_|__cxa_finalize)' | sort -u | comm -23 - "$syms/defined" | grep -vx "$old_check" || true)
+missing=$(comm -23 "$syms/undefined" "$syms/defined" |
+    grep -vE '^(_?Py|__gmon_start__|_ITM_|__cxa_finalize)' || true)
 if [[ -n $missing ]]; then echo "aiter modules miss symbols:" >&2; c++filt <<< "$missing" >&2; exit 1; fi
-# ...and every module that references it must now load the shim.
-for so in "${modules[@]}"; do
-    grep -qx "$old_check" "$syms/${so##*/}" || continue
-    readelf -d "$so" > "$syms/dyn"
-    grep -q 'NEEDED.*\[libaiter_torch_compat.so\]' "$syms/dyn" || { echo "shim not linked into $so" >&2; exit 1; }
-done
 rm -rf "$syms"
 chmod -R a+rwX "$packages"/aiter/jit
 # Also enforces FLYDSL_VERSION == AITER's flydsl pin.

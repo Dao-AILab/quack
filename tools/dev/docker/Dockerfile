@@ -187,7 +187,7 @@ ARG CUDA_TOOLKIT_VERSION=13.5.1
 ARG CUDNN_VERSION=9.29.0.40
 ARG CUDNN_FRONTEND_VERSION=1.35.1
 ARG CUDA_PYTHON_VERSION=13.5.1
-ARG CUTLASS_DSL_VERSION=4.9.0
+ARG CUTLASS_DSL_VERSION=4.9.1
 ARG TILELANG_VERSION=0.1.16
 ARG MATMUL_HEURISTICS_VERSION=0.2.1.3
 ARG NSIGHT_PYTHON_VERSION=1.1.1
@@ -216,7 +216,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,from=helpers,source=/strip-elf,target=/usr/local/bin/strip-elf <<'BASH'
 set -euo pipefail
 export UV_LINK_MODE=copy PYTHONDONTWRITEBYTECODE=1
-python${PYTHON_VERSION} -m pip install 'setuptools<82' wheel packaging "uv==${UV_VERSION}"
+python${PYTHON_VERSION} -m pip install --upgrade setuptools packaging "uv==${UV_VERSION}"
 # uv overrides replace the whole requirement, including torch's Linux extras.
 export toolkit='cuda-toolkit[cublas,cudart,cufft,cufile,cupti,cusolver,cusparse,nvjitlink,nvrtc,nvtx]'
 uv pip install --system --index-url "https://download.pytorch.org/whl/${TORCH_CUDA}" \

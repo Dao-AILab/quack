@@ -10,8 +10,8 @@
 #
 # Pick an idle N (`amd-smi metric -m` shows free VRAM). Checks: device visibility, hipcc
 # for every target, rocprofv3, rocgdb, amd-smi, torch (hipBLASLt GEMM, SDPA, MIOpen conv),
-# Triton, FlyDSL, AITER (incl. FlyDSL-backed ops and the CK modules that need the torch-ABI
-# shim), TileLang, and `pip check`. Exits non-zero if any check fails.
+# Triton, FlyDSL, AITER (incl. FlyDSL-backed ops and CK modules), TileLang, and `pip check`.
+# Exits non-zero if any check fails.
 set -u
 fails=0
 pass() { echo "[ok]   $*"; }
@@ -146,7 +146,7 @@ def aiter_layernorm():  # AITER on FlyDSL: compiles through AITER's launcher and
     return f"maxerr {err:.2g}"
 check("AITER layer_norm (FlyDSL)", aiter_layernorm)
 
-def aiter_fa():  # CK module: loads through the torch-ABI shim
+def aiter_fa():  # CK module
     import aiter
     q, k, v = (torch.randn(2, 1024, 16, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3))
     o = aiter.flash_attn_func(q, k, v, causal=True); o = o[0] if isinstance(o, tuple) else o
@@ -155,7 +155,7 @@ def aiter_fa():  # CK module: loads through the torch-ABI shim
     return f"maxerr {err:.2g}"
 check("AITER flash_attn_func (CK)", aiter_fa)
 
-def aiter_gemm_a8w8():  # CK module: loads through the torch-ABI shim
+def aiter_gemm_a8w8():  # CK module
     import aiter
     x = torch.randint(-20, 20, (128, 4096), device="cuda", dtype=torch.int8)
     w = torch.randint(-20, 20, (4096, 4096), device="cuda", dtype=torch.int8)
