@@ -58,7 +58,6 @@ class GemmSm90(GemmRegAccTmaBase):
             split_k=split_k,
             split_k_mode=split_k_mode,
         )
-        self._k_zero = False
         # A transforms supply registers to WGMMA, never an SMEM descriptor.
         self.mma_is_rs = mma_is_rs or transform_a is not None
         # Transforms own their accumulation policy: an 8-bit-MMA transform

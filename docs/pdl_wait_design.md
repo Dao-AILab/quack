@@ -49,7 +49,7 @@ Downstream warps (`mma` and `epilog` on SM100; `math`/epilogue warpgroups on SM9
 When a downstream warp did not already wait before the tile loop:
 - **Dense `split_k == 1` (`not varlen_k`):** a once-per-CTA check `if varlen_manager.len_k(Int32(0)) == 0: cute.arch.griddepcontrol_wait()` runs before the work loop. `len_k(0)` comes from kernel-arg metadata (no gmem read), covers direct `K == 0` callers regardless of host planning, and adds zero measurable overhead on `K > 0`.
 - **Empty `split_k > 1`:** an in-loop check `if k_tile_cnt == 0: cute.arch.griddepcontrol_wait()` runs before committing `acc_pipeline` (SM100) or entering the epilogue (SM90/SM120).
-- **Accumulator zeroing (`_k_zero`):** `post_init_attrs` in `quack/gemm_runtime/host.py` specializes `_k_zero` solely for zeroing the accumulator on SM90/SM100/SM110 (SM120 always zeroes `acc`), decoupled from PDL ordering.
+- **Accumulator zeroing (`_k_zero`):** `post_init_attrs` in `quack/gemm_runtime/host.py` specializes `_k_zero` to zero the accumulator (SM120 always zeroes `acc`) and to accept the strides PyTorch gives empty A/B, decoupled from PDL ordering.
 - **SM120 empty-tile preload:** `GemmSm120.mma()` guards the slot-0 `ab_pipeline.consumer_wait()` and preload (`copy_block` / `load_sB`) behind `if 0 < k_tile_cnt:` so empty tiles never issue unacquired SMEM or transform loads.
 
 ### Local Pre-Barrier Waits (Epilogue Scalars and Raw-Aux Transforms)

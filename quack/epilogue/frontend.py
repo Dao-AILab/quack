@@ -1630,6 +1630,8 @@ class EpiMod(GemmMod):
                 if B.n_out != n_pad_clip:
                     n_out_clip = B.logical_n
             B = B.blob
+            if A.shape[-1] == 0:
+                raise ValueError("PackedWeight requires K > 0: its layout has a compile-time K")
 
         if isinstance(A, BlockScaledOperand) or isinstance(B, BlockScaledOperand):
             A, B, SFA, SFB, bs_format_a, bs_format_b, operands = self._unpack_blockscaled_pair(

@@ -500,6 +500,7 @@ def make_fake_gemm_tensors(
     d_elems_per_acc=1,
     a_mma_dtype=None,
     b_mma_dtype=None,
+    k_zero=False,
 ):
     """Create fake tensors for mA, mB, mD with shared sym_ints.
     Pass dtype=None to get None for that tensor (e.g. optional D).
@@ -522,6 +523,8 @@ def make_fake_gemm_tensors(
     ``a/b_mma_dtype``: blockscaled MMA element types when they differ from the
     storage dtypes - a width-6 MMA dtype marks a packed-fp6 operand whose
     storage tensor is raw bytes.
+    ``k_zero``: accept any stride for the empty A and B, which are never loaded. PyTorch
+    gives an (m, 0) tensor strides of (1, 1).
     """
     assert batched or not (varlen_m or varlen_k), "varlen operands are 2D already"
     assert not (swap_ab and (varlen_m or gather_A or b_kn)), (
@@ -567,17 +570,22 @@ def make_fake_gemm_tensors(
     div_a = 256 // a_dtype.width if a_unpack else div_for_dtype(a_dtype)
     div_b = 256 // b_dtype.width if b_unpack else div_for_dtype(b_dtype)
     div_d = div_for_dtype(d_dtype) if d_dtype is not None else 1
+    # An fp4 stride counts elements, two per torch element.
+    fake_a, fake_b = (
+        partial(fake_batched, dt, stride_div=(2 if dt.width == 4 else 1) if k_zero else None)
+        for dt in (a_dtype, b_dtype)
+    )
     # Doubled contiguous extent for elems_per_acc=2 D — its own sym.
     pd = cute.sym_int() if d_elems_per_acc == 2 else None
     if varlen_m:
         # m is total_m in this case: the flattened M dimension of D
         m = cute.sym_int()
         a_m = cute.sym_int() if gather_A else m
-        mA = fake_batched(a_dtype, a_m, a_k_sym, None, a_leading, div_a)
+        mA = fake_a(a_m, a_k_sym, None, a_leading, div_a)
         if b_kn:
-            mB = fake_batched(b_dtype, b_k_sym, n, l, 1 - b_leading, div_b)
+            mB = fake_b(b_k_sym, n, l, 1 - b_leading, div_b)
         else:
-            mB = fake_batched(b_dtype, n, b_k_sym, l, b_leading, div_b)
+            mB = fake_b(n, b_k_sym, l, b_leading, div_b)
         dc_n = pd if d_elems_per_acc == 2 else n  # n-major only under varlen
         mD = fake_batched(d_dtype, m, dc_n, None, d_leading, div_d)
     elif varlen_k:
@@ -587,16 +595,16 @@ def make_fake_gemm_tensors(
             # Swap-at-trace (dims are KERNEL m/n; m = caller n). Slot-A is
             # caller's (total_k, m_k) B crossing natively -> a_transposed;
             # slot-B is caller's (n_k, total_k) A; D crosses (l, n_k, m_k) -> cd_transposed.
-            mA = fake_batched(a_dtype, k, m, None, 1 - a_leading, div_a)
-            mB = fake_batched(b_dtype, n, k, None, b_leading, div_b)
+            mA = fake_a(k, m, None, 1 - a_leading, div_a)
+            mB = fake_b(n, k, None, b_leading, div_b)
             mD = fake_batched(d_dtype, n, m, l, 1 - d_leading, div_d)
             return mA, mB, mD, m, n, k, l
         a_k = cute.sym_int() if gather_A else k
-        mA = fake_batched(a_dtype, m, a_k, None, a_leading, div_a)
+        mA = fake_a(m, a_k, None, a_leading, div_a)
         if b_kn:
-            mB = fake_batched(b_dtype, k, n, None, 1 - b_leading, div_b)
+            mB = fake_b(k, n, None, 1 - b_leading, div_b)
         else:
-            mB = fake_batched(b_dtype, n, k, None, b_leading, div_b)
+            mB = fake_b(n, k, None, b_leading, div_b)
         dc_x, dc_y = ((m, pd) if d_major == "n" else (pd, n)) if d_elems_per_acc == 2 else (m, n)
         mD = fake_batched(d_dtype, dc_x, dc_y, l, d_leading, div_d)
     else:
@@ -607,17 +615,17 @@ def make_fake_gemm_tensors(
             # (m, k, l); slot-B is the caller's (m, k) A, already kernel-
             # ordered (n_k, k); D crosses caller-oriented (n_k, m_k) ->
             # cd_transposed.
-            mA = fake_batched(a_dtype, a_k_sym, m, bl, 1 - a_leading, div_a)
-            mB = fake_batched(b_dtype, n, b_k_sym, bl, b_leading, div_b)
+            mA = fake_a(a_k_sym, m, bl, 1 - a_leading, div_a)
+            mB = fake_b(n, b_k_sym, bl, b_leading, div_b)
             mD = fake_batched(d_dtype, n, m, bl, 1 - d_leading, div_d)
             return mA, mB, mD, m, n, k, l
-        mA = fake_batched(a_dtype, m, a_k_sym, bl, a_leading, div_a)
+        mA = fake_a(m, a_k_sym, bl, a_leading, div_a)
         if b_kn:
             # (k, n) orientation: b_major is still the logical (n, k) label, so
             # "k"-major means dim 0 of (k, n) is contiguous.
-            mB = fake_batched(b_dtype, b_k_sym, n, bl, 1 - b_leading, div_b)
+            mB = fake_b(b_k_sym, n, bl, 1 - b_leading, div_b)
         else:
-            mB = fake_batched(b_dtype, n, b_k_sym, bl, b_leading, div_b)
+            mB = fake_b(n, b_k_sym, bl, b_leading, div_b)
         dc_x, dc_y = ((m, pd) if d_major == "n" else (pd, n)) if d_elems_per_acc == 2 else (m, n)
         mD = fake_batched(d_dtype, dc_x, dc_y, bl, d_leading, div_d)
     return mA, mB, mD, m, n, k, l

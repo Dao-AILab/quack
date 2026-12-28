@@ -98,15 +98,15 @@ def test_w4_wrapper_matches_public_mod(fmtname):
 
 
 def test_w4a8_empty_contraction():
+    """The packed layout has a compile-time K, so K=0 raises rather than leaving out unwritten."""
     from quack.gemm_w4 import gemm_w4a8
 
     m, n = 512, 128
     a = torch.empty(m, 0, device="cuda", dtype=torch.bfloat16)
     blob = torch.empty(2, 0, 128, 32, device=a.device, dtype=torch.uint8)
     weight = PackedWeight(blob, format="int4smf", n_out=n)
-    d = a.new_full((m, n), float("nan"))
-    gemm_w4a8(a, weight, chan_scale=torch.ones(n, device=a.device), out=d)
-    torch.testing.assert_close(d.float(), a.float() @ a.new_empty(0, n).float(), rtol=0, atol=0)
+    with pytest.raises(ValueError, match="K > 0"):
+        gemm_w4a8(a, weight, chan_scale=torch.ones(n, device=a.device), out=a.new_empty(m, n))
 
 
 def test_w4_live_pointer_alignment():

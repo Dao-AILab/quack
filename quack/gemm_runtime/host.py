@@ -370,6 +370,7 @@ def _compile_gemm_epi(
             d_elems_per_acc=d_elems_per_acc,
             a_mma_dtype=a_mma_dtype,
             b_mma_dtype=b_mma_dtype,
+            k_zero=("_k_zero", True) in post_init_attrs,
         )
         if split_k > 1 and split_k_mode == SplitKMode.SEPARATE:
             # D is the f32 partials workspace; its batch extent is l * split_k,
@@ -782,18 +783,14 @@ def build_gemm_epi_plan(
     d_dtype = torch2cute_dtype_map[D.dtype] if D is not None else None
 
     split_k_mode = SplitKMode.SERIAL if split_k == 1 else SplitKMode(split_k_mode)
-    if device_capacity[0] in (9, 10, 11) and not varlen_k:
-        # Dense K=0 accumulator-zeroing specialization (SM90/SM100/SM110): a
-        # 0-iteration MMA loop never runs the first zero-init MMA, leaving SM90
-        # acc regs / SM100 TMEM stale. Keyed through post_init_attrs so K>0
-        # cubins carry no runtime zero-fill branch. (SM120 always zeroes acc;
-        # PDL ordering for K=0 is handled directly in-kernel via len_k == 0.)
-        # Logical contraction dim: transform_dims[1] for layout-owning A
-        # transforms, otherwise the A-slot contraction axis (last, or
-        # second-last under swap_ab where the A slot holds caller B (k, n)).
-        k_dim = transform_dims[1] if owned_fmt is not None else A.shape[-2 if swap_ab else -1]
-        if k_dim == 0:
-            post_init_attrs = (*post_init_attrs, ("_k_zero", True))
+    # B crosses as (k, n) under b_kn, and with K last otherwise (swap_ab puts caller A there).
+    if device_capacity[0] >= 9 and B.shape[-2 if b_kn else -1] == 0:
+        # K=0 gets its own build: it zeroes the accumulator, and takes the strides PyTorch
+        # gives empty tensors. PDL ordering is handled in-kernel via len_k == 0.
+        post_init_attrs = (*post_init_attrs, ("_k_zero", True))
+        if varlen_k:
+            # Strides of (1, 1) don't say which dim is contiguous; varlen_k needs this one.
+            a_major, b_major = "m", "n"
     ops = _ops_by_name(GemmCls)
     if varlen_m and epi_values:
         for name, op in ops.items():

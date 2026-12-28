@@ -1603,7 +1603,7 @@ def test_gemm_empty(zero_dim):
         K = 0
     A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
     B = torch.randn(K, N, device="cuda", dtype=torch.bfloat16)
-    out = gemm(A, B)
+    out = gemm(A, B, tuned=False)
     assert out.shape == (M, N)
     if K == 0:
         # 0 @ K x K @ N is mathematically an M x N matrix of zeros (empty sum).
@@ -1622,7 +1622,7 @@ def test_gemm_add_empty(zero_dim):
     A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
     B = torch.randn(K, N, device="cuda", dtype=torch.bfloat16)
     C = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
-    out = gemm_add(A, B, C)
+    out = gemm_add(A, B, C, tuned=False)
     assert out.shape == (M, N)
     if K == 0:
         # D = A@B + C reduces to D = C when K = 0.
@@ -1641,7 +1641,7 @@ def test_linear_func_empty(zero_dim, with_backward):
         K = 0
     x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16, requires_grad=with_backward)
     w = torch.randn(N, K, device="cuda", dtype=torch.bfloat16, requires_grad=with_backward)
-    out = linear_func(x, w)
+    out = linear_func(x, w, tuned=False)
     assert out.shape == (M, N)
     if K == 0:
         assert torch.all(out == 0)
@@ -1665,7 +1665,7 @@ def test_gemm_act_empty(zero_dim, activation):
     # Gated: output preact has 2*N cols (gate || up); postact has N cols.
     B_n = N * 2 if is_gated else N
     B = torch.randn(K, B_n, device="cuda", dtype=torch.bfloat16)
-    preact, postact = gemm_act(A, B, activation=activation)
+    preact, postact = gemm_act(A, B, activation=activation, tuned=False)
     assert preact.shape == (M, B_n)
     assert postact.shape == (M, N)
 
@@ -1685,7 +1685,7 @@ def test_gemm_dact_empty(zero_dim, activation):
     B = torch.randn(K, N, device="cuda", dtype=torch.bfloat16)
     preact_n = N * 2 if is_dgated else N
     PreAct = torch.randn(M, preact_n, device="cuda", dtype=torch.bfloat16)
-    out = gemm_dact(A, B, PreAct, activation=activation)
+    out = gemm_dact(A, B, PreAct, activation=activation, tuned=False)
     dx, postact = out[0], out[1]
     assert dx.shape == (M, preact_n)
     assert postact.shape == (M, N)
@@ -1704,7 +1704,7 @@ def test_gemm_add_inplace_empty(zero_dim):
     B = torch.randn(K, N, device="cuda", dtype=torch.bfloat16)
     out = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
     out_orig = out.clone()
-    gemm_add_inplace(A, B, out)
+    gemm_add_inplace(A, B, out, tuned=False)
     assert out.shape == (M, N)
     if K == 0:
         # K=0: A@B is zero matrix; out = 1.0 * 0 + 1.0 * out = out (unchanged).
@@ -1723,7 +1723,7 @@ def test_gemm_rms_empty(zero_dim):
     A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
     B = torch.randn(K, N, device="cuda", dtype=torch.bfloat16)
     norm_weight = torch.randn(N, device="cuda", dtype=torch.bfloat16)
-    out, rstd = gemm_rms(A, B, norm_weight=norm_weight)
+    out, rstd = gemm_rms(A, B, norm_weight=norm_weight, tuned=False)
     assert out.shape == (M, N)
     assert rstd.shape == (M,)
 
@@ -1743,7 +1743,7 @@ def test_gemm_norm_act_empty(zero_dim, activation):
     B_n = N * 2 if is_gated else N
     B = torch.randn(K, B_n, device="cuda", dtype=torch.bfloat16)
     rstd = torch.randn(M, device="cuda", dtype=torch.float32)
-    _preact, postact = gemm_norm_act(A, B, rstd=rstd, activation=activation)
+    _preact, postact = gemm_norm_act(A, B, rstd=rstd, activation=activation, tuned=False)
     assert postact.shape == (M, N)
 
 
@@ -1759,7 +1759,7 @@ def test_linear_act_func_empty(zero_dim, with_backward):
         K = 0
     x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16, requires_grad=with_backward)
     w = torch.randn(N, K, device="cuda", dtype=torch.bfloat16, requires_grad=with_backward)
-    preact, postact = linear_act_func(x, w, activation="relu")
+    preact, postact = linear_act_func(x, w, activation="relu", tuned=False)
     assert preact.shape == (M, N)
     assert postact.shape == (M, N)
     if with_backward and postact.numel() > 0:
@@ -1780,7 +1780,7 @@ def test_linear_gated_func_empty(zero_dim, with_backward):
     x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16, requires_grad=with_backward)
     # gated: weight has 2*N rows for (gate || up); postact has N cols.
     w = torch.randn(N * 2, K, device="cuda", dtype=torch.bfloat16, requires_grad=with_backward)
-    preact, postact = linear_gated_func(x, w, activation="swiglu")
+    preact, postact = linear_gated_func(x, w, activation="swiglu", tuned=False)
     assert preact.shape == (M, N * 2)
     assert postact.shape == (M, N)
     if with_backward and postact.numel() > 0:

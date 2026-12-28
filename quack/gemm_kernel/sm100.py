@@ -212,13 +212,6 @@ class GemmSm100(GemmTmaBase):
         self._clc_throttle_barrier_override = _UNSET
         # Tests can request a plain launch of the mixed kernel at the fallback shape.
         self._force_fallback_branch = False
-        # Host-specialized dense K=0 (build_gemm_epi_plan sets this via
-        # post_init_attrs when the contraction dim is statically 0): the
-        # epilogue zeroes the accumulator instead of loading stale TMEM.
-        # A runtime k_len==0 branch there costs ~0.5% on small dense GEMMs
-        # (branch + fill materialization in every epi subtile), so dense
-        # K>0 cubins stay identical to the pre-fix ones.
-        self._k_zero = False
         self.epi_m_major = True
         self.gather_A = gather_A
         self.concat_layout = concat_layout or ()
@@ -1933,10 +1926,12 @@ class GemmSm100(GemmTmaBase):
 
                 tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
                 k_len = varlen_manager.len_k(batch_idx)
-                # Zero K (host-specialized dense K=0, or an empty varlen_k
-                # group): the MMA loop runs no iterations and never writes
-                # TMEM, so the epilogue must not load the accumulator (stale
-                # TMEM from a previous kernel/tile).
+                # Zero K (the _k_zero build, or an empty varlen_k group): the
+                # MMA loop runs no iterations and never writes TMEM, so the
+                # epilogue must not load the accumulator (stale TMEM from a
+                # previous kernel/tile). A runtime k_len == 0 branch costs
+                # ~0.5% on small dense GEMMs (branch + fill materialization in
+                # every epi subtile), hence the separate build for dense K=0.
                 clear_acc = True if const_expr(self._k_zero) else (varlen_k and k_len == 0)
                 if const_expr(self.split_k > 1):
                     # An empty split (split_k > total k-tiles) still runs the epilogue with a

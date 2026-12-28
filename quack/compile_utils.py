@@ -69,7 +69,9 @@ def common_vecsize(
     return g
 
 
-def make_fake_tensor(dtype, shape, divisibility=1, leading_dim=-1) -> Optional[cute.Tensor]:
+def make_fake_tensor(
+    dtype, shape, divisibility=1, leading_dim=-1, stride_div=None
+) -> Optional[cute.Tensor]:
     """Build a fake CuTe tensor with dynamic (sym) strides for tensor-free compilation.
 
     ``leading_dim`` selects the dim whose stride is statically 1 (matching
@@ -83,14 +85,15 @@ def make_fake_tensor(dtype, shape, divisibility=1, leading_dim=-1) -> Optional[c
     ``divisibility`` elements guarantee. Callers pick ``divisibility`` for wide
     dtypes' vectorization, so bool tensors flowing through generic paths only
     get the always-safe 1-byte claim; floor (not ceil) keeps non-divisible
-    sub-byte cases from over-claiming.
+    sub-byte cases from over-claiming. ``stride_div`` relaxes the strides alone.
     """
     if dtype is None:
         return None
     if leading_dim is not None and leading_dim < 0:
         leading_dim = len(shape) + leading_dim
+    stride_div = divisibility if stride_div is None else stride_div
     stride = tuple(
-        cute.sym_int64(divisibility=divisibility) if i != leading_dim else 1
+        cute.sym_int64(divisibility=stride_div) if i != leading_dim else 1
         for i in range(len(shape))
     )
     assumed_align = max(divisibility * dtype.width // 8, 1)
@@ -179,7 +182,7 @@ def div_for_dtype(dtype):
     return 128 // dtype.width
 
 
-def fake_batched(dtype, x, y, l, leading_dim, divisibility):  # noqa: E741
+def fake_batched(dtype, x, y, l, leading_dim, divisibility, stride_div=None):  # noqa: E741
     """Batch-first (l, x, y) fake tensor; ``leading_dim`` indexes into (x, y).
 
     Batched tensors cross the FFI boundary in the caller's natural torch order
@@ -188,10 +191,8 @@ def fake_batched(dtype, x, y, l, leading_dim, divisibility):  # noqa: E741
     ``+ 1``. Pass ``l=None`` for a varlen-flattened 2D (x, y) tensor.
     """
     if l is None:
-        return make_fake_tensor(dtype, (x, y), leading_dim=leading_dim, divisibility=divisibility)
-    return make_fake_tensor(
-        dtype, (l, x, y), leading_dim=leading_dim + 1, divisibility=divisibility
-    )
+        return make_fake_tensor(dtype, (x, y), divisibility, leading_dim, stride_div)
+    return make_fake_tensor(dtype, (l, x, y), divisibility, leading_dim + 1, stride_div)
 
 
 def make_fake_stream():

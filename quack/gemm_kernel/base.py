@@ -80,6 +80,11 @@ class GemmBase:
     #   and applies the full epilogue math.
     split_k = 1
     split_k_mode = SplitKMode.SERIAL
+    # The contraction is empty (K=0, or total_k=0 with varlen_k). build_gemm_epi_plan sets this
+    # through post_init_attrs, so K>0 kernels carry no branch for it. The MMA loop never runs:
+    # the epilogue must see a zeroed accumulator, and the TMA descriptors of A/B, which have a
+    # zero extent and maybe unaligned strides, are never used.
+    _k_zero = False
     # mB arrives (l, k, n) and is transposed to (n, k, l) at trace time when set
     # (see rotate_batch_last); compile_gemm_kernel sets these per compiled
     # variant. All three are trace-time relabels replacing per-call host

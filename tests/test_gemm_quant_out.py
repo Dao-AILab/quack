@@ -1223,7 +1223,8 @@ def test_quant_out_empty_k_ragged(qdim):
     bias = torch.tensor([1.0, 0.0, 64.0], device="cuda")[:, None].expand(-1, 128).contiguous()
     a = torch.empty(159, 0, dtype=torch.bfloat16, device="cuda")
     b = torch.empty(3, 0, 128, dtype=a.dtype, device="cuda")
-    res = gemm(a, b, cu_seqlens_m=cu, bias=bias, out_dtype=QuantizedOut("mxfp8", dim=qdim))
+    spec = QuantizedOut("mxfp8", dim=qdim)
+    res = gemm(a, b, cu_seqlens_m=cu, bias=bias, out_dtype=spec, tuned=False)
     for i, lo, hi in [(0, 0, 33), (2, 33, 159)]:
         ref = bias[i].expand(hi - lo, -1)
         if qdim == -1:

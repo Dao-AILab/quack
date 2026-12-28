@@ -15,6 +15,8 @@
 """
 
 import math
+from functools import partial
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -222,22 +224,13 @@ def test_operand_containers_gemm_and_epimod(fmt_name, use_compile):
         with pytest.raises(ValueError, match="2D"):
             gemm_w4a16(act[:0].unsqueeze(0), pw)
         if fmt_name == "qtip2s":
-            # K=0 must accept both residual widths too.
             pw0 = PackedWeight.from_quantized(q[:, :0], format=fmt_name)
             with pytest.raises(ValueError, match="K mismatch"):
                 gemm(act, pw0)
             with pytest.raises(ValueError, match="n_out"):
                 gemm(act[:0], pw._replace(n_out=padded_n + 1))
-            with pytest.raises(ValueError, match="logical or padded"):
-                gemm(act[:, :0], pw0, c=d[:, : N + 1])
-            with pytest.raises(ValueError, match="logical or padded"):
-                gemm(act[:, :0], pw0, bias=bias[:-1])
-            expected = (bias - 0.75 * c.float()).to(act.dtype)
-            padded_c = F.pad(c, (0, padded_n - N))
-            got = gemm(act[:, :0], pw0, c=padded_c, beta=-0.75, bias=bias)
-            torch.testing.assert_close(got, expected, rtol=0, atol=0)
-            gemm(act[:, :0], pw0, c=c, out=d, beta=-0.75, bias=bias)
-            torch.testing.assert_close(d[:, :N], expected, rtol=0, atol=0)
+            with pytest.raises(ValueError, match="K > 0"):
+                gemm(act[:, :0], pw0, bias=bias)
         inputs = dict(out={"D": d}, alpha=0.5, bias=F.pad(bias, (0, padded_n - N)))
         plan = linear.plan(act, pw, **inputs)
         plan.run(act, pw, **inputs)
@@ -1990,9 +1983,9 @@ def test_output_extent_before_empty_return():
         gemm_act(a[:, :0], b[:0], store_preact=False, split_k=2)
     with pytest.raises(ValueError, match="split_k"):
         gemm_rms(a[:, :0], b[:0], split_k=0)
-    y = gemm(a[:, :0], b[:0], c=c, rounding_mode=RoundingMode.RS)
+    y = gemm(a[:, :0], b[:0], c=c, rounding_mode=RoundingMode.RS, tuned=False)
     torch.testing.assert_close(y, c, atol=0, rtol=0)  # representable, so nothing to round
-    pre, post = gemm_act(a[:, :0], b[:0], C=c, activation="relu")
+    pre, post = gemm_act(a[:, :0], b[:0], C=c, activation="relu", tuned=False)
     torch.testing.assert_close(pre, c)
     torch.testing.assert_close(post, c.relu())
 
@@ -2387,14 +2380,20 @@ def test_config_valid_and_unified_gemm_mods():
     expected_k0 = (C_k0.float() + bias_k0).to(torch.bfloat16)
     A_k0 = torch.empty(32, 0, device="cuda", dtype=torch.bfloat16)
     B_k0 = torch.empty(0, 64, device="cuda", dtype=torch.bfloat16)
-    out_k0 = gemm_add(A_k0, B_k0, C_k0, out=C_k0, bias=bias_k0)
+    # K=0 is autotuned like any other call. The calls after this one skip that to save compiles.
+    torch.testing.assert_close(
+        gemm_add(A_k0, B_k0, C_k0, bias=bias_k0), expected_k0, atol=0, rtol=0
+    )
+    # In place, the store adds in bf16, so the bias is rounded first, as for K>0.
+    expected_k0 = C_k0 + bias_k0.to(torch.bfloat16)
+    out_k0 = gemm_add(A_k0, B_k0, C_k0, out=C_k0, bias=bias_k0, tuned=False)
     assert out_k0 is C_k0
     torch.testing.assert_close(out_k0, expected_k0, atol=0, rtol=0)
 
     cu_k0 = torch.tensor([0, 0, 10, 32], device="cuda", dtype=torch.int32)
     B_var_k0 = torch.empty(3, 0, 64, device="cuda", dtype=torch.bfloat16)
     bias_var_k0 = torch.randn(3, 64, device="cuda", dtype=torch.bfloat16)
-    out_var_k0 = gemm(A_k0, B_var_k0, bias=bias_var_k0, cu_seqlens_m=cu_k0)
+    out_var_k0 = gemm(A_k0, B_var_k0, bias=bias_var_k0, cu_seqlens_m=cu_k0, tuned=False)
     torch.testing.assert_close(
         out_var_k0,
         gemm_ref(A_k0, B_var_k0, bias=bias_var_k0, cu_seqlens_m=cu_k0),
@@ -2403,22 +2402,25 @@ def test_config_valid_and_unified_gemm_mods():
     )
     C_fp32_var = torch.randn(32, 64, device="cuda", dtype=torch.float32)
     C_fp32_orig = C_fp32_var.clone()
-    A_fp32_k0 = torch.empty(32, 0, device="cuda", dtype=torch.float32)
-    B_fp32_var_k0 = torch.empty(3, 0, 64, device="cuda", dtype=torch.float32)
     bias_fp32_var = torch.randn(3, 64, device="cuda", dtype=torch.float32)
     out_fp32_var = torch.compile(
-        lambda a, b, c, bs, cu: gemm_add(a, b, c, bias=bs, cu_seqlens_m=cu), fullgraph=True
-    )(A_fp32_k0, B_fp32_var_k0, C_fp32_var, bias_fp32_var, cu_k0)
+        lambda a, b, c, bs, cu: gemm_add(
+            a, b, c, bias=bs, cu_seqlens_m=cu, out_dtype=torch.float32, tuned=False
+        ),
+        fullgraph=True,
+    )(A_k0, B_var_k0, C_fp32_var, bias_fp32_var, cu_k0)
     torch.testing.assert_close(C_fp32_var, C_fp32_orig, atol=0, rtol=0)
     torch.testing.assert_close(
         out_fp32_var,
-        gemm_add_ref(A_fp32_k0, B_fp32_var_k0, C_fp32_var, bias=bias_fp32_var, cu_seqlens_m=cu_k0),
+        gemm_add_ref(
+            A_k0.float(), B_var_k0.float(), C_fp32_var, bias=bias_fp32_var, cu_seqlens_m=cu_k0
+        ),
         atol=0,
         rtol=0,
     )
 
     bias_cat = torch.arange(64, device="cuda", dtype=torch.bfloat16)
-    out_cat_k0 = gemm(A_k0, B_k0, bias=bias_cat, concat_layout=("bias",))
+    out_cat_k0 = gemm(A_k0, B_k0, bias=bias_cat, concat_layout=("bias",), tuned=False)
     torch.testing.assert_close(
         out_cat_k0,
         gemm_ref(A_k0, B_k0, bias=bias_cat, concat_layout=("bias",)),
@@ -2426,7 +2428,9 @@ def test_config_valid_and_unified_gemm_mods():
         rtol=0,
     )
     C_cat_k0 = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
-    out_add_cat_k0 = gemm_add(A_k0, B_k0, C_cat_k0, bias=bias_cat, concat_layout=("bias", "out"))
+    out_add_cat_k0 = gemm_add(
+        A_k0, B_k0, C_cat_k0, bias=bias_cat, concat_layout=("bias", "out"), tuned=False
+    )
     torch.testing.assert_close(
         out_add_cat_k0,
         gemm_add_ref(A_k0, B_k0, C_cat_k0, bias=bias_cat, concat_layout=("bias", "out")),
@@ -2436,7 +2440,9 @@ def test_config_valid_and_unified_gemm_mods():
     # K=0 mixed-precision fp32 accumulation (256.0 + -255.5 -> 0.5) & fullgraph compile
     C_mp = torch.full((8, 16), 256.0, device="cuda", dtype=torch.bfloat16)
     bias_mp = torch.full((16,), -255.5, device="cuda", dtype=torch.float32)
-    out_mp = torch.compile(lambda a, b, c, bs: gemm_add(a, b, c, bias=bs), fullgraph=True)(
+    out_mp = torch.compile(
+        lambda a, b, c, bs: gemm_add(a, b, c, bias=bs, tuned=False), fullgraph=True
+    )(
         torch.empty(8, 0, device="cuda", dtype=torch.bfloat16),
         torch.empty(0, 16, device="cuda", dtype=torch.bfloat16),
         C_mp,
@@ -2630,18 +2636,13 @@ def test_fused_wrappers_k0_semantics():
 @pytest.mark.parametrize(
     "fn", ["gemm", "gemm_act", "gemm_dact", "gemm_rms", "gemm_norm_act", "gemm_symmetric"]
 )
-def test_k0_is_a_zero_product(fn, ragged, monkeypatch):
-    """K=0 stores bitwise what a K>0 product of zeros does, NaN included, and never tunes."""
+def test_k0_is_a_zero_product(fn, ragged):
+    """K=0 stores bitwise what a K>0 product of zeros does, NaN included."""
     import quack.gemm_interface as gi
-    from quack.gemm_runtime import autotune
 
     if fn == "gemm_symmetric" and ragged:
         pytest.skip("gemm_symmetric has no varlen_m")
 
-    def no_tuning(*args, **kwargs):
-        raise AssertionError("K=0 must not tune")
-
-    monkeypatch.setattr(autotune, "tuned_mod_gemm", no_tuning)
     torch.manual_seed(3)
     m, n = 300, 256
     if fn == "gemm_symmetric":
@@ -2666,19 +2667,125 @@ def test_k0_is_a_zero_product(fn, ragged, monkeypatch):
     else:
         kw.update(C=x + x.T, beta=0.5)
 
-    def run(k, **tuned):
+    if fn != "gemm_symmetric":
+        kw["tuned"] = False
+
+    def run(k):
         a = x.new_zeros(m, k)
         b = a.mT if fn == "gemm_symmetric" else x.new_zeros(*((5,) if ragged else ()), k, n)
-        res = getattr(gi, fn)(a, b, **kw, **tuned)
+        res = getattr(gi, fn)(a, b, **kw)
         return res if isinstance(res, tuple) else (res,)
 
     got = run(0)
-    want = run(64, **({} if fn == "gemm_symmetric" else {"tuned": False}))
+    want = run(64)
     for g, w in zip(got, want, strict=True):
         as_int = {2: torch.int16, 4: torch.int32}[g.element_size()]
         assert torch.equal(g.view(as_int), w.view(as_int))
     if fn == "gemm_dact":
         assert got[0].isnan().sum() == 2  # 0 * act'(x) at the two non-finite inputs
+
+
+@pytest.mark.parametrize("b_transposed", [False, True])
+@pytest.mark.parametrize("swap_ab", [False, True])
+@pytest.mark.parametrize("varlen", [None, "m", "k"])
+def test_k0_plan_replay_plain_empty(varlen, swap_ab, b_transposed):
+    """plan() and run() take K=0 operands with the strides PyTorch gives them: (1, 1) for (m, 0)."""
+    if varlen == "m" and swap_ab:
+        pytest.skip("varlen_m does not support swap_ab")
+    cfg = GemmConfig(
+        tile_m=128, tile_n=128, cluster_m=1, pingpong=False, persistent=True, swap_ab=swap_ab
+    )
+    torch.manual_seed(7)
+    m, n, num_seqs = 300, 264, 3
+    kw, lead_b, lead_d = {}, (), ()
+    if varlen == "m":
+        kw["cu_seqlens_m"] = torch.tensor([0, 33, 33, m], device="cuda", dtype=torch.int32)
+        lead_b = (num_seqs,)
+    elif varlen == "k":
+        kw["cu_seqlens_k"] = torch.zeros(num_seqs + 1, device="cuda", dtype=torch.int32)
+        lead_d = (num_seqs,)
+    empty = partial(torch.empty, device="cuda", dtype=torch.bfloat16)
+    a = empty(m, 0)
+    b = empty(*lead_b, n, 0).mT if b_transposed else empty(*lead_b, 0, n)
+    assert a.stride() == (1, 1)
+    c = torch.randn(*lead_d, m, n, device="cuda", dtype=torch.bfloat16)
+    d = torch.full_like(c, float("nan"))
+    # Leave a nonzero accumulator behind for a kernel that forgets to clear its own.
+    ones = torch.ones(m, 64, device="cuda", dtype=torch.bfloat16)
+    linear(ones, ones[:n].mT, config=cfg)
+    plan = linear.plan(a, b, out={"D": d}, c=c, config=cfg, **kw)
+    plan.run(a, b, out={"D": d}, c=c, **kw)
+    torch.testing.assert_close(d, c, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("fn", ["gemm", "gemm_act", "gemm_dact", "gemm_rms", "gemm_norm_act"])
+def test_k0_pinned_tma_gather(fn):
+    """A config pinned for gather_A runs at K=0 too: A_idx still reaches the kernel."""
+    import quack.gemm_interface as gi
+
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap not in (10, 11):
+        pytest.skip("TMA gather requires SM100/SM110")
+    cfg = GemmConfig(
+        tile_m=128,
+        tile_n=128,
+        cluster_m=2,
+        cluster_n=1,
+        pingpong=False,
+        use_tma_gather=True,
+        device_capacity=10,
+    )
+    torch.manual_seed(5)
+    m, n, pool = 300, 256, 64
+    cu = torch.tensor([0, 33, 33, m], device="cuda", dtype=torch.int32)
+    idx = torch.randint(0, pool, (m,), device="cuda", dtype=torch.int32)
+    x = torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
+    kw = {
+        "gemm": dict(c=x),
+        "gemm_act": dict(C=x, activation="silu"),
+        "gemm_dact": dict(PreAct=x, activation="silu"),
+        "gemm_rms": dict(C=x),
+        "gemm_norm_act": dict(C=x, activation="silu"),
+    }[fn]
+
+    def run(k):
+        a, b = x.new_zeros(pool, k), x.new_zeros(3, k, n)
+        res = getattr(gi, fn)(a, b, cu_seqlens_m=cu, A_idx=idx, config=cfg, **kw)
+        return [t for t in (res if isinstance(res, tuple) else (res,)) if t is not None]
+
+    for got, want in zip(run(0), run(256), strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("symmetric", [False, True])
+def test_k0_pinned_blockscaled_tile_k(symmetric):
+    """tile_k=512 fits in shared memory for mxfp8 but not for bf16, so K=0 must keep the dtype."""
+    from quack.blockscaled.operand import BlockScaledOperand
+    from quack.gemm_interface import gemm_symmetric
+
+    cap = get_device_capacity(torch.device("cuda"))[0]
+    if cap not in (10, 11):
+        pytest.skip("Blockscaled 2-CTA config requires SM100/SM110")
+    cfg = GemmConfig(
+        tile_m=256, tile_n=256, tile_k=512, cluster_m=2, pingpong=False, device_capacity=10
+    )
+    torch.manual_seed(6)
+    m = 512
+    c = torch.randn(m, m, device="cuda", dtype=torch.bfloat16)
+    c = c + c.T
+
+    def run(k):
+        q = torch.zeros(m, k, device="cuda", dtype=torch.float8_e4m3fn)
+        sf = torch.zeros(m // 128, k // 128, 32, 4, 4, device="cuda", dtype=torch.uint8)
+        sf = sf.view(torch.float8_e8m0fnu)
+        a = BlockScaledOperand.from_parts(q, sf, "mxfp8")
+        b = BlockScaledOperand.from_parts(q.mT, sf, "mxfp8", quant_dim=-2)
+        if symmetric:
+            return gemm_symmetric(a, b, C=c, config=cfg)
+        return gemm(a, b, c=c, config=cfg)
+
+    for k in (512, 0):
+        torch.testing.assert_close(run(k), c, rtol=0, atol=0)
 
 
 def test_config_valid_and_library_registry():
@@ -2956,17 +3063,25 @@ def test_fp4_splitk_k0_and_compile_edge_cases():
             out_dtype=torch.float4_e2m1fn_x2,
             postact_dtype=torch.float4_e2m1fn_x2,
             store_preact=True,
+            tuned=False,
         )
         assert pre_fp4.shape == (4, 16) and post_fp4.shape == (4, 16)
         torch.testing.assert_close(dequant_operand(pre_fp4), C_fp4_src, atol=0, rtol=0)
         torch.testing.assert_close(dequant_operand(post_fp4), C_fp4_src, atol=0, rtol=0)
 
-        out_rms_fp4, _ = gemm_rms(A_k0_s, B_k0_s, C=C_fp4_src, out_dtype=torch.float4_e2m1fn_x2)
+        out_rms_fp4, _ = gemm_rms(
+            A_k0_s, B_k0_s, C=C_fp4_src, out_dtype=torch.float4_e2m1fn_x2, tuned=False
+        )
         assert out_rms_fp4.shape == (4, 16)
         torch.testing.assert_close(dequant_operand(out_rms_fp4), C_fp4_src, atol=0, rtol=0)
 
         _, post_na_fp4 = gemm_norm_act(
-            A_k0_s, B_k0_s, C=C_fp4_src, activation=None, postact_dtype=torch.float4_e2m1fn_x2
+            A_k0_s,
+            B_k0_s,
+            C=C_fp4_src,
+            activation=None,
+            postact_dtype=torch.float4_e2m1fn_x2,
+            tuned=False,
         )
         assert post_na_fp4.shape == (4, 16)
         torch.testing.assert_close(dequant_operand(post_na_fp4), C_fp4_src, atol=0, rtol=0)

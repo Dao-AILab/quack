@@ -69,10 +69,12 @@ along M, use `linear(..., col_bias=...)`.
   non-additively, so the runtime cannot infer this optimization from aliasing alone.
   Other overlapping views are unsupported.
 - **Empty dimensions:** `gemm` checks the supplied output shape even when the result is empty.
-  For a nonempty result with K=0, every wrapper launches its kernel on empty dense operands: the
-  epilogue runs on a zero product, exactly as it would after a K>0 contraction of zeros. So K=0
-  takes the same outputs, layouts and rounding modes as K>0, and not every epilogue maps zero to
-  zero. These calls use the default config; they are never tuned.
+  A nonempty result with K=0 is an ordinary call: the kernel skips the MMA and runs the epilogue
+  on a zero product. It has the same options and restrictions as K>0, and not every epilogue maps
+  zero to zero. The exception is `PackedWeight`, whose layout has a compile-time K: it needs K>0.
+  K=0 (or `total_k=0`) compiles separately (`_k_zero`): that build clears the accumulator and
+  accepts any strides for A and B, because PyTorch gives an (M, 0) tensor strides of (1, 1). Their
+  TMA descriptors are never used.
 - **Return type:** `gemm` returns a tensor or a `BlockScaledOperand` for quantized output.
   Decorated calls name their results so requesting an optional output doesn't change
   the meaning of any other result. Pass `store_d=False` to avoid writing D when only
