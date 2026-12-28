@@ -81,7 +81,7 @@ def setup_epi_tensor(gemm, tensor, epi_tile=None, op_type="store", stage=None):
         gemm: The GEMM object (provides arch, epi_stage, and epilogue layout helpers).
         tensor: The global memory tensor to set up for the epilogue.
         epi_tile: Epilogue tile shape. Defaults to gemm.epi_tile.
-        op_type: "store" or "load".
+        op_type: "store", "load" or "add" (D += the stored value).
 
     Returns:
         (tma_atom, tma_tensor, smem_layout_staged, epi_tile).
@@ -1051,6 +1051,9 @@ class TileStore(_TileOpBase):
         convert_dtype: when True (default), the epilogue converts the fragment
             from ``acc_dtype`` to the output tensor's dtype; when False, the fn
             returns values already in the output tensor's dtype.
+        part_of_d: when True, this store writes elements of D that D's own
+            store doesn't, so under ``add_to_output`` it adds too. Other outputs
+            are always overwritten.
     """
 
     is_mutated = True
@@ -1068,6 +1071,7 @@ class TileStore(_TileOpBase):
         quant=None,
         optional=False,
         convert_dtype: bool = True,
+        part_of_d: bool = False,
     ):
         super().__init__(name)
         elems_per_acc = _normalize_elems_per_acc(elems_per_acc, (0.5, 1, 2))
@@ -1088,6 +1092,7 @@ class TileStore(_TileOpBase):
         self.quant = quant
         self.optional = bool(optional)
         self.convert_dtype = bool(convert_dtype)
+        self.part_of_d = bool(part_of_d)
 
     def storage_n(self, n, dtype):
         """Stored columns along N (for N-major tiles), before FP4 byte packing."""
@@ -1141,6 +1146,7 @@ class TileStore(_TileOpBase):
             _callable_config_key(self.store_cols_fn),
             self.quant.cache_key() if self.quant is not None else None,
             self.convert_dtype,
+            self.part_of_d,
         )
         return (*base, True) if self.optional else base
 
@@ -1168,7 +1174,10 @@ class TileStore(_TileOpBase):
         setattr(gemm, self._dtype_gemm_attr(), tensor.element_type)
         epi_tile = self.epi_tile_fn(gemm, gemm.epi_tile) if self.epi_tile_fn else None
         tma_atom, tma_tensor, smem_layout, epi_tile_out = setup_epi_tensor(
-            gemm, tensor, epi_tile=epi_tile
+            gemm,
+            tensor,
+            epi_tile=epi_tile,
+            op_type="add" if self.part_of_d and gemm.add_to_output else "store",
         )
         return {
             self._tma_atom_key(): tma_atom,

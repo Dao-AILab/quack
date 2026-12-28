@@ -468,16 +468,41 @@ def test_symmetric_rejects_config(kwargs):
         gemm_symmetric(a, a.mT, config=config)
 
 
-@pytest.mark.parametrize(
-    "kwargs", [{"add_to_output": True}, {"rounding_mode": RoundingMode.RS}, {"split_k": 2}]
-)
+@pytest.mark.parametrize("kwargs", [{"rounding_mode": RoundingMode.RS}, {"split_k": 2}])
 def test_symmetric_mod_rejects_unsupported(kwargs):
     """The mod takes every EpiMod argument. These would give a wrong or asymmetric mirror."""
     a = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
     out = torch.zeros(256, 256, device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="does not support add_to_output"):
+    with pytest.raises(ValueError, match="does not support stochastic rounding"):
         symmetric(a, a.mT, out={"D": out}, config=symmetric_configs(_SM)[0], **kwargs)
     assert not out.any()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("case", _footprint_cases(), ids=lambda c: "x".join(map(str, c[:4])))
+def test_symmetric_add_to_output(case, dtype):
+    """TMA adds to D and to its mirror. Each element of D must get its update exactly once."""
+    tile_m, tile_n, cluster_m, cluster_n, pingpong, dynamic, _ = case
+    config = GemmConfig(
+        tile_m=tile_m,
+        tile_n=tile_n,
+        cluster_m=cluster_m,
+        cluster_n=cluster_n,
+        pingpong=pingpong,
+        is_dynamic_persistent=dynamic,
+    )
+    torch.manual_seed(0)
+    for lead, m in (((), 1000), ((3,), 384)):
+        a = torch.randn(*lead, m, 256, device="cuda", dtype=torch.bfloat16) / 16
+        delta = torch.empty(*lead, m, m, device="cuda", dtype=dtype)
+        symmetric(a, a.mT, out={"D": delta}, config=config)
+        # Not symmetric: each half must keep its own old values.
+        old = torch.randn_like(delta)
+        out = old.clone()
+        for _ in range(2):  # cold, then replay
+            expected = out + delta
+            symmetric(a, a.mT, out={"D": out}, config=config, add_to_output=True)
+            assert torch.equal(out, expected)
 
 
 def test_symmetric_async_compile(through_pool, monkeypatch):

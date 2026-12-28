@@ -3,6 +3,11 @@
 ``symmetric`` is an ordinary epilogue mod. What the epilogue function can't express (which tiles
 run, the mirrored view of D, which columns each tile stores) is in its ``kernel_mixin``. Call it
 through :func:`quack.gemm_interface.gemm_symmetric`.
+
+``symmetric(a, b, out={"D": d}, add_to_output=True)`` accumulates with TMA reduce-add stores to
+both halves of D. ``gemm_symmetric(C=d, out=d)`` loads one triangle of D instead, because that is
+usually faster: adding reads all of D from DRAM, not half. Adding wins for small M, or if D is in
+L2 (benchmarks/benchmark_gemm_symmetric_inplace.py). It rounds the product to D's dtype first.
 """
 
 import cutlass
@@ -71,12 +76,9 @@ class SymmetricKernelMixin:
         return mA, mB, mD, epilogue_args
 
     def epi_to_underlying_arguments(self, args, *, loc=None, ip=None):
-        # EpiMod accepts these, but the mirror can't follow D: it is a plain store, rounded with
-        # its own random numbers.
-        if self.add_to_output or self._epi_mod_rounding != RoundingMode.RN or self.split_k > 1:
-            raise ValueError(
-                "gemm_symmetric does not support add_to_output, stochastic rounding or split_k"
-            )
+        # EpiMod accepts these. Stochastic rounding would round D and its mirror differently.
+        if self._epi_mod_rounding != RoundingMode.RN or self.split_k > 1:
+            raise ValueError("gemm_symmetric does not support stochastic rounding or split_k")
         # Resolved here because SM100's epi_tile is a host-side layout the kernel can't query.
         self.epi_tile_n = cute.size(self.epi_tile[1])
         self.footprint_m, self.footprint_n = (
@@ -109,7 +111,7 @@ class SymmetricKernelMixin:
 
 @gemm_epilogue(
     # Not an output: the caller has no buffer to pass for it.
-    extra_ops=(TileStore("mAuxOut", store_cols_fn=_mirror_cols),),
+    extra_ops=(TileStore("mAuxOut", store_cols_fn=_mirror_cols, part_of_d=True),),
     kernel_mixin=SymmetricKernelMixin,
 )
 def symmetric(acc, c=Tile(), alpha=Scalar(neutral=1.0), beta=Scalar(neutral=1.0)):
