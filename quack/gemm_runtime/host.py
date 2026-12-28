@@ -306,7 +306,6 @@ def _compile_gemm_epi(
     concat_layout=(),
     sf_dtype=None,
     sf_vec_size=None,
-    sf_batched=True,
     # Blockscaled MMA element types when they differ from the boundary dtypes
     # (packed fp6 crosses TVM-FFI as raw uint8); None: same as the tensor dtypes.
     a_mma_dtype=None,
@@ -418,12 +417,10 @@ def _compile_gemm_epi(
     aidx_len = m if varlen_m else (k if varlen_k else None)
     varlen_args = make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len)
     if sf_dtype is not None:
-        sfa_b = sf_batched if sfa_batched is None else sfa_batched
-        sfb_b = sf_batched if sfb_batched is None else sfb_batched
         mSFA = make_fake_sf_tensor(
-            sf_dtype, 1 if (varlen_m or varlen_k) else (l if sfa_b else None)
+            sf_dtype, 1 if (varlen_m or varlen_k) else (l if sfa_batched else None)
         )
-        mSFB = make_fake_sf_tensor(sf_dtype, 1 if varlen_k else (l if sfb_b else None))
+        mSFB = make_fake_sf_tensor(sf_dtype, 1 if varlen_k else (l if sfb_batched else None))
     else:
         mSFA, mSFB = None, None
     post_init = None
@@ -718,7 +715,6 @@ def build_gemm_epi_plan(
     concat_layout=(),
     sf_dtype=None,
     sf_vec_size=None,
-    sf_batched=True,
     sfa_batched=None,
     sfb_batched=None,
     a_mma_dtype=None,
@@ -896,7 +892,6 @@ def build_gemm_epi_plan(
         concat_layout=resolved_concat,
         sf_dtype=sf_dtype,
         sf_vec_size=sf_vec_size,
-        sf_batched=sf_batched,
         a_mma_dtype=a_mma_dtype,
         b_mma_dtype=b_mma_dtype,
         post_init_attrs=post_init_attrs,

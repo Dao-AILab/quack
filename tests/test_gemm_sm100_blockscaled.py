@@ -1044,15 +1044,15 @@ def test_config_valid_blockscaled_swap_ab(monkeypatch):
     assert not config_valid(cfg, device_capacity=10, blockscaled=True, packed_out=True)
     assert not config_valid(cfg, device_capacity=10, blockscaled=False, packed_out=True)
     assert not config_valid(cfg, device_capacity=10, blockscaled=True, sfd=True)
-    elem_mod = SimpleNamespace(swap_at_trace=True, mode="element", prepass=None)
+    elem_mod = SimpleNamespace(mode="element", prepass=None)
     assert config_valid(cfg, device_capacity=10, blockscaled=True, mod=elem_mod)
     assert not config_valid(
         cfg, device_capacity=10, blockscaled=True, mod=elem_mod, active_sinks=("r",)
     )
-    prepass_mod = SimpleNamespace(swap_at_trace=True, mode="element", prepass=lambda acc: {})
+    prepass_mod = SimpleNamespace(mode="element", prepass=lambda acc: {})
     assert not config_valid(cfg, device_capacity=10, blockscaled=True, mod=prepass_mod)
     assert not config_valid(cfg, device_capacity=10, blockscaled=False, mod=prepass_mod)
-    pair_mod = SimpleNamespace(swap_at_trace=True, mode="acc_pair", prepass=None)
+    pair_mod = SimpleNamespace(mode="acc_pair", prepass=None)
     assert not config_valid(cfg, device_capacity=10, blockscaled=True, mod=pair_mod)
     # Real prepass epilogue (head_rmsnorm_epi) must reject swap_ab in both prune and explicit config.
     from quack.epilogue.library import head_rmsnorm_epi
@@ -1066,7 +1066,6 @@ def test_config_valid_blockscaled_swap_ab(monkeypatch):
 
     monkeypatch.setattr(rt_autotune, "get_device_capacity", lambda _dev: (10, 0))
     aux_mod = SimpleNamespace(
-        swap_at_trace=True,
         mode="element",
         prepass=None,
         ops={},

@@ -877,7 +877,7 @@ def test_gemm_symmetric_varlen_k():
         .T
     )
     out1 = gemm_symmetric(A, A.mT, cu_seqlens_k=cu, tuned=False)
-    # Second call exercises _SymmetricGemmMod._call_cache warm replay
+    # Second call exercises the mod's _call_cache warm replay
     out2 = gemm_symmetric(A, A.mT, cu_seqlens_k=cu, tuned=False)
     ref = gemm_ref(A.float(), A.mT.float(), cu_seqlens_k=cu)
     pt = gemm_ref(A, A.mT, cu_seqlens_k=cu)

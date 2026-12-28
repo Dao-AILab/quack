@@ -315,7 +315,7 @@ class GemmBase:
         # is the output's optional quantize codec (BlockScaleFactorStore),
         # run by this driver on the final fragment right before the convert;
         # ``store_cols`` is None to store the whole tile, else the number of
-        # leading epi subtile columns to store (e.g. GemmSymmetric keeps D and
+        # leading epi subtile columns to store (e.g. symmetric GEMM keeps D and
         # its mirror on opposite sides of the diagonal). D's host pieces stay
         # kernel-built (see DStore).
         store_ctxs = self.epi_setup_aux_out(

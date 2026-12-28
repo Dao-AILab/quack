@@ -188,6 +188,22 @@ def symmetric_footprint_ok(
     return footprint_n // math.gcd(footprint_m, footprint_n) <= 16
 
 
+def symmetric_config_valid(
+    c: GemmConfig, *, device_capacity: Optional[int] = None, blockscaled: bool = False
+) -> bool:
+    """Can ``c`` run symmetric GEMM (supported cluster footprint, no swap/split-K)?"""
+    if c.swap_ab or c.split_k not in (None, 1) or c.cluster_k != 1:
+        return False
+    cap = c.device_capacity if device_capacity is None else device_capacity
+    if not config_supports(c, device_capacity=cap):
+        return False
+    if blockscaled and not blockscaled_config_ok(c, device_capacity=cap):
+        return False
+    return symmetric_footprint_ok(
+        c.tile_m, c.tile_n, c.cluster_m, c.cluster_n, cap, blockscaled=blockscaled
+    )
+
+
 def symmetric_configs(device_capacity: int) -> List[GemmConfig]:
     """Symmetric GEMM's candidates for tuning. The first is the default of ``tuned=False``.
 

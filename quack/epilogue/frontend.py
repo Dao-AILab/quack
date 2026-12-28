@@ -21,10 +21,11 @@ Layer map
                               ONE Python function called per element at trace
                               time; the minted class is a standard
                               ComposableEpiMixin subclass (its traced loops
-                              live in quack.epilogue.visit), so hand-written
-                              mixins remain first-class and anything the fn
-                              form can't express (e.g. symmetric's scheduler)
-                              stays a mixin. Value vocabulary (Pair/F2 and scalar-polymorphic math):
+                              live in quack.epilogue.visit). What the fn form
+                              can't express (e.g. symmetric's scheduler) goes in
+                              a ``kernel_mixin`` on top of it, or in a fully
+                              hand-written mixin.
+                              Value vocabulary (Pair/F2 and scalar-polymorphic math):
                               quack.epilogue.math.
 * quack.epilogue.library    — the library of ready mods and reusable ops.
 
@@ -71,6 +72,15 @@ guesses about vectorization.
   op then serves the main fn as a value operand carrying the finalized
   statistic (QK-norm: sq-sums -> dense rstd*w multiplier). Any transform the
   statistics must see is explicit duplicate math in fn2 — by design.
+* KERNEL MIXIN: ``kernel_mixin=cls`` puts ``cls`` first in the minted class's
+  bases, so it can override GemmBase hooks around the fn: the scheduler, D's
+  store mask, how tensors are viewed. It is part of the mod's identity by name,
+  like any class, so define it at module level. Two optional static methods
+  tell the tuner what the kernel can run:
+  ``tuning_configs(device_capacity)`` lists the candidates (the first is the
+  default of ``tuned=False``), and ``config_error(config, *, m, n,
+  device_capacity, blockscaled)`` returns why a config can't run, or None.
+  See quack.gemm_symmetric.
 * VARLEN: pass ``cu_seqlens_m`` (and ``A_idx`` for gather); operands/outputs
   are (total_m, ...) shaped, colvecs rank-1. No prepass or TileLoad under
   varlen yet.
@@ -261,6 +271,7 @@ from quack.gemm_runtime.host import (
 from quack.gemm_runtime.identity import (
     GemmMod,
     function_semantic_key as _function_semantic_key,
+    semantic_value_key as _semantic_value_key,
 )
 from quack.gemm_config import (
     GemmConfig,
@@ -420,8 +431,6 @@ def _mod_gemm_key(A, B, D, epi_args, epi_key_overrides, *tail) -> tuple:
 class EpiMod(GemmMod):
     """A user epilogue function plus the machinery to mint and launch kernels."""
 
-    supports_split_k = True
-
     def __init__(
         self,
         fn,
@@ -433,8 +442,15 @@ class EpiMod(GemmMod):
         prepass=None,
         prepass_outs=(),
         extra_ops=(),
+        kernel_mixin=None,
     ):
         self.fn = fn
+        if kernel_mixin is not None and "<locals>" in kernel_mixin.__qualname__:
+            raise ValueError(
+                f"kernel_mixin {kernel_mixin.__qualname__} must be defined at module level: "
+                "caches and async-compile workers know it by name"
+            )
+        self.kernel_mixin = kernel_mixin
         self.mode = "element" if mode is None else mode
         if self.mode not in _EPI_MODES:
             raise ValueError(f"unsupported epilogue mode {self.mode!r}; choose one of {_EPI_MODES}")
@@ -601,6 +617,7 @@ class EpiMod(GemmMod):
                 tuple(op.cache_key() for _, op in sorted(self.output_ops.items())),
                 self.d_store_op.cache_key(),
                 tuple(op.cache_key() for op in self.extra_ops),
+                _semantic_value_key(kernel_mixin, None),
                 *(
                     (("optional_operands", tuple(sorted(self.optional_operands))),)
                     if self.optional_operands
@@ -722,7 +739,11 @@ class EpiMod(GemmMod):
             return existing
         cls = type(
             cls_name,
-            (_EpiModMixinBase, _SM_BASE[sm]),
+            (
+                *(() if self.kernel_mixin is None else (self.kernel_mixin,)),
+                _EpiModMixinBase,
+                _SM_BASE[sm],
+            ),
             {
                 "_epi_ops": tuple(epi_ops),
                 "_epi_mod_fn": staticmethod(self.fn),
@@ -1259,7 +1280,6 @@ class EpiMod(GemmMod):
                 device_capacity,
                 num_batches=num_batches,
                 varlen_k=varlen_k,
-                b_kn=True,
                 fmt_a=fmt_a,
                 fmt_b=fmt_b,
                 tile_k=tile_K,
@@ -1348,7 +1368,6 @@ class EpiMod(GemmMod):
             concat_layout=slot_concat,
             sf_dtype=sf_dtype,
             sf_vec_size=sf_vec_size,
-            sf_batched=SFA_slot.ndim == 6 if blockscaled else True,
             sfa_batched=SFA_slot.ndim == 6 if blockscaled else None,
             sfb_batched=SFB_slot.ndim == 6 if blockscaled else None,
             a_mma_dtype=a_mma_dtype,
@@ -2060,6 +2079,7 @@ def gemm_epilogue(
     prepass=None,
     prepass_outs=(),
     extra_ops=(),
+    kernel_mixin=None,
 ):
     """Decorator: turn an elementwise fn into a fused GEMM epilogue. See module
     docstring for the contract. ``ops`` pins operand names to explicit EpiOp
@@ -2092,6 +2112,7 @@ def gemm_epilogue(
             prepass=prepass,
             prepass_outs=prepass_outs,
             extra_ops=extra_ops,
+            kernel_mixin=kernel_mixin,
         )
 
     return wrap

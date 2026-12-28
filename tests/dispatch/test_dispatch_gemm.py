@@ -488,7 +488,7 @@ def test_gemm_requires_grad_keeps_the_autograd_error():
 
 
 def test_gemm_symmetric_is_not_served_natively():
-    """A mod without a launch plan (symmetric GEMM) keeps its Python op."""
+    """A mod with a kernel_mixin (symmetric GEMM) keeps its Python op."""
     op = _gemm_op()
     A = _g(256, 256)
     B = A.T.contiguous()

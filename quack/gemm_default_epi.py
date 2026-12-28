@@ -21,7 +21,7 @@ def linear_value(acc, c, alpha, beta, bias, col_bias):
 
 @cute.jit
 def apply_linear_epilogue(tRS_rD, tRS_rC, alpha, beta, rowvec, colvec):
-    """Fragment adapter for the symmetric mirror and the split-K reducer."""
+    """Fragment adapter for the split-K reducer."""
     a = utils.load_scalar_or_pointer(alpha) if const_expr(alpha is not None) else None
     b = utils.load_scalar_or_pointer(beta) if const_expr(beta is not None) else None
     for i in cutlass.range(cute.size(tRS_rD), unroll_full=True):

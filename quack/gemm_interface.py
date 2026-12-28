@@ -25,19 +25,13 @@ from quack.gemm_config import (
     SplitKMode as SplitKMode,
     split_k_request,
     default_config as default_config,
-    symmetric_configs,
 )
 
 from quack.compile_utils import tensor_align_elems
-from quack.cute_dsl_utils import get_device_capacity
 from quack.epilogue.library import linear
-from quack.epilogue.ops import Scalar
-from quack.gemm_runtime.autotune import symmetric_config_valid
 from quack.gemm_runtime.geometry import (
-    alloc_outputs,
     batch_scales,
     blockscaled_output_dtype,
-    fold_per_tensor_scales,
     output_buffer,
     output_shape as _gemm_out_shape,
     require_shape,
@@ -45,15 +39,9 @@ from quack.gemm_runtime.geometry import (
     storage_shape as _fp4_storage_shape,
     validate_blockscaled_pair,
 )
-from quack.gemm_runtime.host import (
-    BoundedPlanCache,
-    interleave_concat,
-    run_gemm_epi_plan,
-)
-from quack.gemm_runtime.identity import GemmMod
-from quack.gemm_runtime.torch_op import compile_call
-from quack.gemm_tvm_ffi_utils import tensor_key, scalar_mode
-from quack.gemm_symmetric import gemm_symmetric as gemm_symmetric_dispatch
+from quack.gemm_runtime.host import interleave_concat
+from quack.gemm_tvm_ffi_utils import scalar_mode
+from quack.gemm_symmetric import symmetric
 from quack.operand_transform.host import PackedWeight, TransformedOperand
 from quack.rms_final_reduce import rms_final_reduce
 from quack.rounding import RoundingMode
@@ -1051,245 +1039,6 @@ def gemm_dact_ref(
 gemm_dgated_ref = gemm_dact_ref
 
 
-def _validate_symmetric_config(config: GemmConfig, capacity: int, blockscaled: bool) -> None:
-    desc = (config.tile_m, config.tile_n, config.cluster_m, config.cluster_n)
-    if config.swap_ab or config.split_k not in (None, 1) or config.cluster_k != 1:
-        raise ValueError(
-            f"gemm_symmetric does not support swap_ab, split_k > 1, or cluster_k > 1: {desc}"
-        )
-    if not symmetric_config_valid(config, device_capacity=capacity, blockscaled=blockscaled):
-        raise ValueError(
-            f"gemm_symmetric requires a valid SM{capacity}0 config with a supported cluster "
-            f"footprint (see symmetric_footprint_ok): {desc}"
-        )
-
-
-class _SymmetricGemmMod(GemmMod):
-    """``GemmMod`` adapter for ``GemmSymmetricMixin``."""
-
-    mode = "element"
-    symmetric = True  # the tuner tries symmetric_configs()
-    swap_at_trace = False
-    supports_split_k = False
-    outputs = ()
-    optional_outputs = frozenset()
-    sinks = {}
-    optional_sinks = frozenset()
-    ops = {
-        "alpha": Scalar("alpha", neutral=1.0),
-        "beta": Scalar("beta", neutral=1.0),
-    }
-    extra_ops = ()
-    _PROCESS_LOCAL_CACHES = ("_call_cache",)
-
-    def __init__(self):
-        self._identify(("builtin", "GemmSymmetricMixin"))
-        self._ident = f"symmetric_gemm_{self.semantic_digest[:16]}"
-        self._call_cache = BoundedPlanCache()
-
-    def _module_locator(self):
-        return ("quack.gemm_interface", "_SYMMETRIC_GEMM_MOD")
-
-    def _launch_config(
-        self,
-        config,
-        A,
-        B,
-        D,
-        *,
-        epi_args,
-        dynamic_scheduler=False,
-        cu_seqlens_k=None,
-        SFA=None,
-        SFB=None,
-        bs_format_a=None,
-        bs_format_b=None,
-        **_,  # the tuner passes every GEMM argument; the others are at their defaults
-    ):
-        """Launch one config, for a tuning trial and a real call alike."""
-        capacity = get_device_capacity(A.device)[0]
-        _validate_symmetric_config(config, capacity, SFA is not None)
-        dyn_p = config.dynamic(dynamic_scheduler)
-        return gemm_symmetric_dispatch(
-            A,
-            B,
-            D,
-            epi_args.get("c"),
-            torch.zeros(1, dtype=torch.int32, device=A.device) if dyn_p and capacity <= 9 else None,
-            tile_M=config.tile_m,
-            tile_N=config.tile_n,
-            cluster_M=config.cluster_m,
-            cluster_N=config.cluster_n,
-            tile_K=config.tile_k,
-            pingpong=config.pingpong,
-            persistent=config.persistent,
-            use_pdl=config.use_pdl,
-            is_dynamic_persistent=dyn_p,
-            max_swizzle_size=config.max_swizzle_size,
-            alpha=epi_args.get("alpha", 1.0),
-            beta=epi_args.get("beta", 1.0),
-            SFA=SFA,
-            SFB=SFB,
-            bs_format_a=bs_format_a,
-            bs_format_b=bs_format_b,
-            b_kn=True,
-            cu_seqlens_k=cu_seqlens_k,
-        )
-
-    @torch.compiler.disable
-    def _run_eager(
-        self,
-        A,
-        B,
-        C,
-        *,
-        out,
-        out_dtype,
-        config,
-        tuned,
-        dynamic_scheduler,
-        cu_seqlens_k,
-        SFA,
-        SFB,
-        bs_format_a,
-        bs_format_b,
-        operands,
-    ):
-        D_in = out.get("D") if out else None
-        alpha = operands.get("alpha", 1.0)
-        beta = operands.get("beta", 1.0)
-        ck = (
-            tensor_key(A),
-            tensor_key(B),
-            tensor_key(C),
-            tensor_key(D_in),
-            tensor_key(cu_seqlens_k),
-            A.device,
-            out_dtype,
-            dynamic_scheduler,
-            config,
-            tuned,
-            scalar_mode(alpha),
-            scalar_mode(beta),
-            tensor_key(SFA),
-            tensor_key(SFB),
-            bs_format_a,
-            bs_format_b,
-        )
-        entry = self._call_cache.get(ck)
-        if entry is not None:
-            plan, shape, dtype = entry
-            D = D_in if D_in is not None else torch.empty(shape, dtype=dtype, device=A.device)
-            run_gemm_epi_plan(
-                plan,
-                A,
-                B,
-                D,
-                None if plan.epi_static is not None else {"c": C, "alpha": alpha, "beta": beta},
-                tile_count_semaphore=torch.zeros(1, dtype=torch.int32, device=A.device)
-                if plan.scheduler_uses_semaphore
-                else None,
-                cu_seqlens_k=cu_seqlens_k,
-                SFA=SFA,
-                SFB=SFB,
-            )
-            return {"D": D}
-
-        shape = _gemm_out_shape(A, B, cu_seqlens_k=cu_seqlens_k)
-        D = alloc_outputs(self, shape, A, out, True, out_dtype, ())["D"]
-        launch_args = dict(
-            epi_args=operands if C is None else {"c": C, **operands},
-            dynamic_scheduler=dynamic_scheduler,
-            cu_seqlens_k=cu_seqlens_k,
-            SFA=SFA,
-            SFB=SFB,
-            bs_format_a=bs_format_a,
-            bs_format_b=bs_format_b,
-        )
-        if config is None and tuned:
-            from quack.gemm_runtime.autotune import tuned_mod_gemm
-
-            plan = tuned_mod_gemm(self, A, B, D, **launch_args).plan
-        else:
-            if config is None:
-                config = symmetric_configs(get_device_capacity(A.device)[0])[0]
-            plan = self._launch_config(config, A, B, D, **launch_args)
-        self._call_cache[ck] = (plan, shape, D.dtype)
-        return {"D": D}
-
-    def __call__(
-        self,
-        A,
-        B,
-        *,
-        c=None,
-        out=None,
-        out_dtype=None,
-        store_d=True,
-        config=None,
-        tuned=True,
-        dynamic_scheduler=False,
-        concat_layout=None,
-        cu_seqlens_m=None,
-        cu_seqlens_k=None,
-        A_idx=None,
-        SFA=None,
-        SFB=None,
-        bs_format_a=None,
-        bs_format_b=None,
-        rounding_mode=RoundingMode.RN,
-        transform_a=None,
-        transform_sf=None,
-        transform_operands=None,
-        add_to_output=False,
-        **operands,
-    ):
-        C = c
-        if torch.compiler.is_compiling():
-            if config is not None:
-                from quack.gemm_runtime.torch_op import get_device_capacity as _cap_const
-
-                _validate_symmetric_config(config, _cap_const(A.device)[0], SFA is not None)
-            return compile_call(
-                self,
-                A,
-                B,
-                C,
-                out=out,
-                out_dtype=out_dtype,
-                store_d=store_d,
-                config=config,
-                tuned=tuned,
-                dynamic_scheduler=dynamic_scheduler,
-                cu_seqlens_k=cu_seqlens_k,
-                SFA=SFA,
-                SFB=SFB,
-                bs_format_a=bs_format_a,
-                bs_format_b=bs_format_b,
-                rounding_mode=rounding_mode,
-                operands=operands,
-            )
-        return self._run_eager(
-            A,
-            B,
-            C,
-            out=out,
-            out_dtype=out_dtype,
-            config=config,
-            tuned=tuned,
-            dynamic_scheduler=dynamic_scheduler,
-            cu_seqlens_k=cu_seqlens_k,
-            SFA=SFA,
-            SFB=SFB,
-            bs_format_a=bs_format_a,
-            bs_format_b=bs_format_b,
-            operands=operands,
-        )
-
-
-_SYMMETRIC_GEMM_MOD = _SymmetricGemmMod()
-
-
 def gemm_symmetric(
     A: Tensor | BlockScaledOperand,  # (M, K) or (L, M, K) or (M, total_K) if varlen_k
     B: Tensor | BlockScaledOperand,  # (K, M) or (L, K, M) or (total_K, M) if varlen_k
@@ -1313,49 +1062,38 @@ def gemm_symmetric(
     _reserve_blockscaled_out(out_dtype)
     if split_k not in (None, 1):
         raise NotImplementedError("gemm_symmetric does not support split_k > 1")
-    SFA = SFB = bs_format_a = bs_format_b = None
-    if isinstance(A, BlockScaledOperand) and isinstance(B, BlockScaledOperand):
-        validate_blockscaled_pair(A, B)
-        bs_format_a, bs_format_b = A.format.name, B.format.name
-        if bs_format_a != bs_format_b:
-            raise ValueError("gemm_symmetric requires matching A/B formats")
-        alpha = fold_per_tensor_scales(alpha, A, B)
-        SFA, SFB = batch_scales(A.scale, B.scale, A.ndim == 3 or cu_seqlens_k is not None)
-        A, B = A.qdata, B.qdata
-    elif not isinstance(A, Tensor) or not isinstance(B, Tensor):
-        raise TypeError("gemm_symmetric requires dense tensors or two BlockScaledOperand inputs")
-    eff_out_dtype = (
-        out.dtype
-        if out is not None
-        else (
-            out_dtype if out_dtype is not None else (torch.bfloat16 if SFA is not None else A.dtype)
-        )
-    )
-    out_shape = _gemm_out_shape(A, B, cu_seqlens_k=cu_seqlens_k)
-    if (out.numel() == 0) if out is not None else any(d == 0 for d in out_shape):
-        require_shape("out", out, out_shape)
-        return (
-            out if out is not None else torch.empty(out_shape, dtype=eff_out_dtype, device=A.device)
+    if isinstance(A, TransformedOperand):
+        raise TypeError("gemm_symmetric does not support A transforms")
+    a, b, default_dtype = _gemm_inputs(A, B)
+    if isinstance(A, BlockScaledOperand) and A.format.name != B.format.name:
+        raise ValueError("gemm_symmetric requires matching A/B formats")
+    if out is not None:
+        out_dtype = out.dtype
+    elif out_dtype is None:
+        out_dtype = default_dtype
+    out_shape = _gemm_out_shape(a, b, cu_seqlens_k=cu_seqlens_k)
+    if any(d == 0 for d in out_shape):
+        return output_buffer("out", out, out_shape, out_dtype, a.device)
+    if out_shape[-2] != out_shape[-1]:
+        raise ValueError(
+            f"gemm_symmetric requires a square output, got {out_shape[-2]} x {out_shape[-1]}"
         )
     operands = {}
     if scalar_mode(alpha) != 0:
         operands["alpha"] = alpha
     if C is not None and scalar_mode(beta) != 0:
         operands["beta"] = beta
-    res = _SYMMETRIC_GEMM_MOD(
+    res = symmetric(
         A,
         B,
         c=C,
         out=None if out is None else {"D": out},
-        out_dtype=eff_out_dtype,
+        out_dtype=out_dtype,
         config=config,
         tuned=tuned,
         dynamic_scheduler=dynamic_scheduler,
         cu_seqlens_k=cu_seqlens_k,
-        SFA=SFA,
-        SFB=SFB,
-        bs_format_a=bs_format_a,
-        bs_format_b=bs_format_b,
+        split_k=1,
         **operands,
     )
     return res["D"]

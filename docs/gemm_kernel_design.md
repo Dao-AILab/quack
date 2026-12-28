@@ -193,12 +193,13 @@ The class selects a schedule, not an exact device: SM10x and SM110 both map to
 `GemmSm100`. An instruction available on only one target must be gated on the
 actual compile target, not on `GemmSm100.arch`.
 
-The hand-written [symmetric GEMM](../quack/gemm_symmetric.py) illustrates the
-same mixin order as the classes
-generated for [decorated epilogues](gemm_interface_design.md#writing-an-epilogue):
+An epilogue can also pass a `kernel_mixin`, which goes in front of both. For
+[symmetric GEMM](../quack/gemm_symmetric.py), a
+[decorated epilogue](gemm_interface_design.md#writing-an-epilogue) with a mixin,
+the generated class is equivalent to:
 
 ```python
-class GemmSymmetricSm90(GemmSymmetricMixin, GemmSm90):
+class SymmetricSm90(SymmetricKernelMixin, _EpiModMixinBase, GemmSm90):
     pass
 ```
 

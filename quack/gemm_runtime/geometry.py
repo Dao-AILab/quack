@@ -154,7 +154,7 @@ def alloc_outputs(mod, shape, A, out, store_d, out_dtype, active_outputs, operan
     out = dict(out) if out else {}
     dt = out_dtype if out_dtype is not None else A.dtype
     if store_d:
-        if getattr(getattr(mod, "d_store_op", None), "elems_per_acc", 1) == 2:
+        if mod.d_store_op.elems_per_acc == 2:
             ref_in = double_elem_ref_input(mod, operands)
             d_dt = out_dtype or (ref_in.dtype if ref_in is not None else dt)
             out["D"] = _alloc_double_elem("D", out.get("D"), shape, d_dt, A.device, ref_in=ref_in)

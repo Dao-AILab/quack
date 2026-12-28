@@ -887,6 +887,7 @@ def test_library_mods_ship_to_a_fresh_process(tmp_path):
 
     from quack.epilogue import library, rotary, scaled_exp
     from quack.epilogue.frontend import EpiMod
+    from quack.gemm_symmetric import symmetric
     from quack.linear_cross_entropy import _lce_dw_scale, _lce_dx_scale
     from quack.operand_transform import dropout_a
     from quack.operand_transform.formats import W4_FORMATS
@@ -898,6 +899,7 @@ def test_library_mods_ship_to_a_fresh_process(tmp_path):
         for name, value in vars(module).items()
         if isinstance(value, EpiMod)
     }
+    epi_mods["symmetric"] = symmetric  # carries a kernel_mixin
     epi_mods["linear_act_mod"] = library.linear_act_mod("gelu_tanh_approx", gated=False)
     epi_mods["dact_mod"] = library.dact_mod("relu", has_reduce=True)
     epi_mods["sq_reduce_mod"] = library.sq_reduce_mod(has_aux=True)

@@ -1040,7 +1040,7 @@ class TileStore(_TileOpBase):
             ``gemm.rounding_mode`` (the legacy mixin behavior)
         store_cols_fn: optional ``(gemm, tile_coord_mnkl) -> Int32`` evaluated
             once per CTA tile: only the first that many epi subtile columns
-            are stored to gmem (e.g. GemmSymmetric doesn't mirror the diagonal)
+            are stored to gmem (e.g. symmetric GEMM doesn't mirror the diagonal)
         quant: optional quantize codec (BlockScaleFactorStore) for this
             output, declared where the output is declared. Declaration sugar:
             the EpiMod frontend lifts it into the op set (extra_ops), and the

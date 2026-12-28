@@ -6,7 +6,7 @@
 # this kernel sums the splits in fixed ascending order and applies the epilogue exactly
 # once on the completed sum — mirroring the serial/parallel modes' finalizing split. The
 # reduction order is deterministic, so results are bitwise reproducible run to run. The
-# epilogue math is shared with the GEMM mixin via gemm_default_epi.apply_linear_epilogue.
+# epilogue math is shared with the GEMM epilogue via gemm_default_epi.linear_value.
 
 from typing import Optional, Type
 

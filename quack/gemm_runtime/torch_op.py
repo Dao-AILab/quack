@@ -500,27 +500,19 @@ def _gemm_epi_impl(
     for name in m.get("op_aliases_d", ()):
         operands[name] = out["D"]
     cfg = _tuple_to_cfg(m["config"]) if m["config"] is not None else None
-    t = m.get("transform")
+    t = m["transform"]
     transform_a = None
     transform_operands = None
     if t is not None:
         transform_a = _resolve(t["digest"], t["locator"], "transform")
         transform_operands = {k[4:]: v for k, v in named.items() if k.startswith("ta__")} or None
-    extra_kw = {}
-    if "cu_seqlens_k" in named:
-        extra_kw["cu_seqlens_k"] = named["cu_seqlens_k"]
-    if "batch_idx_permute" in named:
-        extra_kw["batch_idx_permute"] = named["batch_idx_permute"]
-    if "split_k" in m:
-        extra_kw["split_k"] = m["split_k"]
-    if "split_k_mode" in m:
-        extra_kw["split_k_mode"] = m["split_k_mode"]
+    split_k = m["split_k"]
     from quack.cache.async_compile import wait_pool
 
     with wait_pool():
         if m_bins is not None and cfg is None and m["tuned"]:
             aux = {n: out[n] for n in m["out_names"]}
-            cfg, extra_kw["split_k"] = _bucket_config(
+            cfg, split_k = _bucket_config(
                 mod,
                 m,
                 named["A"],
@@ -541,20 +533,23 @@ def _gemm_epi_impl(
             store_d=m["store_d"],
             config=cfg,
             tuned=m["tuned"],
-            dynamic_scheduler=m.get("dynamic_scheduler", False),
-            concat_layout=m.get("concat_layout"),
+            dynamic_scheduler=m["dynamic_scheduler"],
+            concat_layout=m["concat_layout"],
             cu_seqlens_m=named.get("cu_seqlens_m"),
+            cu_seqlens_k=named.get("cu_seqlens_k"),
             A_idx=named.get("A_idx"),
+            batch_idx_permute=named.get("batch_idx_permute"),
             SFA=named.get("SFA"),
             SFB=named.get("SFB"),
-            bs_format_a=m.get("bs_format_a"),
-            bs_format_b=m.get("bs_format_b"),
+            bs_format_a=m["bs_format_a"],
+            bs_format_b=m["bs_format_b"],
             rounding_mode=m["rounding_mode"],
             transform_a=transform_a,
             transform_sf=named.get("transform_sf"),
             transform_operands=transform_operands,
-            add_to_output=m.get("add_to_output", False),
-            **extra_kw,
+            add_to_output=m["add_to_output"],
+            split_k=split_k,
+            split_k_mode=m["split_k_mode"],
             **operands,
         )
 
@@ -592,8 +587,8 @@ def _alloc_outs_from_meta(digest: str, ins: list[torch.Tensor], meta: str) -> li
     if C is not None:
         operands["c"] = C
     cu, cu_k, A_idx = named.get("cu_seqlens_m"), named.get("cu_seqlens_k"), named.get("A_idx")
-    dt = getattr(torch, m["out_dtype"]) if m.get("out_dtype") else None
-    t = m.get("transform")
+    dt = getattr(torch, m["out_dtype"]) if m["out_dtype"] else None
+    t = m["transform"]
     n_ov = None
     if t is not None and t["owned"]:
         n_ov = _resolve(t["digest"], t["locator"], "transform").padded_n(B)
@@ -603,7 +598,7 @@ def _alloc_outs_from_meta(digest: str, ins: list[torch.Tensor], meta: str) -> li
     if m["sink_names"]:
         cfg = _tuple_to_cfg(m["config"])
         lead, n = shape[:-1], shape[-1]
-        cap = m.get("cap") or cfg.device_capacity
+        cap = m["cap"]
         cta_tile_m = cta_tile_shape_m(cfg.tile_m, cfg.cluster_m, cap, named.get("SFA") is not None)
         num_seqs = None if cu is None else cu.shape[0] - 1
         outs.extend(
@@ -836,7 +831,7 @@ def resolve_bucketed_config(
         return _fallback()
     c_dt_s = _DTYPE_TO_STR.get(C.dtype, "") if C is not None else ""
     c_nmaj = (True if C.stride(-1) == 1 else False) if C is not None else True
-    d_double = getattr(getattr(mod, "d_store_op", None), "elems_per_acc", 1) == 2
+    d_double = mod.d_store_op.elems_per_acc == 2
     ref_in = (
         double_elem_ref_input(mod, {**operands, "c": C} if C is not None else operands)
         if d_double
@@ -962,15 +957,15 @@ def _bucket_config(mod, m, A, B, C, D, epi_out, operands, cu, m_bins) -> tuple:
         out=epi_out if D is None else {"D": D, **epi_out},
         store_d=m["store_d"],
         tuned=True,
-        dynamic_scheduler=bool(m.get("dynamic_scheduler", False)),
+        dynamic_scheduler=m["dynamic_scheduler"],
         cu_seqlens_m=cu,
         operands=operands,
         m_bins=m.get("bs_bins", m_bins),
         bs_format_a=m["bs_format_a"],
         bs_format_b=m["bs_format_b"],
         active_outputs=tuple(m["out_names"]),
-        split_k=m.get("split_k", 1),
-        split_k_mode=m.get("split_k_mode", SplitKMode.SERIAL),
+        split_k=m["split_k"],
+        split_k_mode=m["split_k_mode"],
         bucket_nk=False,
     )
 
@@ -991,13 +986,11 @@ def _gemm_epi_n_resolve(k):
 
     m = _parse_meta(k.meta)
     mod = _resolve(k.digest, m["locator"])
-    build_plan = getattr(mod, "plan", None)
     out_names, sink_names = tuple(m["out_names"]), tuple(m["sink_names"])
     outs_order = (*(("D",) if m["store_d"] else ()), *out_names, *sink_names)
     if (
-        build_plan is None
-        or mod.mode != "element"
-        or getattr(mod, "has_double_elems", False)
+        mod.mode != "element"
+        or mod.has_double_elems
         or len(k.outs) != len(outs_order)
         or any(n not in _NATIVE_INS and not n.startswith("op__") for n in m["ins_names"])
         or m["out_views"]
@@ -1107,7 +1100,7 @@ def _gemm_epi_n_resolve(k):
         if (fa.is_packed or fb.is_packed) and fa.logical_k(A.size(-1)) % (32 if both_fp4 else 128):
             return BODY
         bs_args = dict(bs_format_a=fa.name, bs_format_b=fb.name)
-    dyn_sched = bool(m.get("dynamic_scheduler", False))
+    dyn_sched = m["dynamic_scheduler"]
     const_ops, float_names, int_names = m["const_ops"], m["float_names"], m["int_names"]
     all_ops = {**mod.ops, **{o.name: o for o in mod.extra_ops}}
 
@@ -1158,7 +1151,7 @@ def _gemm_epi_n_resolve(k):
                     and epi.get("bias") is None
                     and epi.get("col_bias") is None,
                 )
-        split_k = m.get("split_k", 1)
+        split_k = m["split_k"]
         if (cfg.split_k if split_k is None else split_k) != 1 or (cfg.swap_ab and varlen):
             return BODY
         if cfg.dynamic(dyn_sched) and cap <= 9:
@@ -1187,7 +1180,7 @@ def _gemm_epi_n_resolve(k):
                     bs_args[name] = atom.expand(shape)
             if C_s is not None:
                 epi["c"] = C_s
-            plan = build_plan(
+            plan = mod.plan(
                 A_s,
                 B_s,
                 out=tile_outs,
@@ -1308,12 +1301,14 @@ def _gemm_native_ports(
     Reads only static call structure (ranks, dtypes, which operands exist, what they
     mean) -- never strides or pointers, which the key captures at run time.
     """
-    if getattr(mod, "plan", None) is None:
+    if mod.kernel_mixin is not None:
+        # Tuning by M bucket and planning at a stand-in M assume that M and N are independent.
+        # A mixin can tie them (symmetric GEMM).
         return None
     varlen = cu_seqlens_m is not None
     if (
         mod.mode != "element"
-        or getattr(mod, "has_double_elems", False)
+        or mod.has_double_elems
         or (SFA is None and (A.dtype not in _GEMM_NATIVE_DTYPES or B.dtype != A.dtype))
     ):
         return None
@@ -1399,29 +1394,29 @@ def compile_call(
     store_d,
     config,
     tuned,
-    dynamic_scheduler=False,
-    concat_layout=None,
-    cu_seqlens_m=None,
-    cu_seqlens_k=None,
-    A_idx=None,
-    batch_idx_permute=None,
-    SFA=None,
-    SFB=None,
-    bs_format_a=None,
-    bs_format_b=None,
-    rounding_mode=RoundingMode.RN,
+    dynamic_scheduler,
+    concat_layout,
+    cu_seqlens_m,
+    cu_seqlens_k,
+    A_idx,
+    batch_idx_permute,
+    SFA,
+    SFB,
+    bs_format_a,
+    bs_format_b,
+    rounding_mode,
     operands,
-    transform_a=None,
-    transform_sf=None,
-    transform_operands=None,
-    add_to_output=False,
-    m_bins=None,
-    active_outputs=None,
-    active_sinks=None,
-    split_k: Optional[int] = 1,
-    split_k_mode: int = SplitKMode.SERIAL,
+    transform_a,
+    transform_sf,
+    transform_operands,
+    add_to_output,
+    m_bins,
+    active_outputs,
+    active_sinks,
+    split_k: Optional[int],
+    split_k_mode: int,
 ):
-    """Unified ``torch.compile`` path for all ``GemmMod`` objects: record one
+    """The ``torch.compile`` path of ``EpiMod.__call__``: record one
     functional ``quack::gemm_epi_f`` call (allocation inside the op, so the
     graph gets a single node) and finalize reduces with traced ops. Caller-
     provided ``out=`` / partial / mutated-operand buffers cannot be graph-owned,
@@ -1434,8 +1429,8 @@ def compile_call(
     ``transform_operands`` (rebuilding the bundle from the resolved config)."""
     if out_dtype is not None and out_dtype not in _DTYPE_TO_STR:
         raise TypeError(f"unsupported out_dtype under torch.compile: {out_dtype!r}")
-    out_names = tuple(mod.outputs if active_outputs is None else active_outputs)
-    all_active_sinks = tuple(mod.sinks if active_sinks is None else active_sinks)
+    out_names = tuple(active_outputs)
+    all_active_sinks = tuple(active_sinks)
 
     extra_by_name = {op.name: op for op in mod.extra_ops}
     all_ops_by_name = {**mod.ops, **extra_by_name}
@@ -1574,20 +1569,18 @@ def compile_call(
         else None
     )
 
-    split_k_meta = {}
-    if getattr(mod, "supports_split_k", False):
-        sk_meta_val = None if split_k is None else _realize_int(split_k)
-        if sk_meta_val is not None and sk_meta_val < 1:
-            raise ValueError(f"split_k must be >= 1 or None, got {split_k!r}")
-        if (sk_meta_val is None or sk_meta_val > 1) and split_k_mode not in tuple(SplitKMode):
-            raise ValueError(
-                f"split_k_mode must be a SplitKMode (SERIAL, PARALLEL, or SEPARATE), "
-                f"got {split_k_mode!r}"
-            )
-        split_k_meta = dict(
-            split_k=sk_meta_val,
-            split_k_mode=_realize_int(SplitKMode.SERIAL if sk_meta_val == 1 else split_k_mode),
+    sk_meta_val = None if split_k is None else _realize_int(split_k)
+    if sk_meta_val is not None and sk_meta_val < 1:
+        raise ValueError(f"split_k must be >= 1 or None, got {split_k!r}")
+    if (sk_meta_val is None or sk_meta_val > 1) and split_k_mode not in tuple(SplitKMode):
+        raise ValueError(
+            f"split_k_mode must be a SplitKMode (SERIAL, PARALLEL, or SEPARATE), "
+            f"got {split_k_mode!r}"
         )
+    split_k_meta = dict(
+        split_k=sk_meta_val,
+        split_k_mode=_realize_int(SplitKMode.SERIAL if sk_meta_val == 1 else split_k_mode),
+    )
 
     raw_ins_names, raw_ins = [], []
     mut_set = set(mut_op_names) | set(caller_sink_names) | set(op_aliases_d)

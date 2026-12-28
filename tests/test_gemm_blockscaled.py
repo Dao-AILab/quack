@@ -717,7 +717,7 @@ def test_blockscaled_gemm_swap_ab_matches_unswapped(fmt, m, n, k):
 @pytest.mark.parametrize("fmt", ["mxfp8_e4m3", "nvfp4"])
 def test_blockscaled_gemm_swap_ab_call_cache_replay(fmt, monkeypatch):
     """Warm linear._call_cache replay uses swap_at_trace and keeps SFA/SFB swapped."""
-    import quack.gemm_interface as gi
+    from quack.gemm_runtime.host import BoundedPlanCache
 
     _skip_if_not_sm100()
     config = GemmConfig(
@@ -731,8 +731,8 @@ def test_blockscaled_gemm_swap_ab_call_cache_replay(fmt, monkeypatch):
     )
     # Isolate _call_cache so we inspect the exact inserted entry and prove the
     # second call replays from cache without lowering the config again.
-    cache = gi.BoundedPlanCache()
-    monkeypatch.setattr(gi.linear, "_call_cache", cache)
+    cache = BoundedPlanCache()
+    monkeypatch.setattr(linear, "_call_cache", cache)
 
     A0, B0 = _quantized_operands(fmt, 16, 384, 512, batched=False, seed=0)
     out0 = gemm(A0, B0, config=config, tuned=False)

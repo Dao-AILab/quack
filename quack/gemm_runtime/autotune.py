@@ -54,8 +54,6 @@ from quack.gemm_config import (
     default_config,
     get_all_configs,
     small_m_swap_config,
-    symmetric_configs,
-    symmetric_footprint_ok,
 )
 
 __all__ = [
@@ -66,7 +64,6 @@ __all__ = [
     "select_valid_config",
     "sfd_config_valid",
     "sink_arg_shapes",
-    "symmetric_config_valid",
     "tuned_mod_gemm",
 ]
 
@@ -206,20 +203,17 @@ def sfd_config_valid(
     return False
 
 
-def symmetric_config_valid(
-    c: GemmConfig, *, device_capacity: Optional[int] = None, blockscaled: bool = False
-) -> bool:
-    """Can ``c`` run ``GemmSymmetricMixin`` (supported cluster footprint, no swap/split-K)?"""
-    if c.swap_ab or c.split_k not in (None, 1) or c.cluster_k != 1:
-        return False
-    cap = c.device_capacity if device_capacity is None else device_capacity
-    if not config_supports(c, device_capacity=cap):
-        return False
-    if blockscaled and not blockscaled_config_ok(c, device_capacity=cap):
-        return False
-    return symmetric_footprint_ok(
-        c.tile_m, c.tile_n, c.cluster_m, c.cluster_n, cap, blockscaled=blockscaled
-    )
+def _mixin_hook(mod, name):
+    """An optional static method of the mod's ``kernel_mixin`` (see quack.epilogue.frontend)."""
+    return getattr(getattr(mod, "kernel_mixin", None), name, None)
+
+
+def _mixin_config_error(mod, c, *, m, n, device_capacity, blockscaled) -> Optional[str]:
+    """Why the mod's ``kernel_mixin`` can't run ``c``, or None."""
+    check = _mixin_hook(mod, "config_error")
+    if check is None:
+        return None
+    return check(c, m=m, n=n, device_capacity=device_capacity, blockscaled=blockscaled)
 
 
 def has_packed_fp4_out(tensors) -> bool:
@@ -247,7 +241,6 @@ def config_valid(
     sfd: bool = False,
     sfd_col: bool = False,
     sfd_min_tile_n: int = 32,
-    symmetric: bool = False,
     allow_tma_gather: bool = False,
     active_sinks: tuple[str, ...] = (),
     caller_sinks: Optional[dict] = None,
@@ -283,8 +276,8 @@ def config_valid(
         min_tile_n=sfd_min_tile_n,
     ):
         return False
-    if symmetric and not symmetric_config_valid(
-        c, device_capacity=device_capacity, blockscaled=blockscaled
+    if _mixin_config_error(
+        mod, c, m=m, n=n, device_capacity=device_capacity, blockscaled=blockscaled
     ):
         return False
     if transform_a is not None:
@@ -295,7 +288,7 @@ def config_valid(
         if n_full is not None and not isinstance(n_full, torch.SymInt) and n_full % c.tile_m != 0:
             return False  # blob tiles kernel-M in whole CTA tiles
     if mod is not None:
-        if getattr(mod, "swap_at_trace", True) and c.swap_ab:
+        if c.swap_ab:
             if (
                 varlen_m
                 or gather_A
@@ -457,21 +450,21 @@ def _config_space_for(mod, device, transform_a=None):
 def _config_space(mod, device, transform_a=None):
     """Coarse per-arch config list for this mod (before per-call pruning)."""
     cap = _get_device_capacity_const(device)[0]
-    if getattr(mod, "symmetric", False):
-        return symmetric_configs(cap)
+    tuning_configs = _mixin_hook(mod, "tuning_configs")
+    if tuning_configs is not None:
+        return tuning_configs(cap)
     cfg_cap = config_capacity(cap)
     hint = (
         "gated"
         if mod is not None and (mod.mode == "acc_pair" or getattr(mod, "has_double_elems", False))
         else None
     )
-    swap_at_trace = getattr(mod, "swap_at_trace", True) if mod is not None else False
     cfgs = [
         c
         for c in get_all_configs(epilogue=hint)
         if config_capacity(c.device_capacity) == cfg_cap
         and not (
-            swap_at_trace
+            mod is not None
             and c.swap_ab
             and (
                 mod.mode != "element"
@@ -561,8 +554,15 @@ def select_valid_config(
     """Pick the default ``GemmConfig`` for ``(mod, dev, dims)``, falling back to
     the first candidate in ``_config_space`` that satisfies ``config_valid``."""
     cap = _get_device_capacity_const(dev)[0] if device_capacity is None else device_capacity
-    if getattr(mod, "symmetric", False):
-        return symmetric_configs(cap)[0]
+    tuning_configs = _mixin_hook(mod, "tuning_configs")
+    if tuning_configs is not None:
+        cfg = tuning_configs(cap)[0]
+        error = _mixin_config_error(
+            mod, cfg, m=m_chk, n=n_chk, device_capacity=cap, blockscaled=blockscaled
+        )
+        if error:
+            raise ValueError(error)
+        return cfg
     n_full = n_chk if (transform_a is not None and transform_a.owned_fmt is not None) else None
 
     def _ok(c: GemmConfig, exact_sinks: bool, *, allow_swap: bool = False) -> bool:
@@ -817,9 +817,14 @@ def resolve_mod_config(mod, config, A, B, D, epi_args, active_sinks, **kwargs):
         **constraints,
     ):
         return config
+    cap = constraints["device_capacity"]
+    error = _mixin_config_error(
+        mod, config, m=m, n=n, device_capacity=cap, blockscaled=constraints["blockscaled"]
+    )
+    if error:
+        raise ValueError(error)
     if config.swap_ab and (mod.mode != "element" or active_sinks or mod.prepass is not None):
         raise ValueError("swap_ab supports prepass-less element-mode sink-less epilogues only")
-    cap = constraints["device_capacity"]
     if transform_a is not None and cap not in (9, 12):
         raise ValueError(f"transform_a requires SM90 or SM120 (got SM{cap * 10})")
     raise ValueError(f"Invalid GemmConfig for {mod.fn.__name__}: {config}")
@@ -840,7 +845,6 @@ def _prune_for_mod(mod, transform_a, configs, named_args, **kwargs):
             n_full=n_full,
             m=m,
             n=n,
-            symmetric=getattr(mod, "symmetric", False),
             allow_tma_gather=True,
             **constraints,
         )

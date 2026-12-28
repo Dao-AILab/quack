@@ -680,10 +680,10 @@ def test_sm100_blockscaled_cluster_m2_splitk():
 
 
 def test_unified_host_dispatcher():
-    """Verify quack.gemm and quack.gemm_symmetric share GemmEpiPlan / _compile_gemm_epi,
+    """Verify the linear and symmetric mods share GemmEpiPlan / _compile_gemm_epi,
     hit epi_static when all epilogue ops are absent or staged to split-K reduce,
     and preserve exact numerical behavior."""
-    import quack.gemm_symmetric as sym_mod
+    from quack.gemm_symmetric import symmetric
     from quack.gemm_config import SplitKMode
     from quack.gemm_runtime.host import GemmEpiPlan
 
@@ -737,9 +737,14 @@ def test_unified_host_dispatcher():
 
     # The mirrored store is derived from D at trace time, so the epilogue is static.
     D_sym = torch.empty(M, M, device="cuda", dtype=torch.bfloat16)
-    plan_sym = sym_mod.gemm_symmetric(
-        A, A, D_sym, None, None, tile_M=128, tile_N=128, cluster_M=1, cluster_N=1
+    plan_sym = symmetric.plan(
+        A,
+        A.mT,
+        out={"D": D_sym},
+        config=GemmConfig(tile_m=128, tile_n=128, cluster_m=1, pingpong=False),
     )
+    plan_sym.run(A, A.mT, out={"D": D_sym})
+    plan_sym = plan_sym.gemm_plan
     assert isinstance(plan_sym, GemmEpiPlan)
     assert plan_sym.epi_static is not None
     ref_sym_fp32 = A.float() @ A.float().T
@@ -2263,7 +2268,7 @@ def test_gemm_interface_edge_regressions():
 
 def test_config_valid_and_unified_gemm_mods():
     """Verify the single ``config_valid`` predicate and unified ``linear`` /
-    ``_SYMMETRIC_GEMM_MOD`` ``torch.compile`` paths (functional ``out=None`` and
+    ``symmetric`` ``torch.compile`` paths (functional ``out=None`` and
     mutating ``out=...``, ``K=0`` ``add_to_output`` with bias, and symmetric config checks)."""
     from quack.gemm_interface import (
         gemm_add_inplace,
@@ -2273,8 +2278,8 @@ def test_config_valid_and_unified_gemm_mods():
     from quack.gemm_runtime.autotune import (
         config_valid,
         sfd_config_valid,
-        symmetric_config_valid,
     )
+    from quack.gemm_config import symmetric_config_valid
 
     # 1. Pure config_valid structural checks across SM90 / SM100 / SM120
     assert not config_valid(GemmConfig(cluster_m=1, persistent=False), device_capacity=9)
@@ -2534,11 +2539,11 @@ def test_config_valid_and_unified_gemm_mods():
     pos_sym = gemm_symmetric(A_sym, A_sym.mT, C_sym, None, None, False, 0.5, 0.25, tuned=False)
     _assert_close_vs_fp32(pos_sym, ref_sym_fp32, ref_sym_bf16, eps=1e-3)
 
-    from quack.gemm_interface import _SYMMETRIC_GEMM_MOD
     from quack.gemm_runtime.identity import MODS_BY_DIGEST
     from quack.gemm_runtime.torch_op import _resolve
+    from quack.gemm_symmetric import symmetric
 
-    for builtin_mod in (linear, _SYMMETRIC_GEMM_MOD):
+    for builtin_mod in (linear, symmetric):
         loc = builtin_mod._module_locator()
         assert loc is not None
         saved = MODS_BY_DIGEST.pop(builtin_mod.semantic_digest, None)
@@ -3201,7 +3206,7 @@ def test_call_cache_keys_pinned_config_by_value(monkeypatch):
         launched_plans.append(plan)
         return orig_run(plan, *args, **kwargs)
 
-    for mod_ns in (gemm_host, epi_frontend, gi):
+    for mod_ns in (gemm_host, epi_frontend):
         monkeypatch.setattr(mod_ns, "run_gemm_epi_plan", spy_run)
 
     epi_cache = BoundedPlanCache()

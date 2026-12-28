@@ -59,7 +59,8 @@ Key rules:
 - `quack/epilogue/` — fused epilogues: `ops.py` (EpiOp vocabulary) → `mixin.py`
   (ComposableEpiMixin) → `frontend.py`/`visit.py` (`@gemm_epilogue` fn authoring +
   minted kernel classes) → `library.py` + domain modules (rotary, scaled_exp, ...).
-  Hand-written mixins (`gemm_symmetric.py`, `gemm_drmsnorm_bwd.py`) are the escape hatch.
+  `kernel_mixin=` overrides kernel hooks around the fn, such as the scheduler
+  (`gemm_symmetric.py`). A fully hand-written mixin (`gemm_drmsnorm_bwd.py`) is the escape hatch.
 - `quack/gemm_runtime/` — generic host plumbing shared by every epilogue/transform:
   `identity.py` (semantic digests, the `GemmMod` base, the digest registry — a leaf) →
   `host.py` (plan/compile/launch) → `torch_op.py` (native, functional and mutating GEMM ops)

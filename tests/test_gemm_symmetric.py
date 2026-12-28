@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import torch
 import pytest
 
@@ -7,9 +9,11 @@ from cutlass import Int32
 from cutlass.cute.runtime import from_dlpack
 
 from quack.cute_dsl_utils import get_device_capacity
-from quack.gemm_config import GemmConfig, symmetric_configs
+from quack.epilogue.frontend import gemm_epilogue
+from quack.gemm_config import GemmConfig, symmetric_config_valid, symmetric_configs
 from quack.gemm_interface import gemm_symmetric
-from quack.gemm_runtime.autotune import symmetric_config_valid
+from quack.gemm_symmetric import SymmetricKernelMixin, symmetric
+from quack.rounding import RoundingMode
 from quack.tile_scheduler import (
     RasterOrderOption,
     TileSchedulerArguments,
@@ -21,24 +25,30 @@ _SM = get_device_capacity(torch.device("cuda"))[0] if torch.cuda.is_available() 
 
 def test_symmetric_sm80_caller_layout(monkeypatch):
     """Use the SM80 host path up to compilation, then run on the available GPU."""
-    import quack.gemm_interface as gi
-    import quack.gemm_symmetric as sym
+    import quack.epilogue.frontend as frontend
+    import quack.gemm_runtime.autotune as autotune
+    from quack.gemm_kernel.sm80 import GemmSm80
 
     device = torch.device("cuda")
-    cap = gi.get_device_capacity(device)
-    build = sym.build_gemm_epi_plan
+    cap = get_device_capacity(device)
+    build = frontend.build_gemm_epi_plan
+    built = []
 
-    def build_on_device(cls, target, A, B, D, **kwargs):
-        assert cls is sym.GemmSymmetricSm80 and target == (8, 0)
+    def build_on_device(cls, target, A, B, D, *, minted_by, **kwargs):
+        assert issubclass(cls, GemmSm80) and target == (8, 0)
         assert A is a and B is b and D is d and kwargs["epi_values"].get("c") is c
         assert kwargs["b_kn"] and kwargs["epi_values"].get("mAuxOut") is None
-        return build(sym._SM_TO_SYMMETRIC_CLS[cap[0]], cap, A, B, D, **kwargs)
+        mod, (kinds, _, *rest) = minted_by
+        mint_key = (kinds, cap[0], *rest)
+        built.append(mint_key)
+        cls = mod._mint(*mint_key)
+        return build(cls, cap, A, B, D, minted_by=(mod, mint_key), **kwargs)
 
-    monkeypatch.setattr(gi, "get_device_capacity", lambda device: (8, 0))
-    monkeypatch.setattr(sym, "get_device_capacity", lambda device: (8, 0))
-    monkeypatch.setattr(sym, "build_gemm_epi_plan", build_on_device)
-    monkeypatch.setattr(sym, "_gemm_symmetric_plan_cache", {})
-    monkeypatch.setattr(gi._SYMMETRIC_GEMM_MOD, "_call_cache", {})
+    monkeypatch.setattr(frontend, "get_device_capacity", lambda device: (8, 0))
+    monkeypatch.setattr(autotune, "get_device_capacity", lambda device: (8, 0))
+    monkeypatch.setattr(frontend, "build_gemm_epi_plan", build_on_device)
+    monkeypatch.setattr(symmetric, "_plan_cache", {})
+    monkeypatch.setattr(symmetric, "_call_cache", {})
     torch.manual_seed(42)
     for alpha in (0.5, 0.25):  # Cold plan and warm replay with fresh pointers.
         a = torch.randn(256, 512, device=device, dtype=torch.bfloat16)
@@ -51,6 +61,7 @@ def test_symmetric_sm80_caller_layout(monkeypatch):
         baseline = alpha * (a @ b) + c
         assert (d - ref).abs().max() <= 2 * (baseline - ref).abs().max() + 1e-6
         torch.testing.assert_close(d, d.mT, rtol=0, atol=0)
+    assert len(built) == 1
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -150,8 +161,6 @@ def test_gemm_symmetric_tensor_scalar_k0(scalar_kind):
 
 def test_gemm_symmetric_dynamic_semaphore_reuse():
     """TriangularTileScheduler DYNAMIC atomic_inc wraps on triangular tile count M*(M+1)/2 * L."""
-    import quack.gemm_symmetric as sym_mod
-
     device = "cuda"
     if get_device_capacity(torch.device(device))[0] != 9:
         pytest.skip("SM90 dynamic-persistent semaphore path only")
@@ -166,22 +175,19 @@ def test_gemm_symmetric_dynamic_semaphore_reuse():
     ]
     for L, M, K, tile_m, tile_n, cluster_m, cluster_n in cases:
         torch.manual_seed(L * 100 + M + cluster_m)
+        config = GemmConfig(
+            tile_m=tile_m,
+            tile_n=tile_n,
+            cluster_m=cluster_m,
+            cluster_n=cluster_n,
+            pingpong=False,
+            is_dynamic_persistent=True,
+        )
         for r in range(3):
             A = torch.randn((L, M, K), device=device, dtype=torch.bfloat16) / (K**0.5)
             D = torch.full((L, M, M), float("nan"), device=device, dtype=torch.bfloat16)
-            sym_mod.gemm_symmetric(
-                A,
-                A,
-                D,
-                C=None,
-                tile_count_semaphore=sem,
-                tile_M=tile_m,
-                tile_N=tile_n,
-                cluster_M=cluster_m,
-                cluster_N=cluster_n,
-                pingpong=False,
-                persistent=True,
-                is_dynamic_persistent=True,
+            symmetric._gemm(
+                A, A.mT, D, epi_args={}, config=config, tile_count_semaphore=sem, split_k=1
             )
             assert sem.item() == 0, (
                 f"sem not wrapped to 0 for {(L, M, cluster_m)} repeat {r}: {sem.item()}"
@@ -378,12 +384,11 @@ def test_symmetric_candidate(config):
 @pytest.fixture
 def tuners(monkeypatch, tmp_path):
     """Forget every tuning decision. Returns the tuners that the test creates."""
-    import quack.gemm_interface as gi
     import quack.gemm_runtime.autotune as autotune
 
     monkeypatch.setenv("QUACK_AUTOTUNE_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(autotune, "_MOD_TUNERS", {})
-    monkeypatch.setattr(gi._SYMMETRIC_GEMM_MOD, "_call_cache", {})
+    monkeypatch.setattr(symmetric, "_call_cache", {})
     return autotune._MOD_TUNERS
 
 
@@ -433,3 +438,92 @@ def test_symmetric_tuning_fallback(monkeypatch, tuners):
     (tuner,) = tuners.values()
     (choice,) = tuner.cache.values()
     assert choice.kwargs["config"] == symmetric_configs(_SM)[0]
+
+
+@pytest.mark.parametrize("use_compile", [False, True])
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"tuned": False}, {"config": symmetric_configs(_SM or 9)[0]}]
+)
+def test_symmetric_rejects_non_square(use_compile, kwargs):
+    """The mirrored store of a non-square D would be out of bounds."""
+    a = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(128, 384, device="cuda", dtype=torch.bfloat16)
+    fn = lambda a, b: gemm_symmetric(a, b, **kwargs)
+    with pytest.raises(Exception, match="requires a square output"):
+        (torch.compile(fn) if use_compile else fn)(a, b)
+    # The mod itself is guarded too: gemm_symmetric isn't the only way to call it.
+    if kwargs:
+        with pytest.raises(ValueError, match="requires a square output"):
+            symmetric(a, b, **kwargs)
+    else:
+        with pytest.raises(ValueError, match="No configs after pruning"):
+            symmetric(a, b)
+
+
+@pytest.mark.parametrize("kwargs", [{"swap_ab": True}, {"split_k": 2}])
+def test_symmetric_rejects_config(kwargs):
+    config = replace(symmetric_configs(_SM)[0], **kwargs)
+    a = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="does not support swap_ab, split_k > 1"):
+        gemm_symmetric(a, a.mT, config=config)
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"add_to_output": True}, {"rounding_mode": RoundingMode.RS}, {"split_k": 2}]
+)
+def test_symmetric_mod_rejects_unsupported(kwargs):
+    """The mod takes every EpiMod argument. These would give a wrong or asymmetric mirror."""
+    a = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16)
+    out = torch.zeros(256, 256, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="does not support add_to_output"):
+        symmetric(a, a.mT, out={"D": out}, config=symmetric_configs(_SM)[0], **kwargs)
+    assert not out.any()
+
+
+def test_symmetric_async_compile(through_pool, monkeypatch):
+    """A pool worker must rebuild the class with its kernel mixin. Without it, the kernel would
+    be a plain GEMM that computes every tile and mirrors nothing."""
+    from quack.gemm_runtime.host import _compile_gemm_epi
+
+    monkeypatch.setattr(symmetric, "_plan_cache", {})
+    monkeypatch.setattr(symmetric, "_call_cache", {})
+    torch.manual_seed(0)
+    m = 640
+    a = torch.randn(m, 256, device="cuda", dtype=torch.bfloat16) / 16
+    # A product that isn't symmetric shows which half was computed and which was mirrored.
+    b = torch.randn(256, m, device="cuda", dtype=torch.bfloat16) / 16
+    config = symmetric_configs(_SM)[0]
+    out, compiled = through_pool(
+        lambda: gemm_symmetric(a, b, config=config), cold=(_compile_gemm_epi,)
+    )
+    assert compiled == 1, "the compile did not go through the pool"
+    # The default config's footprint is square, so its blocks are stored directly or mirrored.
+    block = torch.arange(m, device="cuda") // (config.tile_n * config.cluster_n)
+    direct = block[:, None] >= block[None, :]
+    assert not direct.all()
+    ref, pt = a.float() @ b.float(), a @ b
+    tol = 2 * (pt - ref).abs().max() + 1e-6
+    assert (out - torch.where(direct, ref, ref.mT)).abs().max() < tol
+    assert torch.equal(out, torch.where(direct, out, out.mT))
+
+
+class _OtherMixin(SymmetricKernelMixin):
+    pass
+
+
+def test_kernel_mixin_is_part_of_identity(monkeypatch):
+    import quack.gemm_runtime.identity as identity
+
+    # An equal mod would replace ``symmetric`` in the registry for later tests.
+    monkeypatch.setattr(identity, "MODS_BY_DIGEST", {})
+    fn = symmetric.fn
+    make = lambda **kw: gemm_epilogue(extra_ops=symmetric.extra_ops, **kw)(fn)
+    mods = [make(), make(kernel_mixin=SymmetricKernelMixin), make(kernel_mixin=_OtherMixin)]
+    assert len({m.semantic_digest for m in mods}) == 3
+    assert mods[1] == symmetric
+
+    class Local(SymmetricKernelMixin):
+        pass
+
+    with pytest.raises(ValueError, match="module level"):
+        make(kernel_mixin=Local)

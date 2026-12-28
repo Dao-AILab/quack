@@ -62,7 +62,9 @@ MXFP4 and MXFP6 now default to `scaling_mode="rceil"`, like MXFP8. Pass
   0)`.
 - `gemm_symmetric` autotunes by default, like the other GEMMs, so the first call for each
   shape is slower. Pass `tuned=False` for a fixed config, or `config=` to choose one. Explicit
-  configs no longer need a square cluster footprint.
+  configs no longer need a square cluster footprint. The explicit-tile function
+  `quack.gemm_symmetric.gemm_symmetric` is gone: call `quack.gemm_interface.gemm_symmetric`
+  with `config=GemmConfig(...)`.
 - Kernel classes moved from `quack.gemm_sm*` to `quack.gemm_kernel.sm*`. For example,
   import `GemmSm100` from `quack.gemm_kernel.sm100`. The `GemmDefaultSm*` classes
   are still available from `quack.gemm`.

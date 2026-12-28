@@ -686,7 +686,7 @@ where to implement a new instruction or memory layout.
 | New load, store or reduction | Implement an [`EpiOp`](../quack/epilogue/ops.py) with device resource hooks, host argument handling and a cache key. |
 | Change A before MMA | Use [`@a_transform`](../quack/operand_transform/frontend.py) for values or a [decode format](../quack/operand_transform/formats/) for packed storage. |
 | New layout or tile constraint | Define logical and physical shapes in [geometry](../quack/gemm_runtime/geometry.py) or the owning store. Put joint config constraints in [autotune](../quack/gemm_runtime/autotune.py). |
-| Different tile traversal or synchronization | Use a kernel mixin or scheduler. [Symmetric GEMM](../quack/gemm_symmetric.py) visits a triangle and mirrors off-diagonal tiles. |
+| Different tile traversal or synchronization | Pass `kernel_mixin=` to `@gemm_epilogue`. It overrides kernel hooks such as the scheduler, and can supply its own tuning candidates and config checks. [Symmetric GEMM](../quack/gemm_symmetric.py) visits a triangle and mirrors off-diagonal tiles. Under `torch.compile`, these calls use the Python launcher. |
 
 ### Adding an op
 
