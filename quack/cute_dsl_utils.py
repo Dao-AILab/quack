@@ -156,34 +156,12 @@ _TMEM_ALLOC_COLS = {
 }
 
 
-# TODO(NVIDIA/cutlass#3986): Remove this 256 KiB cap once CuTeDSL >= 4.9.1 is
-# required. Through CuTeDSL 4.9.0, tcgen05 shared-memory descriptors for
-# SM100-typed narrow-K blockscaled MMA atoms (MmaMXF8Op, MmaMXF8F6F4Op,
-# MmaMXF4Op, MmaMXF4NVF4Op) mask start_address to 14 bits (0x3FC0), shifting
-# any operand/stage starting at >= 256 KiB down by 256 KiB and silently reading
-# wrong SMEM. 256 KiB physical minus the 1 KiB CUDA driver reserve (matching
-# get_smem_capacity_in_bytes's physical - 1024 contract) keeps all SharedStorage
-# buffers strictly below 256 KiB until 4.9.1+ lands.
-_SMEM_CAP_CUTLASS_3986 = 256 * 1024 - 1024  # 261120 B usable (256 KiB physical)
-
-
-def _cutlass_version() -> Tuple[int, int, int]:
-    """Parse ``cutlass.__version__`` into ``(major, minor, patch)``."""
-    parts = [
-        int(m.group(0)) for p in cutlass.__version__.split(".")[:3] if (m := re.match(r"\d+", p))
-    ]
-    while len(parts) < 3:
-        parts.append(0)
-    return (parts[0], parts[1], parts[2])
-
-
 def smem_capacity_bytes(capacity: Tuple[int, int]) -> int:
     """Usable shared-memory bytes per CTA for a (major, minor) arch.
 
     Minor-aware: Rubin (10, 7) has 334848 B where the rest of SM10x has
     232448 B. Asserts against the charted constant when the DSL knows the
-    arch; falls back to the constant when it does not. Capped at 256 KiB
-    physical (261120 B usable) on CuTeDSL < 4.9.1 for NVIDIA/cutlass#3986.
+    arch; falls back to the constant when it does not.
     """
     major, minor = capacity
     known = _SMEM_CAPACITY_BYTES.get((major, minor))
@@ -191,15 +169,11 @@ def smem_capacity_bytes(capacity: Tuple[int, int]) -> int:
         queried = cutlass.memory.get_smem_capacity_in_bytes(f"sm_{major}{minor}")
     except Exception:
         assert known is not None, f"no smem capacity for sm_{major}{minor} (DSL query failed)"
-        cap = known
-    else:
-        assert known is None or queried == known, (
-            f"DSL smem capacity for sm_{major}{minor} is {queried}, charted {known}"
-        )
-        cap = queried
-    if cap > _SMEM_CAP_CUTLASS_3986 and _cutlass_version() < (4, 9, 1):
-        return _SMEM_CAP_CUTLASS_3986
-    return cap
+        return known
+    assert known is None or queried == known, (
+        f"DSL smem capacity for sm_{major}{minor} is {queried}, charted {known}"
+    )
+    return queried
 
 
 def tmem_alloc_cols(capacity: Tuple[int, int]) -> int:

@@ -19,39 +19,17 @@ from quack.gemm_kernel.sm100 import GemmSm100
 
 
 @pytest.mark.parametrize(
-    "capacity,smem_490,smem_491,tmem",
+    "capacity,smem,tmem",
     [
-        ((10, 0), 232448, 232448, 512),  # B200
-        ((10, 3), 232448, 232448, 512),  # B300
-        ((10, 7), 261120, 334848, 576),  # Rubin (capped at 256 KiB physical on DSL < 4.9.1)
-        ((11, 0), 232448, 232448, 512),  # Thor (DSL may not chart sm_110 TMEM)
+        ((10, 0), 232448, 512),  # B200
+        ((10, 3), 232448, 512),  # B300
+        ((10, 7), 334848, 576),  # Rubin
+        ((11, 0), 232448, 512),  # Thor (DSL may not chart sm_110 TMEM)
     ],
 )
-def test_capacities_are_minor_aware(monkeypatch, capacity, smem_490, smem_491, tmem):
-    import cutlass
-
-    monkeypatch.setattr(cutlass, "__version__", "4.9.0")
-    assert smem_capacity_bytes(capacity) == smem_490
+def test_capacities_are_minor_aware(capacity, smem, tmem):
+    assert smem_capacity_bytes(capacity) == smem
     assert tmem_alloc_cols(capacity) == tmem
-
-    monkeypatch.setattr(cutlass, "__version__", "4.9.1")
-    assert smem_capacity_bytes(capacity) == smem_491
-    assert tmem_alloc_cols(capacity) == tmem
-
-
-def test_smem_capacity_cutlass_3986_version_gate(monkeypatch):
-    """Rubin SMEM is capped at 256 KiB physical (261120 B usable) on CuTeDSL < 4.9.1
-    and unlocks 334848 B on >= 4.9.1 (NVIDIA/cutlass#3986)."""
-    import cutlass
-
-    for ver in ("4.8.1", "4.9.0", "4.9.0.dev3"):
-        monkeypatch.setattr(cutlass, "__version__", ver)
-        assert smem_capacity_bytes((10, 7)) == 256 * 1024 - 1024
-        assert smem_capacity_bytes((10, 0)) == 232448
-    for ver in ("4.9.1", "4.9.1.dev0", "4.9.2", "4.10.0", "5.0.0"):
-        monkeypatch.setattr(cutlass, "__version__", ver)
-        assert smem_capacity_bytes((10, 7)) == 334848
-        assert smem_capacity_bytes((10, 0)) == 232448
 
 
 def test_cluster_cap_stays_16_on_rubin_until_32b_masks():
@@ -328,10 +306,9 @@ def test_dense_576_col_tmem_on_rubin():
 def test_asymmetric_tile_high_stage_smem_correctness():
     """Regression for NVIDIA/cutlass#3986: asymmetric tiles (256x64, cluster 2x1)
     with long K=4096 cycle every pipeline stage multiple times and push sB to the
-    top of SharedStorage. Uncapped 328 KiB SMEM on CuTeDSL 4.9.0 puts sB at
-    >= 256 KiB where narrow-K blockscaled MMA atoms (MmaMXF8F6F4Op) truncate the
-    14-bit descriptor start_address, shifting sB down by 256 KiB and producing
-    rel_err > 1.0 / NaN."""
+    top of SharedStorage, at >= 256 KiB on Rubin. CuTeDSL < 4.9.1 truncated the
+    descriptor start_address of narrow-K blockscaled MMA atoms (MmaMXF8F6F4Op) to
+    14 bits there, shifting sB down by 256 KiB (rel_err > 1.0 / NaN)."""
     import math
     import torch
     import cutlass

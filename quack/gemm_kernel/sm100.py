@@ -172,8 +172,7 @@ class GemmSm100(GemmTmaBase):
     def capacity_arch(self) -> Tuple[int, int]:
         """(major, minor) of the compile target, for capacity queries.
 
-        A Rubin target sizes stages against 576 TMEM cols and up to 334848 B smem
-        (capped at 261120 B on CuTeDSL < 4.9.1 for NVIDIA/cutlass#3986),
+        A Rubin target sizes stages against 576 TMEM cols and 334848 B smem,
         B200/B300/Thor against 512 / 232448. Proxy compiles of this kernel
         for a non-SM10x target (CI legs) clamp to the family baseline (10, 0)
         instead of querying a foreign arch.
