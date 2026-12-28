@@ -1,5 +1,6 @@
 # Copyright (c) 2025, Wentao Guo, Ted Zadouri, Tri Dao.
 
+import math
 from typing import Type, Tuple, Optional
 
 import cutlass
@@ -142,3 +143,21 @@ class TableReduction(ReductionBase):
     def _set_cluster_n(self):
         arch = cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum()
         self.cluster_n = self._compute_cluster_n(arch.major, self.dtype.width, self.N)
+
+
+def online_softmax_smem_bytes(num_threads: int, cluster_n: int) -> int:
+    # One packed (max, sum) per warp and peer CTA, and a barrier when clustered.
+    return (num_threads // 32) * cluster_n * 8 + (8 if cluster_n > 1 else 0)
+
+
+def online_softmax_hint(num_threads: int, cluster_n: int, *, tile_bytes: int = 0) -> dict:
+    """Target 768 threads/SM (80 registers/thread) if the CTAs fit in shared memory."""
+    occupancy = 768 // num_threads
+    # Match CuTe's automatic carveout without querying a live GPU in async
+    # compile workers. CUDA reserves 1 KiB per CTA; capacity excludes one.
+    smem_per_cta = tile_bytes + online_softmax_smem_bytes(num_threads, cluster_n) + 1024
+    smem_per_sm = cutlass.memory.get_smem_capacity_in_bytes() + 1024
+    carveout = math.ceil(100 * occupancy * smem_per_cta / smem_per_sm)
+    if carveout > 100:
+        return {}
+    return dict(min_blocks_per_mp=occupancy, preferred_smem_carveout=carveout)

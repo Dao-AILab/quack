@@ -20,8 +20,8 @@ from quack.compile_utils import KernelSpec, Layout, compile_kernel
 from quack.dispatch import FREE, NOOP, BODY, Dispatch, Launch, key_vecsize
 from quack.dispatch import arg as op_arg, scalar as op_scalar
 from quack.dsl import cute_op
-from quack.reduce import row_reduce, online_softmax_reduce
-from quack.reduction_base import TableReduction
+from quack.reduce import online_softmax_reduce
+from quack.reduction_base import TableReduction, online_softmax_hint
 from quack.cache import jit_cache
 from quack.cute_dsl_utils import max_cluster_size, torch2cute_dtype_map
 
@@ -57,23 +57,11 @@ class CrossEntropySpec(NamedTuple):
 
 
 class CrossEntropy(TableReduction, KernelSpec):
-    def __init__(
-        self,
-        dtype: Type[cutlass.Numeric],
-        N: int,
-        online_softmax: bool = True,
-        vecsize: Optional[int] = None,
-    ):
-        self.online_softmax = online_softmax
-        # 2 stages: 1 for max, 1 for sum
-        super().__init__(
-            dtype,
-            N,
-            stage=2 if not self.online_softmax else 1,
-            reduction_dtype=Float32 if not self.online_softmax else Int64,
-        )
-        self.reload_from = None if N <= 16384 or self.online_softmax else "smem"
-        self._vecsize = vecsize
+    def __init__(self, dtype: Type[cutlass.Numeric], N: int, vecsize: Optional[int] = None):
+        # Exchange (max, sum) once. Even with dx, rescaling the warp-local exponentials
+        # is cheaper on wide rows than a second cluster exchange and reloading x.
+        super().__init__(dtype, N, stage=1, reduction_dtype=Int64)
+        self._vecsize = vecsize if vecsize is not None else math.gcd(N, 128 // dtype.width)
 
     @classmethod
     def _compute_cluster_n(cls, arch_major: int, dtype_width: int, N: int) -> int:
@@ -99,17 +87,28 @@ class CrossEntropy(TableReduction, KernelSpec):
         if const_expr(mdX is not None):
             assert mdX.element_type == self.dtype
         self._set_cluster_n()
-        largest_dtype_width = const_expr(mX.element_type.width)
-        if const_expr(mdX is not None):
-            largest_dtype_width = const_expr(max(largest_dtype_width, mdX.element_type.width))
-        vecsize = const_expr(
-            self._vecsize
-            if self._vecsize is not None
-            else math.gcd(self.N, 128 // largest_dtype_width)
-        )
+        vecsize = const_expr(self._vecsize)
         self._cap_cluster_n(vecsize)
         tiled_copy, tiler_mn, threads_per_row = self._get_tiled_copy(vecsize=vecsize)
         num_threads = tiled_copy.size
+        launch_kwargs = dict(
+            grid=[cute.ceil_div(mX.shape[0], tiler_mn[0]), self.cluster_n, 1],
+            block=[num_threads, 1, 1],
+            cluster=[1, self.cluster_n, 1] if const_expr(self.cluster_n > 1) else None,
+            stream=stream,
+        )
+        # With dx, ptxas can use 85-113 registers on wide 16-bit rows. Ask for 3 CTAs/SM
+        # instead of 2. At 128 threads the hint can slow SM100 down; larger fragments spill.
+        tile_elems = tiler_mn[0] * tiler_mn[1]
+        if const_expr(
+            mdX is not None
+            and self.dtype.width == 16
+            and num_threads == 256
+            and tile_elems <= 64 * num_threads
+        ):
+            launch_kwargs.update(
+                online_softmax_hint(num_threads, self.cluster_n, tile_bytes=tile_elems * 2)
+            )
         self.kernel(
             mX,
             mTarget,
@@ -124,12 +123,7 @@ class CrossEntropy(TableReduction, KernelSpec):
             tiled_copy,
             threads_per_row,
             vecsize,
-        ).launch(
-            grid=[cute.ceil_div(mX.shape[0], tiler_mn[0]), self.cluster_n, 1],
-            block=[num_threads, 1, 1],
-            cluster=[1, self.cluster_n, 1] if const_expr(self.cluster_n > 1) else None,
-            stream=stream,
-        )
+        ).launch(**launch_kwargs)
 
     @cute.kernel
     def kernel(
@@ -238,43 +232,14 @@ class CrossEntropy(TableReduction, KernelSpec):
         cute.autovec_copy(tXsX, tXrX)
         x = tXrX.load().to(Float32)
 
-        if const_expr(not self.online_softmax):
-            max_x = row_reduce(
-                x,
-                cute.ReductionOp.MAX,
-                threads_per_row,
-                reduction_buffer[None, None, 0],
-                mbar_ptr + 0 if const_expr(self.cluster_n > 1) else None,
-                init_val=-Float32.inf,
-                hook_fn=cute.arch.cluster_wait if const_expr(self.cluster_n > 1) else None,
-            )
-            if const_expr(self.reload_from == "smem"):
-                cute.autovec_copy(tXsX, tXrX)
-                x = tXrX.load().to(Float32)
-            log2_e = math.log2(math.e)
-            max_x_safe = Float32(0.0) if max_x == -Float32.inf else max_x
-            # Subtract before scaling (see online_softmax_reduce): max_x * log2_e
-            # is rounded, and for a row filled with -1e10 or finfo.min that error
-            # (or the overflow to -inf) turns exp2 into inf or NaN. Same exp2 mode as
-            # softmax, reduce, topk and the backward: exp terms below 2^-126 flush to 0.
-            exp_x = cute.math.exp2((x - max_x_safe) * log2_e, fastmath=True)
-            denom = row_reduce(
-                exp_x,
-                cute.ReductionOp.ADD,
-                threads_per_row,
-                reduction_buffer[None, None, 1],
-                mbar_ptr + 1 if const_expr(self.cluster_n > 1) else None,
-                init_val=0.0,
-            )
-        else:
-            max_x, denom, exp_x = online_softmax_reduce(
-                x,
-                threads_per_row,
-                reduction_buffer[None, None, 0],
-                mbar_ptr,
-                hook_fn=cute.arch.cluster_wait if const_expr(self.cluster_n > 1) else None,
-                return_exp_x=const_expr(mdX is not None),
-            )
+        max_x, denom, exp_x = online_softmax_reduce(
+            x,
+            threads_per_row,
+            reduction_buffer[None, None, 0],
+            mbar_ptr,
+            hook_fn=cute.arch.cluster_wait if const_expr(self.cluster_n > 1) else None,
+            return_exp_x=const_expr(mdX is not None),
+        )
 
         # Write loss and lse to gmem. When mTargetLogit is None, the thread that populated
         # sX[local_row, local_col] reads its own sX cell and writes mLoss[row] (avoiding cross-CTA
@@ -367,10 +332,7 @@ class CrossEntropy(TableReduction, KernelSpec):
     @staticmethod
     @jit_cache
     def compile(spec: CrossEntropySpec):
-        # If there's dx, it's faster to not use online softmax since we want the exp(x - max)
-        kernel = CrossEntropy(
-            spec.dtype, spec.N, online_softmax=not spec.has_dx, vecsize=spec.vecsize
-        )
+        kernel = CrossEntropy(spec.dtype, spec.N, vecsize=spec.vecsize)
         return compile_kernel(kernel, CrossEntropy.signature(spec))
 
 

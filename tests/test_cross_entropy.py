@@ -189,7 +189,7 @@ def test_cross_entropy_fully_masked_row(input_dtype, fill, case):
         dx_ref[0] = 0
     loss_ref = F.cross_entropy(x.float(), tgt, reduction="none")
     lse_ref = torch.logsumexp(x.float(), dim=-1)
-    for return_dx in (True, False):  # two-pass and online-softmax forward
+    for return_dx in (True, False):  # retain the exponentials for dx or only compute the loss
         loss, lse, *dx = cross_entropy_fwd(x, tgt, return_lse=True, return_dx=return_dx)
         torch.testing.assert_close(loss, loss_ref, equal_nan=not finite)
         torch.testing.assert_close(lse, lse_ref)
@@ -673,6 +673,48 @@ def test_cross_entropy_wide_nonround_padded_cta(N):
     torch.testing.assert_close(dx, dx_ref.to(dtype), atol=1e-4, rtol=1e-4)
 
 
+def test_cross_entropy_dx_pool_carveout(through_pool, tmp_path):
+    """The GPU-blind compiler must account for the staged logits in the occupancy hint."""
+    from cutlass import BFloat16, Int64
+
+    from quack.cache import EXPORT_FUNC_NAME
+    from quack.cross_entropy import CrossEntropy, CrossEntropySpec
+
+    # A cold key with a padded, clustered tile and different maxima across warps.
+    n = 32744
+    x = torch.randn(4, n, device="cuda", dtype=torch.bfloat16)
+    x[:, -1] = 9
+    target = torch.tensor([0, n // 2, n - 2, n - 1], device="cuda")
+    (loss, dx), compiled = through_pool(
+        lambda: cross_entropy_fwd(x, target, return_dx=True), cold=[CrossEntropy.compile]
+    )
+    assert compiled == 1
+    ref = x.float().requires_grad_()
+    loss_ref = F.cross_entropy(ref, target, reduction="none")
+    (dx_ref,) = torch.autograd.grad(loss_ref.sum(), ref)
+    torch.testing.assert_close(loss, loss_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(dx, dx_ref.to(x.dtype), atol=1e-8, rtol=1e-2)
+
+    # Missing launch attributes affect performance, not the numerical result.
+    (pool_obj,) = tmp_path.rglob("*.o")
+    spec = CrossEntropySpec(
+        dtype=BFloat16,
+        target_dtype=Int64,
+        target_logit_dtype=None,
+        target_logit_ndim=None,
+        weight_dtype=None,
+        loss_weight_dtype=None,
+        N=n,
+        has_lse=False,
+        has_dx=True,
+        vecsize=8,
+    )
+    direct = CrossEntropy.compile.__wrapped__(spec)
+    direct_obj = tmp_path / "direct.o"
+    direct.export_to_c(object_file_path=str(direct_obj), function_name=EXPORT_FUNC_NAME)
+    assert pool_obj.read_bytes() == direct_obj.read_bytes()
+
+
 def test_cross_entropy_inplace_no_gmem_target_logit_load():
     """target_logit=None must read x[row, target] from sX, emitting zero ld.global on mX (#289)."""
     import math
@@ -694,7 +736,7 @@ def test_cross_entropy_inplace_no_gmem_target_logit_load():
             else None
         )
         compiled = cute.compile(
-            CrossEntropy(Float32, N, online_softmax=False, vecsize=div),
+            CrossEntropy(Float32, N, vecsize=div),
             fake_tensor(Float32, (batch_sym, N), div),
             fake_tensor(Int32, (batch_sym,)),
             tl_cute,

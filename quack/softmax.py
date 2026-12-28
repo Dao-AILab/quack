@@ -19,7 +19,7 @@ from quack.dispatch import FREE, NOOP, Dispatch, Launch, key_vecsize
 from quack.dispatch import arg as op_arg
 from quack.dsl import cute_op
 from quack.reduce import row_reduce, online_softmax_reduce
-from quack.reduction_base import TableReduction
+from quack.reduction_base import TableReduction, online_softmax_hint, online_softmax_smem_bytes
 from quack.cache import jit_cache
 from quack.cute_dsl_utils import torch2cute_dtype_map
 
@@ -52,12 +52,7 @@ class Softmax(TableReduction, KernelSpec):
         num_threads = cls._num_threads_for(N)
         cluster_n = cls._compute_cluster_n(arch_major, dtype_width, N)
         cluster_n = min(cluster_n, max(1, (N // vecsize) // tpr))
-        return cls._smem_bytes(num_threads, cluster_n)
-
-    @staticmethod
-    def _smem_bytes(num_threads: int, cluster_n: int) -> int:
-        # One Int64 per warp and CTA, and a barrier when clustered.
-        return (num_threads // 32) * cluster_n * 8 + (8 if cluster_n > 1 else 0)
+        return online_softmax_smem_bytes(num_threads, cluster_n)
 
     @cute.jit
     def __call__(
@@ -100,15 +95,7 @@ class Softmax(TableReduction, KernelSpec):
                 num_threads == 256 or cutlass.base_dsl.BaseDSL._get_dsl().get_arch_enum().major == 9
             )
         ):
-            occupancy = 768 // num_threads
-            launch_kwargs["min_blocks_per_mp"] = occupancy
-            # Match CuTe's automatic carveout without querying a live GPU in async
-            # compile workers. CUDA reserves 1 KiB per CTA; capacity excludes one.
-            smem_per_cta = self._smem_bytes(num_threads, self.cluster_n) + 1024
-            smem_per_sm = cutlass.memory.get_smem_capacity_in_bytes() + 1024
-            launch_kwargs["preferred_smem_carveout"] = math.ceil(
-                100 * occupancy * smem_per_cta / smem_per_sm
-            )
+            launch_kwargs.update(online_softmax_hint(num_threads, self.cluster_n))
         self.kernel(mX, mO, tiler_mn, tiled_copy, threads_per_row).launch(**launch_kwargs)
 
     @cute.kernel
