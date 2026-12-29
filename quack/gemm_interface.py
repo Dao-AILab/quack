@@ -40,6 +40,10 @@ from quack.gemm_runtime.geometry import (
     validate_blockscaled_pair,
 )
 from quack.gemm_runtime.host import interleave_concat
+
+# Registers the quack:: GEMM ops, so a saved torch.export / AOTInductor program that
+# calls them resolves after importing this module, before any eager call.
+import quack.gemm_runtime.torch_op  # noqa: F401
 from quack.gemm_tvm_ffi_utils import scalar_mode
 from quack.gemm_symmetric import symmetric
 from quack.operand_transform.host import PackedWeight, TransformedOperand
