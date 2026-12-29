@@ -29,6 +29,9 @@ def _align_up(size: int, alignment: int) -> int:
 
 
 class Softmax(TableReduction, KernelSpec):
+    # 128 threads per row from N = 4096 (was 6145): bf16 N = 4096 on SM90 is 15 % faster than with 64.
+    THREADS_PER_ROW = ((64, 8), (128, 16), (3072, 32), (4095, 64), (16384, 128))
+
     def __init__(
         self,
         dtype: Type[cutlass.Numeric],
