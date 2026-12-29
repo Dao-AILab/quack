@@ -888,3 +888,42 @@ def test_gemm_body_tunes_per_bucket_like_resolve(monkeypatch, tmp_path):
     finally:
         monkeypatch.undo()
         torch_op_mod._COMPILE_TUNE_CACHE.clear()
+
+
+_LOAD_EXPORTED_GEMM = """
+import sys, torch
+import quack.gemm_interface  # noqa: F401  (the user's import; no GEMM call before the load)
+a, b, ref = torch.load(sys.argv[2])
+out = torch.export.load(sys.argv[1]).module()(a, b)
+torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
+print("RESULT ok")
+"""
+
+
+@pytest.mark.long_running
+def test_exported_gemm_loads_after_importing_gemm_interface(tmp_path):
+    """A saved exported program that calls gemm runs in a fresh interpreter once
+    quack.gemm_interface is imported: importing it registers the quack:: GEMM ops."""
+    import subprocess
+    import sys
+
+    class Mm(torch.nn.Module):
+        def forward(self, a, b):
+            return gemm(a, b)
+
+    a, b = _g(256, 512, scale=1.0), _g(512, 384, scale=1.0)
+    ep = torch.export.export(Mm(), (a, b))
+    torch.export.save(ep, str(tmp_path / "mm.pt2"))
+    torch.save((a, b, a.float() @ b.float()), str(tmp_path / "inputs.pt"))
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _LOAD_EXPORTED_GEMM,
+            str(tmp_path / "mm.pt2"),
+            str(tmp_path / "inputs.pt"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 0 and "RESULT ok" in r.stdout, r.stderr[-2000:]
