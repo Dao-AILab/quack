@@ -2637,6 +2637,19 @@ def test_fused_wrappers_k0_semantics():
         torch.testing.assert_close(post_n, post_nr.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
 
 
+def test_k0_fp8_tuned():
+    """Tuned fp8 GEMM with K=0 returns zeros. PyTorch gives (m, 0) / (0, n) tensors strides
+    (1, 1); read as N-major, an 8-bit B fails to build the 2-CTA tile_n=16 candidates."""
+    if get_device_capacity(torch.device("cuda"))[0] < 9:
+        pytest.skip("fp8 GEMM needs SM90+")
+    m, n = 128, 256
+    a = torch.empty(m, 0, device="cuda", dtype=torch.float8_e4m3fn)
+    b = torch.empty(n, 0, device="cuda", dtype=torch.float8_e4m3fn).mT
+    out = gemm(a, b, out_dtype=torch.bfloat16)
+    assert out.shape == (m, n) and out.dtype == torch.bfloat16
+    assert (out == 0).all()
+
+
 @pytest.mark.parametrize("ragged", [False, True])
 @pytest.mark.parametrize(
     "fn", ["gemm", "gemm_act", "gemm_dact", "gemm_rms", "gemm_norm_act", "gemm_symmetric"]

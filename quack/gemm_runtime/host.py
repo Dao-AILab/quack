@@ -787,6 +787,13 @@ def build_gemm_epi_plan(
         if varlen_k:
             # Strides of (1, 1) don't say which dim is contiguous; varlen_k needs this one.
             a_major, b_major = "m", "n"
+        else:
+            # Otherwise label such operands K-major, the layout K > 0 allows for every dtype
+            # (8-bit MN-major B rules out some tuning candidates). Nothing is loaded.
+            if transform_mod is None and A.stride(-1) == A.stride(-2):
+                a_major = "k"
+            if B.stride(-1) == B.stride(-2):
+                b_major = "k"
     ops = _ops_by_name(GemmCls)
     if varlen_m and epi_values:
         for name, op in ops.items():
