@@ -41,7 +41,7 @@ TOLERANCES_BWD = {
 # 4-slot reduction-buffer cycling and phase flips of the LayerNorm bwd path.
 @pytest.mark.parametrize("M", [1, 37, 199, 4096])
 @pytest.mark.parametrize(
-    "N", [256, 512, 760, 1024, 1128, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144]
+    "N", [256, 512, 760, 1024, 1128, 2048, 4096, 8192, 12288, 16384, 32768, 65536, 131072, 262144]
 )
 def test_layernorm_forward_backward(M, N, input_dtype, eps, has_bias):
     """Test LayerNorm fwd + bwd against a float32 torch autograd reference.
