@@ -7,7 +7,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Float32, const_expr
 
-from quack.sort.utils import compare_and_swap
+from quack.sort.utils import compare_and_swap, imax, imin
 from quack.sort.sorting_networks import optimal_sort
 
 
@@ -79,6 +79,8 @@ def bitonic_topk_merge(
         k = cute.size(arr0.shape)
     if const_expr(arr0.element_type == Float32):
         minmax_fn = cute.arch.fmin if ascending else cute.arch.fmax
+    elif const_expr(arr0.element_type == Int32):
+        minmax_fn = imin if ascending else imax
     else:
         minmax_fn = min if ascending else max
     # Write the top k elements to the first half of the array
