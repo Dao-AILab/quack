@@ -38,7 +38,11 @@ from typing import NamedTuple, Optional
 import torch
 
 from quack.autotuner import AutotuneConfig, Autotuner, ConfigRejected
-from quack.cute_dsl_utils import get_device_capacity, get_device_multiprocessor_count
+from quack.cute_dsl_utils import (
+    autotune_arch_key,
+    get_device_capacity,
+    get_device_multiprocessor_count,
+)
 from quack.dsl.static import is_static, to_static
 from quack.gemm_runtime.geometry import output_shape
 from quack.gemm_config import (
@@ -80,6 +84,7 @@ _SMALL_M_SWAP_DENSE_DTYPES = (
     torch.float16,
 )
 _NK_BINS = (128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384)
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
 def _sm_count_or_none(dev: torch.device) -> Optional[int]:
@@ -176,7 +181,7 @@ def sfd_config_valid(
     min_tile_n: int = 32,
 ) -> bool:
     """Can ``c`` run the quantized-output (SFD / SFDCol) epilogue?"""
-    if c.swap_ab:
+    if c.swap_ab or c.breuse:
         return False
     cap = c.device_capacity if device_capacity is None else device_capacity
     if cap in (10, 11):
@@ -189,7 +194,7 @@ def sfd_config_valid(
         # (128, *, 2, *) stays 1-CTA MMA (CTA M = 128).
         return (
             c.tile_n % max(64, min_tile_n) == 0
-            and cta_tile_shape_m(c.tile_m, c.cluster_m, cap, blockscaled) == 128
+            and cta_tile_shape_m(c.tile_m, c.cluster_m, cap, blockscaled, c.breuse) == 128
         )
     if cap == 12:
         if col_only:
@@ -208,12 +213,21 @@ def _mixin_hook(mod, name):
     return getattr(getattr(mod, "kernel_mixin", None), name, None)
 
 
-def _mixin_config_error(mod, c, *, m, n, device_capacity, blockscaled) -> Optional[str]:
+def _mixin_config_error(
+    mod, c, *, m, n, device_capacity, blockscaled, device_minor=0
+) -> Optional[str]:
     """Why the mod's ``kernel_mixin`` can't run ``c``, or None."""
     check = _mixin_hook(mod, "config_error")
     if check is None:
         return None
-    return check(c, m=m, n=n, device_capacity=device_capacity, blockscaled=blockscaled)
+    return check(
+        c,
+        m=m,
+        n=n,
+        device_capacity=device_capacity,
+        device_minor=device_minor,
+        blockscaled=blockscaled,
+    )
 
 
 def has_packed_fp4_out(tensors) -> bool:
@@ -225,18 +239,23 @@ def config_valid(
     c: GemmConfig,
     *,
     device_capacity: int,
+    device_minor: int = 0,
     match_device_capacity: bool = False,
     mod=None,
     transform_a=None,
     n_full=None,
     m=None,
     n=None,
+    k=None,
     lead=None,
     num_seqs: Optional[int] = None,
     gather_A: bool = False,
     varlen_m: bool = False,
     varlen_k: bool = False,
     blockscaled: bool = False,
+    a_dtype=None,
+    b_dtype=None,
+    concat_layout: bool = False,
     packed_out: bool = False,
     sfd: bool = False,
     sfd_col: bool = False,
@@ -249,7 +268,9 @@ def config_valid(
 ) -> bool:
     """Single source of truth for ``GemmConfig`` validity across autotune
     pruning, ``EpiMod`` fallback selection, ``torch.compile`` fallback selection,
-    and explicit ``config=`` validation."""
+    and explicit ``config=`` validation. ``device_capacity`` is the major arch;
+    callers that know the device also pass ``device_minor`` (7 = Rubin), or
+    minor-only configs validate as the major's minor 0 and are rejected."""
     if match_device_capacity and config_capacity(c.device_capacity) != config_capacity(
         device_capacity
     ):
@@ -259,14 +280,35 @@ def config_valid(
         gather_A=gather_A,
         varlen_m=varlen_m,
         device_capacity=device_capacity,
+        device_minor=device_minor,
     ):
         return False
     if c.use_tma_gather and not (allow_tma_gather and gather_A and device_capacity in (10, 11)):
         return False
+    if c.breuse and (varlen_k or concat_layout):
+        return False
+    if c.breuse and a_dtype is not None and b_dtype is not None:
+        both_fp8 = a_dtype in _FP8_DTYPES and b_dtype in _FP8_DTYPES
+        both_fp4 = a_dtype == torch.float4_e2m1fn_x2 and b_dtype == torch.float4_e2m1fn_x2
+        if blockscaled:
+            if not (both_fp8 or both_fp4):
+                return False
+            wide_inst_k = 128 if both_fp4 else 64
+            if c.tile_k is not None and c.tile_k % wide_inst_k != 0:
+                return False
+            if isinstance(k, torch.SymInt):
+                return False
+            if k is not None and k % wide_inst_k != 0:
+                return False
+        elif not both_fp8:
+            return False
     if packed_out and c.swap_ab:
         # Sub-byte FP4 output is packed along caller N; swap_ab flips that axis to kernel M.
         return False
-    if blockscaled and (gather_A or not blockscaled_config_ok(c, device_capacity=device_capacity)):
+    if blockscaled and (
+        gather_A
+        or not blockscaled_config_ok(c, device_capacity=device_capacity, device_minor=device_minor)
+    ):
         return False
     if (sfd or sfd_col) and not sfd_config_valid(
         c,
@@ -277,7 +319,13 @@ def config_valid(
     ):
         return False
     if _mixin_config_error(
-        mod, c, m=m, n=n, device_capacity=device_capacity, blockscaled=blockscaled
+        mod,
+        c,
+        m=m,
+        n=n,
+        device_capacity=device_capacity,
+        device_minor=device_minor,
+        blockscaled=blockscaled,
     ):
         return False
     if transform_a is not None:
@@ -343,7 +391,9 @@ def config_valid(
                     if not op.tile_n_valid(c.tile_n, operands[name]):
                         return False
         if active_sinks:
-            cta_tile_m = cta_tile_shape_m(c.tile_m, c.cluster_m, device_capacity, blockscaled)
+            cta_tile_m = cta_tile_shape_m(
+                c.tile_m, c.cluster_m, device_capacity, blockscaled, c.breuse
+            )
             for sname in active_sinks:
                 op = mod.sinks[sname]
                 if not op.check_oob:
@@ -425,7 +475,9 @@ def expand_split_k_configs(
     expanded = list(configs)
     for conf in configs:
         c = conf.kwargs["config"]
-        cta_tile_m = cta_tile_shape_m(c.tile_m, c.cluster_m, device_capacity, blockscaled)
+        if c.breuse:
+            continue
+        cta_tile_m = cta_tile_shape_m(c.tile_m, c.cluster_m, device_capacity, blockscaled, c.breuse)
         tile_m, tile_n = (cta_tile_m, c.tile_n) if not c.swap_ab else (c.tile_n, cta_tile_m)
         ntiles = -(-M // tile_m) * -(-N // tile_n) * L
         k_tiles = -(-K // (c.tile_k or default_tile_k))
@@ -537,6 +589,9 @@ def select_valid_config(
     gather_A: bool = False,
     varlen_m: bool = False,
     varlen_k: bool = False,
+    a_dtype=None,
+    b_dtype=None,
+    concat_layout: bool = False,
     packed_out: bool = False,
     sfd: bool = False,
     sfd_col: bool = False,
@@ -550,15 +605,27 @@ def select_valid_config(
     allow_small_m_swap: bool = True,
     pure_linear: bool = False,
     device_capacity: Optional[int] = None,
+    device_minor: Optional[int] = None,
+    k=None,
 ) -> GemmConfig:
     """Pick the default ``GemmConfig`` for ``(mod, dev, dims)``, falling back to
     the first candidate in ``_config_space`` that satisfies ``config_valid``."""
-    cap = _get_device_capacity_const(dev)[0] if device_capacity is None else device_capacity
+    # An explicit capacity never queries ``dev`` (it may be meta or fake).
+    cap, minor = (
+        _get_device_capacity_const(dev) if device_capacity is None else (device_capacity, 0)
+    )
+    minor = minor if device_minor is None else device_minor
     tuning_configs = _mixin_hook(mod, "tuning_configs")
     if tuning_configs is not None:
         cfg = tuning_configs(cap)[0]
         error = _mixin_config_error(
-            mod, cfg, m=m_chk, n=n_chk, device_capacity=cap, blockscaled=blockscaled
+            mod,
+            cfg,
+            m=m_chk,
+            n=n_chk,
+            device_capacity=cap,
+            device_minor=minor,
+            blockscaled=blockscaled,
         )
         if error:
             raise ValueError(error)
@@ -566,7 +633,7 @@ def select_valid_config(
     n_full = n_chk if (transform_a is not None and transform_a.owned_fmt is not None) else None
 
     def _ok(c: GemmConfig, exact_sinks: bool, *, allow_swap: bool = False) -> bool:
-        if c.swap_ab and not allow_swap:
+        if c.breuse or (c.swap_ab and not allow_swap):
             return False
         if transform_operands is not None:
             # A normal trial rejects incompatible strip views when it builds
@@ -580,17 +647,22 @@ def select_valid_config(
         return config_valid(
             c,
             device_capacity=cap,
+            device_minor=minor,
             mod=mod,
             transform_a=transform_a,
             n_full=n_full,
             m=m_chk,
             n=n_chk,
+            k=k,
             lead=lead,
             num_seqs=num_seqs,
             gather_A=gather_A,
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             blockscaled=blockscaled,
+            a_dtype=a_dtype,
+            b_dtype=b_dtype,
+            concat_layout=concat_layout,
             packed_out=packed_out,
             sfd=sfd,
             sfd_col=sfd_col,
@@ -706,7 +778,9 @@ def sink_arg_shapes(mod, m, n_gemm, l=None, device="cuda", num_seqs=None, transf
     min_tile_n = min(c.tile_n for c in cfgs)
     # blockscaled=False halves whenever the config could run 2-CTA — the
     # smallest possible per-CTA tile, so the buffer upper-bounds both modes.
-    min_tile_m = min(cta_tile_shape_m(c.tile_m, c.cluster_m, c.device_capacity) for c in cfgs)
+    min_tile_m = min(
+        cta_tile_shape_m(c.tile_m, c.cluster_m, c.device_capacity, breuse=c.breuse) for c in cfgs
+    )
     lead = (m,) if l is None else (l, m)
     shapes = {}
     for name, op in mod.sinks.items():
@@ -743,7 +817,7 @@ def slice_sinks(mod, buffers, lead, n, tile_m, tile_n, num_seqs):
 def _mod_constraints(mod, transform_a, kwargs):
     """Use the same operand, sink and layout constraints for pruning and fallback."""
     A, B = kwargs["A"], kwargs["B"]
-    cap = get_device_capacity(A.device)[0]
+    cap, minor = get_device_capacity(A.device)
     A_idx = kwargs.get("A_idx")
     cu_seqlens_m = kwargs.get("cu_seqlens_m")
     cu_seqlens_k = kwargs.get("cu_seqlens_k")
@@ -763,12 +837,17 @@ def _mod_constraints(mod, transform_a, kwargs):
     sfd, sfd_col, sfd_min_tile_n = active_sfd_flags(mod, kwargs)
     constraints = dict(
         device_capacity=cap,
+        device_minor=minor,
+        k=None if varlen_k else A.shape[-1] * (2 if A.dtype == torch.float4_e2m1fn_x2 else 1),
         lead=lead,
         num_seqs=num_seqs,
         gather_A=A_idx is not None,
         varlen_m=varlen_m,
         varlen_k=varlen_k,
         blockscaled=blockscaled,
+        a_dtype=A.dtype,
+        b_dtype=B.dtype,
+        concat_layout=bool(kwargs.get("concat_layout")),
         packed_out=has_packed_fp4_out(kwargs.get(name) for name in ("D", *mod.outputs)),
         sfd=sfd,
         sfd_col=sfd_col,
@@ -819,7 +898,13 @@ def resolve_mod_config(mod, config, A, B, D, epi_args, active_sinks, **kwargs):
         return config
     cap = constraints["device_capacity"]
     error = _mixin_config_error(
-        mod, config, m=m, n=n, device_capacity=cap, blockscaled=constraints["blockscaled"]
+        mod,
+        config,
+        m=m,
+        n=n,
+        device_capacity=cap,
+        device_minor=constraints["device_minor"],
+        blockscaled=constraints["blockscaled"],
     )
     if error:
         raise ValueError(error)
@@ -910,7 +995,7 @@ def _make_tuned_fn(mod, epi_names, transform_a=None, ta_names=()):
             n_override = transform_a.padded_n(B) if transform_a is not None else None
             shape = output_shape(A, B, cu_seqlens_m, cu_seqlens_k, A_idx, n_override=n_override)
             tile_m = cta_tile_shape_m(
-                cfg.tile_m, cfg.cluster_m, cfg.device_capacity, SFA is not None
+                cfg.tile_m, cfg.cluster_m, cfg.device_capacity, SFA is not None, cfg.breuse
             )
             num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
             sinks = slice_sinks(mod, epi_args, shape[:-1], shape[-1], tile_m, cfg.tile_n, num_seqs)
@@ -982,7 +1067,9 @@ def _get_tuner(mod, epi_names, device, transform_a=None, ta_names=()):
     key = (
         mod.semantic_digest,
         epi_names,
-        get_device_capacity(device)[0],
+        # Rubin (10, 7) tunes a different config space and smem budget than
+        # B200 (10, 0) despite sharing the SM100 kernel.
+        autotune_arch_key(device),
         getattr(transform_a, "semantic_digest", None),
         ta_names,
     )

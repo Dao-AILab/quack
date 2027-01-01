@@ -599,7 +599,9 @@ def _alloc_outs_from_meta(digest: str, ins: list[torch.Tensor], meta: str) -> li
         cfg = _tuple_to_cfg(m["config"])
         lead, n = shape[:-1], shape[-1]
         cap = m["cap"]
-        cta_tile_m = cta_tile_shape_m(cfg.tile_m, cfg.cluster_m, cap, named.get("SFA") is not None)
+        cta_tile_m = cta_tile_shape_m(
+            cfg.tile_m, cfg.cluster_m, cap, named.get("SFA") is not None, cfg.breuse
+        )
         num_seqs = None if cu is None else cu.shape[0] - 1
         outs.extend(
             alloc_sink(mod.sinks[name], lead, n, cta_tile_m, cfg.tile_n, num_seqs, A.device)
@@ -1553,7 +1555,7 @@ def compile_call(
         tuned = False
 
     if cfg is not None and all_active_sinks:
-        cta_tm_chk = cta_tile_shape_m(cfg.tile_m, cfg.cluster_m, cap, SFA is not None)
+        cta_tm_chk = cta_tile_shape_m(cfg.tile_m, cfg.cluster_m, cap, SFA is not None, cfg.breuse)
         for sname in all_active_sinks:
             sop = mod.sinks[sname]
             if getattr(sop, "check_oob", True) is False:
@@ -1564,7 +1566,7 @@ def compile_call(
 
     caller_owned = bool(out) or bool(caller_sink_names) or bool(mut_op_names)
     cta_tile_m = (
-        cta_tile_shape_m(cfg.tile_m, cfg.cluster_m, cap, SFA is not None)
+        cta_tile_shape_m(cfg.tile_m, cfg.cluster_m, cap, SFA is not None, cfg.breuse)
         if cfg is not None
         else None
     )

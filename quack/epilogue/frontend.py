@@ -79,7 +79,8 @@ guesses about vectorization.
   tell the tuner what the kernel can run:
   ``tuning_configs(device_capacity)`` lists the candidates (the first is the
   default of ``tuned=False``), and ``config_error(config, *, m, n,
-  device_capacity, blockscaled)`` returns why a config can't run, or None.
+  device_capacity, device_minor, blockscaled)`` returns why a config can't run,
+  or None.
   See quack.gemm_symmetric.
 * VARLEN: pass ``cu_seqlens_m`` (and ``A_idx`` for gather); operands/outputs
   are (total_m, ...) shaped, colvecs rank-1. No prepass or TileLoad under
@@ -1171,7 +1172,9 @@ class EpiMod(GemmMod):
         # Sink partials are per-CTA-tile along the reduce dim: under SM100/110
         # 2-CTA MMA (even cluster_M) each CTA of the pair owns half the M tile,
         # so M-tile-unit buffers count in cta_tile_M, not tile_M.
-        cta_tile_M = cta_tile_shape_m(tile_M, cluster_M, device_capacity[0], blockscaled)
+        cta_tile_M = cta_tile_shape_m(
+            tile_M, cluster_M, device_capacity[0], blockscaled, config.breuse
+        )
         active_sinks = []
         for sink_name in self.sinks:
             if epi_args.get(sink_name) is None:
@@ -1365,6 +1368,7 @@ class EpiMod(GemmMod):
             swap_ab=swap_ab,
             transform_a=transform_a,
             use_tma_gather=config.use_tma_gather,
+            breuse=config.breuse,
             concat_layout=slot_concat,
             sf_dtype=sf_dtype,
             sf_vec_size=sf_vec_size,
@@ -1482,7 +1486,11 @@ class EpiMod(GemmMod):
         if not active_sinks:
             return bufs
         tile_m = cta_tile_shape_m(
-            config.tile_m, config.cluster_m, get_device_capacity(device)[0], blockscaled
+            config.tile_m,
+            config.cluster_m,
+            get_device_capacity(device)[0],
+            blockscaled,
+            config.breuse,
         )
         for name in active_sinks:
             if epi_args.get(name) is None:
@@ -1493,7 +1501,11 @@ class EpiMod(GemmMod):
 
     def _finalize_sink(self, name, buf, cu_seqlens_m, plan):
         tile_m = cta_tile_shape_m(
-            plan.tile_M, plan.cluster_M, plan.device_capacity_major, plan.blockscaled
+            plan.tile_M,
+            plan.cluster_M,
+            plan.device_capacity_major,
+            plan.blockscaled,
+            plan.breuse,
         )
         return finalize_sink(self.sinks[name], buf, cu_seqlens_m, tile_m)
 
@@ -1918,6 +1930,7 @@ class EpiMod(GemmMod):
                     config.cluster_m,
                     get_device_capacity(A.device)[0],
                     SFA is not None,
+                    config.breuse,
                 )
                 num_seqs = None if cu_seqlens_m is None else cu_seqlens_m.shape[0] - 1
                 operands.update(
@@ -2355,7 +2368,11 @@ class StaticEpi:
             cfg.swap_ab
             or cfg.split_k != 1
             or not config_supports(
-                cfg, device_capacity=capacity[0], gather_A=gather_A, varlen_m=varlen_m
+                cfg,
+                device_capacity=capacity[0],
+                device_minor=capacity[1],
+                gather_A=gather_A,
+                varlen_m=varlen_m,
             )
         ):
             raise ValueError(f"Invalid GemmConfig for StaticEpi: {cfg}")
@@ -2384,6 +2401,7 @@ class StaticEpi:
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             gather_A=gather_A,
+            breuse=cfg.breuse,
         )
         return EpiPlan(
             gemm_plan=gemm_plan,
