@@ -38,9 +38,10 @@ class GemmRegAccTmaBase(GemmTmaBase):
 
     _init_mma_state builds the accumulator and a leaf-private tuple of copies
     and fragments once per consumer, outside the work loop. _mma_tile advances
-    the AB read state by exactly k_tile_cnt and delivers a complete accumulator
-    (zero for an empty split). It owns both ends of the pingpong MMA handoff:
-    SM90 signals before draining WGMMA, SM120 after synchronous warp MMA.
+    the AB read state by exactly k_tile_cnt and delivers a complete accumulator,
+    except that the caller zeroes an empty tile's accumulator when
+    _zero_acc_on_empty_tile says so. It owns both ends of the pingpong MMA
+    handoff: SM90 signals before draining WGMMA, SM120 after synchronous warp MMA.
     """
 
     EpilogueArguments = GemmTmaBase.EpilogueArguments
@@ -121,6 +122,10 @@ class GemmRegAccTmaBase(GemmTmaBase):
     def _sf_smem_bytes_per_stage(self) -> int:
         """SFA+SFB smem bytes per AB pipeline stage; nonzero only for blockscaled."""
         return 0
+
+    def _zero_acc_on_empty_tile(self) -> bool:
+        """Whether the caller must zero the accumulator of a tile with no K tiles."""
+        return False
 
     def _min_epi_tile_n(self) -> Optional[int]:
         """Minimum valid epilogue-tile N when shrinking for SMEM budget, or None to keep default."""
@@ -961,11 +966,18 @@ class GemmRegAccTmaBase(GemmTmaBase):
                     k_tile_total,
                     warp_group_idx,
                 )
-                if const_expr(self.use_pdl and self.split_k > 1 and not math_needs_pdl_wait):
+                zero_acc = const_expr(self._zero_acc_on_empty_tile())
+                wait_pdl = const_expr(self.use_pdl and self.split_k > 1 and not math_needs_pdl_wait)
+                if const_expr(zero_acc or wait_pdl):
                     if k_tile_cnt == 0:
-                        # Empty split-K tile skips ab_pipeline.consumer_wait;
-                        # wait on PDL before the epilogue touches gmem.
-                        cute.arch.griddepcontrol_wait()
+                        if const_expr(wait_pdl):
+                            # Empty split-K tile skips ab_pipeline.consumer_wait;
+                            # wait on PDL before the epilogue touches gmem.
+                            cute.arch.griddepcontrol_wait()
+                        if const_expr(zero_acc):
+                            # Same branch as the PDL wait: otherwise ptxas turns the fill
+                            # into selects on every accumulator register.
+                            acc.fill(0.0)
 
                 # ============================================================
                 # EPILOGUE
