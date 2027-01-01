@@ -22,6 +22,7 @@ import re
 import sys
 import time
 import traceback
+import types
 import warnings
 from collections import defaultdict
 from contextlib import nullcontext
@@ -93,9 +94,12 @@ def _install_getfuncargnames_cache() -> None:
 
     Caching by ``id(function)`` does NOT work: the ``request`` fixture is
     rebuilt per test, producing thousands of distinct function objects with
-    identical signatures. Cache by ``(qualname, co_filename, co_firstlineno)``
-    instead — that triple is stable across the per-test wrappers and uniquely
-    identifies a Python function definition.
+    identical signatures. For plain functions (and bound methods wrapping them),
+    cache by ``(is_method, __code__, __name__, default_shape)`` so rebuilt
+    closures reuse entries without colliding on distinct code objects or default
+    shapes. Callables with ``__wrapped__`` (such as ``@unittest.mock.patch`` or
+    ``@functools.wraps``) or an explicit ``__signature__`` key on the underlying
+    function object so decorated tests sharing a wrapper never collide.
 
     Deliberate tradeoffs
     --------------------
@@ -155,13 +159,22 @@ def _install_getfuncargnames_cache() -> None:
     cache: dict = {}
 
     def _identity_key(function):
-        code = getattr(function, "__code__", None)
-        if code is None:
-            return ("__obj__", function)
+        is_method = isinstance(function, types.MethodType)
+        func = function.__func__ if is_method else function
+        if (
+            not isinstance(func, types.FunctionType)
+            or hasattr(func, "__wrapped__")
+            or hasattr(func, "__signature__")
+        ):
+            return ("__obj__", is_method, func)
+        defaults = func.__defaults__
+        kwdefaults = func.__kwdefaults__
         return (
-            getattr(function, "__qualname__", None) or function.__name__,
-            code.co_filename,
-            code.co_firstlineno,
+            is_method,
+            func.__code__,
+            func.__name__,
+            len(defaults) if defaults else 0,
+            frozenset(kwdefaults) if kwdefaults else (),
         )
 
     def _patched(function, *, name="", cls=None, **kw):
