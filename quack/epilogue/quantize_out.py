@@ -315,6 +315,9 @@ class BlockScaleFactorStore(EpiOp):
         assert epi_n_run % vec_acc == 0, (
             f"epi tile N run ({epi_n_run}) must cover whole SF vectors of {vec_acc} acc columns"
         )
+        # The edge flush predicates one subtile at a time, not individual 4-slot atoms.
+        if getattr(gemm, "_epi_tile_n_override", None) is not None and epi_n_run > 4 * vec_acc:
+            raise ValueError(f"epi tile N override exceeds row SFD atom width ({4 * vec_acc})")
         setattr(gemm, self._vec_attr(), vec_acc)
         setattr(gemm, self._sf_dtype_attr(), sf_dtype)
         setattr(gemm, self._val_dtype_attr(), val_dtype)
