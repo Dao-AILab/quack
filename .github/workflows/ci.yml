@@ -39,13 +39,18 @@ jobs:
         # 413 default rules; pyproject.toml pins `select` for that reason).
         run: pip install ruff==0.17.6
       - name: Ruff check
-        run: ruff check quack/ tests/
+        run: ruff check quack/ tests/ tools/qk/
       - name: Ruff format
-        run: ruff format --check quack/ tests/
+        run: ruff format --check quack/ tests/ tools/qk/
       - name: Test Vast acquisition and handoff (offline, no rental credentials)
         run: |
           python3 -m pip install "gpubox==$GPUBOX_VERSION" cryptography pytest pyyaml
           python3 -m pytest -q .github/vast
+      - name: Test kernel development tools (CPU)
+        run: |
+          python3 -m pip install pytest numpy 'pyelftools>=0.31' 'ortools>=9.12'
+          python3 -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.10'
+          python3 -m pytest -q -rs tools/qk/tests/
 
   build:
     name: Wheel & Windows / ${{ matrix.os }}

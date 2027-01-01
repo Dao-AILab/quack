@@ -75,3 +75,6 @@ To set up the development environment:
 pip install -e '.[dev]'
 pre-commit install
 ```
+
+See the [kernel development toolkit](tools/qk/README.md) for codegen and layout
+diffs, annotated SASS, pipeline checks, paired benchmarks and failure reduction.

@@ -22,6 +22,7 @@ jax = ["jax", "jax-tvm-ffi"]
 bench = ["pandas", "tyro"]
 dev = [
     "pre-commit",
+    "pyelftools>=0.31",
     "pytest",
     "pytest-xdist",
     "ruff",

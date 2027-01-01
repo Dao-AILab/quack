@@ -1,0 +1,21 @@
+{
+  "ops": [
+    {"id": "load0", "lane": "TMA", "ns": 100},
+    {"id": "mma0", "lane": "MMA", "ns": 50, "wait": ["ab_full0"]},
+    {"id": "epi0", "lane": "epilogue", "ns": 90, "wait": ["acc_full0"]},
+    {"id": "load1", "lane": "TMA", "ns": 80, "wait": ["ab_empty0"]},
+    {"id": "mma1", "lane": "MMA", "ns": 60, "wait": ["ab_full1", "acc_empty0"]},
+    {"id": "epi1", "lane": "epilogue", "ns": 90, "wait": ["acc_full1"]}
+  ],
+  "barriers": {
+    "ab_full0": ["load0"], "ab_empty0": ["mma0"],
+    "acc_full0": ["mma0"], "acc_empty0": ["epi0"],
+    "ab_full1": ["load1"], "acc_full1": ["mma1"]
+  },
+  "buffers": [
+    {"id": "AB0", "space": "smem", "offset": 0, "size": 32768, "write": "load0", "reads": ["mma0"]},
+    {"id": "D0", "space": "tmem", "offset": 0, "size": 64, "write": "mma0", "reads": ["epi0"]},
+    {"id": "AB1", "space": "smem", "offset": 0, "size": 32768, "write": "load1", "reads": ["mma1"]},
+    {"id": "D1", "space": "tmem", "offset": 0, "size": 64, "write": "mma1", "reads": ["epi1"]}
+  ]
+}
