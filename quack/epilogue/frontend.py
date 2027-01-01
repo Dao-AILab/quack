@@ -79,7 +79,8 @@ guesses about vectorization.
   tell the tuner what the kernel can run:
   ``tuning_configs(device_capacity)`` lists the candidates (the first is the
   default of ``tuned=False``), and ``config_error(config, *, m, n,
-  device_capacity, blockscaled)`` returns why a config can't run, or None.
+  device_capacity, device_minor, blockscaled)`` returns why a config can't run,
+  or None.
   See quack.gemm_symmetric.
 * VARLEN: pass ``cu_seqlens_m`` (and ``A_idx`` for gather); operands/outputs
   are (total_m, ...) shaped, colvecs rank-1. No prepass or TileLoad under
@@ -2355,7 +2356,11 @@ class StaticEpi:
             cfg.swap_ab
             or cfg.split_k != 1
             or not config_supports(
-                cfg, device_capacity=capacity[0], gather_A=gather_A, varlen_m=varlen_m
+                cfg,
+                device_capacity=capacity[0],
+                device_minor=capacity[1],
+                gather_A=gather_A,
+                varlen_m=varlen_m,
             )
         ):
             raise ValueError(f"Invalid GemmConfig for StaticEpi: {cfg}")

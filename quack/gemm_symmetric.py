@@ -47,7 +47,7 @@ class SymmetricKernelMixin:
     tuning_configs = staticmethod(symmetric_configs)
 
     @staticmethod
-    def config_error(config, *, m, n, device_capacity, blockscaled):
+    def config_error(config, *, m, n, device_capacity, blockscaled, device_minor=0):
         # The mirrored store of an M x N output is N x M: it is only in bounds if D is square.
         if m != n:
             return f"gemm_symmetric requires a square output, got {m} x {n}"
@@ -55,7 +55,10 @@ class SymmetricKernelMixin:
         if config.swap_ab or config.split_k not in (None, 1) or config.cluster_k != 1:
             return f"gemm_symmetric does not support swap_ab, split_k > 1, or cluster_k > 1: {desc}"
         if not symmetric_config_valid(
-            config, device_capacity=device_capacity, blockscaled=blockscaled
+            config,
+            device_capacity=device_capacity,
+            device_minor=device_minor,
+            blockscaled=blockscaled,
         ):
             return (
                 f"gemm_symmetric requires a valid SM{device_capacity}0 config with a supported "
