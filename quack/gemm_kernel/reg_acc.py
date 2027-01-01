@@ -126,6 +126,10 @@ class GemmRegAccTmaBase(GemmTmaBase):
         """Minimum valid epilogue-tile N when shrinking for SMEM budget, or None to keep default."""
         return None
 
+    def _max_ab_stage(self) -> Optional[int]:
+        """Upper bound on AB pipeline stages, or None to fill the SMEM budget."""
+        return None
+
     def _setup_attributes(self, epilogue_args: EpilogueArguments):
         """Resolve the MMA and epilogue tile before sizing the shared pipeline."""
         self._setup_tiled_mma()
@@ -163,6 +167,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
                 self.epi_smem_warp_shape_mnk(),
                 a_bytes_per_stage_override=a_bytes_override,
                 ab_extra_bytes_per_stage=ab_extra_bytes,
+                max_ab_stage=self._max_ab_stage(),
             )
 
         # If a wide performance-target epi_tile_n leaves < 2 AB stages (or runs
@@ -1399,6 +1404,7 @@ class GemmRegAccTmaBase(GemmTmaBase):
         warp_shape_mnk: Tuple[int, int, int] | None = None,
         a_bytes_per_stage_override: Optional[int] = None,
         ab_extra_bytes_per_stage: int = 0,
+        max_ab_stage: Optional[int] = None,
     ) -> Tuple[int, int, int]:
         """Computes the number of stages for A/B/C operands based on heuristics.
 
@@ -1480,8 +1486,11 @@ class GemmRegAccTmaBase(GemmTmaBase):
                 f"SMEM budget ({per_cta_smem} B at occupancy={occupancy}) cannot fit 1 AB stage "
                 f"({ab_bytes_per_stage} B) + epilogue/helpers"
             )
+        if max_ab_stage is not None:
+            ab_stage = min(ab_stage, max_ab_stage)
 
-        # Refine epilogue stages with the smem left below one more A/B stage,
+        # Refine epilogue stages with the smem the A/B stages leave (under one
+        # A/B stage, or more when max_ab_stage caps them),
         # C first (one extra C stage measured ~2.6% on dgated at
         # 65536x2048x768, leftover-to-D never won an interleaved A/B), capped
         # at min(5, epi_tiles) — the epilogue only prefetches C within the

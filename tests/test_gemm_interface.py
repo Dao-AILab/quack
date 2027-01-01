@@ -3789,3 +3789,37 @@ def test_per_cta_smem_capacity_and_stage_floor():
             )
 
     run_traced(_check_stages)
+
+
+def test_sm90_pingpong_without_cluster_caps_ab_stages():
+    """SM90 pingpong without a cluster runs 4 AB stages; the deepest pipeline that fits
+    is slower there. Clusters, cooperative and tiles with M or N below 128 keep the full
+    depth, and the SMEM the cap frees goes to D stages."""
+    import cutlass
+    from cutlass.tensor_utils import LayoutEnum
+    from quack.gemm import GemmDefaultSm90
+    from quack.testing.trace import run_traced
+
+    def _stages(tile, cluster, pingpong):
+        gemm = GemmDefaultSm90(cutlass.Float32, cutlass.BFloat16, tile, cluster, pingpong=pingpong)
+
+        def _setup():
+            bf16 = cutlass.BFloat16
+            gemm.a_dtype = gemm.b_dtype = gemm.d_dtype = bf16
+            gemm.a_smem_dtype = gemm.b_smem_dtype = bf16
+            gemm.sf_dtype = gemm.a_tma_internal_dtype = gemm.b_tma_internal_dtype = None
+            gemm.a_layout = gemm.b_layout = gemm.d_layout = LayoutEnum.ROW_MAJOR
+            gemm._setup_attributes(GemmDefaultSm90.EpilogueArguments())
+
+        run_traced(_setup)
+        return gemm.ab_stage, gemm.epi_stage, gemm.epi_c_stage
+
+    # 128x128 bf16 with a (64, 32) epi tile: 6 AB (192 KiB) + 8 D (32 KiB) fill the
+    # 227 KiB budget; capped, 4 AB (128 KiB) + 24 D (96 KiB) fill it.
+    assert _stages((128, 128), (1, 1, 1), True) == (4, 24, 0)
+    assert _stages((192, 128), (1, 1, 1), True) == (4, 16, 0)
+    assert _stages((128, 128), (2, 1, 1), True) == (6, 8, 0)
+    assert _stages((128, 128), (1, 2, 1), True) == (6, 8, 0)
+    assert _stages((128, 128), (1, 1, 1), False) == (6, 4, 0)
+    assert _stages((128, 64), (1, 1, 1), True) == (9, 2, 0)
+    assert _stages((64, 256), (1, 1, 1), True)[0] > 4
