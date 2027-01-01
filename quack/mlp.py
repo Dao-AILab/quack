@@ -225,7 +225,8 @@ def mlp_func(
     gated = activation in gate_fn_map
     if concat_layout:
         assert gated, "concat_layout is only supported for gated MLP"
-    if recompute:
+    if recompute and torch.is_grad_enabled():
+        assert bias1 is None and bias2 is None, "recompute does not support bias"
         if concat_layout:
             ops = _MLPGatedConcatOps if tuned else _MLPGatedConcatUntunedOps
         elif gated:
