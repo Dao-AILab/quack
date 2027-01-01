@@ -79,13 +79,33 @@ class GemmTmaBase(GemmBase):
         )
         return cute.make_tiled_copy_tv(atom_async_copy, thread_layout, value_layout)
 
-    def _tma_view(self, tensor: cute.Tensor, axes: Literal["mk", "nk", "mn"]):
-        """Bound every packed matrix at the sequence end, for both loads and stores.
+    def _varlen_m_zero_fill_a(self, epilogue_args) -> bool:
+        """Whether packed A needs ragged TMA OOB zero-fill under varlen_m.
+
+        Generated @gemm_epilogue kernels (_epi_ops_complete=True) are row-wise unless an
+        active op sets folds_m=True; hand-written epilogue classes keep zero-fill enabled
+        by default unless they opt in with _epi_ops_complete=True.
+        """
+        if not getattr(type(self), "_epi_ops_complete", False):
+            return True
+        return any(
+            getattr(op, "folds_m", False) and getattr(epilogue_args, op.name, None) is not None
+            for op in getattr(type(self), "_epi_ops", ())
+        )
+
+    def _tma_view(
+        self,
+        tensor: cute.Tensor,
+        axes: Literal["mk", "nk", "mn"],
+        *,
+        zero_fill: bool = True,
+    ):
+        """Bound packed matrices at the sequence end when zero-fill or store masking is needed.
 
         Apply after any storage recast, just before building the descriptor.
         Gather indexes the original A directly; it doesn't use this view.
         """
-        if self.varlen_m and axes in ("mk", "mn"):
+        if self.varlen_m and axes in ("mk", "mn") and zero_fill:
             return copy_utils.create_ragged_tensor_for_tma(tensor, ragged_dim=0)
         if self.varlen_k and axes in ("mk", "nk"):
             return copy_utils.create_ragged_tensor_for_tma(tensor, ragged_dim=1)

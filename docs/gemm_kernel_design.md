@@ -163,10 +163,14 @@ can be a valid row of the next. A plain offset into the matrix therefore does
 not protect a load that crosses the boundary. `GemmTmaBase._tma_view` gives the
 variable axis a [ragged descriptor](../quack/copy_utils.py), and
 [`VarlenManager`](../quack/varlen_utils.py) positions each sequence against its
-bound. Overhanging loads read zero and stores drop the excess. The ragged axis
-can't be the contiguous one, which is why a residual C with variable M must have
-unit stride along N. Gathered A uses indices instead, and scale buffers have
-their own padded offsets.
+bound. Epilogue matrices always use ragged descriptors so overhanging loads read
+zero and stores drop the excess; on SM90 `varlen_m`, generated `@gemm_epilogue`
+kernels without active M-folding reductions omit the ragged wrapper on `A` and
+use a plain 2D `domain_offset` instead (hand-written epilogue classes retain
+ragged `A` unless `_epi_ops_complete = True`). The ragged axis can't be the
+contiguous one, which is why a residual C with variable M must have unit stride
+along N. Gathered A uses indices instead, and scale buffers have their own
+padded offsets.
 
 **Block scales.** SM100 and SM120 can read the same packed scale bytes.
 [`blocked_sf_view`](../quack/blockscaled/layout.py) reconstructs one operand's

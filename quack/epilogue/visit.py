@@ -45,6 +45,7 @@ class _EpiModMixinBase(ComposableEpiMixin):
     ``_epi_mod_outputs``, and ``EpilogueArguments``."""
 
     _epi_mod_fn = None
+    _epi_ops_complete = True  # row-wise fn contract: only folds_m ops combine rows across M
     _epi_mod_operands = ()
     _epi_mod_inactive_defaults = ()  # ((name, None), ...) for inactive optional fn params
     _epi_mod_outputs = ()
