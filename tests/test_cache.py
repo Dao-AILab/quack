@@ -131,6 +131,46 @@ def test_disk_cache_roots(tmp_path, monkeypatch):
     assert cache.get_cache_path().is_dir()
 
 
+def test_get_cache_path_falls_back_to_uid_when_getuser_fails(tmp_path, monkeypatch):
+    """``getuser()`` raises when the process has no passwd entry and no
+    ``LOGNAME``/``USER`` (``docker run --user <uid>``). The default cache root
+    must still resolve, using the numeric uid."""
+    import quack.cache as cache
+    from quack.cache import disk
+
+    monkeypatch.setattr(cache, "CACHE_DIR", None)
+    monkeypatch.setattr(disk.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    def raise_keyerror():
+        raise KeyError("getpwuid(): uid not found")
+
+    monkeypatch.setattr(disk, "getuser", raise_keyerror)
+    path = cache.get_cache_path()
+    assert path == tmp_path / str(os.getuid()) / "quack_cache"
+    assert path.is_dir()
+
+
+def test_get_cache_path_uses_username_and_explicit_cache_dir(tmp_path, monkeypatch):
+    import quack.cache as cache
+    from quack.cache import disk
+
+    monkeypatch.setattr(disk.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(disk, "getuser", lambda: "alice")
+    monkeypatch.setattr(cache, "CACHE_DIR", None)
+    path = cache.get_cache_path()
+    assert path == tmp_path / "alice" / "quack_cache"
+    assert path.is_dir()
+
+    def fail_if_called():
+        raise AssertionError("explicit CACHE_DIR must not call getuser()")
+
+    explicit = tmp_path / "explicit"
+    monkeypatch.setattr(cache, "CACHE_DIR", str(explicit))
+    monkeypatch.setattr(disk, "getuser", fail_if_called)
+    assert cache.get_cache_path() == explicit
+    assert explicit.is_dir()
+
+
 def test_file_lock_distinguishes_unsupported_locks_from_contention(tmp_path, monkeypatch):
     import errno
     from quack.cache import disk
