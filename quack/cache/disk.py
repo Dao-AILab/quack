@@ -25,6 +25,15 @@ else:
     import fcntl
 
 
+def _cache_user() -> str:
+    """Username for the default cache path, or the numeric uid if none is available."""
+    try:
+        return getuser()
+    except (KeyError, OSError):
+        # No passwd entry and no LOGNAME/USER, e.g. docker --user <uid>.
+        return str(os.getuid())
+
+
 def get_cache_path() -> Path:
     """Kernel cache root. Consumers may change CACHE_DIR after import."""
     from quack.cache import CACHE_DIR
@@ -32,7 +41,7 @@ def get_cache_path() -> Path:
     if CACHE_DIR is not None:
         cache_dir = Path(CACHE_DIR)
     else:
-        cache_dir = Path(tempfile.gettempdir()) / getuser() / "quack_cache"
+        cache_dir = Path(tempfile.gettempdir()) / _cache_user() / "quack_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     return cache_dir
 
