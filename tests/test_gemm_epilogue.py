@@ -4494,12 +4494,15 @@ def test_vecload_16bit_concat_padding_zero_filled(dtype):
     from quack.gemm_config import GemmConfig
 
     device = "cuda"
-    M, N, K = 2048, 112, 16
+    # Scale M with SM count so total tiles (2 * M / 64) >= 4 * n_sm, forcing
+    # persistent CTAs to reuse smem across N-tiles even on high-SM GPUs.
+    n_sm = torch.cuda.get_device_properties(device).multi_processor_count
+    M, N, K = max(32, 2 * n_sm) * 64, 112, 16
     cfg = GemmConfig(
         tile_m=64,
         tile_n=64,
         cluster_m=1,
-        device_capacity=12,
+        device_capacity=_quack_capability(),
         pingpong=False,
         is_dynamic_persistent=True,
     )
@@ -4536,7 +4539,7 @@ def test_vecload_16bit_odd_length_no_oob(dtype):
         tile_m=64,
         tile_n=64,
         cluster_m=1,
-        device_capacity=12,
+        device_capacity=_quack_capability(),
         pingpong=False,
         is_dynamic_persistent=False,
     )
