@@ -813,9 +813,29 @@ class VecLoad(EpiOp):
         limit = self._tile_limit(mVec, coord_idx, tile_dim, ctx)
         for m in cutlass.range(cute.size(tVsV.shape[1]), unroll_full=True):
             if tVcV[0, m] < tile_dim:  # Guard to avoid writing beyond the smem we've allocated
-                pred = cute.make_rmem_tensor(1, Boolean)
-                pred[0] = tVcV[0, m] < limit
-                cute.copy(thr_copy, tVgV[None, m], tVsV[None, m], pred=pred)
+                if const_expr(not use_async):
+                    # CopyUniversalOp skips false-predicated stores, leaving stale smem.
+                    if tVcV[0, m] < limit:
+                        cute.copy(thr_copy, tVgV[None, m], tVsV[None, m])
+                    else:
+                        tVsV[None, m].fill(dtype(0))
+                elif const_expr(num_copy_elems > 1):
+                    # A multi-element cp.async predicated only on element 0 reads past limit
+                    # when limit falls inside the vector (e.g. odd-length 16-bit vectors).
+                    if tVcV[0, m] < limit and tVcV[0, m] + num_copy_elems > limit:
+                        for k in cutlass.range_constexpr(num_copy_elems):
+                            if tVcV[0, m] + k < limit:
+                                tVsV[k, m] = tVgV[k, m]
+                            else:
+                                tVsV[k, m] = dtype(0)
+                    else:
+                        pred = cute.make_rmem_tensor(1, Boolean)
+                        pred[0] = tVcV[0, m] < limit
+                        cute.copy(thr_copy, tVgV[None, m], tVsV[None, m], pred=pred)
+                else:
+                    pred = cute.make_rmem_tensor(1, Boolean)
+                    pred[0] = tVcV[0, m] < limit
+                    cute.copy(thr_copy, tVgV[None, m], tVsV[None, m], pred=pred)
         tDsV = ctx.partition_for_epilogue_fn(
             cute.make_tensor(
                 smem_tensor.iterator,

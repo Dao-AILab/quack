@@ -4485,3 +4485,103 @@ def test_epi_mod_convert_dtype_validation():
         gemm_epilogue(outputs=(DStore(elems_per_acc=2),), mode="acc_pair")(lambda acc: {"D": acc})
     with pytest.raises(ValueError, match="op for 'c' must be a TileLoad"):
         gemm_epilogue(ops={"c": RowVecLoad("c")})(lambda acc, c: {"D": acc + c})
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_vecload_16bit_concat_padding_zero_filled(dtype):
+    """Regression test for #336 case 1: 16-bit concat VecLoad must zero-fill smem padding."""
+    from quack.epilogue.library import ln_partial_epi
+    from quack.gemm_config import GemmConfig
+
+    device = "cuda"
+    # Scale M with SM count so total tiles (2 * M / 64) >= 4 * n_sm, forcing
+    # persistent CTAs to reuse smem across N-tiles even on high-SM GPUs.
+    n_sm = torch.cuda.get_device_properties(device).multi_processor_count
+    M, N, K = max(32, 2 * n_sm) * 64, 112, 16
+    cfg = GemmConfig(
+        tile_m=64,
+        tile_n=64,
+        cluster_m=1,
+        device_capacity=_quack_capability(),
+        pingpong=False,
+        is_dynamic_persistent=True,
+    )
+    bias = torch.full((N,), 500.0, device=device, dtype=dtype)
+    resid = torch.empty((M, N), device=device, dtype=dtype)
+    hsum = torch.empty((M, 2), device=device, dtype=torch.float32)
+    sqsum = torch.empty_like(hsum)
+    ln_partial_epi(
+        torch.zeros((M, K), device=device, dtype=dtype),
+        torch.zeros((K, N), device=device, dtype=dtype),
+        c=torch.zeros((M, N), device=device, dtype=dtype),
+        bias=bias,
+        weight=torch.ones((N,), device=device, dtype=torch.float32),
+        hsum=hsum,
+        sqsum=sqsum,
+        concat_layout=("bias",),
+        config=cfg,
+        out={"D": torch.empty_like(resid), "resid_out": resid},
+    )
+    assert (hsum.sum(1) - resid.float().sum(1)).abs().max().item() == 0.0
+    assert (sqsum.sum(1) - (resid.float() ** 2).sum(1)).abs().max().item() == 0.0
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_vecload_16bit_odd_length_no_oob(dtype):
+    """Regression test for #336 case 2: odd-length 16-bit VecLoad must not read past end."""
+    from quack.epilogue.library import ln_bwd_apply_epi, ln_partial_epi
+    from quack.gemm_config import GemmConfig
+
+    device = "cuda"
+    torch.random.manual_seed(0)
+    K = 16
+    cfg = GemmConfig(
+        tile_m=64,
+        tile_n=64,
+        cluster_m=1,
+        device_capacity=_quack_capability(),
+        pingpong=False,
+        is_dynamic_persistent=False,
+    )
+
+    # Odd M (colvec) with sentinel past the end.
+    M_odd, N = 47, 64
+    buf = torch.randn((M_odd + 1,), device=device, dtype=dtype)
+    buf[M_odd] = 1000.0
+    D = torch.empty((M_odd, N), device=device, dtype=dtype)
+    dbias = torch.empty((1, N), device=device, dtype=torch.float32)
+    ln_bwd_apply_epi(
+        torch.randn((M_odd, K), device=device, dtype=dtype),
+        torch.randn((K, N), device=device, dtype=dtype),
+        c=torch.randn((M_odd, N), device=device, dtype=dtype),
+        y=torch.randn((M_odd, N), device=device, dtype=dtype),
+        w=torch.randn((N,), device=device, dtype=torch.float32),
+        corr_mul=torch.randn((M_odd,), device=device, dtype=torch.float32),
+        corr_add=buf[:M_odd],
+        dw=torch.empty_like(dbias),
+        dbias=dbias,
+        out={"D": D},
+        config=cfg,
+    )
+    assert (dbias[0] - D.float().sum(0)).abs().max().item() < 1.0
+
+    # Odd N (rowvec) with sentinel past the end.
+    M, N_odd = 64, 47
+    bbuf = torch.zeros((N_odd + 1,), device=device, dtype=dtype)
+    bbuf[N_odd] = 1000.0
+    resid = torch.empty((N_odd, M), device=device, dtype=dtype).mT
+    D_row = torch.empty((N_odd, M), device=device, dtype=dtype).mT
+    hsum = torch.empty((M, 1), device=device, dtype=torch.float32)
+    sqsum = torch.empty_like(hsum)
+    ln_partial_epi(
+        torch.zeros((M, K), device=device, dtype=dtype),
+        torch.zeros((N_odd, K), device=device, dtype=dtype).mT,
+        c=torch.zeros((N_odd, M), device=device, dtype=dtype).mT,
+        bias=bbuf[:N_odd],
+        weight=torch.ones((N_odd,), device=device, dtype=torch.float32),
+        hsum=hsum,
+        sqsum=sqsum,
+        config=cfg,
+        out={"D": D_row, "resid_out": resid},
+    )
+    assert hsum[:, 0].abs().max().item() == 0.0
